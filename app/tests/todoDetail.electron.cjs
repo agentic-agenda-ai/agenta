@@ -1462,18 +1462,35 @@ async function run() {
       const row = [...document.querySelectorAll(".list-pane .todo-row")].find((el) =>
         el.textContent.includes("Direct agent fixture"),
       );
+      const badge = row?.querySelector(".todo-meta .todo-meta-end .todo-draft-badge");
+      const workspaceRow = [...document.querySelectorAll(".side-nav .side-item")]
+        .find((el) => el.getAttribute("aria-label")?.startsWith("临时工作区"));
       const listRect = listPane?.getBoundingClientRect();
       const rowRect = row?.getBoundingClientRect();
       return {
         listWidth: listRect?.width ?? 0,
         rowWidth: rowRect?.width ?? 0,
         rowHeight: rowRect?.height ?? 0,
+        badgeBg: badge ? getComputedStyle(badge).backgroundColor : null,
+        hasWorkspaceRow: Boolean(workspaceRow),
+        workspaceDescription: workspaceRow?.getAttribute("aria-description") ?? "",
+        hasWorkspaceDraftOrPrioritySignal: Boolean(
+          workspaceRow?.querySelector('[data-sidebar-signal="draft"], [data-sidebar-signal="followup"], [data-sidebar-signal="running"]'),
+        ),
       };
     });
     const draftLayoutBefore = await measureDraftLayout();
+    assert.equal(draftLayoutBefore.badgeBg, "rgba(0, 0, 0, 0)", "Draft badge uses transparent flat style matching priority");
+    if (draftLayoutBefore.hasWorkspaceRow) {
+      assert.equal(draftLayoutBefore.hasWorkspaceDraftOrPrioritySignal, true);
+      assert.match(draftLayoutBefore.workspaceDescription, /2 项有草稿/, "Sidebar workspace row tracks the added draft");
+    }
     await setField('.todo-session-body [data-composer-input="true"]', "");
     await rowHasDraft("Direct agent fixture", false);
     const draftLayoutAfter = await measureDraftLayout();
+    if (draftLayoutAfter.hasWorkspaceRow) {
+      assert.doesNotMatch(draftLayoutAfter.workspaceDescription, /2 项有草稿/, "Sidebar workspace row drops cleared draft from count");
+    }
     assert.ok(
       Math.abs(draftLayoutBefore.rowHeight - draftLayoutAfter.rowHeight) <= 0.1,
       `Todo row height should not jump when .todo-draft-badge toggles (before=${draftLayoutBefore.rowHeight}, after=${draftLayoutAfter.rowHeight})`,

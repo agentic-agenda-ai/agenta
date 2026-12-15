@@ -266,19 +266,16 @@
   gap: 3px;
   flex: none;
   white-space: nowrap;
-  padding: 0 5px;
-  border-radius: 4px;
-  background: color-mix(in srgb, var(--orange) 10%, transparent);
   color: var(--text-warning);
-  font-size: 0.72rem;
-  font-weight: 530;
-  line-height: 1.28;
+  font-size: 0.74rem;
+  font-weight: 540;
+  line-height: 1.35;
 }
 .todo-item-due { flex: none; margin-inline-start: auto; font-variant-numeric: tabular-nums; }
 .todo-meta-end {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   flex: none;
   margin-inline-start: auto;
   padding-inline-end: 2px;

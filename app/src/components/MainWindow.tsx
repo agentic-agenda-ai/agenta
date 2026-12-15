@@ -300,7 +300,7 @@ function ConversationList({
               <span className="todo-meta-end">
                 {draftSessionIds?.has(session.id) ? (
                   <span className="todo-draft-badge" title={t("有未发送的草稿")}>
-                    <Pencil size={10} strokeWidth={1.9} aria-hidden="true" />
+                    <Pencil size={11} strokeWidth={1.9} aria-hidden="true" />
                     <span>{t("草稿")}</span>
                   </span>
                 ) : null}
@@ -531,7 +531,7 @@ export function MainWindow() {
     return { needsMeTodos, nextSteps, closureBlocks, standaloneApprovals, inboxCount };
   }, [activeSessions, allTodos, bootstrap?.pendingActions, bootstrap?.routines, bootstrap?.inbox, eventsBySession, connection]);
 
-  const { activity, sidebarActivity, unreadTodoResults } = useMemo(() => {
+  const { activity, baseSidebarActivity, unreadTodoResults } = useMemo(() => {
     const results: WorkActivityItem[] = [];
     const running: WorkActivityItem[] = [];
     const unreadSessions = new Map<string, Session>();
@@ -622,16 +622,16 @@ export function MainWindow() {
       running: running.concat([...runningTodos.values()]).sort(recentFirst),
       followup: [...followupTodos.values()].sort((a, b) => activityTime(a) - activityTime(b)),
     };
-    const sidebarActivity = new Map<string, SidebarRowActivity>();
+    const baseSidebarActivity = new Map<string, SidebarRowActivity>();
     for (const kind of ["results", "running", "followup"] as const) {
       const countKey = kind === "results" ? "resultsCount" : kind === "running" ? "runningCount" : "followupCount";
       function mark(key: string) {
-        const current = sidebarActivity.get(key);
+        const current = baseSidebarActivity.get(key);
         if (current) {
           current[kind] = true;
           current[countKey] = (current[countKey] ?? 0) + 1;
         } else {
-          sidebarActivity.set(key, { [kind]: true, [countKey]: 1 });
+          baseSidebarActivity.set(key, { [kind]: true, [countKey]: 1 });
         }
       }
       for (const item of activity[kind]) {
@@ -652,8 +652,56 @@ export function MainWindow() {
         }
       }
     }
-    return { activity, sidebarActivity, unreadTodoResults };
+    return { activity, baseSidebarActivity, unreadTodoResults };
   }, [activeSessions, allTodos, bootstrap?.agents, bootstrap?.pendingActions, bootstrap?.routines, projects, projectLabels, todosById, language]);
+
+  const sidebarActivity = useMemo(() => {
+    const hasDraftTodos = draftTargets.todoIds.size > 0;
+    const hasDraftSessions = draftTargets.sessionIds.size > 0;
+    if (!hasDraftTodos && !hasDraftSessions && draftTargets.standaloneDraftCount === 0) {
+      return baseSidebarActivity;
+    }
+    const merged = new Map<string, SidebarRowActivity>(
+      [...baseSidebarActivity.entries()].map(([key, value]) => [key, { ...value }]),
+    );
+    function markDraft(key: string, amount = 1) {
+      const current = merged.get(key);
+      if (current) {
+        current.draft = true;
+        current.draftCount = (current.draftCount ?? 0) + amount;
+      } else {
+        merged.set(key, { draft: true, draftCount: amount });
+      }
+    }
+    if (hasDraftTodos) {
+      const seenAnchors = new Set<string>();
+      for (const todoId of draftTargets.todoIds) {
+        const todo = todosById.get(todoId);
+        if (!todo || todo.status === "archived") continue;
+        const anchor = todoListAnchor(todo, todosById);
+        if (anchor.status === "archived" || seenAnchors.has(anchor.id)) continue;
+        seenAnchors.add(anchor.id);
+        const project = projects && todoProject(anchor, projects);
+        if (project) markDraft(listKey("all", { kind: "project", id: project.id }));
+        if (anchor.groupId) markDraft(listKey("all", { kind: "group", id: anchor.groupId }));
+        if (anchor.assigneeAgentId) markDraft(listKey("all", { kind: "agent", id: anchor.assigneeAgentId }));
+        for (const id of anchor.workspaceIds.length ? anchor.workspaceIds : [temporaryWorkspaceId]) {
+          markDraft(listKey("all", { kind: "workspace", id }));
+        }
+      }
+    }
+    if (hasDraftSessions) {
+      for (const session of activeSessions) {
+        if (isIndependentSession(session) && draftTargets.sessionIds.has(session.id)) {
+          markDraft("sessions");
+        }
+      }
+    }
+    if (draftTargets.standaloneDraftCount > 0) {
+      markDraft("sessions", draftTargets.standaloneDraftCount);
+    }
+    return merged;
+  }, [activeSessions, baseSidebarActivity, draftTargets, projects, todosById]);
   const workspaceShortcutId = selectedScope?.kind === "workspace" ? selectedScope.id : undefined;
   const workspaceScope = bootstrap?.workspaces.find((workspace) => workspace.id === workspaceShortcutId);
   const workspaceScopeId = workspaceShortcutId === temporaryWorkspaceId ? temporaryWorkspaceId : workspaceScope?.id;
@@ -1507,7 +1555,14 @@ export function MainWindow() {
           getActivity={(target) => {
             const row = sidebarActivity.get(typeof target === "string" ? target : listKey("all", target));
             return !online && row?.running
-              ? { results: row.results, resultsCount: row.resultsCount, followup: row.followup, followupCount: row.followupCount }
+              ? {
+                  results: row.results,
+                  resultsCount: row.resultsCount,
+                  followup: row.followup,
+                  followupCount: row.followupCount,
+                  draft: row.draft,
+                  draftCount: row.draftCount,
+                }
               : row;
           }}
           connected={online}

@@ -46,4 +46,5 @@ test("collectDraftTargets maps todo drafts, todo session drafts, and standalone 
   const targets = collectDraftTargets(keys, sessions);
   assert.deepEqual(Array.from(targets.todoIds).sort(), ["todo-1", "todo-2", "todo-3"]);
   assert.deepEqual(Array.from(targets.sessionIds).sort(), ["sess-standalone", "sess-todo"]);
+  assert.equal(targets.standaloneDraftCount, 1);
 });

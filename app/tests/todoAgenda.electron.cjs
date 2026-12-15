@@ -1284,6 +1284,47 @@ async function run() {
     }), { text: "待验收 · 执行中", hasSpinner: true, beforeContent: "none" },
     "Dual-state review + concurrent running Todo displays 待验收 · 执行中 with right-aligned spinner and suppresses the static dot");
 
+    await page(() => {
+      window.agendaFixture.addTodo("empty-draft", "Draft fixture", { projectId: "empty" });
+    });
+    await settled();
+    await click(row("empty-draft"));
+    await page(() => [...document.querySelectorAll(".todo-detail-nav button.tab")]
+      .find((button) => button.textContent.trim() === "对话").click());
+    await waitFor('.todo-session-body [data-composer-input="true"]');
+    await page(async (text) => {
+      const input = document.querySelector('.todo-session-body [data-composer-input="true"]');
+      input.focus();
+      const range = document.createRange();
+      range.selectNodeContents(input);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      document.dispatchEvent(new Event("selectionchange"));
+      await new Promise((r) => setTimeout(r, 10));
+      if (input.getAttribute("data-markdown-value")) {
+        document.execCommand("delete", false);
+      }
+      if (text) document.execCommand("insertText", false, text);
+    }, "Draft sidebar note");
+    await waitFor('.side-nav .side-item[aria-label="空项目"] [data-sidebar-signal="draft"]');
+    assert.deepEqual(await sidebarSignals("空项目"), ["draft"], "Personal project row surfaces draft signal");
+    assert.deepEqual(await sidebarSignals("全部 Todo"), [], "全部 Todo keeps omitting duplicate sidebar markers");
+    await page(async () => {
+      const input = document.querySelector('.todo-session-body [data-composer-input="true"]');
+      input.focus();
+      const range = document.createRange();
+      range.selectNodeContents(input);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      document.dispatchEvent(new Event("selectionchange"));
+      await new Promise((r) => setTimeout(r, 10));
+      document.execCommand("delete", false);
+    });
+    await settled();
+    assert.deepEqual(await sidebarSignals("空项目"), [], "Clearing draft clears sidebar draft signal");
+
     assert.deepEqual(errors, []);
     console.log("PASS: Todo agenda search, keyboard, filters, dates, archive, tags, status alignment, scheduled follow-ups, completed Todo continuations, sidebar preferences, title bar activity, context menus and subscription quota hover");
   } finally {

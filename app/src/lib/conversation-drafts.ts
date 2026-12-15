@@ -386,9 +386,10 @@ export function parseConversationDraftKey(key: string): ParsedConversationDraftK
 export function collectDraftTargets(
   keys: Iterable<string>,
   sessions: readonly Pick<Session, "id" | "todoId">[] = [],
-): { todoIds: Set<string>; sessionIds: Set<string> } {
+): { todoIds: Set<string>; sessionIds: Set<string>; standaloneDraftCount: number } {
   const todoIds = new Set<string>();
   const sessionIds = new Set<string>();
+  let standaloneDraftCount = 0;
   const sessionTodoMap = new Map<string, string>();
   for (const session of sessions) {
     if (session.todoId) sessionTodoMap.set(session.id, session.todoId);
@@ -402,7 +403,9 @@ export function collectDraftTargets(
       if (todoId) todoIds.add(todoId);
     } else if (parsed.scope === "todo") {
       todoIds.add(parsed.todoId);
+    } else if (parsed.scope === "standalone") {
+      standaloneDraftCount += 1;
     }
   }
-  return { todoIds, sessionIds };
+  return { todoIds, sessionIds, standaloneDraftCount };
 }

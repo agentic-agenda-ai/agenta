@@ -539,6 +539,13 @@ body[data-pane-resizing="col"] {
   flex: none;
 }
 
+.side-signals [data-sidebar-signal="draft"] {
+  width: 11.5px;
+  height: 11.5px;
+  color: var(--text-warning);
+  flex: none;
+}
+
 .side-signal-count {
   color: var(--muted);
   font-size: 0.78rem;
