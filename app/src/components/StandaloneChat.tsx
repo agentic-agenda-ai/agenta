@@ -9,7 +9,7 @@ import { useApp } from "../state";
 import { useAutoMarkSessionRead } from "../lib/notifications";
 import { AddDirectoryIcon, UnsetIcon, WorkspaceBadge } from "./choiceIcons";
 import { ChoiceSelect } from "./ChoiceControls";
-import { ChatHeader, type ChatHeaderMenuAction } from "./chat/ChatHeader";
+import { ChatHeader, ChatHeaderMenu, type ChatHeaderMenuAction } from "./chat/ChatHeader";
 import { DraftHero, DraftMemoryHint } from "./chat/DraftHero";
 import { ConversationArtifactWorkspace, useConversationTabs } from "./ConversationArtifacts";
 import { canPromoteDirectory, PromoteConversationDialog } from "./ConversationFiles";
@@ -58,6 +58,7 @@ export default function StandaloneChat({
   const targetSeq = messageTarget?.sessionId === currentId ? messageTarget?.seq : undefined;
   const [workspaceChoice, setWorkspaceChoice] = useState(workspaceId ?? "");
   const [agentChoice, setAgentChoice] = useState("");
+  const [renameRequest, setRenameRequest] = useState(0);
   const [draftCheckout, setDraftCheckout] = useState<DraftCheckoutChoice>({ mode: "local" });
   useEffect(() => {
     setDraftCheckout({ mode: "local" });
@@ -343,6 +344,8 @@ export default function StandaloneChat({
       standaloneHeading
       title={title}
       workspaceLabel={currentWorkspace?.name ?? t("临时工作区")}
+      pinned={Boolean(session.sidebar?.pinned)}
+      renameRequest={renameRequest}
       canRename={Boolean(!archived && onRenameSession)}
       onRename={
         onRenameSession
@@ -352,6 +355,7 @@ export default function StandaloneChat({
           : undefined
       }
       showFindButton={false}
+      showInlineMenu={false}
       menuActions={headerActions}
     />
   ) : (
@@ -379,7 +383,18 @@ export default function StandaloneChat({
 
   return (
     <ConversationArtifactWorkspace session={session} heading={heading}
-      navigation={independent ? { sessions: session ? [session] : [], tabs, changes } : undefined}>
+      navigation={independent ? {
+        sessions: session ? [session] : [],
+        tabs,
+        changes,
+        headingTrailing: session ? (
+          <ChatHeaderMenu
+            canRename={Boolean(!archived && onRenameSession)}
+            onStartRename={() => setRenameRequest((count) => count + 1)}
+            menuActions={headerActions}
+          />
+        ) : undefined,
+      } : undefined}>
       <div ref={detailBody} className="detail-body todo-session-body" data-standalone-draft={independent && !session ? "" : undefined}>
         {historyFeedback && !events ? <div className="todo-empty-conversation">{historyFeedback}</div> : (
           <>

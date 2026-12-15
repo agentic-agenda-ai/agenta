@@ -25,6 +25,7 @@ import {
   Code2Icon,
   CopyIcon,
   ExternalLinkIcon,
+  FilesIcon,
   FolderOpenIcon,
   FolderPlusIcon,
   PencilIcon,
@@ -335,6 +336,7 @@ export type WorkspaceNavigation = {
   newDraftLabel?: string;
   canCloseTab?: (tab: ConversationTab) => boolean;
   showOverviewInHeading?: boolean;
+  headingTrailing?: ReactNode;
   tabStripRight?: ReactNode;
   onOpenTab?: (tab: ConversationTab) => void;
   sessionManagement?: ConversationSessionManagement;
@@ -577,10 +579,13 @@ function TabbedConversationWorkspace({
     newDraftLabel,
     canCloseTab,
     showOverviewInHeading = true,
+    headingTrailing,
     tabStripRight,
     onOpenTab,
     sessionManagement,
   } = navigation;
+  const singleSessionMode = !sessionManagement && sessions.length <= 1 && !onNewDraft;
+  const showTabStrip = !singleSessionMode || Boolean(tabStripRight) || tabs.tabs.length > 1;
   const { shortcuts } = usePreferences();
   const rootRef = useRef<HTMLDivElement>(null);
   const overview = useRef<HTMLDivElement>(null);
@@ -721,19 +726,32 @@ function TabbedConversationWorkspace({
   };
 
   const controls = hasNavigator ? (
-    <div className="flex shrink-0 items-center gap-1">
+    <div className={singleSessionMode ? "flex shrink-0 items-center gap-0.5" : "flex shrink-0 items-center gap-1"}>
       {owner && !session?.todoId ? (
-        <Button
-          size="icon-xs"
-          variant="ghost-muted"
-          className="hidden sm:inline-flex"
-          aria-label={t("在会话中查找")}
-          aria-keyshortcuts={shortcutAria(shortcuts.find)}
-          title={shortcuts.find ? t("在会话中查找 ({0})", shortcutLabel(shortcuts.find)) : t("在会话中查找")}
-          onClick={openFind}
-        >
-          <SearchIcon />
-        </Button>
+        singleSessionMode ? (
+          <button
+            type="button"
+            className="standalone-header-tool hidden sm:inline-flex"
+            aria-label={t("在会话中查找")}
+            aria-keyshortcuts={shortcutAria(shortcuts.find)}
+            title={shortcuts.find ? t("在会话中查找 ({0})", shortcutLabel(shortcuts.find)) : t("在会话中查找")}
+            onClick={openFind}
+          >
+            <SearchIcon size={14} strokeWidth={1.75} aria-hidden="true" />
+          </button>
+        ) : (
+          <Button
+            size="icon-xs"
+            variant="ghost-muted"
+            className="hidden sm:inline-flex"
+            aria-label={t("在会话中查找")}
+            aria-keyshortcuts={shortcutAria(shortcuts.find)}
+            title={shortcuts.find ? t("在会话中查找 ({0})", shortcutLabel(shortcuts.find)) : t("在会话中查找")}
+            onClick={openFind}
+          >
+            <SearchIcon />
+          </Button>
+        )
       ) : null}
       <button
         type="button"
@@ -743,8 +761,20 @@ function TabbedConversationWorkspace({
         aria-expanded={overviewOpen}
         aria-label={t("会话概览")}
       >
-        <span className="side-icon" data-icon="tasks" aria-hidden="true" />
-        {t("会话与产物")}
+        {singleSessionMode ? (
+          <>
+            <FilesIcon size={14} strokeWidth={1.75} aria-hidden="true" />
+            <span>{t("产物")}</span>
+            {artifacts.length > 0 ? (
+              <span className="conversation-navigator-count">{artifacts.length}</span>
+            ) : null}
+          </>
+        ) : (
+          <>
+            <span className="side-icon" data-icon="tasks" aria-hidden="true" />
+            {t("会话与产物")}
+          </>
+        )}
       </button>
       <div
         ref={overview}
@@ -1093,47 +1123,56 @@ function TabbedConversationWorkspace({
           },
         }}
       >
-        <div
-          className="conversation-workspace-heading conversation-workspace-heading--tabbed"
-          data-heading-full={showOverviewInHeading ? undefined : ""}
-        >
-          {heading}
-          {showOverviewInHeading ? controls : null}
-        </div>
-        <ChatTabStrip
-          stripRef={strip}
-          tabs={tabs.tabs}
-          activeKey={tabs.activeKey}
-          initialSessionId={tabs.initialSessionId}
-          todoId={navigation.todoId ?? session?.todoId ?? undefined}
-          sessions={sessions}
-          sessionFollowups={sessionFollowups}
-          defaultSessionTitle={sessionManagement?.defaultTitle}
-          attentionSessionIds={sessionManagement?.attentionSessionIds}
-          renamingSessionId={sessionManagement?.onRename ? renamingTabSessionId : undefined}
-          canRenameSession={sessionManagement?.canRename}
-          onStartRenameSession={(entry) => setRenamingTabSessionId(entry.id)}
-          onCancelRenameSession={() => setRenamingTabSessionId(null)}
-          onRenameSession={sessionManagement?.onRename}
-          onSessionContextMenu={sessionManagement ? handleSessionTabContextMenu : undefined}
-          onSelect={selectTab}
-          onClose={tabs.close}
-          canCloseTab={canCloseTab}
-          onNewDraft={onNewDraft}
-          newDraftLabel={newDraftLabel}
-          rightSlot={
-            showOverviewInHeading
-              ? tabStripRight
-              : controls || tabStripRight
-                ? (
-                    <>
-                      {controls}
-                      {tabStripRight}
-                    </>
-                  )
-                : undefined
-          }
-        />
+        {heading || (showOverviewInHeading && (controls || headingTrailing)) ? (
+          <div
+            className="conversation-workspace-heading conversation-workspace-heading--tabbed"
+            data-heading-full={showOverviewInHeading ? undefined : ""}
+          >
+            {heading}
+            {showOverviewInHeading && (controls || headingTrailing) ? (
+              <div className="conversation-heading-actions">
+                {controls}
+                {headingTrailing}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+        {showTabStrip ? (
+          <ChatTabStrip
+            stripRef={strip}
+            tabs={tabs.tabs}
+            activeKey={tabs.activeKey}
+            initialSessionId={tabs.initialSessionId}
+            todoId={navigation.todoId ?? session?.todoId ?? undefined}
+            sessions={sessions}
+            sessionFollowups={sessionFollowups}
+            defaultSessionTitle={sessionManagement?.defaultTitle}
+            attentionSessionIds={sessionManagement?.attentionSessionIds}
+            renamingSessionId={sessionManagement?.onRename ? renamingTabSessionId : undefined}
+            canRenameSession={sessionManagement?.canRename}
+            onStartRenameSession={(entry) => setRenamingTabSessionId(entry.id)}
+            onCancelRenameSession={() => setRenamingTabSessionId(null)}
+            onRenameSession={sessionManagement?.onRename}
+            onSessionContextMenu={sessionManagement ? handleSessionTabContextMenu : undefined}
+            onSelect={selectTab}
+            onClose={tabs.close}
+            canCloseTab={canCloseTab}
+            onNewDraft={onNewDraft}
+            newDraftLabel={newDraftLabel}
+            rightSlot={
+              showOverviewInHeading
+                ? tabStripRight
+                : controls || tabStripRight
+                  ? (
+                      <>
+                        {controls}
+                        {tabStripRight}
+                      </>
+                    )
+                  : undefined
+            }
+          />
+        ) : null}
         {children}
         {active?.kind === "artifacts" && owner ? (
           <ConversationArtifactIndex

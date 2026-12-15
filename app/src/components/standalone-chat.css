@@ -1,8 +1,33 @@
 .standalone-session-heading .todo-heading {
+  flex: 0 1 auto;
   margin-block: 0;
+  font-size: 0.96rem;
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: -0.01em;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.standalone-workspace-chip {
+  max-width: 168px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--t3-secondary) 75%, transparent);
+  color: var(--t3-contrast-muted-foreground);
+  font-size: 0.76rem;
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.standalone-workspace-chip > svg {
+  opacity: 0.78;
+}
+
+.standalone-pinned-icon {
+  color: var(--text-accent);
+  opacity: 0.85;
 }
 
 .detail-body[data-standalone-draft] {

@@ -390,22 +390,54 @@ async function run() {
     await click(chatRow);
     await shows(`${pane} .transcript-rows`, "Seeded independent prompt");
     await absent(`${pane} .conversation-overview-trigger`);
-    assert.deepEqual(await page((tabs) => [...document.querySelectorAll(tabs)].map((node) => node.textContent), tabs), ["会话"]);
-    const header = await page((pane) => {
+    await absent(`${pane} .conversation-navigator-tabs`);
+    const singleHeader = await page((pane) => {
       const heading = document.querySelector(`${pane} .conversation-workspace-heading`);
-      const strip = document.querySelector(`${pane} .conversation-navigator-tabs`);
+      const headerEl = heading.querySelector("header.standalone-session-heading");
       const title = heading.querySelector("h1").getBoundingClientRect();
-      const overview = heading.querySelector("button").getBoundingClientRect();
-      const tab = strip.querySelector(".conversation-reader-tab").getBoundingClientRect();
+      const chip = heading.querySelector(".standalone-workspace-chip").getBoundingClientRect();
+      const findBtn = heading.querySelector('button[aria-label="在会话中查找"]').getBoundingClientRect();
+      const triggerEl = heading.querySelector(".conversation-navigator-trigger");
+      const trigger = triggerEl.getBoundingClientRect();
+      const menuBtn = heading.querySelector('button[aria-label="会话操作菜单"]').getBoundingClientRect();
+      const titleMid = (title.top + title.bottom) / 2;
+      const centers = [findBtn, trigger, menuBtn].map((rect) => Math.abs((rect.top + rect.bottom) / 2 - titleMid));
       return {
-        inset: title.left - tab.left,
-        // Sub-pixel layout rounding is not a visible offset.
-        center: Math.round((title.top + title.bottom - overview.top - overview.bottom) / 2) || 0,
-        sameBackground: getComputedStyle(heading).backgroundColor === getComputedStyle(strip).backgroundColor,
-        titleBackground: getComputedStyle(heading.querySelector("header")).backgroundColor,
+        workspaceText: heading.querySelector(".standalone-workspace-chip")?.textContent.trim(),
+        workspaceGap: chip.left - title.right,
+        triggerText: triggerEl.textContent.trim(),
+        triggerBorder: getComputedStyle(triggerEl).borderTopWidth,
+        heights: [findBtn.height, trigger.height, menuBtn.height],
+        maxCenterDelta: Math.max(...centers),
+        ordered: findBtn.right <= trigger.left && trigger.right <= menuBtn.left,
+        titleBackground: getComputedStyle(headerEl).backgroundColor,
       };
     }, pane);
-    assert.deepEqual(header, { inset: 0, center: 0, sameBackground: true, titleBackground: "rgba(0, 0, 0, 0)" });
+    assert.equal(singleHeader.workspaceText, "Fixture repository");
+    assert.ok(singleHeader.workspaceGap >= 4 && singleHeader.workspaceGap <= 24,
+      `Workspace pill should sit beside title, got gap ${singleHeader.workspaceGap}`);
+    assert.equal(singleHeader.triggerText, "产物");
+    assert.equal(singleHeader.triggerBorder, "0px");
+    assert.deepEqual(singleHeader.heights, [28, 28, 28]);
+    assert.ok(singleHeader.maxCenterDelta <= 1, `Expected toolbar centered with title, got ${singleHeader.maxCenterDelta}`);
+    assert.equal(singleHeader.ordered, true);
+    assert.equal(singleHeader.titleBackground, "rgba(0, 0, 0, 0)");
+    await click(`${pane} button[aria-label="会话操作菜单"]`);
+    await shows('[role="menuitem"]', "重命名");
+    await shows('[role="menuitem"]', "置顶");
+    await shows('[role="menuitem"]', "复制会话");
+    await click('[role="menuitem"]', "重命名");
+    await until((pane) =>
+      document.querySelector(`${pane} button[aria-label="会话操作菜单"]`)?.getAttribute("aria-expanded") === "false"
+      && ![...document.querySelectorAll('[data-slot="menu-popup"] [role="menuitem"]')].some((el) =>
+        el.checkVisibility({ visibilityProperty: true })), pane);
+    await until((pane) => Boolean(document.querySelector(`${pane} input[aria-label="会话标题"]`)), pane);
+    await page((selector) => {
+      const input = document.querySelector(selector);
+      input.focus();
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    }, `${pane} input[aria-label="会话标题"]`);
+    await absent(`${pane} input[aria-label="会话标题"]`);
 
     await page(() => {
       const minute = Math.floor(Date.now() / 60_000) * 60_000;
@@ -537,6 +569,18 @@ async function run() {
     await click(`${overview} button`, "Fixture report");
     await shows(`${tabs}[role="tab"][aria-selected="true"]`, "Fixture report");
     await shows(`${pane} .conversation-artifact-reader`, "Fixture report preview");
+    const tabbedHeader = await page((pane) => {
+      const heading = document.querySelector(`${pane} .conversation-workspace-heading`);
+      const strip = document.querySelector(`${pane} .conversation-navigator-tabs`);
+      const title = heading.querySelector("h1").getBoundingClientRect();
+      const tab = strip.querySelector(".conversation-reader-tab").getBoundingClientRect();
+      return {
+        inset: title.left - tab.left,
+        sameBackground: getComputedStyle(heading).backgroundColor === getComputedStyle(strip).backgroundColor,
+        titleBackground: getComputedStyle(heading.querySelector("header")).backgroundColor,
+      };
+    }, pane);
+    assert.deepEqual(tabbedHeader, { inset: 0, sameBackground: true, titleBackground: "rgba(0, 0, 0, 0)" });
     await click(`${pane} .conversation-navigator-trigger`);
     await click(`${overview} button`, "查看全部产物");
     await shows(`${pane} .conversation-artifact-index`, "Fixture report");
@@ -594,6 +638,9 @@ async function run() {
     await shows(`${pane} .conversation-artifact-content`, "Fixture report preview");
     await click(`${tabs}[aria-label="关闭标签 Recovered report"]`);
     await click(tabs, "会话");
+    await click(`${tabs}[aria-label="关闭标签 Fixture report"]`);
+    await click(`${tabs}[aria-label="关闭标签 产物"]`);
+    await absent(`${pane} .conversation-navigator-tabs`);
     console.log("Repeated Markdown file clicks share a lookup, suppress duplicate errors, and can retry successfully");
 
     await openMenu(chatRow, true);

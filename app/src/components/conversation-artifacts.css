@@ -28,8 +28,16 @@
 }
 
 .conversation-workspace-heading--tabbed:has(> .standalone-session-heading) {
-  padding: 10px var(--conversation-header-gutter) 4px;
+  min-height: 46px;
+  padding: 9px var(--conversation-header-gutter);
   background: var(--t3-background);
+  border-bottom: 1px solid var(--t3-contrast-border);
+}
+
+.conversation-workspace-heading--tabbed:has(> .standalone-session-heading):has(+ .conversation-navigator-tabs) {
+  min-height: 0;
+  padding: 10px var(--conversation-header-gutter) 4px;
+  border-bottom: 0;
 }
 
 .conversation-workspace-heading--tabbed:has(> .standalone-session-heading) > .standalone-session-heading {
@@ -42,6 +50,51 @@
 .conversation-workspace-heading--tabbed:has(> .standalone-session-heading) + .conversation-navigator-tabs {
   padding-block-start: 4px;
   background: var(--t3-background);
+}
+
+.conversation-heading-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.conversation-workspace-heading--tabbed:has(> .standalone-session-heading) :is(.conversation-navigator-trigger.ghost-button, .standalone-header-tool) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  min-height: 28px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--t3-contrast-muted-foreground);
+  box-shadow: none;
+  font-size: 0.8rem;
+  font-weight: 500;
+  line-height: 1;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.conversation-workspace-heading--tabbed:has(> .standalone-session-heading) .conversation-navigator-trigger.ghost-button {
+  padding: 0 8px;
+  gap: 5px;
+}
+
+.conversation-workspace-heading--tabbed:has(> .standalone-session-heading) .standalone-header-tool {
+  width: 28px;
+  padding: 0;
+}
+
+.conversation-workspace-heading--tabbed:has(> .standalone-session-heading) :is(.conversation-navigator-trigger.ghost-button, .standalone-header-tool):is(:hover:not(:disabled), [aria-expanded="true"]) {
+  background: var(--t3-contrast-accent);
+  color: var(--t3-contrast-foreground);
+}
+
+.conversation-navigator-count {
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.78;
 }
 
 .conversation-navigator-trigger.ghost-button {

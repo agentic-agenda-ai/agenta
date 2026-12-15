@@ -1,4 +1,4 @@
-import { ChevronDownIcon, SearchIcon } from "lucide-react";
+import { FolderIcon, MoreHorizontalIcon, PinIcon, SearchIcon } from "lucide-react";
 import {
   useEffect,
   useRef,
@@ -30,13 +30,96 @@ export interface ChatHeaderMenuAction {
   onSelect: () => void;
 }
 
+export function ChatHeaderMenu({
+  canRename = false,
+  onStartRename,
+  onFindInThread,
+  menuActions = [],
+}: {
+  canRename?: boolean;
+  onStartRename?: () => void;
+  onFindInThread?: () => void;
+  menuActions?: ChatHeaderMenuAction[];
+}) {
+  const workspace = useConversationWorkspace();
+  const { shortcuts: { find } } = usePreferences();
+  const handleFindInThread = onFindInThread ?? workspace?.openFind;
+  const suppressFinalFocusRef = useRef(false);
+  const hasMenu = canRename || Boolean(handleFindInThread) || menuActions.length > 0;
+  if (!hasMenu) return null;
+
+  return (
+    <Menu>
+      <MenuTrigger
+        render={
+          <button
+            type="button"
+            aria-label={t("会话操作菜单")}
+            title={t("更多操作")}
+            className="standalone-header-tool"
+          />
+        }
+      >
+        <MoreHorizontalIcon size={15} strokeWidth={1.8} aria-hidden="true" />
+      </MenuTrigger>
+      <MenuPopup
+        align="end"
+        sideOffset={6}
+        finalFocus={() => {
+          if (suppressFinalFocusRef.current) {
+            suppressFinalFocusRef.current = false;
+            return false;
+          }
+          return true;
+        }}
+      >
+        {canRename && onStartRename ? (
+          <MenuItem
+            onClick={() => {
+              suppressFinalFocusRef.current = true;
+              onStartRename();
+            }}
+          >
+            {t("重命名")}
+          </MenuItem>
+        ) : null}
+        {handleFindInThread ? (
+          <MenuItem
+            onClick={() => {
+              suppressFinalFocusRef.current = true;
+              handleFindInThread();
+            }}
+          >
+            {t("在会话中查找")}
+            {find ? <span className="ms-auto ps-4 text-xs text-muted-foreground">{shortcutLabel(find)}</span> : null}
+          </MenuItem>
+        ) : null}
+        {(canRename || handleFindInThread) && menuActions.length > 0 ? <MenuSeparator /> : null}
+        {menuActions.map((item) => (
+          <MenuItem
+            key={item.id}
+            disabled={item.disabled}
+            variant={item.destructive ? "destructive" : "default"}
+            onClick={item.onSelect}
+          >
+            {item.label}
+          </MenuItem>
+        ))}
+      </MenuPopup>
+    </Menu>
+  );
+}
+
 interface ChatHeaderProps {
   title: string;
   workspaceLabel?: string;
+  pinned?: boolean;
+  renameRequest?: number;
   canRename?: boolean;
   onRename?: (title: string) => Promise<void> | void;
   onFindInThread?: () => void;
   showFindButton?: boolean;
+  showInlineMenu?: boolean;
   menuActions?: ChatHeaderMenuAction[];
   rightSlot?: ReactNode;
   className?: string;
@@ -46,10 +129,13 @@ interface ChatHeaderProps {
 export function ChatHeader({
   title,
   workspaceLabel,
+  pinned = false,
+  renameRequest = 0,
   canRename = false,
   onRename,
   onFindInThread,
   showFindButton = true,
+  showInlineMenu = true,
   menuActions = [],
   rightSlot,
   className,
@@ -59,7 +145,6 @@ export function ChatHeader({
   const { shortcuts: { find } } = usePreferences();
   const handleFindInThread = onFindInThread ?? workspace?.openFind;
   const [renamingValue, setRenamingValue] = useState<string | null>(null);
-  const [menuOpen, setMenuOpen] = useState(false);
   const committedRef = useRef(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -76,6 +161,13 @@ export function ChatHeader({
       inputRef.current?.select();
     });
   };
+
+  const startRenameRef = useRef(startRename);
+  startRenameRef.current = startRename;
+  useEffect(() => {
+    if (!renameRequest) return;
+    startRenameRef.current();
+  }, [renameRequest]);
 
   const commitRename = (nextRaw: string) => {
     setRenamingValue(null);
@@ -101,11 +193,11 @@ export function ChatHeader({
     if (!canRename || !onRename) return;
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     if ((event.target as HTMLElement).closest("button")) return;
-    setMenuOpen(false);
     startRename();
   };
 
   const hasMenu = canRename || Boolean(handleFindInThread) || menuActions.length > 0;
+  const hasInlineRight = (showFindButton && Boolean(handleFindInThread)) || (showInlineMenu && hasMenu) || Boolean(rightSlot);
 
   return (
     <header
@@ -115,7 +207,7 @@ export function ChatHeader({
         className,
       )}
     >
-      <div className="flex min-w-0 flex-1 items-center gap-1.5" onDoubleClick={handleDoubleClick}>
+      <div className="standalone-header-main flex min-w-0 flex-1 items-center gap-2" onDoubleClick={handleDoubleClick}>
         {renamingValue !== null ? (
           <input
             ref={inputRef}
@@ -139,54 +231,15 @@ export function ChatHeader({
             >
               {title}
             </h1>
-            {hasMenu ? (
-              <Menu open={menuOpen} onOpenChange={setMenuOpen}>
-                <MenuTrigger
-                  render={
-                    <button
-                      type="button"
-                      aria-label={t("会话操作菜单")}
-                      className={cn(
-                        "inline-flex size-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-opacity hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring",
-                        menuOpen
-                          ? "opacity-100 bg-accent text-foreground"
-                          : "opacity-0 group-hover/chat-header:opacity-100",
-                      )}
-                    />
-                  }
-                >
-                  <ChevronDownIcon className="size-3.5" aria-hidden="true" />
-                </MenuTrigger>
-                <MenuPopup align="start" sideOffset={6}>
-                  {canRename && onRename ? (
-                    <MenuItem onClick={startRename}>{t("重命名")}</MenuItem>
-                  ) : null}
-                  {handleFindInThread ? (
-                    <MenuItem onClick={handleFindInThread}>
-                      {t("在会话中查找")}
-                      {find ? <span className="ms-auto ps-4 text-xs text-muted-foreground">{shortcutLabel(find)}</span> : null}
-                    </MenuItem>
-                  ) : null}
-                  {(canRename || handleFindInThread) && menuActions.length > 0 ? <MenuSeparator /> : null}
-                  {menuActions.map((item) => (
-                    <MenuItem
-                      key={item.id}
-                      disabled={item.disabled}
-                      variant={item.destructive ? "destructive" : "default"}
-                      onClick={item.onSelect}
-                    >
-                      {item.label}
-                    </MenuItem>
-                  ))}
-                </MenuPopup>
-              </Menu>
+            {pinned ? (
+              <PinIcon className="standalone-pinned-icon size-3 shrink-0" aria-label={t("已置顶")} />
             ) : null}
             {workspaceLabel ? (
               <span
-                className="hidden sm:inline-flex min-w-0 items-center gap-1.5 text-xs leading-6 text-muted-foreground truncate"
+                className="standalone-workspace-chip hidden sm:inline-flex shrink-0 items-center gap-1"
                 title={workspaceLabel}
               >
-                <span aria-hidden="true" className="text-muted-foreground/50">/</span>
+                <FolderIcon className="size-3 shrink-0" aria-hidden="true" />
                 <span className="truncate">{workspaceLabel}</span>
               </span>
             ) : null}
@@ -194,7 +247,7 @@ export function ChatHeader({
         )}
       </div>
 
-      {(showFindButton && handleFindInThread) || rightSlot ? (
+      {hasInlineRight ? (
         <div className="flex shrink-0 items-center gap-1">
           {showFindButton && handleFindInThread ? (
             <Tooltip>
@@ -215,6 +268,14 @@ export function ChatHeader({
                 {find ? t("在会话中查找 ({0})", shortcutLabel(find)) : t("在会话中查找")}
               </TooltipPopup>
             </Tooltip>
+          ) : null}
+          {showInlineMenu ? (
+            <ChatHeaderMenu
+              canRename={canRename}
+              onStartRename={startRename}
+              onFindInThread={handleFindInThread}
+              menuActions={menuActions}
+            />
           ) : null}
           {rightSlot}
         </div>
