@@ -116,6 +116,26 @@ export function conversationRunningLabel(session: Session, events: readonly Sess
   }
 }
 
+export function sessionSortTime(session: Pick<Session, "createdAt" | "updatedAt" | "lastTurnAt">): number {
+  const primary = session.lastTurnAt ? Date.parse(session.lastTurnAt) : NaN;
+  if (Number.isFinite(primary)) return primary;
+  const updated = Date.parse(session.updatedAt);
+  if (Number.isFinite(updated)) return updated;
+  const created = Date.parse(session.createdAt);
+  return Number.isFinite(created) ? created : 0;
+}
+
+export function compareSessionsByRecency(
+  a: Pick<Session, "id" | "createdAt" | "updatedAt" | "lastTurnAt">,
+  b: Pick<Session, "id" | "createdAt" | "updatedAt" | "lastTurnAt">,
+): number {
+  const timeDiff = sessionSortTime(b) - sessionSortTime(a);
+  if (timeDiff !== 0) return timeDiff;
+  const createdDiff = Date.parse(b.createdAt) - Date.parse(a.createdAt);
+  if (Number.isFinite(createdDiff) && createdDiff !== 0) return createdDiff;
+  return a.id.localeCompare(b.id);
+}
+
 export type ConversationRowStatus =
   | { kind: "approval"; label: "待审批"; hint?: string }
   | { kind: "attention"; label: "待回答"; hint?: string }

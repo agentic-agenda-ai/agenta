@@ -1,6 +1,7 @@
 import { ArrowRightIcon } from "lucide-react";
 import type { Group, PendingAction, Session, Todo } from "../protocol";
 import { useApp } from "../state";
+import { compareSessionsByRecency } from "../lib/conversationRecovery";
 import { dateTime, followupLabel, relativeTime, sessionStatusLabel, todoStatusLabel, truncate } from "../lib/format";
 import { t } from "../lib/i18n";
 import { approvalLabel, executionLabel, shortIdentity } from "../lib/teamRuntime";
@@ -89,7 +90,7 @@ export function TodoDelegations({ todo, sessions, onOpenTodo, onOpenConversation
       // Changing edge order resets the canvas viewport while members stream.
       if (a.assignment && b.assignment) return a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id);
       if (a.assignment || b.assignment) return a.assignment ? -1 : 1;
-      return b.updatedAt.localeCompare(a.updatedAt);
+      return compareSessionsByRecency(a, b);
     });
   }
 

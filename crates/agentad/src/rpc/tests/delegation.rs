@@ -1805,6 +1805,7 @@ async fn startup_reconciliation_heals_historical_ungrouped_lead_session_without_
         created_at: now,
         updated_at: now,
         last_event_at: None,
+        last_turn_at: None,
         default_approval_reviewer: ApprovalReviewer::User,
         last_turn_outcome: None,
         codex_account_id: None,

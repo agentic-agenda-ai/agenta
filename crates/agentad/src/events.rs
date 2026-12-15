@@ -43,6 +43,13 @@ fn prompt_question_reason(event: &SessionEvent) -> Option<String> {
     })
 }
 
+fn is_automatic_resume_event(event: &SessionEvent) -> bool {
+    event
+        .data
+        .as_ref()
+        .is_some_and(|data| data["autoResume"] == true && data["reason"] != "manualResume")
+}
+
 pub async fn consume(
     state: AppState,
     mut rx: mpsc::UnboundedReceiver<agenta_runtime::RuntimeEvent>,
@@ -198,6 +205,13 @@ pub(crate) async fn record_locked(
             }
             SessionEventKind::UserMessage if current => {
                 // A background follow-up can start before the previous result is read.
+                if !is_automatic_resume_event(event) {
+                    session.last_turn_at = Some(
+                        session
+                            .last_turn_at
+                            .map_or(event.created_at, |previous| previous.max(event.created_at)),
+                    );
+                }
                 session.last_turn_outcome = None;
             }
             SessionEventKind::TurnStarted if current => {
@@ -262,6 +276,17 @@ pub(crate) async fn record_locked(
                 Ok(notice) => schedule = notice,
                 Err(error) => tracing::warn!(error = %error.message, session_id = session.id, "could not schedule Codex recovery"),
             }
+        }
+        if session.last_turn_at.is_none() {
+            session.last_turn_at = Some(
+                state
+                    .store
+                    .latest_user_turn_at(&session.id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(session.created_at),
+            );
         }
         // Commit the terminal event, snapshot and optional retry claim together.
         // A process exit between writes must not lose the retry or repeat it.

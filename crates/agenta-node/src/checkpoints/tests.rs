@@ -230,6 +230,7 @@ async fn file_rewind_prepares_a_new_worktree_from_the_exact_start() -> Result<()
         created_at: Utc::now(),
         updated_at: Utc::now(),
         last_event_at: None,
+        last_turn_at: None,
         last_turn_outcome: None,
         sidebar: None,
         codex_account_id: None,

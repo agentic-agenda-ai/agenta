@@ -808,6 +808,62 @@ async function run() {
     assert.ok(alignment.statusRights.every((x) => typeof x === "number"), `Missing status rects: ${JSON.stringify(alignment)}`);
     assert.ok(Math.max(...alignment.statusRights) - Math.min(...alignment.statusRights) <= 2,
       `Expected right-rail status alignment, got ${JSON.stringify(alignment.statusRights)}`);
+    // Interleaved streaming updatedAt bumps must not flip concurrent running session order.
+    const turnTimestamps = await page(() => {
+      const base = Date.now() + 60_000;
+      const iso = (offsetMs) => new Date(base + offsetMs).toISOString();
+      const tOld = iso(0);
+      const tNew = iso(60_000);
+      const tNewStream = iso(90_000);
+      const tOldStream1 = iso(120_000);
+      const tOldStream2 = iso(150_000);
+      const running = {
+        id: "search-running", title: "Running fixture chat", todoId: null, agentId: "primary",
+        workspaceId: "repo", runtime: "fake", model: "fake-smart", effort: "medium", status: "running",
+        worktreePath: "/fixture/worktree", branch: "agenta/standalone", eventCount: 2, unread: false,
+        createdAt: tOld, updatedAt: tOld, lastTurnAt: tOld,
+      };
+      const newerRunning = {
+        ...running, id: "search-running-newer", title: "Newer running fixture chat",
+        createdAt: tNew, updatedAt: tNew, lastTurnAt: tNew,
+      };
+      window.fixture.search.publish({ type: "sessionUpserted", session: running });
+      window.fixture.search.publish({ type: "sessionUpserted", session: newerRunning });
+      return { tOld, tNew, tNewStream, tOldStream1, tOldStream2 };
+    });
+    const orderIs = () => page(() => [...document.querySelectorAll(".list-pane [data-conversation-session]")]
+      .map((node) => node.getAttribute("data-conversation-session")));
+    await until((tOld) => {
+      const ids = [...document.querySelectorAll(".list-pane [data-conversation-session]")]
+        .map((node) => node.getAttribute("data-conversation-session"));
+      const iNew = ids.indexOf("search-running-newer");
+      const iOld = ids.indexOf("search-running");
+      const renderedOldTurn = document.querySelector('[data-conversation-session="search-running"] time.todo-item-due')?.getAttribute("datetime") === tOld;
+      return iNew !== -1 && iOld !== -1 && iNew < iOld && renderedOldTurn;
+    }, turnTimestamps.tOld);
+    await page((ts) => {
+      const olderStream = {
+        id: "search-running", title: "Running fixture chat", todoId: null, agentId: "primary",
+        workspaceId: "repo", runtime: "fake", model: "fake-smart", effort: "medium", status: "running",
+        worktreePath: "/fixture/worktree", branch: "agenta/standalone", eventCount: 4, unread: false,
+        createdAt: ts.tOld, updatedAt: ts.tOldStream1, lastTurnAt: ts.tOld,
+      };
+      const newerStream = {
+        ...olderStream, id: "search-running-newer", title: "Newer running fixture chat", eventCount: 3,
+        createdAt: ts.tNew, updatedAt: ts.tNewStream, lastTurnAt: ts.tNew,
+      };
+      window.fixture.search.publish({ type: "sessionUpserted", session: olderStream });
+      window.fixture.search.publish({ type: "sessionUpserted", session: newerStream });
+      window.fixture.search.publish({ type: "sessionUpserted", session: { ...olderStream, eventCount: 5, updatedAt: ts.tOldStream2 } });
+    }, turnTimestamps);
+    await delay(40);
+    const idsAfterStreaming = await orderIs();
+    assert.ok(idsAfterStreaming.indexOf("search-running-newer") < idsAfterStreaming.indexOf("search-running"),
+      `Expected stable order across interleaved updatedAt bumps, got ${JSON.stringify(idsAfterStreaming)}`);
+    assert.equal(
+      await page(() => document.querySelector('[data-conversation-session="search-running"] time.todo-item-due')?.getAttribute("datetime")),
+      turnTimestamps.tOld,
+    );
     await openMenu(searchable, true);
     await click(menuItem("copy-reference"));
     await click(menuItem("copy-link"));

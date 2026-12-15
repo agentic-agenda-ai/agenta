@@ -1169,6 +1169,12 @@ pub struct Session {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub last_event_at: Option<DateTime<Utc>>,
+    /// Timestamp of the latest user-initiated turn or session creation.
+    /// Unlike `updated_at` / `last_event_at`, streaming deltas and status ticks
+    /// do not advance this field so concurrent sessions stay in stable order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub last_turn_at: Option<DateTime<Utc>>,
     /// Copied from the Agent when the session starts. A later per-session
     /// override lives in the store, not here.
     #[serde(default)]

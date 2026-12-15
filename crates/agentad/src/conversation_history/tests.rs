@@ -81,6 +81,7 @@ async fn fixture() -> (AppState, Session) {
         created_at: now,
         updated_at: now,
         last_event_at: None,
+        last_turn_at: None,
         last_turn_outcome: None,
         sidebar: None,
         codex_account_id: None,

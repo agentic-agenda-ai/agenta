@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  conversationRecovery, conversationRowStatus, conversationRunningLabel, latestRestartRecoveryPhase,
+  compareSessionsByRecency, conversationRecovery, conversationRowStatus, conversationRunningLabel,
+  latestRestartRecoveryPhase, sessionSortTime,
 } from "../src/lib/conversationRecovery.ts";
 import { todoNextSteps } from "../src/lib/todoLifecycle.ts";
 
@@ -135,4 +136,51 @@ test("conversationRowStatus prioritizes attention, running, followups, failures,
     connected: true,
   }), { kind: "unread", label: "有新回复" });
   assert.equal(conversationRowStatus({ ...base, lastTurnOutcome: "completed" }, { connected: true }), undefined);
+});
+
+test("compareSessionsByRecency keeps concurrent streaming sessions ordered by lastTurnAt", () => {
+  const olderTurnButFresherDelta = {
+    id: "s-old",
+    createdAt: "2026-12-15T10:00:00Z",
+    updatedAt: "2026-12-15T15:00:10.500Z",
+    lastTurnAt: "2026-12-15T14:00:00Z",
+  };
+  const newerTurn = {
+    id: "s-new",
+    createdAt: "2026-12-15T14:30:00Z",
+    updatedAt: "2026-12-15T15:00:05.100Z",
+    lastTurnAt: "2026-12-15T14:30:00.250Z",
+  };
+  assert.deepEqual(
+    [olderTurnButFresherDelta, newerTurn].sort(compareSessionsByRecency).map((s) => s.id),
+    ["s-new", "s-old"],
+  );
+
+  // Handles mixed whole-second and sub-second ISO strings numerically.
+  const wholeSecond = {
+    id: "s-whole",
+    createdAt: "2026-12-15T15:00:00Z",
+    updatedAt: "2026-12-15T15:00:00Z",
+    lastTurnAt: "2026-12-15T15:00:00Z",
+  };
+  const subSecond = {
+    id: "s-sub",
+    createdAt: "2026-12-15T15:00:00Z",
+    updatedAt: "2026-12-15T15:00:00Z",
+    lastTurnAt: "2026-12-15T15:00:00.123Z",
+  };
+  assert.ok(sessionSortTime(subSecond) > sessionSortTime(wholeSecond));
+  assert.deepEqual(
+    [wholeSecond, subSecond].sort(compareSessionsByRecency).map((s) => s.id),
+    ["s-sub", "s-whole"],
+  );
+
+  // Legacy sessions without lastTurnAt fall back to updatedAt -> createdAt -> id.
+  const legacyA = { id: "a", createdAt: "2026-12-15T09:00:00Z", updatedAt: "2026-12-15T12:00:00Z", lastTurnAt: null };
+  const legacyB = { id: "b", createdAt: "2026-12-15T08:00:00Z", updatedAt: "2026-12-15T13:00:00Z", lastTurnAt: undefined };
+  const legacyTieB = { id: "b-tie", createdAt: "2026-12-15T09:00:00Z", updatedAt: "2026-12-15T12:00:00Z", lastTurnAt: null };
+  assert.deepEqual(
+    [legacyTieB, legacyA, legacyB].sort(compareSessionsByRecency).map((s) => s.id),
+    ["b", "a", "b-tie"],
+  );
 });

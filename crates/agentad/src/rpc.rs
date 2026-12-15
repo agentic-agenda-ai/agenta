@@ -2130,12 +2130,25 @@ async fn admit_turn_locked(
 ) -> Result<AdmittedSend, RpcError> {
     let resuming = matches!(input, TurnInput::Resume { .. });
     let restart_seq = input.restart_seq();
+    let automatic_resume = match &input {
+        TurnInput::Resume { restart_seq, .. } => restart_seq.is_some(),
+        TurnInput::Message { event_data, .. } => event_data
+            .as_ref()
+            .is_some_and(|data| data["autoResume"] == true && data["reason"] != "manualResume"),
+    };
     let mut starting = session.clone();
     starting.status = SessionStatus::Starting;
     if resuming {
         starting.turn_id = None;
     }
     starting.updated_at = Utc::now();
+    if !automatic_resume {
+        starting.last_turn_at = Some(
+            starting
+                .last_turn_at
+                .map_or(starting.updated_at, |previous| previous.max(starting.updated_at)),
+        );
+    }
     let save = if let Some(restart_seq) = restart_seq {
         // Persist admission and the attempt together, before contacting the runtime.
         record_restart_phase_locked(state, &mut starting, restart_seq, "continuing", None).await
@@ -2989,6 +3002,7 @@ pub(crate) async fn create_scoped_session_locked(
         created_at: now,
         updated_at: now,
         last_event_at: None,
+        last_turn_at: Some(now),
         last_turn_outcome: None,
         sidebar: None,
         codex_account_id: agent.codex_account_id.clone(),

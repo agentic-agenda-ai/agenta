@@ -33,7 +33,9 @@ import { emptyTodoFilters, filterTodos, matchesAssignee, matchesWorkspace, pendi
 import { collectDraftTargets, useDraftKeys } from "../lib/conversation-drafts";
 import { conversationSessionFollowups, isChiefReviewActive, isScheduledTodoFollowup, sessionTurnOutcome,
   todoAttention, todoNextSteps, turnOutcomeLabel, type ActiveSessionFollowup, type TodoUnreadResult } from "../lib/todoLifecycle";
-import { conversationRowStatus, conversationRunningLabel, type ConversationRowStatus } from "../lib/conversationRecovery";
+import {
+  compareSessionsByRecency, conversationRowStatus, conversationRunningLabel, type ConversationRowStatus,
+} from "../lib/conversationRecovery";
 import { syncElementAnimations } from "../lib/visibleAnimation";
 import { sortTodos, todayTodos, upcomingTodos, todoSearchTerms, type TodoSort } from "../lib/todoAgenda";
 import { Sidebar, type SidebarRowActivity } from "./Sidebar";
@@ -326,6 +328,7 @@ function ConversationList({
         status?.kind !== "approval" && status?.kind !== "attention" && status?.kind !== "running",
     );
     const closed = session.status === "archived";
+    const displayTime = closed ? session.updatedAt : (session.lastTurnAt ?? session.updatedAt);
     const workspace = workspaces && (session.workspaceId
       ? workspaces.find((entry) => entry.id === session.workspaceId)?.name
       : t("临时工作区"));
@@ -371,8 +374,8 @@ function ConversationList({
                   <span>{t("草稿")}</span>
                 </span>
               ) : null}
-              <time className="todo-item-due" dateTime={session.updatedAt} title={dateTime(session.updatedAt)}>
-                {relativeTime(session.updatedAt)}
+              <time className="todo-item-due" dateTime={displayTime} title={dateTime(displayTime)}>
+                {relativeTime(displayTime)}
               </time>
             </span>
           </span>
@@ -612,7 +615,7 @@ export function MainWindow() {
   }, [todosById]);
   const activeSessions = useMemo(() => (bootstrap?.sessions ?? [])
     .filter((session) => session.status !== "archived")
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)), [bootstrap?.sessions]);
+    .sort(compareSessionsByRecency), [bootstrap?.sessions]);
   const {
     needsMeTodos,
     nextSteps,
@@ -1093,7 +1096,7 @@ export function MainWindow() {
   const started = sessionSelection?.started;
   const archivedConversations = archivedConversationView ? bootstrap.sessions
     .filter((session) => session.status === "archived" && isIndependentSession(session))
-    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)) : [];
+    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt) || a.id.localeCompare(b.id)) : [];
   const availableSessions = started && !bootstrap.sessions.some((session) => session.id === started.id)
     ? [started, ...activeSessions] : activeSessions;
   const displayedSessions = archivedConversationView ? archivedConversations : availableSessions;

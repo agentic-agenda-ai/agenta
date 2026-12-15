@@ -1126,6 +1126,27 @@ impl Store {
         Self::put_on(conn, "session", &session.id, session).await
     }
 
+    pub async fn latest_user_turn_at(&self, session_id: &str) -> Result<Option<DateTime<Utc>>> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT data FROM session_events
+             WHERE session_id = ?1 AND json_extract(data, '$.kind') = 'user_message'
+             ORDER BY seq DESC LIMIT 16",
+        )
+        .bind(session_id)
+        .fetch_all(&self.pool)
+        .await?;
+        for raw in rows {
+            let event: SessionEvent = serde_json::from_str(&raw)?;
+            let automatic = event.data.as_ref().is_some_and(|data| {
+                data["autoResume"] == true && data["reason"] != "manualResume"
+            });
+            if !automatic {
+                return Ok(Some(event.created_at));
+            }
+        }
+        Ok(None)
+    }
+
     pub async fn list_events(
         &self,
         session_id: &str,

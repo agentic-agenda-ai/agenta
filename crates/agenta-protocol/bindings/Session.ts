@@ -21,6 +21,12 @@ export type Session = { id: string, todoId: string | null, agentId: string, grou
  */
 nativeSessionId: string | null, turnId: string | null, pendingApproval: ApprovalRequest | null, unread: boolean, eventCount: number, createdAt: string, updatedAt: string, lastEventAt: string | null, 
 /**
+ * Timestamp of the latest user-initiated turn or session creation.
+ * Unlike `updated_at` / `last_event_at`, streaming deltas and status ticks
+ * do not advance this field so concurrent sessions stay in stable order.
+ */
+lastTurnAt?: string | null, 
+/**
  * Copied from the Agent when the session starts. A later per-session
  * override lives in the store, not here.
  */

@@ -3093,3 +3093,111 @@ async fn concurrent_unlocked_session_send_admits_once_and_rejects_second() {
     let _ = consumer.await;
     cleanup(state).await;
 }
+
+#[tokio::test]
+async fn streaming_deltas_auto_resume_and_sidebar_renames_keep_last_turn_at_stable() {
+    let state = fixture().await;
+    let (group, _) = team(&state, "stable-order", Vec::new()).await;
+    let created = launch(
+        &state,
+        json!({
+            "agentId": group.lead_agent_id,
+            "temporaryWorkspace": true,
+        }),
+    )
+    .await
+    .unwrap();
+    let initial_turn_at = created.last_turn_at.expect("new session initializes last_turn_at");
+    assert_eq!(initial_turn_at, created.created_at);
+
+    let t_delta = initial_turn_at + chrono::Duration::seconds(5);
+    let mut delta = SessionEvent::new(&created.id, 0, SessionEventKind::AssistantDelta);
+    delta.created_at = t_delta;
+    delta.text = Some("streaming chunk".into());
+    crate::events::record_locked(&state, &mut delta, true)
+        .await
+        .unwrap();
+
+    let mut status = SessionEvent::new(&created.id, 0, SessionEventKind::Status);
+    status.created_at = t_delta + chrono::Duration::seconds(1);
+    status.status = Some("running".into());
+    crate::events::record_locked(&state, &mut status, true)
+        .await
+        .unwrap();
+
+    let mut completed = SessionEvent::new(&created.id, 0, SessionEventKind::TurnCompleted);
+    completed.created_at = t_delta + chrono::Duration::seconds(2);
+    completed.status = Some("end_turn".into());
+    crate::events::record_locked(&state, &mut completed, true)
+        .await
+        .unwrap();
+
+    let after_stream = state.store.get_session(&created.id).await.unwrap().unwrap();
+    assert_eq!(after_stream.last_turn_at, Some(initial_turn_at));
+    assert!(after_stream.updated_at >= initial_turn_at);
+    assert_eq!(
+        after_stream.last_event_at,
+        Some(t_delta + chrono::Duration::seconds(2))
+    );
+
+    let t_user = initial_turn_at + chrono::Duration::seconds(20);
+    let mut user_msg = SessionEvent::new(&created.id, 0, SessionEventKind::UserMessage);
+    user_msg.created_at = t_user;
+    user_msg.text = Some("follow-up prompt".into());
+    crate::events::record_locked(&state, &mut user_msg, true)
+        .await
+        .unwrap();
+    let after_user = state.store.get_session(&created.id).await.unwrap().unwrap();
+    assert_eq!(after_user.last_turn_at, Some(t_user));
+
+    let t_auto = initial_turn_at + chrono::Duration::seconds(30);
+    let mut auto_resume = SessionEvent::new(&created.id, 0, SessionEventKind::UserMessage);
+    auto_resume.created_at = t_auto;
+    auto_resume.data = Some(json!({ "autoResume": true, "reason": "daemonRestart" }));
+    auto_resume.text = Some("auto resume".into());
+    crate::events::record_locked(&state, &mut auto_resume, true)
+        .await
+        .unwrap();
+    let after_auto = state.store.get_session(&created.id).await.unwrap().unwrap();
+    assert_eq!(after_auto.last_turn_at, Some(t_user));
+
+    let renamed: Session = dispatch(
+        &state,
+        "session.updateSidebar",
+        Some(json!({
+            "sessionId": created.id,
+            "action": { "type": "rename", "title": "Stable order chat" },
+        })),
+    )
+    .await
+    .and_then(|value| serde_json::from_value(value).map_err(internal))
+    .unwrap();
+    assert_eq!(renamed.last_turn_at, Some(t_user));
+    assert!(renamed.updated_at >= after_auto.updated_at);
+
+    // Legacy session without lastTurnAt backfills once from its latest real user message.
+    sqlx::query("UPDATE entities SET data = json_remove(data, '$.lastTurnAt') WHERE kind = 'session' AND id = ?1")
+        .bind(&created.id)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+    let mut legacy_delta = SessionEvent::new(&created.id, 0, SessionEventKind::AssistantDelta);
+    legacy_delta.created_at = t_auto + chrono::Duration::seconds(5);
+    legacy_delta.text = Some("after backfill".into());
+    crate::events::record_locked(&state, &mut legacy_delta, true)
+        .await
+        .unwrap();
+    let backfilled = state.store.get_session(&created.id).await.unwrap().unwrap();
+    assert_eq!(backfilled.last_turn_at, Some(t_user));
+
+    let mut legacy_delta_2 = SessionEvent::new(&created.id, 0, SessionEventKind::AssistantDelta);
+    legacy_delta_2.created_at = t_auto + chrono::Duration::seconds(10);
+    legacy_delta_2.text = Some("second delta".into());
+    crate::events::record_locked(&state, &mut legacy_delta_2, true)
+        .await
+        .unwrap();
+    let after_second_delta = state.store.get_session(&created.id).await.unwrap().unwrap();
+    assert_eq!(after_second_delta.last_turn_at, Some(t_user));
+
+    cleanup(state).await;
+}

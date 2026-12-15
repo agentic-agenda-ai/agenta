@@ -250,6 +250,9 @@ pub(crate) async fn promote_project(
 }
 
 async fn save(state: &AppState, mut session: Session) -> Result<Session, RpcError> {
+    if session.last_turn_at.is_none() {
+        session.last_turn_at = Some(session.updated_at);
+    }
     session.updated_at = Utc::now();
     state.store.save_session(&session).await.map_err(internal)?;
     state.broadcast(ServerEvent::SessionUpserted {

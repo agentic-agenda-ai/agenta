@@ -246,6 +246,7 @@ pub(crate) async fn fork_locked(
         created_at: now,
         updated_at: now,
         last_event_at: events.last().map(|event| event.created_at),
+        last_turn_at: Some(now),
         last_turn_outcome: None,
         default_approval_reviewer,
         ..source.clone()
