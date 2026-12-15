@@ -35,6 +35,7 @@ import {
 } from "lucide-react";
 import { detectCodeLanguage } from "../lib/codeLanguage";
 import { copyTextWithFeedback } from "../lib/clipboard";
+import { cn } from "../lib/cn";
 import { interfaceLanguage, usePreferences } from "../lib/preferences";
 import { matchesShortcut, shortcutAria, shortcutLabel } from "../lib/shortcuts";
 import { workspaceArtifactReferences } from "../lib/conversation-artifacts";
@@ -676,10 +677,11 @@ function TabbedConversationWorkspace({
     const bar = strip.current;
     const selected = bar?.querySelector(".conversation-reader-tab[data-active]");
     if (!bar || !selected) return;
-    const viewport = bar.getBoundingClientRect();
+    const scroller = bar.querySelector<HTMLElement>(".conversation-tablist") ?? bar;
+    const viewport = scroller.getBoundingClientRect();
     const item = selected.getBoundingClientRect();
-    if (item.left < viewport.left) bar.scrollLeft += item.left - viewport.left;
-    else if (item.right > viewport.right) bar.scrollLeft += item.right - viewport.right;
+    if (item.left < viewport.left) scroller.scrollLeft += item.left - viewport.left;
+    else if (item.right > viewport.right) scroller.scrollLeft += item.right - viewport.right;
   }, [tabs.activeKey]);
 
   function selectFromOverview(tab: ConversationTab) {
@@ -1619,7 +1621,21 @@ export function ArtifactPreview({
     <article className="conversation-artifact-preview" aria-label={artifact.title}>
       <header>
         <div className="conversation-artifact-meta">
-          <small title={location}>{location}</small>
+          <button
+            type="button"
+            className={cn("conversation-artifact-path-button", pathCopied && "is-copied")}
+            aria-label={t("复制路径")}
+            data-tooltip={t("复制路径")}
+            title={location}
+            onClick={() => void copyPath()}
+          >
+            <span className="conversation-artifact-path-text">{location}</span>
+            {pathCopied ? (
+              <CheckIcon className="size-3.5 shrink-0" aria-hidden="true" />
+            ) : (
+              <CopyIcon className="size-3.5 shrink-0" aria-hidden="true" />
+            )}
+          </button>
           {codeLanguage ? (
             <span className="conversation-artifact-lang">{codeLanguage.label}</span>
           ) : null}
@@ -1628,20 +1644,6 @@ export function ArtifactPreview({
           ) : null}
         </div>
         <div className="conversation-artifact-actions">
-          <button
-            type="button"
-            className="ghost-button conversation-artifact-copy-path"
-            aria-label={t("复制路径")}
-            data-tooltip={t("复制路径")}
-            onClick={() => void copyPath()}
-          >
-            {pathCopied ? (
-              <CheckIcon className="size-3.5" aria-hidden="true" />
-            ) : (
-              <CopyIcon className="size-3.5" aria-hidden="true" />
-            )}
-            <span>{pathCopied ? t("已复制") : t("复制路径")}</span>
-          </button>
           {format !== "image" && preview?.content ? (
             <button
               type="button"

@@ -28,10 +28,26 @@
 }
 
 .conversation-tablist {
-  display: inline-flex;
+  display: flex;
   align-items: center;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  gap: 6px;
+}
+
+.conversation-tab-strip-right {
+  display: inline-flex;
   flex: none;
-  gap: inherit;
+  align-items: center;
+  gap: 4px;
+  margin-inline-start: auto;
+}
+
+.conversation-tab-strip-right.has-leading-divider {
+  padding-inline-start: 8px;
+  border-inline-start: 1px solid color-mix(in srgb, var(--t3-contrast-border) 75%, transparent);
 }
 
 .conversation-tablist [role="tab"]:focus-visible,

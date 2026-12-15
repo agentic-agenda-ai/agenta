@@ -584,10 +584,7 @@ async fn lead_delegates_checks_and_accepts_a_member_task() {
     let memories = agenta_core::memory::list(&state.store, MemoryScope::Todo, &todo.id)
         .await
         .unwrap();
-    assert_eq!(memories.len(), 1);
-    assert!(memories[0].content.contains("查命中率"));
-    assert!(memories[0].content.contains("确认是前缀里带了时间戳"));
-    assert_eq!(memories[0].source_session_id.as_ref(), Some(&leader.id));
+    assert!(memories.is_empty());
     consumer.abort();
     cleanup(state).await;
 }
@@ -985,7 +982,7 @@ async fn adoption_requires_a_successful_latest_turn_even_after_a_previous_reply(
 }
 
 #[tokio::test]
-async fn adoption_commits_once_with_its_memory_and_requires_an_open_todo() {
+async fn adoption_commits_once_and_requires_an_open_todo() {
     let state = fixture().await;
     let (group, lead) = team(&state, "Lead", vec![]).await;
     let worker = member(&state, &group, "Worker").await;
@@ -998,18 +995,33 @@ async fn adoption_commits_once_with_its_memory_and_requires_an_open_todo() {
     ready.last_turn_outcome = Some(SessionTurnOutcome::Completed);
     state.store.save_session(&ready).await.unwrap();
 
-    // Inject a write failure after the session update, then race two retries.
+    let timer = dispatch(
+        &state,
+        "session.followup",
+        Some(json!({"sessionId": id, "delaySeconds": 60, "prompt": "检查结果"})),
+    )
+    .await
+    .unwrap();
+
+    // Fail the follow-up cleanup after the session update so the whole
+    // adoption transaction has to roll back.
     sqlx::query(
-        "CREATE TRIGGER fail_adoption BEFORE INSERT ON memories
-         BEGIN SELECT RAISE(ABORT, 'injected memory failure'); END",
+        "CREATE TRIGGER fail_adoption BEFORE DELETE ON routines
+         BEGIN SELECT RAISE(ABORT, 'injected routine failure'); END",
     )
     .execute(state.store.pool())
     .await
     .unwrap();
     let err = accept(&state, &leader, id).await.unwrap_err();
-    assert!(err.message.contains("injected memory failure"));
+    assert!(err.message.contains("injected routine failure"));
     let saved = state.store.get_session(id).await.unwrap().unwrap();
     assert_eq!(json!(saved.assignment), assigned["assignment"]);
+    assert!(
+        agenta_core::routines::find(&state.store, timer["id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .is_some()
+    );
     sqlx::query("DROP TRIGGER fail_adoption")
         .execute(state.store.pool())
         .await
@@ -1029,7 +1041,23 @@ async fn adoption_commits_once_with_its_memory_and_requires_an_open_todo() {
     let memories = agenta_core::memory::list(&state.store, MemoryScope::Todo, &todo.id)
         .await
         .unwrap();
-    assert_eq!(memories.len(), 1);
+    assert!(memories.is_empty());
+    assert!(state
+        .store
+        .get_session(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .assignment
+        .unwrap()
+        .accepted_at
+        .is_some());
+    assert!(
+        agenta_core::routines::find(&state.store, timer["id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         json!(state.store.get_todo(&todo.id).await.unwrap().unwrap()),
         json!(todo)
@@ -1486,10 +1514,7 @@ async fn legacy_delegation_acceptance_rolls_back_and_only_one_lead_session_can_w
         )
     };
     let before = state.store.get_todo(id).await.unwrap().unwrap();
-    for (name, target) in [
-        ("fail_memory", "INSERT ON memories"),
-        ("fail_expire", "UPDATE ON pending_actions"),
-    ] {
+    for (name, target) in [("fail_expire", "UPDATE ON pending_actions")] {
         sqlx::query(&format!(
             "CREATE TRIGGER {name} BEFORE {target}
              BEGIN SELECT RAISE(ABORT, 'injected acceptance failure'); END"
@@ -1522,12 +1547,10 @@ async fn legacy_delegation_acceptance_rolls_back_and_only_one_lead_session_can_w
 
     let (first, second) = tokio::join!(accept(&leader, "first"), accept(&other, "second"));
     assert_ne!(first.is_ok(), second.is_ok());
-    let notes = memory::list(&state.store, MemoryScope::Todo, parent_id)
+    assert!(memory::list(&state.store, MemoryScope::Todo, parent_id)
         .await
-        .unwrap();
-    assert_eq!(notes.len(), 1);
-    let winner = if first.is_ok() { &leader } else { &other };
-    assert_eq!(notes[0].source_session_id.as_ref(), Some(&winner.id));
+        .unwrap()
+        .is_empty());
     let completed = state.store.get_todo(id).await.unwrap().unwrap();
     assert_eq!(completed.status, TodoStatus::Done);
     assert_eq!(completed.progress, 100);

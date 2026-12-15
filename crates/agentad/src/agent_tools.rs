@@ -1595,7 +1595,7 @@ pub(crate) async fn accept_delegation(
         {
             return Err(conflict(reason));
         }
-        let (session, memory, cancelled) = agenta_core::delegation::adopt(
+        let (session, cancelled) = agenta_core::delegation::adopt(
             &state.store,
             &parent.id,
             member_id,
@@ -1614,10 +1614,9 @@ pub(crate) async fn accept_delegation(
         }
         summary.assignment = session.assignment.clone();
         state.broadcast(ServerEvent::SessionUpserted { session });
-        state.broadcast(ServerEvent::MemoryUpserted { memory });
         return Ok(summary);
     }
-    let (todo, memory, expired) = agenta_core::delegation::accept(
+    let (todo, expired) = agenta_core::delegation::accept(
         &state.store,
         &parent.id,
         &params.assignment_id,
@@ -1642,7 +1641,6 @@ pub(crate) async fn accept_delegation(
         }
     }
     state.broadcast(ServerEvent::TodoUpserted { todo: todo.clone() });
-    state.broadcast(ServerEvent::MemoryUpserted { memory });
     summary.todo = todo;
     summary.pending_approval = None;
     Ok(summary)

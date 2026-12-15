@@ -1,10 +1,8 @@
 //! A team shares one Todo. Each assignment is a member session, so runtime,
 //! progress and results survive restarts without duplicating the user's agenda.
 //! Children created by earlier versions keep their original lifecycle.
-use crate::{actions, memory, Store};
-use agenta_protocol::{
-    Delegation, Memory, MemoryScope, PendingAction, Session, SessionStatus, Todo, TodoStatus,
-};
+use crate::{actions, Store};
+use agenta_protocol::{Delegation, PendingAction, Session, SessionStatus, Todo, TodoStatus};
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
 
@@ -249,9 +247,9 @@ pub async fn adopt(
     parent_id: &str,
     member_session_id: &str,
     note: Option<&str>,
-    lead_session_id: &str,
+    _lead_session_id: &str,
     now: DateTime<Utc>,
-) -> Result<(Session, Memory, Vec<String>)> {
+) -> Result<(Session, Vec<String>)> {
     let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
     let todo = Store::get_todo_on(&mut *tx, parent_id)
         .await?
@@ -272,37 +270,25 @@ pub async fn adopt(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let content = match &work.note {
-        Some(note) => format!("已采纳「{}」：{note}", work.title),
-        None => format!("已采纳「{}」", work.title),
-    };
     member.updated_at = now;
     Store::put_on(&mut *tx, "session", &member.id, &member).await?;
-    let memory = memory::remember_on(
-        &mut tx,
-        MemoryScope::Todo,
-        parent_id,
-        &content,
-        Some(lead_session_id),
-        now,
-    )
-    .await?;
     let cancelled =
         crate::routines::cancel_followup_on(&mut tx, member_session_id, parent_id).await?;
     tx.commit().await?;
-    Ok((member, memory, cancelled))
+    Ok((member, cancelled))
 }
 
-/// Close a child the lead has verified and keep the conclusion on the parent,
-/// so the next session on this Todo inherits what was accepted.
+/// Close a child the lead has verified and expire its pending approvals.
+/// Acceptance notes are not copied into Todo memory, which only the user
+/// maintains.
 pub async fn accept(
     store: &Store,
     parent_id: &str,
     todo_id: &str,
-    note: Option<&str>,
-    session_id: &str,
+    _note: Option<&str>,
+    _session_id: &str,
     now: DateTime<Utc>,
-) -> Result<(Todo, Memory, Vec<PendingAction>)> {
+) -> Result<(Todo, Vec<PendingAction>)> {
     let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
     let mut todo = Store::get_todo_on(&mut *tx, todo_id)
         .await?
@@ -324,32 +310,19 @@ pub async fn accept(
     todo.updated_at = now;
     Store::save_todo_on(&mut tx, &todo).await?;
 
-    let note = note.map(str::trim).filter(|note| !note.is_empty());
-    let content = match note {
-        Some(note) => format!("验收「{}」：{}", todo.title, note),
-        None => format!("验收「{}」", todo.title),
-    };
-    let memory = memory::remember_on(
-        &mut tx,
-        MemoryScope::Todo,
-        parent_id,
-        &content,
-        Some(session_id),
-        now,
-    )
-    .await?;
     let expired =
         actions::expire_for_todo_on(&mut tx, todo_id, "组长已验收，这个批准不再需要", now).await?;
     tx.commit().await?;
-    Ok((todo, memory, expired))
+    Ok((todo, expired))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service;
+    use crate::{memory, service};
     use agenta_protocol::{
-        Agent, CreateTodoParams, Effort, MemoryScope, RuntimeKind, Session, SessionEventKind,
+        Agent, CreateTodoParams, Effort, MemberAssignment, MemoryScope, RuntimeKind, Session,
+        SessionEventKind,
     };
 
     async fn store() -> Store {
@@ -501,7 +474,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn accept_closes_the_child_and_keeps_the_note_on_the_parent() {
+    async fn accept_closes_the_child_and_keeps_user_memories_untouched() {
         let store = store().await;
         let parent = service::create_todo(
             &store,
@@ -528,13 +501,14 @@ mod tests {
             &store,
             MemoryScope::Todo,
             &parent.id,
-            "验收「查命中率」：命中率回到 96.8%",
-            Some("previous"),
+            "手动记下：命中率基线是 96.8%",
+            Some("user"),
             Utc::now(),
         )
         .await
         .unwrap();
-        let (done, memory, expired) = accept(
+        // Legacy acceptance no longer copies its note into Todo memory.
+        let (done, expired) = accept(
             &store,
             &parent.id,
             &child.id,
@@ -549,11 +523,13 @@ mod tests {
         assert!(done.completed_at.is_some());
         assert!(expired.is_empty());
         assert_eq!(done.progress, 100);
-        assert_eq!(memory.scope, MemoryScope::Todo);
-        assert_eq!(memory.scope_id, parent.id);
-        assert_eq!(memory.id, previous.id);
-        assert_eq!(memory.source_session_id.as_deref(), Some("session-1"));
-        assert_eq!(memory.content, "验收「查命中率」：命中率回到 96.8%");
+        let memories = memory::list(&store, MemoryScope::Todo, &parent.id)
+            .await
+            .unwrap();
+        assert_eq!(memories.len(), 1);
+        assert_eq!(memories[0].id, previous.id);
+        assert_eq!(memories[0].content, "手动记下：命中率基线是 96.8%");
+        assert_eq!(memories[0].source_session_id.as_deref(), Some("user"));
 
         let err = accept(
             &store,
@@ -566,5 +542,109 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("不是当前 Todo 委派出去的"));
+    }
+
+    #[tokio::test]
+    async fn adopt_marks_the_assignment_and_cancels_only_its_followup() {
+        let store = store().await;
+        let parent = service::create_todo(
+            &store,
+            CreateTodoParams {
+                title: "排查缓存".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let member_agent = agent(&store, "小查").await;
+        let now = Utc::now();
+        let session = Session {
+            id: crate::new_id(),
+            todo_id: Some(parent.id.clone()),
+            agent_id: member_agent.id.clone(),
+            group_id: None,
+            membership_id: None,
+            workspace_id: None,
+            worktree_path: Some("/tmp/agenta/worktrees/check-rate".into()),
+            branch: Some("agenta/check-rate".into()),
+            base_branch: None,
+            runtime: RuntimeKind::Fake,
+            model: "fake-smart".into(),
+            effort: Effort::Medium,
+            reasoning_effort: None,
+            codex_options: None,
+            acp_options: None,
+            status: SessionStatus::WaitingInput,
+            title: "查命中率".into(),
+            native_session_id: None,
+            turn_id: None,
+            pending_approval: None,
+            unread: false,
+            event_count: 0,
+            created_at: now,
+            updated_at: now,
+            last_event_at: None,
+            last_turn_at: None,
+            last_turn_outcome: None,
+            sidebar: None,
+            codex_account_id: None,
+            assignment: Some(Box::new(MemberAssignment {
+                source_session_id: "lead".into(),
+                source_agent_id: "lead-agent".into(),
+                title: "查命中率".into(),
+                prompt: "对比基线，说明调查结果。".into(),
+                progress: None,
+                accepted_at: None,
+                note: None,
+                notify_lead: None,
+            })),
+            default_approval_reviewer: Default::default(),
+        };
+        store.save_session(&session).await.unwrap();
+        let followup = crate::routines::save_followup(
+            &store,
+            &session.id,
+            &parent.id,
+            now + chrono::Duration::seconds(60),
+            "检查结果",
+            now,
+        )
+        .await
+        .unwrap();
+        let previous = memory::remember(
+            &store,
+            MemoryScope::Todo,
+            &parent.id,
+            "手动记下：只查只读指标",
+            Some("user"),
+            now,
+        )
+        .await
+        .unwrap();
+
+        let (adopted, cancelled) = adopt(
+            &store,
+            &parent.id,
+            &session.id,
+            Some("  确认是前缀里带了时间戳  "),
+            "lead",
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cancelled, vec![followup.id.clone()]);
+        let work = adopted.assignment.as_ref().unwrap();
+        assert_eq!(work.accepted_at, Some(now));
+        assert_eq!(work.note.as_deref(), Some("确认是前缀里带了时间戳"));
+        assert!(crate::routines::find(&store, &followup.id)
+            .await
+            .unwrap()
+            .is_none());
+        let memories = memory::list(&store, MemoryScope::Todo, &parent.id)
+            .await
+            .unwrap();
+        assert_eq!(memories.len(), 1);
+        assert_eq!(memories[0].id, previous.id);
+        assert_eq!(memories[0].content, "手动记下：只查只读指标");
     }
 }

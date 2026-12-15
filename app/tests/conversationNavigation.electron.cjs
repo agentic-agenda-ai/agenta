@@ -292,7 +292,7 @@ async function run() {
       await focus(first);
       await key("ArrowLeft");
       await focused(changes + " [role=tab]");
-      assert.ok(await page((selector) => document.querySelector(selector).scrollLeft > 0, strip));
+      assert.ok(await page((selector) => document.querySelector(selector).scrollLeft > 0, list));
       await key("Home");
       await focused(first);
       await key("End");
@@ -303,6 +303,49 @@ async function run() {
       await focused(changes + " [role=tab]");
       await page((selector) => document.querySelector(selector).removeAttribute("dir"), list);
       await shows(active, "Planning roadmap");
+    });
+
+    await check("overflowing tabs scroll inside the list while new-session and right-slot actions stay pinned", async () => {
+      await focus(first);
+      await key("End");
+      await focused(changes + " [role=tab]");
+      const layout = await page((strip, list, draft, tools) => {
+        const stripElement = document.querySelector(strip);
+        const listElement = document.querySelector(list);
+        const right = document.querySelector(".conversation-tab-strip-right");
+        const stripRect = stripElement.getBoundingClientRect();
+        const listRect = listElement.getBoundingClientRect();
+        const draftRect = document.querySelector(draft).getBoundingClientRect();
+        const toolsRect = document.querySelector(tools).getBoundingClientRect();
+        return {
+          stripOverflow: getComputedStyle(stripElement).overflowX,
+          stripScroll: stripElement.scrollLeft,
+          listOverflow: getComputedStyle(listElement).overflowX,
+          listScrolled: listElement.scrollLeft > 0,
+          listOverflowing: listElement.scrollWidth > listElement.clientWidth,
+          listInsideStrip: listRect.left >= stripRect.left && listRect.right <= stripRect.right + 0.5,
+          draftAfterList: draftRect.left >= listRect.right,
+          draftVisible: draftRect.left >= stripRect.left && draftRect.right <= stripRect.right + 0.5,
+          toolsVisible: toolsRect.left >= stripRect.left && toolsRect.right <= stripRect.right + 0.5,
+          draftBeforeTools: draftRect.right <= toolsRect.left,
+          dividerWidth: getComputedStyle(right).borderInlineStartWidth,
+          dividerPadding: getComputedStyle(right).paddingInlineStart,
+        };
+      }, strip, list, ".conversation-new-draft-tab", "#tab-tools");
+      assert.deepEqual(layout, {
+        stripOverflow: "hidden",
+        stripScroll: 0,
+        listOverflow: "auto",
+        listScrolled: true,
+        listOverflowing: true,
+        listInsideStrip: true,
+        draftAfterList: true,
+        draftVisible: true,
+        toolsVisible: true,
+        draftBeforeTools: true,
+        dividerWidth: "1px",
+        dividerPadding: "8px",
+      });
     });
 
     await check("focus is independent of selection until native Enter or Space activates once", async () => {

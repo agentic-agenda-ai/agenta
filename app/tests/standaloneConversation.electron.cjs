@@ -30,7 +30,17 @@ function installFixture() {
   const event = { kind: "user_message", text: "Seeded independent prompt", seq: 1, createdAt: at };
   const activity = [];
   const artifact = { source: "workspace", path: "report.md", title: "Fixture report", format: "markdown", updatedAt: at, sizeBytes: 22 };
-  const fixture = window.fixture = { calls: [], unexpected: [], fileReplies: [] };
+  const overflowArtifacts = [
+    { source: "workspace", path: "fixture-long-artifact-one.md", title: "Fixture long artifact one with a deliberately verbose title", format: "markdown", updatedAt: at, sizeBytes: 22 },
+    { source: "workspace", path: "fixture-long-artifact-two.md", title: "Fixture long artifact two with another deliberately verbose title", format: "markdown", updatedAt: at, sizeBytes: 22 },
+    { source: "workspace", path: "fixture-long-artifact-three.md", title: "Fixture long artifact three with a third deliberately verbose title", format: "markdown", updatedAt: at, sizeBytes: 22 },
+    { source: "workspace", path: "fixture-long-artifact-image.png", title: "Fixture long image artifact with a deliberately verbose title", format: "image", updatedAt: at, sizeBytes: 22 },
+    { source: "workspace", path: "fixture-long-artifact-binary.bin", title: "Fixture long binary artifact with a deliberately verbose title", format: "file", updatedAt: at, sizeBytes: 22 },
+  ];
+  const fixture = window.fixture = {
+    calls: [], unexpected: [], fileReplies: [],
+    overflowArtifactTitles: overflowArtifacts.map((entry) => entry.title),
+  };
   fixture.clipboardWrites = [];
   Object.defineProperty(navigator, "clipboard", {
     configurable: true,
@@ -126,7 +136,7 @@ function installFixture() {
         case "session.search":
           search.pending.push({ query: params.query, reply });
           return;
-        case "session.artifacts": return reply([artifact]);
+        case "session.artifacts": return reply([artifact, ...overflowArtifacts]);
         case "session.artifactLocation":
           return reply(params.source === "antigravity"
             ? "/fixture/antigravity/" + params.path
@@ -579,7 +589,9 @@ async function run() {
     await click(`${pane} .transcript-message .conversation-file-link`, "Generated report");
     await shows(`${pane} .conversation-artifact-content`, "Fixture report preview");
     assert.deepEqual(await calls("openSessionArtifact"), []);
-    await copyArtifactPath(`${pane} button[aria-label="复制路径"]`);
+    assert.equal(await page((pane) =>
+      document.querySelector(`${pane} .conversation-artifact-actions button[aria-label="复制路径"]`), pane), null);
+    await copyArtifactPath(`${pane} .conversation-artifact-meta button[aria-label="复制路径"]`);
     await click(`${pane} .conversation-artifact-open`, "打开方式");
     await copyArtifactPath(".conversation-artifact-open-options:popover-open button", "复制文件路径");
     assert.equal(await page(() => Boolean(document.querySelector(".conversation-artifact-open-options:popover-open"))), false);
@@ -623,6 +635,52 @@ async function run() {
     assert.equal(await page((tabs) => document.querySelectorAll(`${tabs}[title="Fixture report"]`).length, tabs), 1);
     assert.equal(await samePane(), true);
     assert.deepEqual(await calls("session.artifactPreview"), [{ sessionId: "standalone", source: "workspace", path: "report.md" }]);
+    const overflowTitles = await page(() => window.fixture.overflowArtifactTitles);
+    for (const title of overflowTitles) {
+      await click(tabs, "产物");
+      await shows(`${pane} .conversation-artifact-index`, title);
+      await click(`${pane} .conversation-artifact-index li button`, title);
+      await shows(`${tabs}[role="tab"][aria-selected="true"]`, title);
+      await until((pane) => Boolean(document.querySelector(
+        `${pane} .conversation-artifact-meta button[aria-label="复制路径"]`)), pane);
+    }
+    const headingLayout = await page((pane) => {
+      const paneElement = document.querySelector(pane);
+      const paneRect = paneElement.getBoundingClientRect();
+      const heading = document.querySelector(`${pane} .conversation-workspace-heading--tabbed`);
+      const headingRect = heading.getBoundingClientRect();
+      const actions = document.querySelector(`${pane} .conversation-heading-actions`);
+      const actionRect = actions.getBoundingClientRect();
+      const strip = document.querySelector(`${pane} .conversation-navigator-tabs`);
+      const list = document.querySelector(`${pane} .conversation-tablist`);
+      const firstChild = heading.firstElementChild.getBoundingClientRect();
+      return {
+        actionsInsidePane: actionRect.left >= paneRect.left && actionRect.right <= paneRect.right + 0.5,
+        actionsFlush: paneRect.right - actionRect.right <= 24,
+        actionsInsideHeading: actionRect.right <= headingRect.right + 0.5,
+        headingFirstChildInside: firstChild.left >= headingRect.left && firstChild.right <= headingRect.right + 0.5,
+        tabCount: list.querySelectorAll('[role="tab"]').length,
+        tabOverflow: list.scrollWidth > list.clientWidth,
+        stripOverflow: getComputedStyle(strip).overflowX,
+        listOverflow: getComputedStyle(list).overflowX,
+        stripInsidePane: strip.getBoundingClientRect().right <= paneRect.right + 0.5,
+      };
+    }, pane);
+    assert.ok(headingLayout.tabCount >= 5);
+    assert.equal(headingLayout.tabOverflow, true);
+    assert.equal(headingLayout.stripOverflow, "hidden");
+    assert.equal(headingLayout.listOverflow, "auto");
+    assert.equal(headingLayout.actionsInsidePane, true);
+    assert.equal(headingLayout.actionsFlush, true);
+    assert.equal(headingLayout.actionsInsideHeading, true);
+    assert.equal(headingLayout.headingFirstChildInside, true);
+    assert.equal(headingLayout.stripInsidePane, true);
+    for (const title of overflowTitles) {
+      await click(`${tabs}[aria-label="关闭标签 ${title}"]`);
+    }
+    await click(tabs, "Fixture report");
+    await shows(`${tabs}[role="tab"][aria-selected="true"]`, "Fixture report");
+    console.log("Inline artifact path copy and multi-artifact heading pinning passed");
     await click(`${pane} .conversation-navigator-trigger`);
     await click(`${overview} button`, "变更");
     await shows(`${tabs}[role="tab"][aria-selected="true"]`, "变更");

@@ -458,9 +458,7 @@ impl Bridge {
             .pointer("/todo/title")
             .and_then(Value::as_str)
             .unwrap_or("这个任务");
-        Ok(format!(
-            "已验收「{title}」，并把结论记在当前 Todo 的记忆里。"
-        ))
+        Ok(format!("已验收「{title}」。"))
     }
 
     fn create_todo(&self, args: &Value) -> Result<String, RpcFailure> {
@@ -1290,7 +1288,9 @@ mod tests {
         assert!(call("steer_delegation", steer).contains("队列已暂停"));
         let adopted = call("accept_delegation", id);
         assert!(adopted.contains("已采纳分工「Verify」") && adopted.contains("单独提交验收"));
-        assert!(call("accept_delegation", json!({"todo_id": "child"})).contains("已验收「Legacy」"));
+        let legacy = call("accept_delegation", json!({"todo_id": "child"}));
+        assert!(legacy.contains("已验收「Legacy」。"));
+        assert!(!legacy.contains("记忆"));
         server.join().unwrap();
     }
 

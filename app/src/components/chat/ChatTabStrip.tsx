@@ -425,7 +425,16 @@ export function ChatTabStrip({
           <span>{newDraftLabel ?? t("新会话")}</span>
         </button>
       ) : null}
-      {rightSlot ? <div className="ms-auto flex shrink-0 items-center gap-1">{rightSlot}</div> : null}
+      {rightSlot ? (
+        <div
+          className={cn(
+            "conversation-tab-strip-right",
+            (tabs.length > 0 || Boolean(onNewDraft)) && "has-leading-divider",
+          )}
+        >
+          {rightSlot}
+        </div>
+      ) : null}
     </div>
   );
 }
