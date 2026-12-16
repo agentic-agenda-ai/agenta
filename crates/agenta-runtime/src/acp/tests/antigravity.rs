@@ -1047,7 +1047,9 @@ async fn antigravity_network_warning_restores_when_not_an_exact_tail() -> Result
         ctx.initial_prompt = Some("解释".into());
         let events = first_prompt_events(ctx, json!({"assistant_chunks": [&answer]})).await?;
         assert!(
-            !events.iter().any(|event| event.kind == SessionEventKind::Error),
+            !events
+                .iter()
+                .any(|event| event.kind == SessionEventKind::Error),
             "{answer}"
         );
         assert_eq!(
@@ -1056,7 +1058,10 @@ async fn antigravity_network_warning_restores_when_not_an_exact_tail() -> Result
             "{answer}"
         );
         assert_eq!(turn_completed(&events).status.as_deref(), Some("end_turn"));
-        assert_eq!(events.last().unwrap().status.as_deref(), Some("waiting_input"));
+        assert_eq!(
+            events.last().unwrap().status.as_deref(),
+            Some("waiting_input")
+        );
     }
 
     let mut ctx = composer_context(std::env::temp_dir());
@@ -1066,7 +1071,9 @@ async fn antigravity_network_warning_restores_when_not_an_exact_tail() -> Result
         json!({"assistant_chunks": [tail.as_str(), "后续说明。"]}),
     )
     .await?;
-    assert!(!events.iter().any(|event| event.kind == SessionEventKind::Error));
+    assert!(!events
+        .iter()
+        .any(|event| event.kind == SessionEventKind::Error));
     assert_eq!(
         event_texts(&events, SessionEventKind::AssistantDelta),
         vec![tail.as_str(), "后续说明。"]
@@ -1083,7 +1090,9 @@ async fn antigravity_network_warning_restores_when_not_an_exact_tail() -> Result
         json!({"assistant_chunks": [tail.as_str()], "stop_reason": "max_tokens"}),
     )
     .await?;
-    assert!(!events.iter().any(|event| event.kind == SessionEventKind::Error));
+    assert!(!events
+        .iter()
+        .any(|event| event.kind == SessionEventKind::Error));
     assert_eq!(
         event_texts(&events, SessionEventKind::AssistantDelta),
         vec![tail.as_str()]
@@ -1101,24 +1110,39 @@ async fn other_acp_and_ordinary_command_failures_are_not_network_errors() -> Res
     ctx.agent.runtime = RuntimeKind::Dsh;
     ctx.initial_prompt = Some("解释".into());
     let events = first_prompt_events(ctx, json!({"assistant_chunks": [warning]})).await?;
-    assert!(!events.iter().any(|event| event.kind == SessionEventKind::Error));
+    assert!(!events
+        .iter()
+        .any(|event| event.kind == SessionEventKind::Error));
     assert_eq!(
         event_texts(&events, SessionEventKind::AssistantDelta),
         vec![warning]
     );
     assert_eq!(turn_completed(&events).status.as_deref(), Some("end_turn"));
-    assert_eq!(events.last().unwrap().status.as_deref(), Some("waiting_input"));
+    assert_eq!(
+        events.last().unwrap().status.as_deref(),
+        Some("waiting_input")
+    );
 
     let events = first_prompt_events(
         preset_context(AntigravityPermissionMode::Default),
         json!({"tool_failed": true, "reply_before_tool": "命令执行失败，退出码 1。"}),
     )
     .await?;
-    assert!(!events.iter().any(|event| event.kind == SessionEventKind::Error));
-    assert!(events.iter().any(|event| event.kind == SessionEventKind::ToolCompleted
-        && event.data.as_ref().is_some_and(|data| data["exitCode"] == 1)));
+    assert!(!events
+        .iter()
+        .any(|event| event.kind == SessionEventKind::Error));
+    assert!(events
+        .iter()
+        .any(|event| event.kind == SessionEventKind::ToolCompleted
+            && event
+                .data
+                .as_ref()
+                .is_some_and(|data| data["exitCode"] == 1)));
     assert_eq!(turn_completed(&events).status.as_deref(), Some("end_turn"));
-    assert_eq!(events.last().unwrap().status.as_deref(), Some("waiting_input"));
+    assert_eq!(
+        events.last().unwrap().status.as_deref(),
+        Some("waiting_input")
+    );
     Ok(())
 }
 
@@ -1177,8 +1201,14 @@ async fn antigravity_cancel_restores_buffered_warning_without_network_failure() 
             .iter()
             .any(|event| event.kind == SessionEventKind::Error));
         assert!(event_texts(&history, SessionEventKind::AssistantDelta).contains(&warning));
-        assert_eq!(turn_completed(&history).status.as_deref(), Some("cancelled"));
-        assert_eq!(history.last().unwrap().status.as_deref(), Some("interrupted"));
+        assert_eq!(
+            turn_completed(&history).status.as_deref(),
+            Some("cancelled")
+        );
+        assert_eq!(
+            history.last().unwrap().status.as_deref(),
+            Some("interrupted")
+        );
         let _ = commands.send(RuntimeCommand::Stop).await;
         task.await??;
         Ok::<(), anyhow::Error>(())

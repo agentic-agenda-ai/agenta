@@ -2620,8 +2620,11 @@ impl AcpClient {
                                         .unwrap_or(Value::Null),
                                 });
                             } else {
-                                let mut event =
-                                    SessionEvent::new(session_id, 0, SessionEventKind::AssistantDelta);
+                                let mut event = SessionEvent::new(
+                                    session_id,
+                                    0,
+                                    SessionEventKind::AssistantDelta,
+                                );
                                 event.text = Some(text.to_string());
                                 event.data = Some(json!({
                                     "messageId": update.get("messageId"),
