@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { Agent, CodexPermissionPreset, CodexTurnOptions, ModelInfo, Session } from "../protocol";
+import type { Agent, CodexPermissionPreset, CodexTurnOptions, ModelInfo, Session, SessionEvent } from "../protocol";
 import { configuredEffort } from "../lib/model-favorites";
 import { useApp } from "../state";
 import { readChoicePreferences, removeChoicePreferences, writeChoicePreferences } from "./useAcpConversation";
@@ -17,6 +17,53 @@ export const codexPermissionLabels: Record<CodexPermissionPreset, string> = {
 export function isCodexPermissionPreset(value: unknown): value is CodexPermissionPreset {
   return typeof value === "string" && Object.hasOwn(codexPermissionLabels, value);
 }
+
+/**
+ * The preset a running turn actually started with. Older transcripts and
+ * fixtures do not carry `activePermissionPreset`, so callers must treat
+ * `unknown` as "keep the previous display" instead of guessing from the
+ * legacy approval policy. In particular, `never` is shared by full access
+ * and read-only and must never be promoted to full access on its own.
+ */
+export type ActiveTurnPermission =
+  | { kind: "preset"; preset: CodexPermissionPreset }
+  | { kind: "default" }
+  | { kind: "unknown" };
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+export function activeTurnPermissionPreset(
+  session: Pick<Session, "id" | "runtime" | "turnId"> | undefined,
+  events: readonly SessionEvent[] | undefined,
+): ActiveTurnPermission {
+  if (!session || session.runtime !== "codex" || !session.turnId || !events) return { kind: "unknown" };
+  for (let index = events.length - 1; index >= 0; index--) {
+    const event = events[index];
+    if (event.sessionId !== session.id || event.kind !== "turn_started") continue;
+    const data = asRecord(event.data);
+    const turn = asRecord(data?.turn);
+    const turnId = typeof turn?.id === "string"
+      ? turn.id
+      : typeof data?.turnId === "string" ? data.turnId : undefined;
+    if (turnId !== session.turnId) continue;
+    if (!data || !Object.hasOwn(data, "activePermissionPreset")) return { kind: "unknown" };
+    const value = data.activePermissionPreset;
+    if (value === null) return { kind: "default" };
+    return isCodexPermissionPreset(value) ? { kind: "preset", preset: value } : { kind: "unknown" };
+  }
+  return { kind: "unknown" };
+}
+
+export type PermissionRestartResult = { ok: true } | { ok: false; error?: string };
+
+// The composer unmounts when the user switches conversation tabs. Keep the
+// accepted restart request here so returning to the same turn cannot send it
+// twice while the native interrupt is still in flight.
+const restartRequests = new Map<string, string>();
 
 export function useCodexComposer(session: Session | undefined, agent: Agent | undefined, models: ModelInfo[],
   workspaceId: string | undefined, preferAgentPreset: boolean, permissions: {
@@ -36,7 +83,12 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
   const [draft, setDraft] = useState<{ key: string; options: CodexTurnOptions }>();
   const [saved, setSaved] = useState<Session>();
   const [saving, setSaving] = useState(false);
+  const [restarting, setRestarting] = useState(false);
+  const [restartRequestedTurnId, setRestartRequestedTurnId] = useState<string | undefined>(
+    () => session && restartRequests.get(session.id) === session.turnId ? session.turnId ?? undefined : undefined,
+  );
   const lock = useRef(false);
+  const restartLock = useRef(false);
   const current = saved && session && saved.id === session.id && saved.agentId === session.agentId
     && saved.codexAccountId === session.codexAccountId && saved.updatedAt >= session.updatedAt ? saved : session;
   const remembered = !preferAgentPreset && scope ? readChoicePreferences<CodexTurnOptions>(projectKey) : undefined;
@@ -54,6 +106,21 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
     } : rememberedPermission ? { permissionMode: rememberedPermission } : undefined) ?? {};
 
   const sessionId = session?.id;
+
+  useEffect(() => {
+    if (!session) {
+      setRestartRequestedTurnId(undefined);
+      return;
+    }
+    const requested = restartRequests.get(session.id);
+    const active = session.status === "running" || session.status === "waiting_approval";
+    if (requested && active && requested === session.turnId) {
+      setRestartRequestedTurnId(requested);
+      return;
+    }
+    if (requested) restartRequests.delete(session.id);
+    setRestartRequestedTurnId(undefined);
+  }, [session?.id, session?.status, session?.turnId]);
   const groupId = session?.groupId ?? permissions.groupId;
   const needsProbe = permissions.discover && !permissions.reported;
   const probeKey = JSON.stringify([sessionId, agentKey, scope, groupId, session?.worktreePath, agent?.updatedAt]);
@@ -123,8 +190,35 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
     return update({ ...options, permissionMode: mode, permissionPreset: undefined }, mode);
   }
 
+  async function restartWithPermissions(mode: CodexPermissionPreset): Promise<PermissionRestartResult> {
+    const turnId = session?.turnId;
+    if (restartLock.current || !session || session.runtime !== "codex" || !session.nativeSessionId?.trim()
+      || !turnId || (session.status !== "running" && session.status !== "waiting_approval")) {
+      return { ok: false };
+    }
+    restartLock.current = true;
+    setRestarting(true);
+    try {
+      await rpc<unknown>("session.restartWithPermissions", {
+        sessionId: session.id,
+        expectedTurnId: turnId,
+        mode,
+      }, { quiet: true });
+      restartRequests.set(session.id, turnId);
+      setRestartRequestedTurnId(turnId);
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error && error.message ? error.message : undefined };
+    } finally {
+      restartLock.current = false;
+      setRestarting(false);
+    }
+  }
+
   return {
     options, saving, update, chooseModel, choosePermission, permissionPresets,
+    restartWithPermissions,
+    restartPending: restarting || Boolean(restartRequestedTurnId && restartRequestedTurnId === session?.turnId),
     resetDraft: () => setDraft(undefined),
     saveProjectDefault: (model: string) => writeChoicePreferences(projectKey, {
       ...options, model, planMode: undefined, permissionPreset: undefined,

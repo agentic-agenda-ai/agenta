@@ -10,7 +10,7 @@ use agenta_core::{
     store::{CreateReplayError, CreateRequest},
 };
 use agenta_protocol::*;
-use agenta_runtime::RuntimeContext;
+use agenta_runtime::{codex, RuntimeContext};
 use chrono::Utc;
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
@@ -40,6 +40,15 @@ struct SteerMessageParams {
 struct ConfigureAcpModelParams {
     session_id: String,
     model_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RestartWithPermissionsParams {
+    #[serde(flatten)]
+    session: SessionIdParams,
+    expected_turn_id: String,
+    mode: String,
 }
 
 pub async fn dispatch(
@@ -807,6 +816,10 @@ async fn dispatch_inner(
             } else {
                 interrupt_session_locked(state, &params.session_id, None).await?;
             }
+            Ok(json!({"ok": true}))
+        }
+        "session.restartWithPermissions" => {
+            Box::pin(restart_with_permissions(state, parse(params)?)).await?;
             Ok(json!({"ok": true}))
         }
         "session.resume" => {
@@ -1964,6 +1977,309 @@ pub(crate) async fn interrupt_session_locked(
         .interrupt(session_id, anchor)
         .await
         .map_err(internal)
+}
+
+// Leave time for the continuation admission and provider acknowledgement
+// inside the client's 60s deadline.
+const RESTART_INTERRUPT_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn restart_deadline_error() -> RpcError {
+    conflict("停止当前回合并以新权限继续超时，请检查原会话后重试")
+}
+
+enum RestartTarget {
+    AlreadyActive,
+    Interrupt(String),
+}
+
+async fn validate_restart_common(
+    state: &AppState,
+    session: &Session,
+    preset: CodexPermissionPreset,
+) -> Result<(), RpcError> {
+    if session.status == SessionStatus::Archived {
+        return Err(conflict("会话已归档"));
+    }
+    if session.runtime != RuntimeKind::Codex {
+        return Err(conflict("只有 Codex 会话支持停止当前回合并以新权限继续"));
+    }
+    if crate::space_worker::is_shared_session(&session.id) {
+        return Err(conflict("共享 Codex 会话不支持切换权限"));
+    }
+    let options = session
+        .codex_options
+        .as_ref()
+        .ok_or_else(|| conflict("尚未保存新的权限配置"))?;
+    if options.permission_preset != Some(preset) {
+        return Err(conflict("已保存的权限配置与请求不一致，请先重新选择权限"));
+    }
+    if options
+        .permission_mode
+        .as_deref()
+        .is_some_and(|saved| saved != preset.approval_policy())
+    {
+        return Err(conflict("已保存的权限策略与请求不一致，请先重新选择权限"));
+    }
+    crate::conversation_interaction::validate_permission_scope(state, session, Some(preset))
+        .await?;
+    Ok(())
+}
+
+async fn active_turn_permission_preset(
+    state: &AppState,
+    session_id: &str,
+    turn_id: &str,
+) -> Result<Option<CodexPermissionPreset>, RpcError> {
+    let mode: Option<String> = sqlx::query_scalar(
+        "SELECT json_extract(data, '$.data.activePermissionPreset')
+         FROM session_events
+         WHERE session_id = ? AND json_extract(data, '$.kind') = 'turn_started'
+           AND json_extract(data, '$.data.turn.id') = ?
+         ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(session_id)
+    .bind(turn_id)
+    .fetch_optional(state.store.pool())
+    .await
+    .map_err(internal)?;
+    Ok(mode.and_then(|mode| codex::parse_permission_preset(&mode)))
+}
+
+async fn validate_restart_target(
+    state: &AppState,
+    session: &Session,
+    expected_turn_id: &str,
+    preset: CodexPermissionPreset,
+) -> Result<RestartTarget, RpcError> {
+    validate_restart_common(state, session, preset).await?;
+    if !matches!(
+        session.status,
+        SessionStatus::Running | SessionStatus::WaitingApproval
+    ) {
+        return Err(conflict("当前会话没有可重启的活跃回合"));
+    }
+    if session.turn_id.as_deref() != Some(expected_turn_id) {
+        return Err(conflict("目标回合已结束或已切换"));
+    }
+    let native_session_id = session
+        .native_session_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| conflict("没有可恢复的原生会话，请在 Agenta 检查原会话"))?;
+    // The saved preset may already be what this turn submitted. In that case
+    // the UI only needs to clear its pending state, not restart the turn.
+    if active_turn_permission_preset(state, &session.id, expected_turn_id).await? == Some(preset) {
+        return Ok(RestartTarget::AlreadyActive);
+    }
+    Ok(RestartTarget::Interrupt(native_session_id.to_owned()))
+}
+
+async fn ensure_restart_turn_interrupted(
+    state: &AppState,
+    session_id: &str,
+    expected_turn_id: &str,
+) -> Result<(), RpcError> {
+    let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT json_extract(data, '$.data.turn.id'), json_extract(data, '$.status')
+         FROM session_events
+         WHERE session_id = ? AND json_extract(data, '$.kind') = 'turn_completed'
+         ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(session_id)
+    .fetch_optional(state.store.pool())
+    .await
+    .map_err(internal)?;
+    match row {
+        Some((Some(turn), Some(status)))
+            if turn == expected_turn_id
+                && matches!(status.as_str(), "interrupted" | "cancelled") =>
+        {
+            Ok(())
+        }
+        Some((Some(_), Some(_))) => Err(conflict("原回合没有以中断结束，未继续运行")),
+        _ => Err(conflict("未找到原回合的中断记录，未继续运行")),
+    }
+}
+
+async fn validate_restart_stopped(
+    state: &AppState,
+    session: &Session,
+    expected_turn_id: &str,
+    preset: CodexPermissionPreset,
+    native_session_id: &str,
+) -> Result<(), RpcError> {
+    if session.status != SessionStatus::Interrupted {
+        return Err(conflict(match session.status {
+            SessionStatus::WaitingInput | SessionStatus::Completed => {
+                "当前回合已结束，未执行重启"
+            }
+            SessionStatus::Failed => "当前回合已失败，未执行重启",
+            SessionStatus::Starting
+            | SessionStatus::Running
+            | SessionStatus::WaitingApproval => "停止当前回合超时，未继续运行",
+            SessionStatus::Archived => "会话已归档",
+            SessionStatus::Interrupted => unreachable!(),
+        }));
+    }
+    if session.turn_id.is_some() || session.pending_approval.is_some() {
+        return Err(conflict("当前回合尚未完全停止，未继续运行"));
+    }
+    validate_restart_common(state, session, preset).await?;
+    if session.native_session_id.as_deref() != Some(native_session_id) {
+        return Err(conflict("原生会话已切换，未继续运行"));
+    }
+    ensure_restart_turn_interrupted(state, &session.id, expected_turn_id).await
+}
+
+fn restart_wait_verdict(
+    session: &Session,
+    expected_turn_id: &str,
+    native_session_id: &str,
+) -> Result<bool, RpcError> {
+    match session.status {
+        SessionStatus::Interrupted => return Ok(true),
+        SessionStatus::WaitingInput | SessionStatus::Completed => {
+            return Err(conflict("当前回合已结束，未执行重启"));
+        }
+        SessionStatus::Failed => return Err(conflict("当前回合已失败，未执行重启")),
+        SessionStatus::Archived => return Err(conflict("会话已归档")),
+        SessionStatus::Starting | SessionStatus::Running | SessionStatus::WaitingApproval => {}
+    }
+    if session
+        .turn_id
+        .as_deref()
+        .is_some_and(|turn| turn != expected_turn_id)
+    {
+        return Err(conflict("目标回合已切换，未执行重启"));
+    }
+    if session.native_session_id.as_deref() != Some(native_session_id) {
+        return Err(conflict("原生会话已切换，未执行重启"));
+    }
+    Ok(false)
+}
+
+async fn wait_for_restart_interrupt(
+    state: &AppState,
+    updates: &mut tokio::sync::broadcast::Receiver<ServerEvent>,
+    session_id: &str,
+    expected_turn_id: &str,
+    native_session_id: &str,
+    deadline: tokio::time::Instant,
+) -> Result<(), RpcError> {
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(conflict("停止当前回合超时，未继续运行"));
+        }
+        match tokio::time::timeout(remaining, updates.recv()).await {
+            Err(_) => return Err(conflict("停止当前回合超时，未继续运行")),
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                // A dropped event may be the interruption, so re-sync once.
+                let session = state
+                    .store
+                    .get_session(session_id)
+                    .await
+                    .map_err(internal)?
+                    .ok_or_else(|| not_found("会话不存在"))?;
+                if restart_wait_verdict(&session, expected_turn_id, native_session_id)? {
+                    return Ok(());
+                }
+            }
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                return Err(internal("会话事件流已关闭"))
+            }
+            Ok(Ok(ServerEvent::SessionUpserted { session })) if session.id == session_id => {
+                if restart_wait_verdict(&session, expected_turn_id, native_session_id)? {
+                    return Ok(());
+                }
+            }
+            Ok(Ok(_)) => {}
+        }
+    }
+}
+
+async fn restart_with_permissions(
+    state: &AppState,
+    params: RestartWithPermissionsParams,
+) -> Result<(), RpcError> {
+    let session_id = params.session.session_id;
+    let expected_turn_id = params.expected_turn_id.trim().to_owned();
+    let mode = params.mode.trim().to_owned();
+    if expected_turn_id.is_empty() {
+        return Err(invalid_params("缺少要停止的回合"));
+    }
+    let preset = codex::parse_permission_preset(&mode)
+        .ok_or_else(|| invalid_params("只能使用已保存的 Codex 权限预设重启当前回合"))?;
+
+    // Subscribe before interrupting so a fast terminal event is not lost.
+    let mut updates = state.broadcast_tx.subscribe();
+    let deadline = tokio::time::Instant::now() + SEND_DELIVERY_BUDGET;
+
+    let native_session_id = {
+        let _update = tokio::time::timeout_at(deadline, state.session_updates.lock())
+            .await
+            .map_err(|_| restart_deadline_error())?;
+        let session = state
+            .store
+            .get_session(&session_id)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| not_found("会话不存在"))?;
+        match validate_restart_target(state, &session, &expected_turn_id, preset).await? {
+            RestartTarget::AlreadyActive => return Ok(()),
+            RestartTarget::Interrupt(native_session_id) => {
+                // Fail before stopping a healthy turn when the continuation could
+                // not be admitted, so a queue handoff or dependency cannot strand it.
+                conversation_queue::ensure_no_delivery(state, &session_id).await?;
+                if let Some(reason) = session_dependency_block(state, &session).await? {
+                    return Err(conflict(reason));
+                }
+                let anchor = state
+                    .runtime_manager
+                    .interruptible_turn(&session_id)
+                    .await
+                    .ok_or_else(|| conflict("当前回合已结束或已切换，未执行重启"))?;
+                interrupt_session_locked(state, &session_id, Some(anchor)).await?;
+                native_session_id
+            }
+        }
+    };
+
+    // Waiting for turn/completed must not hold session_updates: the event pump
+    // needs the same lock to persist the interruption.
+    let interrupt_deadline =
+        (tokio::time::Instant::now() + RESTART_INTERRUPT_BUDGET).min(deadline);
+    wait_for_restart_interrupt(
+        state,
+        &mut updates,
+        &session_id,
+        &expected_turn_id,
+        &native_session_id,
+        interrupt_deadline,
+    )
+    .await?;
+
+    let admitted = {
+        let _update = tokio::time::timeout_at(deadline, state.session_updates.lock())
+            .await
+            .map_err(|_| restart_deadline_error())?;
+        let session = state
+            .store
+            .get_session(&session_id)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| not_found("会话不存在"))?;
+        validate_restart_stopped(
+            state,
+            &session,
+            &expected_turn_id,
+            preset,
+            &native_session_id,
+        )
+        .await?;
+        Box::pin(admit_resume_locked(state, session, None)).await?
+    };
+    Box::pin(deliver_admitted_send_unlocked(state, admitted, deadline)).await
 }
 
 pub(crate) async fn session_dependency_block(

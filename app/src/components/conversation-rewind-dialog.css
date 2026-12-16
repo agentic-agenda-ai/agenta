@@ -1,0 +1,172 @@
+/* DialogPopup ships max-w-lg and text utilities, so every rule is scoped to
+   the popup slot. Sizes stay in px because the app root is 13px. */
+[data-slot="dialog-popup"].conversation-rewind-dialog {
+  width: min(620px, calc(100vw - 32px));
+  max-width: min(620px, calc(100vw - 32px));
+  max-height: min(86vh, 760px);
+  overflow: hidden;
+}
+
+[data-slot="dialog-popup"].conversation-rewind-dialog .conversation-rewind-header {
+  gap: 4px;
+  padding: 18px 22px 8px;
+}
+
+[data-slot="dialog-popup"].conversation-rewind-dialog .conversation-rewind-title {
+  padding-right: 34px;
+  font-size: 16px;
+  line-height: 1.35;
+}
+
+[data-slot="dialog-popup"].conversation-rewind-dialog .conversation-rewind-description {
+  max-width: 62ch;
+  margin: 0;
+  color: var(--t3-contrast-muted-foreground, var(--muted));
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+[data-slot="dialog-popup"].conversation-rewind-dialog .conversation-rewind-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  padding: 8px 22px 14px;
+  overflow: hidden;
+}
+
+[data-slot="dialog-popup"].conversation-rewind-dialog .conversation-rewind-panel > * {
+  margin: 0;
+}
+
+[data-slot="dialog-popup"].conversation-rewind-dialog .conversation-rewind-preview {
+  min-width: 0;
+  max-height: min(46vh, 380px);
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--t3-contrast-border, var(--border));
+  border-radius: 10px;
+  background: var(--t3-secondary, var(--panel-2));
+  padding: 10px 12px;
+  color: var(--t3-contrast-foreground, var(--text));
+  font-size: 13.5px;
+  line-height: 1.6;
+  scrollbar-gutter: stable;
+}
+
+[data-slot="dialog-popup"].conversation-rewind-dialog .conversation-rewind-preview:focus-visible {
+  outline: 2px solid var(--t3-ring, var(--accent));
+  outline-offset: 1px;
+}
+
+[data-slot="dialog-popup"].conversation-rewind-dialog .conversation-rewind-preview .md {
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  font-size: 13.5px;
+  line-height: 1.6;
+}
+
+[data-slot="dialog-popup"].conversation-rewind-dialog .conversation-rewind-preview .md :is(p, li, blockquote, h1, h2, h3, h4, h5, h6, td, th) {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+[data-slot="dialog-popup"].conversation-rewind-dialog .conversation-rewind-preview .md :is(pre, code) {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+[data-slot="dialog-popup"].conversation-rewind-dialog .conversation-rewind-preview .md pre {
+  max-width: 100%;
+  margin: 0;
+  overflow-x: hidden;
+}
+
+[data-slot="dialog-popup"].conversation-rewind-dialog .conversation-rewind-preview .md .md-code pre {
+  padding: 8px 10px;
+}
+
+[data-slot="dialog-popup"].conversation-rewind-dialog .conversation-rewind-preview .md .md-code pre code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+[data-slot="dialog-popup"].conversation-rewind-dialog .conversation-rewind-preview .md :is(img, video, canvas) {
+  max-width: 100%;
+  height: auto;
+}
+
+[data-slot="dialog-popup"].conversation-rewind-dialog .conversation-rewind-preview .md .md-table {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+[data-slot="dialog-popup"].conversation-rewind-dialog .conversation-rewind-preview .md .md-table table {
+  width: 100%;
+  table-layout: fixed;
+}
+
+[data-slot="dialog-popup"].conversation-rewind-dialog .conversation-rewind-preview .md :is(ul, ol) {
+  padding-inline-start: 1.35em;
+}
+
+[data-slot="dialog-popup"].conversation-rewind-dialog .conversation-rewind-footer {
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 22px 14px;
+}
+
+[data-slot="dialog-popup"].conversation-rewind-dialog .conversation-rewind-hint {
+  margin: 0;
+  color: var(--t3-contrast-muted-foreground, var(--muted));
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+[data-slot="dialog-popup"].conversation-rewind-dialog .conversation-rewind-action {
+  max-width: 100%;
+  height: auto;
+  min-height: 2rem;
+  font-size: 13px;
+  white-space: normal;
+  text-align: center;
+}
+
+[data-slot="dialog-popup"].conversation-rewind-dialog .conversation-rewind-attachment-only {
+  margin: 0;
+  color: var(--t3-contrast-muted-foreground, var(--muted));
+  font-size: 13.5px;
+}
+
+@media (max-width: 640px) {
+  [data-slot="dialog-popup"].conversation-rewind-dialog {
+    width: calc(100vw - 24px);
+    max-width: calc(100vw - 24px);
+    max-height: calc(100vh - 24px);
+  }
+
+  [data-slot="dialog-popup"].conversation-rewind-dialog .conversation-rewind-header {
+    padding: 16px 16px 8px;
+  }
+
+  [data-slot="dialog-popup"].conversation-rewind-dialog .conversation-rewind-panel {
+    padding: 6px 16px 12px;
+  }
+
+  [data-slot="dialog-popup"].conversation-rewind-dialog .conversation-rewind-footer {
+    padding: 6px 16px 14px;
+  }
+
+  [data-slot="dialog-popup"].conversation-rewind-dialog .conversation-rewind-preview {
+    max-height: min(42vh, 320px);
+  }
+
+  [data-slot="dialog-popup"].conversation-rewind-dialog .conversation-rewind-action {
+    width: 100%;
+  }
+}

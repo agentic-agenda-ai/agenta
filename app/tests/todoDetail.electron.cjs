@@ -2409,21 +2409,27 @@ async function run() {
       assignment: { sourceSessionId: leadCommand.id, sourceAgentId: leadCommand.agentId, title: "Review" },
     };
     const card = ".todo-session-body > .approval-card";
+    const commandSource = "Fake · 执行命令";
     await pushSession(leadCommand);
     await click(".todo-row", "Solo collaboration fixture");
-    await shows(`${card} h3`, commandTitle);
-    assert.equal(await page((selector) => document.querySelector(selector).ariaLabel, card), commandTitle);
+    await shows(`${card} h3`, commandSource);
+    assert.equal(await page((selector) => document.querySelector(selector).ariaLabel, card), commandSource);
     assert.equal(await page(() => Boolean(document.querySelector(".todo-stage-link"))), false);
 
     await pushSession({ ...commandSession("old-command", "executor", "2026-12-04T12:03:00Z"), status: "archived" });
     await pushSession(memberCommand);
     await pushSession(memberCommand);
     await shows(".todo-detail-step", "2 项待审批");
-    await shows(`${card} h3`, `组长 Default executor · ${commandTitle}`);
+    await shows(`${card} .approval-requester`, "组长 Default executor");
+    await shows(`${card} h3`, commandSource);
+    assert.equal(await page((selector) => document.querySelector(selector).ariaLabel, card),
+      `组长 Default executor · ${commandSource}`);
     await shows(".todo-stage-link", "下一项审批");
     await click(".todo-stage-link", "Review member");
-    await shows(`${card} h3`, `成员 Review member · ${commandTitle}`);
-    assert.equal(await page((selector) => document.querySelector(selector).ariaLabel, card), `成员 Review member · ${commandTitle}`);
+    await shows(`${card} .approval-requester`, "成员 Review member");
+    await shows(`${card} h3`, commandSource);
+    assert.equal(await page((selector) => document.querySelector(selector).ariaLabel, card),
+      `成员 Review member · ${commandSource}`);
     await shows(`${card} code`, "check-review-command");
     await shows(".todo-detail-owner", "Review member");
     await click(".todo-stage-link", "Default executor");

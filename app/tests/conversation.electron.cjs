@@ -123,6 +123,7 @@ function installFixture() {
         const event = { kind, data, sessionId: project.id, id: `event-${seq}`, seq, createdAt: at, ...extra };
         events.project.push(event);
         if (publish) emit({ type: "sessionEvent", event });
+        return event;
       };
       fixture.updateQueue = (queue) => {
         fixture.queue = queue;
@@ -226,6 +227,7 @@ function installFixture() {
           fixture.update({ codexOptions: { ...project.codexOptions, permissionMode: policy, permissionPreset: params.mode } });
           return respond({ ok: true, session: project });
         }
+        case "session.restartWithPermissions": return respond({ ok: true });
         case "session.configureAcpOption": {
           const rest = (project.acpOptions || []).filter((entry) => entry.configId !== params.configId);
           const next = [...rest, { configId: params.configId, value: params.value }];
@@ -387,7 +389,7 @@ async function run() {
     const waitCall = (method) => until((name) => Boolean(window.fixture.delayed[name]), method);
     const release = (method) => page((name) => window.fixture.delayed[name](), method);
     const attemptRewind = () => page(() => {
-      const names = ["编辑消息，保留当前文件", "同时恢复到当时的文件"];
+      const names = ["仅编辑消息", "编辑并恢复文件"];
       const controls = [...document.querySelectorAll(".conversation-rewind-dialog button")];
       return Object.fromEntries(names.map((name) => {
         const button = controls.find((control) => control.textContent.trim() === name);
@@ -548,6 +550,12 @@ async function run() {
     const compactTools = 'button.composer-compact-tools[aria-label="更多输入操作"]';
     const composerPalette = ".composer-palette:popover-open";
     const composerOptions = `${composerPalette} [role="option"]`;
+    const capture = async (path) => {
+      // Hidden windows can hand back the previous compositor frame, so prime one first.
+      await win.webContents.capturePage();
+      await delay(80);
+      writeFileSync(path, (await win.webContents.capturePage()).toPNG());
+    };
     await value(field, "");
     await setComposerWidth("480px");
     assert.equal(await visibleComposerMore(), false, "The empty Todo composer should hide more actions at 480px");
@@ -557,16 +565,215 @@ async function run() {
     assert.equal(await visibleComposerMore(), false, "More draft tools remain removed with a draft at 480px");
     assert.equal(await page(() => Boolean(document.querySelector('button[aria-label="Markdown 预览"]'))), false);
     assert.equal(await page(() => Boolean(document.querySelector('button[aria-label="暂存草稿"]'))), false);
+
+    // Rewind dialog layout: compact header, wrapped Markdown preview, and a bounded body.
+    const rewindLongText = [
+      "REWIND_LAYOUT_ANCHOR **加粗预览**",
+      "",
+      "路径：/Users/bytedance/.agenta/scratch/2026-12-16/very-long-session-name/with-an-extremely-long-directory-name-that-keeps-going/agenta-elicitation.md",
+      "",
+      "连续串：" + "abcdefghij".repeat(24),
+      "",
+      "行内代码：`const veryLongVariableName = \"" + "z".repeat(48) + "\"`",
+      "",
+      "```ts",
+      "const payload = \"" + "x".repeat(220) + "\";",
+      "```",
+      "",
+      ...Array.from({ length: 14 }, (_, index) => `第 ${index + 1} 行说明，用于让预览出现纵向滚动。`),
+    ].join("\n");
+    const rewindSeq = await page((text) =>
+      window.fixture.event("user_message", { checkpointTurnId: "checkpoint" }, { text }).seq, rewindLongText);
+    await until((seq) => {
+      const message = document.querySelector(`.transcript-message[data-message-seq="${seq}"]`);
+      const button = message?.querySelector('[aria-label="编辑消息"]');
+      if (!button) return false;
+      button.click();
+      return true;
+    }, rewindSeq);
+    await exists(".conversation-rewind-dialog");
+    await until(() => {
+      const dialog = document.querySelector(".conversation-rewind-dialog");
+      return dialog ? Number(getComputedStyle(dialog).opacity) > 0.99 : false;
+    });
+    await delay(260);
+    const rewindLayout = await page(() => {
+      const dialog = document.querySelector(".conversation-rewind-dialog");
+      const preview = dialog.querySelector(".conversation-rewind-preview");
+      const header = dialog.querySelector('[data-slot="dialog-header"]');
+      const footer = dialog.querySelector('[data-slot="dialog-footer"]');
+      const dialogRect = dialog.getBoundingClientRect();
+      return {
+        hasBlockquote: Boolean(dialog.querySelector("blockquote")),
+        previewMargin: getComputedStyle(preview).margin,
+        previewOverflowY: getComputedStyle(preview).overflowY,
+        previewClientWidth: preview.clientWidth,
+        previewScrollWidth: preview.scrollWidth,
+        previewClientHeight: preview.clientHeight,
+        previewScrollHeight: preview.scrollHeight,
+        headerPaddingTop: getComputedStyle(header).paddingTop,
+        dialogWidth: dialogRect.width,
+        titleFontSize: getComputedStyle(dialog.querySelector(".conversation-rewind-title")).fontSize,
+        descriptionFontSize: getComputedStyle(dialog.querySelector(".conversation-rewind-description")).fontSize,
+        previewFontSize: getComputedStyle(preview).fontSize,
+        panelPaddingBottom: parseFloat(getComputedStyle(dialog.querySelector(".conversation-rewind-panel")).paddingBottom),
+        panelGap: getComputedStyle(dialog.querySelector(".conversation-rewind-panel")).gap,
+        titleText: dialog.querySelector(".conversation-rewind-title")?.textContent,
+        descriptionText: dialog.querySelector(".conversation-rewind-description")?.textContent,
+        hintText: dialog.querySelector(".conversation-rewind-hint")?.textContent ?? null,
+        dialogClientWidth: dialog.clientWidth,
+        dialogScrollWidth: dialog.scrollWidth,
+        dialogLeft: dialogRect.left,
+        dialogRight: dialogRect.right,
+        strongText: preview.querySelector("strong")?.textContent,
+        inlineCode: preview.querySelector(":not(pre) > code")?.textContent,
+        hasCodeBlock: Boolean(preview.querySelector("pre code")),
+        footerButtons: [...footer.querySelectorAll("button")].map((button) => {
+          const rect = button.getBoundingClientRect();
+          return { text: button.textContent.trim(), left: rect.left, right: rect.right,
+            top: rect.top, bottom: rect.bottom, visible: button.checkVisibility({ visibilityProperty: true }) };
+        }),
+        viewportWidth: innerWidth,
+        viewportHeight: innerHeight,
+      };
+    });
+    assert.equal(rewindLayout.hasBlockquote, false, "The preview should not inherit blockquote indentation");
+    assert.equal(rewindLayout.previewMargin, "0px");
+    assert.equal(rewindLayout.previewOverflowY, "auto");
+    assert.equal(rewindLayout.titleText, "编辑历史消息");
+    assert.ok(rewindLayout.descriptionText?.includes("原消息将回到输入框，后续对话会收起。"),
+      `Missing the shortened description: ${JSON.stringify(rewindLayout)}`);
+    assert.ok(rewindLayout.descriptionText?.includes("当前草稿会暂存。"),
+      `A draft should mention stashing: ${JSON.stringify(rewindLayout)}`);
+    assert.ok(rewindLayout.dialogWidth >= 600 && rewindLayout.dialogWidth <= 640,
+      `Desktop dialog width should be 600-640px: ${JSON.stringify(rewindLayout)}`);
+    assert.equal(rewindLayout.titleFontSize, "16px");
+    assert.ok(parseFloat(rewindLayout.descriptionFontSize) >= 12,
+      `Description font should be at least 12px: ${JSON.stringify(rewindLayout)}`);
+    assert.ok(parseFloat(rewindLayout.previewFontSize) >= 13 && parseFloat(rewindLayout.previewFontSize) <= 14,
+      `Preview font should be 13-14px: ${JSON.stringify(rewindLayout)}`);
+    assert.ok(rewindLayout.panelPaddingBottom >= 12 && rewindLayout.panelPaddingBottom <= 16,
+      `Preview bottom spacing should be 12-16px: ${JSON.stringify(rewindLayout)}`);
+    assert.equal(rewindLayout.panelGap, "12px");
+    assert.equal(rewindLayout.hintText, "仅编辑消息会保留当前文件。");
+    assert.deepEqual(rewindLayout.footerButtons.map((button) => button.text),
+      ["取消", "编辑并恢复文件", "仅编辑消息"]);
+    assert.equal(rewindLayout.strongText, "加粗预览");
+    assert.ok(rewindLayout.inlineCode?.includes("const veryLongVariableName"));
+    assert.equal(rewindLayout.hasCodeBlock, true);
+    assert.ok(rewindLayout.previewScrollHeight > rewindLayout.previewClientHeight,
+      `Expected a vertically scrollable preview: ${JSON.stringify(rewindLayout)}`);
+    assert.ok(rewindLayout.previewScrollWidth <= rewindLayout.previewClientWidth + 1,
+      `Preview overflowed horizontally: ${JSON.stringify(rewindLayout)}`);
+    assert.ok(rewindLayout.dialogScrollWidth <= rewindLayout.dialogClientWidth + 1,
+      `Dialog overflowed horizontally: ${JSON.stringify(rewindLayout)}`);
+    assert.ok(rewindLayout.footerButtons.length >= 2 && rewindLayout.footerButtons.every((button) =>
+      button.visible && button.left >= 0 && button.right <= rewindLayout.viewportWidth &&
+      button.top >= 0 && button.bottom <= rewindLayout.viewportHeight),
+    `Footer buttons were not reachable: ${JSON.stringify(rewindLayout)}`);
+    if (process.env.AGENTA_REWIND_SCREENSHOT) {
+      await capture(process.env.AGENTA_REWIND_SCREENSHOT);
+    }
+
+    win.setContentSize(420, 720);
+    await until(() => window.innerWidth <= 420);
+    const narrowRewindLayout = await page(() => {
+      const dialog = document.querySelector(".conversation-rewind-dialog");
+      const preview = dialog.querySelector(".conversation-rewind-preview");
+      const footer = dialog.querySelector('[data-slot="dialog-footer"]');
+      const rect = dialog.getBoundingClientRect();
+      return {
+        rect: { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom },
+        dialogClientWidth: dialog.clientWidth,
+        dialogScrollWidth: dialog.scrollWidth,
+        previewClientWidth: preview.clientWidth,
+        previewScrollWidth: preview.scrollWidth,
+        footerButtons: [...footer.querySelectorAll("button")].map((button) => {
+          const buttonRect = button.getBoundingClientRect();
+          return { text: button.textContent.trim(), left: buttonRect.left, right: buttonRect.right,
+            top: buttonRect.top, bottom: buttonRect.bottom,
+            visible: button.checkVisibility({ visibilityProperty: true }) };
+        }),
+        viewportWidth: innerWidth,
+        viewportHeight: innerHeight,
+      };
+    });
+    assert.ok(narrowRewindLayout.rect.left >= 0 && narrowRewindLayout.rect.right <= narrowRewindLayout.viewportWidth,
+      `Dialog escaped the narrow viewport: ${JSON.stringify(narrowRewindLayout)}`);
+    assert.ok(narrowRewindLayout.rect.top >= 0 && narrowRewindLayout.rect.bottom <= narrowRewindLayout.viewportHeight,
+      `Dialog exceeded the narrow viewport height: ${JSON.stringify(narrowRewindLayout)}`);
+    assert.ok(narrowRewindLayout.dialogScrollWidth <= narrowRewindLayout.dialogClientWidth + 1,
+      `Narrow dialog overflowed horizontally: ${JSON.stringify(narrowRewindLayout)}`);
+    assert.ok(narrowRewindLayout.previewScrollWidth <= narrowRewindLayout.previewClientWidth + 1,
+      `Narrow preview overflowed horizontally: ${JSON.stringify(narrowRewindLayout)}`);
+    assert.equal(narrowRewindLayout.footerButtons.length, rewindLayout.footerButtons.length);
+    assert.ok(narrowRewindLayout.footerButtons.every((button) =>
+      button.visible && button.left >= 0 && button.right <= narrowRewindLayout.viewportWidth &&
+      button.top >= 0 && button.bottom <= narrowRewindLayout.viewportHeight),
+    `Narrow footer buttons were not reachable: ${JSON.stringify(narrowRewindLayout)}`);
+    if (process.env.AGENTA_REWIND_SCREENSHOT_NARROW) {
+      await capture(process.env.AGENTA_REWIND_SCREENSHOT_NARROW);
+    }
+    win.setContentSize(1200, 780);
+    await until(() => window.innerWidth >= 1100);
+    await click(".conversation-rewind-dialog button", "取消");
+
+    // No-snapshot dialog: one primary action, and the stash sentence only when a draft exists.
+    const plainSeq = await page((text) =>
+      window.fixture.event("user_message", {}, { text }).seq, "REWIND_PLAIN_ANCHOR 无快照消息");
+    await fill(field, "");
+    await until((seq) => {
+      const message = document.querySelector(`.transcript-message[data-message-seq="${seq}"]`);
+      const button = message?.querySelector('[aria-label="编辑消息"]');
+      if (!button) return false;
+      button.click();
+      return true;
+    }, plainSeq);
+    await until(() => {
+      const dialog = document.querySelector(".conversation-rewind-dialog");
+      return dialog ? Number(getComputedStyle(dialog).opacity) > 0.99 : false;
+    });
+    await delay(200);
+    const plainLayout = await page(() => {
+      const dialog = document.querySelector(".conversation-rewind-dialog");
+      return {
+        dialogWidth: dialog.getBoundingClientRect().width,
+        titleFontSize: getComputedStyle(dialog.querySelector(".conversation-rewind-title")).fontSize,
+        descriptionFontSize: getComputedStyle(dialog.querySelector(".conversation-rewind-description")).fontSize,
+        title: dialog.querySelector(".conversation-rewind-title")?.textContent,
+        description: dialog.querySelector(".conversation-rewind-description")?.textContent,
+        hint: dialog.querySelector(".conversation-rewind-hint")?.textContent ?? null,
+        buttons: [...dialog.querySelectorAll('[data-slot="dialog-footer"] button')]
+          .map((button) => button.textContent.trim()),
+      };
+    });
+    assert.equal(plainLayout.title, "编辑历史消息");
+    assert.ok(plainLayout.dialogWidth >= 600 && plainLayout.dialogWidth <= 640,
+      `No-snapshot dialog width should be 600-640px: ${JSON.stringify(plainLayout)}`);
+    assert.equal(plainLayout.titleFontSize, "16px");
+    assert.ok(parseFloat(plainLayout.descriptionFontSize) >= 12,
+      `No-snapshot description font should be at least 12px: ${JSON.stringify(plainLayout)}`);
+    assert.ok(plainLayout.description?.includes("原消息将回到输入框，后续对话会收起。"));
+    assert.equal(plainLayout.description?.includes("当前草稿会暂存。"), false,
+      `An empty composer should not mention stashing: ${JSON.stringify(plainLayout)}`);
+    assert.equal(plainLayout.hint, null);
+    assert.deepEqual(plainLayout.buttons, ["取消", "编辑消息"]);
+    if (process.env.AGENTA_REWIND_SCREENSHOT_PLAIN) {
+      await capture(process.env.AGENTA_REWIND_SCREENSHOT_PLAIN);
+    }
+    await click(".conversation-rewind-dialog button", "取消");
+    await fill(field, "keep me");
+
     await click('[aria-label="编辑消息"]');
-    await click(".conversation-rewind-dialog button", "编辑消息，保留当前文件");
+    await click(".conversation-rewind-dialog button", "仅编辑消息");
     await shows(".composer-stash-preview", "keep me");
     const rewindsBeforeBlocked = await count("session.rewind");
     await fill(field, "current draft");
     await click('[aria-label="编辑消息"]');
     await shows(".conversation-rewind-dialog", "请先腾出草稿或暂存位置");
     assert.deepEqual(await attemptRewind(), {
-      "编辑消息，保留当前文件": true,
-      "同时恢复到当时的文件": true,
+      "仅编辑消息": true,
+      "编辑并恢复文件": true,
     });
     assert.equal(await count("session.rewind"), rewindsBeforeBlocked);
     await click(".conversation-rewind-dialog button", "取消");
@@ -574,7 +781,7 @@ async function run() {
     await shows(".composer-stash-preview", "keep me");
     await click(".composer-stash-actions button", "清空");
     await click('[aria-label="编辑消息"]');
-    await click(".conversation-rewind-dialog button", "编辑消息，保留当前文件");
+    await click(".conversation-rewind-dialog button", "仅编辑消息");
     await value(field, "Restored earlier prompt");
     await shows(".composer-stash-preview", "current draft");
     await setComposerWidth("");
@@ -586,8 +793,8 @@ async function run() {
     await page(() => window.fixture.update({ status: "running", turnId: "active" }));
     await shows(".conversation-rewind-dialog", "当前无法编辑这条历史消息");
     assert.deepEqual(await attemptRewind(), {
-      "编辑消息，保留当前文件": true,
-      "同时恢复到当时的文件": true,
+      "仅编辑消息": true,
+      "编辑并恢复文件": true,
     });
     assert.equal(await count("session.rewind"), beforeRewind);
     await click(".conversation-rewind-dialog button", "取消");
@@ -653,7 +860,7 @@ async function run() {
     const longCommand = Array.from({ length: 40 }, (_, i) => `echo line-${i + 1}-padding-command-text`).join("\n");
     await page((command) => {
       window.fixture.update({ status: "waiting_approval", turnId: "approval-turn", pendingApproval: {
-        id: "approval", title: "Confirm fixture command", detail: "Fixture permission", command,
+        id: "approval", kind: "command", title: "需要批准：执行命令", detail: "Fixture permission", command,
         options: [
           { id: "approve", label: "Approve fixture", tone: "primary" },
           { id: "reject", label: "Reject fixture", tone: "danger" },
@@ -665,6 +872,8 @@ async function run() {
       const detail = document.querySelector(".approval-card .todo-approval-detail");
       return Boolean(detail && detail.scrollHeight > detail.clientHeight);
     });
+    await shows(".approval-card [data-approval-source]", "Codex · 执行命令");
+    assert.equal(await page(() => document.querySelector(".approval-card h3")?.textContent?.includes("需要批准")), false);
     const approvalGeometry = await page(() => {
       const box = (el) => {
         const r = el?.getBoundingClientRect();
@@ -1252,16 +1461,70 @@ async function run() {
     const probesBeforeTurn = await count(approvalProbe);
     await page(() => {
       window.fixture.hold["session.configurePermissions"] = true;
-      window.fixture.update({ status: "running", turnId: "permission-turn" });
+      window.fixture.update({ status: "running", turnId: "permission-turn", nativeSessionId: null });
+      window.fixture.event("turn_started", {
+        turn: { id: "permission-turn" },
+        activePermissionPreset: "auto-accept-edits",
+      });
     });
     await click(".composer-footer-permission");
     await shows("[data-composer-permissions]", "权限更改从下一轮生效。");
-    await click('[data-composer-permissions] [role="menuitemradio"][aria-label="需审批"]');
+    await shows("[data-permission-turn-state]", "当前回合");
+    await shows("[data-permission-turn-state]", "自动接受编辑");
+    assert.equal(await page(() => Boolean(document.querySelector("[data-permission-restart]"))), false,
+      "Restart needs a native thread");
+    await page(() => window.fixture.update({ nativeSessionId: "native-permission" }));
+    await click('[data-composer-permissions] [role="menuitemradio"][aria-label="完全访问"]');
     await waitCall("session.configurePermissions");
-    assert.equal((await lastCall("session.configurePermissions")).mode, "ask-for-approval");
+    assert.equal((await lastCall("session.configurePermissions")).mode, "full-access");
     assert.equal(await count(approvalProbe), probesBeforeTurn, "Running should keep the discovered permission choices");
     await release("session.configurePermissions");
-    await shows('.composer-footer-permission[data-mode="ask-for-approval"]:enabled', "需审批");
+    await shows('.composer-footer-permission[data-mode="auto-accept-edits"]:enabled', "自动接受编辑");
+    await shows('.composer-footer-permission [data-permission-next]', "下轮 · 完全访问");
+    await until((text) => [...document.querySelectorAll("[data-toast]")]
+      .some((toast) => toast.textContent?.includes(text)), "可在权限菜单中「停止本轮并继续」");
+
+    await click(".composer-footer-permission");
+    await shows("[data-permission-turn-state]", "自动接受编辑");
+    await shows("[data-permission-turn-state]", "完全访问");
+    await shows("[data-permission-restart]", "会中断当前工具，并在原会话用「完全访问」继续。");
+    await shows("[data-permission-restart] button", "停止本轮并继续");
+    const restartsBefore = await count("session.restartWithPermissions");
+    await page(() => { window.fixture.fail["session.restartWithPermissions"] = 1; });
+    await click("[data-permission-restart] button");
+    await shows("[data-permission-restart] [role=alert]", "Fixture request failed");
+    assert.equal(await count("session.restartWithPermissions"), restartsBefore + 1);
+    await click("[data-permission-restart] button");
+    await until((total) => window.fixture.calls
+      .filter((call) => call.method === "session.restartWithPermissions").length >= total, restartsBefore + 2);
+    const restartCall = await lastCall("session.restartWithPermissions");
+    assert.equal(restartCall.sessionId, "project");
+    assert.equal(restartCall.expectedTurnId, "permission-turn");
+    assert.equal(restartCall.mode, "full-access");
+    await shows("[data-permission-restart] button", "正在停止本轮…");
+    assert.equal(await page(() => document.querySelector("[data-permission-restart] button").disabled), true);
+
+    await click("nav button", "draft");
+    await click("nav button", "project");
+    await shows('.composer-footer-permission[data-mode="auto-accept-edits"]:enabled', "自动接受编辑");
+    await shows('.composer-footer-permission [data-permission-next]', "下轮 · 完全访问");
+    await click(".composer-footer-permission");
+    await shows("[data-permission-restart] button", "正在停止本轮…");
+    assert.equal(await page(() => document.querySelector("[data-permission-restart] button").disabled), true,
+      "A restart request survives switching conversation tabs");
+    await click(".composer-footer-permission");
+    await until(() => !document.querySelector("[data-composer-permissions]"));
+
+    await page(() => {
+      window.fixture.update({ status: "running", turnId: "permission-turn-2" });
+      window.fixture.event("turn_started", {
+        turn: { id: "permission-turn-2" },
+        activePermissionPreset: "full-access",
+      });
+    });
+    await shows('.composer-footer-permission[data-mode="full-access"]:enabled', "完全访问");
+    assert.equal(await page(() => Boolean(document.querySelector(".composer-footer-permission [data-permission-next]"))), false);
+
     await value(field, "");
     await shows(".composer-attachments", "first.txt");
     await onlyComposerAction('.send-button[data-action="queue"]:enabled');
@@ -1269,8 +1532,43 @@ async function run() {
     await click('.composer-model-picker [data-composer-permissions-trigger]:enabled');
     await shows("[data-composer-permissions]", "权限更改从下一轮生效。");
     await click('[data-composer-permissions] [role="menuitemradio"][aria-label="自动接受编辑"]');
-    await shows('.composer-footer-permission[data-mode="auto-accept-edits"]:enabled', "自动接受编辑");
+    await shows('.composer-footer-permission[data-mode="full-access"]:enabled', "完全访问");
+    await shows('.composer-footer-permission [data-permission-next]', "下轮 · 自动接受编辑");
+    assert.equal(await page(() => document.querySelector(
+      '.composer-model-picker [data-composer-permissions-trigger]')?.dataset.mode), "full-access",
+    "The picker trigger should reflect the running turn");
+    await click('.composer-model-picker [data-composer-permissions-trigger]:enabled');
+    await shows("[data-permission-turn-state]", "完全访问");
+    await shows("[data-permission-turn-state]", "自动接受编辑");
+    await shows("[data-permission-restart]", "停止本轮并继续");
+    await shows("[data-permission-restart]", "会中断当前工具，并在原会话用「自动接受编辑」继续。");
+    await click('.composer-model-picker [data-composer-permissions-trigger]:enabled');
+    await until(() => !document.querySelector("[data-composer-permissions]"));
+    await page(() => {
+      const picker = document.querySelector(".composer-model-picker");
+      if (picker) picker.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    await until(() => !document.querySelector(".composer-model-picker"));
     await page(() => window.fixture.update({ status: "waiting_input", turnId: null }));
+    await shows('.composer-footer-permission[data-mode="auto-accept-edits"]:enabled', "自动接受编辑");
+    assert.equal(await page(() => Boolean(document.querySelector(".composer-footer-permission [data-permission-next]"))), false);
+
+    await page(() => {
+      window.fixture.update({ status: "running", turnId: "permission-turn-3" });
+      window.fixture.event("turn_started", {
+        turn: { id: "permission-turn-3" },
+        activePermissionPreset: null,
+      });
+    });
+    await shows('.composer-footer-permission[data-mode="default"]:enabled', "默认");
+    await shows('.composer-footer-permission [data-permission-next]', "下轮 · 自动接受编辑");
+
+    await page(() => window.fixture.update({
+      status: "waiting_input", turnId: null, codexOptions: { permissionMode: "never" },
+    }));
+    await shows(".composer-footer-permission", "不弹审批");
+    assert.equal(await page(() => document.querySelector(".composer-footer-permission")?.textContent?.includes("完全访问")), false);
+    await page(() => window.fixture.update({ status: "waiting_input", turnId: null, codexOptions: null }));
     await click("nav button", "draft");
     log("COMPOSER-CODEX-PERMISSION-NEXT-TURN");
 
@@ -2028,7 +2326,8 @@ async function run() {
       },
       createdAt: "2026-12-16T00:00:00Z",
     });
-    await shows(".approval-card h3", "calendar · 请求确认");
+    await shows(".approval-card [data-approval-source]", "MCP · calendar");
+    await shows(".approval-card h3", "请求确认");
     await shows(".approval-card .todo-approval-detail", "Allow calendar access?");
     await shows(".approval-actions", "本次允许");
     await shows(".approval-actions", "拒绝");

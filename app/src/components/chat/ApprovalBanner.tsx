@@ -2,7 +2,8 @@ import { AlertTriangleIcon } from "lucide-react";
 import { useId, useState } from "react";
 import { t } from "../../lib/i18n";
 import { cn } from "../../lib/cn";
-import type { ElicitationField, Session } from "../../protocol";
+import { runtimeLabel } from "../../lib/format";
+import type { ElicitationField, RuntimeKind, Session } from "../../protocol";
 import { Button } from "../t3-ui/button";
 import { ComposerBanner } from "./ComposerBanner";
 
@@ -151,6 +152,7 @@ export function ApprovalBanner({
   failed,
   errorMessage,
   online,
+  runtime,
   onDecide,
 }: {
   pending: NonNullable<Session["pendingApproval"]>;
@@ -161,9 +163,13 @@ export function ApprovalBanner({
   failed: boolean;
   errorMessage?: string;
   online: boolean;
+  runtime?: RuntimeKind;
   onDecide: (decision: string, content?: Record<string, unknown>) => void;
 }) {
-  const elicitation = pending.kind === "elicitation" ? pending.elicitation : null;
+  // Older fixtures can omit `kind`; the payload itself still tells us what the
+  // request is, and the source label must not disappear for those sessions.
+  const kind = pending.kind ?? (pending.elicitation ? "elicitation" : pending.command ? "command" : "other");
+  const elicitation = kind === "elicitation" ? pending.elicitation : null;
   const formFields = elicitation?.mode === "form" ? elicitation.fields ?? [] : [];
   const hasForm = formFields.length > 0;
   const [values, setValues] = useState<FormValues>(() => initialFormValues(formFields));
@@ -171,10 +177,47 @@ export function ApprovalBanner({
   const baseId = useId();
 
   const serverName = elicitation?.serverName?.trim();
+  const runtimeName = runtime ? runtimeLabel[runtime] : undefined;
+  const actionLabel = kind === "command"
+    ? t("执行命令")
+    : kind === "file_change"
+      ? t("修改文件")
+      : kind === "user_input"
+        ? t("回答问题")
+        : kind === "elicitation"
+          ? elicitation?.mode === "url"
+            ? t("完成授权")
+            : elicitation?.mode === "unsupported"
+              ? t("授权请求")
+              : hasForm ? t("填写表单") : t("确认操作")
+          : t("确认操作");
+  const sourceName = serverName
+    ? (/^mcp(?:\b|[\s:·_-])/i.test(serverName) ? serverName : `MCP · ${serverName}`)
+    : runtimeName;
+  const sourceLabel = kind === "elicitation"
+    ? sourceName ?? actionLabel
+    : [sourceName ?? (kind === "command" || kind === "file_change" ? "Codex" : undefined), actionLabel]
+        .filter(Boolean).join(" · ");
+  const headingFallback = kind === "elicitation" && sourceName
+    ? `${sourceName} · ${actionLabel}`
+    : sourceLabel;
   const pendingTitle = pending.title?.trim() ?? "";
-  const baseTitle = serverName && !pendingTitle.includes(serverName)
-    ? `${serverName} · ${pendingTitle}` : pendingTitle;
-  const title = requester && baseTitle ? `${requester} · ${baseTitle}` : baseTitle || requester || "";
+  let cleanTitle = pendingTitle
+    .replace(/^需要批准[：:]\s*/, "")
+    .replace(/^等待回答\s*[·:]\s*/, "")
+    .trim();
+  if (serverName) {
+    const escaped = serverName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const withoutServer = cleanTitle
+      .replace(new RegExp(`^${escaped}\\s*(?:[·:：-]\\s*)?(?:的)?\\s*`), "")
+      .trim();
+    // Only trim the generic "request" prefix once the server name is gone;
+    // otherwise a plain "请求确认" title would lose its verb.
+    if (withoutServer !== cleanTitle) cleanTitle = withoutServer.replace(/^请求/, "").trim();
+  }
+  const displayTitle = !cleanTitle || cleanTitle === actionLabel || cleanTitle === sourceLabel
+    ? "" : cleanTitle;
+  const title = displayTitle || headingFallback || requester || t("审批");
   const detail = pending.detail?.trim() ?? "";
   const unsupportedReason = elicitation?.unsupportedReason?.trim() ?? "";
   const showReason = elicitation?.mode === "unsupported" && Boolean(unsupportedReason);
@@ -291,18 +334,27 @@ export function ApprovalBanner({
   return (
     <ComposerBanner.Root
       detached
-      variant="warning"
-      density="spacious"
+      variant="default"
+      density="comfortable"
       className="approval-card chat-content-lane"
       role="region"
-      aria-label={title}
+      aria-label={[requester, title].filter(Boolean).join(" · ")}
     >
       <ComposerBanner.Row layout="approval" className="flex-[0_1_auto] min-h-0 overflow-hidden">
         <ComposerBanner.Icon>
-          <AlertTriangleIcon className="size-4 text-warning" aria-hidden="true" />
+          <AlertTriangleIcon className="size-3.5 text-warning" aria-hidden="true" />
         </ComposerBanner.Icon>
         <ComposerBanner.Content className="flex-col items-start gap-1 self-stretch min-h-0 max-h-full overflow-hidden">
-          <h3 className="m-0 shrink-0 text-sm font-medium text-foreground">{title}</h3>
+          {displayTitle ? (
+            <div className="approval-kicker">
+              <span className="approval-source" data-approval-source={sourceLabel}>{sourceLabel}</span>
+              {requester ? <span className="approval-requester">{requester}</span> : null}
+            </div>
+          ) : null}
+          <h3 className="approval-title m-0 shrink-0" data-approval-source={displayTitle ? undefined : sourceLabel}>
+            {displayTitle || headingFallback}
+          </h3>
+          {!displayTitle && requester ? <span className="approval-requester">{requester}</span> : null}
           <div className="todo-approval-detail w-full min-h-0 flex-[0_1_auto] overflow-y-auto overscroll-contain text-xs text-muted-foreground space-y-1.5">
             {showReason ? <p className="m-0 leading-relaxed">{unsupportedReason}</p> : null}
             {showDetail ? <p className="m-0 leading-relaxed">{detail}</p> : null}
@@ -362,8 +414,8 @@ export function ApprovalBanner({
                 disabled={disabled}
                 onClick={() => decide(option.id)}
               >
-                {pending.kind !== "user_input" && option.label === "Allow" ? t("允许")
-                  : pending.kind !== "user_input" && ["Deny", "Reject"].includes(option.label) ? t("拒绝")
+                {kind !== "user_input" && option.label === "Allow" ? t("允许")
+                  : kind !== "user_input" && ["Deny", "Reject"].includes(option.label) ? t("拒绝")
                   : t(option.label)}
               </Button>
             ))}

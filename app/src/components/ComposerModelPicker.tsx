@@ -24,7 +24,11 @@ import { RuntimeIcon } from "./RuntimeIcon";
 import { Avatar } from "./ui";
 import { useComposerPopover } from "./useComposerPopover";
 import { FastBolt } from "./chat/EffortGlyph";
-import { ComposerPermissionsMenu, type PermissionOptionItem } from "./chat/ComposerPermissions";
+import {
+  ComposerPermissionsMenu,
+  type PermissionOptionItem,
+  type PermissionRestartAction,
+} from "./chat/ComposerPermissions";
 import { Kbd } from "./t3-ui/kbd";
 import "./ComposerModelPicker.css";
 
@@ -67,6 +71,10 @@ export function ComposerModelPicker({
   permissionTitle,
   permissionOptions,
   permissionSelectedLabel,
+  permissionCurrentMode,
+  permissionCurrentLabel,
+  permissionNextLabel,
+  permissionRestart,
   permissionDisabled,
   permissionDisabledTitle,
   permissionHint,
@@ -101,6 +109,10 @@ export function ComposerModelPicker({
   permissionTitle?: string;
   permissionOptions?: readonly PermissionOptionItem[];
   permissionSelectedLabel?: string;
+  permissionCurrentMode?: string;
+  permissionCurrentLabel?: string;
+  permissionNextLabel?: string;
+  permissionRestart?: PermissionRestartAction;
   permissionDisabled?: boolean;
   permissionDisabledTitle?: string;
   permissionHint?: string;
@@ -711,6 +723,10 @@ export function ComposerModelPicker({
             selectedLabel={
               permissionSelectedLabel ?? permissionName?.(activePermissionMode) ?? activePermissionMode
             }
+            currentMode={permissionCurrentMode}
+            currentLabel={permissionCurrentLabel}
+            nextLabel={permissionNextLabel}
+            restart={permissionRestart}
             options={fallbackPermissionOptions}
             hint={permissionHint}
             disabled={permissionDisabled ?? (!connected || (isSession && runtimeBusy))}

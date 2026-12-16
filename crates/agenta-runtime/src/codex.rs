@@ -218,6 +218,7 @@ struct CodexClient {
     native_turn: Option<NativeTurn>,
     composer: Map<String, Value>,
     thread_permissions: Map<String, Value>,
+    active_permission_preset: Option<CodexPermissionPreset>,
     model_rerouted: bool,
     pending: VecDeque<PendingApproval>,
     pending_questions: HashMap<String, PendingQuestion>,
@@ -267,6 +268,7 @@ impl CodexClient {
             native_turn: None,
             composer: Map::new(),
             thread_permissions: Map::new(),
+            active_permission_preset: None,
             model_rerouted: false,
             pending: VecDeque::new(),
             pending_questions: HashMap::new(),
@@ -673,6 +675,9 @@ impl CodexClient {
                     .get("message")
                     .and_then(Value::as_str)
                     .unwrap_or("未知错误");
+                if pending_prompt.is_some() {
+                    self.active_permission_preset = None;
+                }
                 simple_event(tx, &ctx.session_id, SessionEventKind::Error, text);
                 let is_native = native_turn.is_some();
                 if is_native {
@@ -805,7 +810,16 @@ impl CodexClient {
                 }
                 let mut event = SessionEvent::new(session_id, 0, SessionEventKind::TurnStarted);
                 event.status = Some("inProgress".to_string());
-                event.data = Some(turn_event_data(params));
+                let mut data = turn_event_data(params);
+                if let Some(object) = data.as_object_mut() {
+                    // Record what this turn actually submitted. The saved
+                    // session options may already describe the next choice.
+                    object.insert(
+                        "activePermissionPreset".to_string(),
+                        json!(self.active_permission_preset),
+                    );
+                }
+                event.data = Some(data);
                 emit(tx, event);
                 emit(tx, running);
             }
@@ -855,6 +869,7 @@ impl CodexClient {
                     return Ok(());
                 }
                 self.turn_id = None;
+                self.active_permission_preset = None;
                 self.native_thread_active = false;
                 self.turn_generation += 1;
                 self.interrupting_turn = None;
@@ -1304,7 +1319,7 @@ impl CodexClient {
         let session_id = &ctx.session_id;
         match method {
             "item/commandExecution/requestApproval" | "execCommandApproval" => {
-                if !self.approval_thread_matches(&params) {
+                if !self.approval_request_matches(&params) {
                     let cancel = if method.starts_with("item/") {
                         json!({"decision": "cancel"})
                     } else {
@@ -1340,7 +1355,7 @@ impl CodexClient {
                     detail: reason,
                     command: Some(command),
                     cwd: Some(cwd),
-                    options: approval_options(),
+                    options: approval_options(ApprovalKind::Command, &params),
                     elicitation: None,
                     created_at: Utc::now(),
                 };
@@ -1356,7 +1371,7 @@ impl CodexClient {
                 );
             }
             "item/fileChange/requestApproval" | "applyPatchApproval" => {
-                if !self.approval_thread_matches(&params) {
+                if !self.approval_request_matches(&params) {
                     let cancel = if method.starts_with("item/") {
                         json!({"decision": "cancel"})
                     } else {
@@ -1385,7 +1400,7 @@ impl CodexClient {
                         .get("grantRoot")
                         .and_then(Value::as_str)
                         .map(ToString::to_string),
-                    options: approval_options(),
+                    options: approval_options(ApprovalKind::FileChange, &params),
                     elicitation: None,
                     created_at: Utc::now(),
                 };
@@ -1595,6 +1610,16 @@ impl CodexClient {
             .is_none_or(|thread| self.thread_id.as_deref() == Some(thread))
     }
 
+    /// A command or file approval must belong to the live turn as well as the
+    /// live thread. Older servers omit turnId, so absence stays compatible.
+    fn approval_request_matches(&self, params: &Value) -> bool {
+        self.approval_thread_matches(params)
+            && params
+                .get("turnId")
+                .and_then(Value::as_str)
+                .is_none_or(|turn| self.turn_id.as_deref() == Some(turn))
+    }
+
     fn has_pending_request(&self, request_id: &Value) -> bool {
         self.pending
             .iter()
@@ -1696,6 +1721,12 @@ impl CodexClient {
         };
         ensure!(index == 0, "请先处理当前审批");
         let pending = self.pending.front().unwrap();
+        if pending.method != "mcpServer/elicitation/request" {
+            ensure!(
+                pending.request.options.iter().any(|option| option.id == decision),
+                "不支持的审批决定：{decision}"
+            );
+        }
         let request_id = pending.request_id.clone();
         let result = match pending.method.as_str() {
             "mcpServer/elicitation/request" => {
@@ -1711,7 +1742,8 @@ impl CodexClient {
                     "accept" => "accept",
                     "acceptForSession" => "acceptForSession",
                     "decline" => "decline",
-                    _ => "cancel",
+                    "cancel" => "cancel",
+                    other => return Err(anyhow!("不支持的审批决定：{other}")),
                 }
             }),
             "item/fileChange/requestApproval" => json!({
@@ -1719,7 +1751,8 @@ impl CodexClient {
                     "accept" => "accept",
                     "acceptForSession" => "acceptForSession",
                     "decline" => "decline",
-                    _ => "cancel",
+                    "cancel" => "cancel",
+                    other => return Err(anyhow!("不支持的审批决定：{other}")),
                 }
             }),
             "execCommandApproval" | "applyPatchApproval" => json!({
@@ -1727,10 +1760,11 @@ impl CodexClient {
                     "accept" => json!("approved"),
                     "acceptForSession" => json!("approved_for_session"),
                     "decline" => json!({"denied": {"rejection": "用户拒绝"}}),
-                    _ => json!("abort"),
+                    "cancel" => json!("abort"),
+                    other => return Err(anyhow!("不支持的审批决定：{other}")),
                 }
             }),
-            _ => json!({}),
+            other => return Err(anyhow!("不支持的审批请求：{other}")),
         };
         self.respond(request_id, result).await?;
         self.pending.pop_front();
@@ -1824,6 +1858,7 @@ impl CodexClient {
     async fn start_turn(&mut self, params: Value) -> Result<u64> {
         let fields = thread_composer_fields(&params, &Value::Null);
         let permission_settings = permission_settings(&params);
+        self.active_permission_preset = turn_permission_preset(&params, &self.thread_permissions);
         let id = self.send("turn/start", params).await?;
         self.pending_turn_starts.insert(id, PendingTurnStart {
             settings: fields,
@@ -2149,6 +2184,30 @@ fn permission_settings(params: &Value) -> Map<String, Value> {
         .collect()
 }
 
+fn turn_permission_preset(
+    params: &Value,
+    thread_permissions: &Map<String, Value>,
+) -> Option<CodexPermissionPreset> {
+    let field = |key: &str| {
+        params
+            .get(key)
+            .or_else(|| thread_permissions.get(key))
+            .and_then(Value::as_str)
+    };
+    match (
+        field("permissions")?,
+        field("approvalPolicy")?,
+        field("approvalsReviewer")?,
+    ) {
+        (":read-only", "untrusted", "user") => Some(CodexPermissionPreset::AskForApproval),
+        (":read-only", "never", "user") => Some(CodexPermissionPreset::ReadOnly),
+        (":workspace", "on-request", "user") => Some(CodexPermissionPreset::AutoAcceptEdits),
+        (":workspace", "on-request", "auto_review") => Some(CodexPermissionPreset::ApproveForMe),
+        (":danger-full-access", "never", "user") => Some(CodexPermissionPreset::FullAccess),
+        _ => None,
+    }
+}
+
 fn apply_turn_permissions(params: &mut Value, options: &CodexTurnOptions, ctx: &RuntimeContext) -> Result<()> {
     if let Some(preset) = options.permission_preset {
         ensure!(
@@ -2454,24 +2513,69 @@ fn initial_message(ctx: &RuntimeContext) -> Option<String> {
     })
 }
 
-fn approval_options() -> Vec<ApprovalOption> {
-    vec![
-        ApprovalOption {
-            id: "accept".to_string(),
-            label: "批准".to_string(),
-            tone: "primary".to_string(),
-        },
-        ApprovalOption {
-            id: "acceptForSession".to_string(),
-            label: "本次会话都允许".to_string(),
-            tone: "default".to_string(),
-        },
-        ApprovalOption {
-            id: "decline".to_string(),
-            label: "拒绝".to_string(),
-            tone: "danger".to_string(),
-        },
-    ]
+fn approval_option(kind: ApprovalKind, decision: &str) -> Option<ApprovalOption> {
+    let (label, tone) = match decision {
+        "accept" => ("批准", "primary"),
+        "acceptForSession" => (
+            match kind {
+                ApprovalKind::Command => "本会话允许此命令",
+                ApprovalKind::FileChange => "本会话允许此文件范围",
+                _ => "本会话允许同类请求",
+            },
+            "default",
+        ),
+        "decline" => ("拒绝", "danger"),
+        "cancel" => ("取消", "default"),
+        _ => return None,
+    };
+    Some(ApprovalOption {
+        id: decision.to_string(),
+        label: label.to_string(),
+        tone: tone.to_string(),
+    })
+}
+
+fn approval_options(kind: ApprovalKind, params: &Value) -> Vec<ApprovalOption> {
+    let mut options: Vec<ApprovalOption> = Vec::new();
+    match params.get("availableDecisions") {
+        Some(Value::Array(available)) => {
+            // Amendment decisions persist policy, which Agenta does not write.
+            // Keep the runtime's order and only surface the simple decisions.
+            for decision in available {
+                let Some(id) = decision.as_str() else { continue };
+                if options.iter().any(|option| option.id == id) {
+                    continue;
+                }
+                if let Some(option) = approval_option(kind, id) {
+                    options.push(option);
+                }
+            }
+            // If the provider offered no refusal path, keep a safe cancel.
+            if !options
+                .iter()
+                .any(|option| matches!(option.id.as_str(), "decline" | "cancel"))
+            {
+                if let Some(cancel) = approval_option(kind, "cancel") {
+                    options.push(cancel);
+                }
+            }
+        }
+        Some(Value::Null) | None => {
+            // Older servers omit availableDecisions. Keep their legacy three.
+            for id in ["accept", "acceptForSession", "decline"] {
+                if let Some(option) = approval_option(kind, id) {
+                    options.push(option);
+                }
+            }
+        }
+        Some(_) => {
+            // A malformed list cannot authorize anything beyond a safe cancel.
+            if let Some(cancel) = approval_option(kind, "cancel") {
+                options.push(cancel);
+            }
+        }
+    }
+    options
 }
 
 fn emit_approval(tx: &RuntimeEvents, session_id: &str, request: ApprovalRequest) {
@@ -4659,6 +4763,61 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
     }
 
     #[tokio::test]
+    async fn turn_started_records_the_effective_permission_preset() {
+        let ctx = context(&std::env::temp_dir());
+        let (mut client, mut wire, _child) = wire_client();
+        let (tx, mut events) = crate::lifecycle::test_channel();
+        client.thread_id = Some("thread".into());
+        let options = CodexTurnOptions {
+            permission_preset: Some(CodexPermissionPreset::AutoAcceptEdits),
+            ..Default::default()
+        };
+        client
+            .send_composer("hello", &[], Some(&options), Default::default(), &ctx)
+            .await
+            .unwrap();
+        let start = read_wire(&mut wire).await;
+        assert_eq!(start["params"]["permissions"], ":workspace");
+        client
+            .handle_notification(
+                "turn/started",
+                json!({"threadId": "thread", "turn": {"id": "active", "status": "inProgress"}}),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let started = events.try_recv().unwrap();
+        assert_eq!(started.kind, SessionEventKind::TurnStarted);
+        assert_eq!(
+            started.data.unwrap()["activePermissionPreset"],
+            "auto-accept-edits"
+        );
+        assert_eq!(events.try_recv().unwrap().status.as_deref(), Some("running"));
+
+        let (mut plain, mut plain_wire, _plain_child) = wire_client();
+        plain.thread_id = Some("thread".into());
+        let (plain_tx, mut plain_events) = crate::lifecycle::test_channel();
+        plain
+            .send_composer("hello", &[], None, Default::default(), &ctx)
+            .await
+            .unwrap();
+        let start = read_wire(&mut plain_wire).await;
+        assert!(start["params"].get("permissions").is_none());
+        plain
+            .handle_notification(
+                "turn/started",
+                json!({"threadId": "thread", "turn": {"id": "active", "status": "inProgress"}}),
+                &plain_tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let started = plain_events.try_recv().unwrap();
+        assert_eq!(started.data.unwrap()["activePermissionPreset"], Value::Null);
+    }
+
+    #[tokio::test]
     async fn restart_resume_records_one_notice_after_codex_confirms_the_turn() {
         let ctx = context(&std::env::temp_dir());
         let (mut client, mut wire, _child) = wire_client();
@@ -5691,6 +5850,215 @@ mod skill_tests {
         );
         assert_eq!(events.try_recv().unwrap().data.unwrap()["remaining"], 0);
         assert_eq!(events.try_recv().unwrap().status.as_deref(), Some("running"));
+    }
+
+    #[tokio::test]
+    async fn codex_approval_options_follow_available_decisions_and_reject_unoffered_scope() {
+        let ctx = context(&std::env::temp_dir());
+        let (mut client, mut wire, _child) = wire_client();
+        let (tx, mut events) = crate::lifecycle::test_channel();
+        client.turn_id = Some("active".into());
+
+        client
+            .handle_message(
+                json!({
+                    "id": "cmd",
+                    "method": "item/commandExecution/requestApproval",
+                    "params": {
+                        "threadId": "thread",
+                        "turnId": "active",
+                        "itemId": "item",
+                        "startedAtMs": 1,
+                        "kind": "humanCommand",
+                        "command": "rm -rf build",
+                        "availableDecisions": [
+                            "accept",
+                            {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["rm"]}},
+                            "decline",
+                            "cancel"
+                        ]
+                    }
+                }),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let requested = events.try_recv().unwrap();
+        let data = requested.data.unwrap();
+        let ids: Vec<_> = data["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|option| option["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["accept", "decline", "cancel"]);
+        assert_eq!(data["options"][0]["label"], "批准");
+        assert_eq!(data["options"][1]["label"], "拒绝");
+        assert_eq!(data["options"][2]["label"], "取消");
+        assert_eq!(events.try_recv().unwrap().status.as_deref(), Some("waiting_approval"));
+
+        // A session-wide decision is not offered, so the server rejects it
+        // before writing anything to Codex.
+        let error = client
+            .approve("cmd", "acceptForSession", None, &tx, &ctx)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("不支持的审批决定"));
+        let error = client
+            .approve("cmd", "acceptWithExecpolicyAmendment", None, &tx, &ctx)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("不支持的审批决定"));
+        assert_eq!(client.pending.len(), 1);
+        assert!(tokio::time::timeout(Duration::from_millis(25), wire.next_line()).await.is_err());
+
+        client.approve("cmd", "decline", None, &tx, &ctx).await.unwrap();
+        assert_eq!(
+            read_wire(&mut wire).await,
+            json!({"jsonrpc": "2.0", "id": "cmd", "result": {"decision": "decline"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_approval_options_keep_legacy_defaults_and_accurate_session_labels() {
+        let ctx = context(&std::env::temp_dir());
+        let (mut client, mut wire, _child) = wire_client();
+        let (tx, mut events) = crate::lifecycle::test_channel();
+        client.turn_id = Some("active".into());
+
+        client
+            .handle_message(
+                json!({
+                    "id": "cmd",
+                    "method": "item/commandExecution/requestApproval",
+                    "params": {"threadId": "thread", "turnId": "active", "command": "ls"}
+                }),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let requested = events.try_recv().unwrap();
+        let data = requested.data.unwrap();
+        let ids: Vec<_> = data["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|option| option["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["accept", "acceptForSession", "decline"]);
+        assert_eq!(data["options"][1]["label"], "本会话允许此命令");
+        assert_eq!(events.try_recv().unwrap().status.as_deref(), Some("waiting_approval"));
+        client
+            .approve("cmd", "acceptForSession", None, &tx, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_wire(&mut wire).await,
+            json!({"jsonrpc": "2.0", "id": "cmd", "result": {"decision": "acceptForSession"}})
+        );
+        assert_eq!(
+            events.try_recv().unwrap().kind,
+            SessionEventKind::ApprovalResolved
+        );
+        assert_eq!(events.try_recv().unwrap().status.as_deref(), Some("running"));
+
+        client
+            .handle_message(
+                json!({
+                    "id": "file",
+                    "method": "item/fileChange/requestApproval",
+                    "params": {"threadId": "thread", "turnId": "active", "reason": "patch", "grantRoot": "/work"}
+                }),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let requested = events.try_recv().unwrap();
+        let data = requested.data.unwrap();
+        let ids: Vec<_> = data["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|option| option["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["accept", "acceptForSession", "decline"]);
+        assert_eq!(data["options"][1]["label"], "本会话允许此文件范围");
+        client.approve("file", "decline", None, &tx, &ctx).await.unwrap();
+        assert_eq!(
+            read_wire(&mut wire).await,
+            json!({"jsonrpc": "2.0", "id": "file", "result": {"decision": "decline"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_approval_options_only_add_cancel_when_no_refusal_is_offered() {
+        let ctx = context(&std::env::temp_dir());
+        let (tx, mut events) = crate::lifecycle::test_channel();
+
+        for (id, available, expected) in [
+            ("only-accept", json!(["accept"]), json!(["accept", "cancel"])),
+            ("with-decline", json!(["accept", "decline"]), json!(["accept", "decline"])),
+            ("malformed", json!("accept"), json!(["cancel"])),
+        ] {
+            let (mut client, _wire, _child) = wire_client();
+            client.turn_id = Some("active".into());
+            client
+                .handle_message(
+                    json!({
+                        "id": id,
+                        "method": "item/commandExecution/requestApproval",
+                        "params": {
+                            "threadId": "thread",
+                            "turnId": "active",
+                            "command": "ls",
+                            "availableDecisions": available,
+                        }
+                    }),
+                    &tx,
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            let data = events.try_recv().unwrap().data.unwrap();
+            let ids: Vec<_> = data["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|option| option["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(json!(ids), expected, "case {id}");
+            assert_eq!(events.try_recv().unwrap().status.as_deref(), Some("waiting_approval"));
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_approval_for_another_turn_is_cancelled_before_forwarding() {
+        let ctx = context(&std::env::temp_dir());
+        let (mut client, mut wire, _child) = wire_client();
+        let (tx, mut events) = crate::lifecycle::test_channel();
+        client.turn_id = Some("active".into());
+
+        client
+            .handle_message(
+                json!({
+                    "id": "stale",
+                    "method": "item/commandExecution/requestApproval",
+                    "params": {"threadId": "thread", "turnId": "previous", "command": "ls"}
+                }),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            read_wire(&mut wire).await,
+            json!({"jsonrpc": "2.0", "id": "stale", "result": {"decision": "cancel"}})
+        );
+        assert!(events.try_recv().is_err());
+        assert!(client.pending.is_empty());
     }
 
     #[tokio::test]

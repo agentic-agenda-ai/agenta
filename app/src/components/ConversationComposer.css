@@ -67,13 +67,55 @@
   white-space: nowrap;
 }
 
-/* Override unlayered styles.css .compose.todo-composer & in-chat .approval-card inside T3 scope */
-.t3-chat-scope .approval-card.chat-content-lane {
+/* Override unlayered styles.css .compose.todo-composer and the shared approval card. */
+.approval-card.chat-content-lane {
   margin: 0 auto 8px;
-  padding: 12px 14px;
+  padding: 10px 12px 10px 13px;
   border: 0;
-  border-radius: 16px;
+  border-left: 2px solid color-mix(in srgb, var(--t3-warning, var(--text-warning)) 42%, transparent);
+  border-radius: 12px;
   background: transparent;
+}
+
+.approval-card .approval-title {
+  color: var(--t3-contrast-foreground, var(--text));
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.approval-card .approval-kicker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.approval-card .approval-source {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--t3-warning, var(--text-warning)) 9%, transparent);
+  color: color-mix(in srgb, var(--t3-warning-foreground, var(--text-warning)) 72%, var(--t3-contrast-muted-foreground, var(--muted)));
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.approval-card .approval-requester {
+  min-width: 0;
+  color: var(--t3-contrast-muted-foreground, var(--muted));
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.approval-card .todo-approval-detail {
+  font-size: 12px;
 }
 
 .t3-chat-scope .composer-shell .compose.todo-composer {
@@ -702,6 +744,30 @@ button.composer-footer-pill:disabled {
 .composer-footer-permission[data-mode="never"]:not(:disabled),
 .composer-footer-permission[data-mode="full-access"]:not(:disabled) {
   color: var(--t3-warning-foreground);
+}
+
+.composer-footer-permission {
+  max-width: 320px;
+}
+
+.composer-footer-permission-current {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-footer-permission-next {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--t3-warning, var(--text-warning)) 13%, transparent);
+  color: var(--t3-warning-foreground, var(--text-warning));
+  font-size: 10.5px;
+  line-height: 1.5;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: nowrap;
 }
 
 .composer-footer-search {

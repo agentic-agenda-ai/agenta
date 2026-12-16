@@ -18,11 +18,19 @@ while IFS= read -r frame; do
             if [ -f "$fixture_dir/model-resume-warning" ]; then
                 printf '%s\n' '{"method":"warning","params":{"threadId":"original-thread","message":"This session was recorded with model `test-codex` but is resuming with `next-model`. Consider switching back to `test-codex` as it may affect Codex performance."}}'
             fi
-            printf '{"id":%s,"result":{"thread":{"id":"%s","status":{"type":"idle"}}}}\n' "$id" "$native_id"
+            if [ -f "$fixture_dir/permission-preset" ]; then
+                printf '{"id":%s,"result":{"thread":{"id":"%s","status":{"type":"idle"}},"activePermissionProfile":{"id":":workspace"},"approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":{"type":"workspaceWrite","networkAccess":false,"writableRoots":[]}}}\n' "$id" "$native_id"
+            else
+                printf '{"id":%s,"result":{"thread":{"id":"%s","status":{"type":"idle"}}}}\n' "$id" "$native_id"
+            fi
             ;;
         *'"method":"thread/start"'*)
             if [ ! -f "$fixture_dir/allow-thread-start" ]; then exit 1; fi
-            printf '{"id":%s,"result":{"thread":{"id":"original-thread","status":{"type":"idle"}}}}\n' "$id"
+            if [ -f "$fixture_dir/permission-preset" ]; then
+                printf '{"id":%s,"result":{"thread":{"id":"original-thread","status":{"type":"idle"}},"activePermissionProfile":{"id":":workspace"},"approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":{"type":"workspaceWrite","networkAccess":false,"writableRoots":[]}}}\n' "$id"
+            else
+                printf '{"id":%s,"result":{"thread":{"id":"original-thread","status":{"type":"idle"}}}}\n' "$id"
+            fi
             ;;
         *'"method":"turn/start"'*'"text":"network fault fixture"'*)
             printf \
@@ -36,15 +44,15 @@ while IFS= read -r frame; do
                 '{"method":"turn/completed","params":{"threadId":"original-thread","turn":{"id":"lost-turn","status":"failed","error":{"codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":null}}}}}}'
             ;;
         *'"method":"turn/start"'*)
-            if test \
-                -f "$fixture_dir/offline"
-            then
+            if [ -f "$fixture_dir/permission-restart" ]; then
+                printf '%s\n' '{"method":"turn/started","params":{"threadId":"original-thread","turn":{"id":"permission-restart-turn","status":"inProgress"}}}'
+                printf '{"id":%s,"result":{"turn":{"id":"permission-restart-turn","status":"inProgress"}}}\n' "$id"
+                printf '%s\n' '{"id":"approval-2","method":"item/commandExecution/requestApproval","params":{"threadId":"original-thread","turnId":"permission-restart-turn","command":"echo restarted"}}'
+            elif [ -f "$fixture_dir/offline" ]; then
                 printf \
                     '{"id":%s,"error":{"code":-32000,"message":"connection reset by peer"}}\n' \
                     "$id"
-                continue
-            fi
-            if [ -f "$fixture_dir/reject-turn" ]; then
+            elif [ -f "$fixture_dir/reject-turn" ]; then
                 printf '{"id":%s,"error":{"code":-32000,"message":"continuation refused"}}\n' "$id"
             else
                 printf '%s\n' '{"method":"turn/started","params":{"threadId":"original-thread","turn":{"id":"continued-turn","status":"inProgress"}}}'
@@ -61,6 +69,24 @@ while IFS= read -r frame; do
             ;;
         *'"id":"approval-1"'*'"decision":"accept"'*)
             printf '%s\n' '{"method":"turn/completed","params":{"threadId":"original-thread","turn":{"id":"continued-turn","status":"completed"}}}'
+            ;;
+        *'"id":"approval-2"'*'"decision":"accept"'*)
+            printf '%s\n' '{"method":"turn/completed","params":{"threadId":"original-thread","turn":{"id":"permission-restart-turn","status":"completed"}}}'
+            ;;
+        *'"method":"turn/interrupt"'*)
+            if [ -f "$fixture_dir/complete-instead-of-interrupt" ]; then
+                status=completed
+            else
+                status=interrupted
+            fi
+            printf '%s\n' '{"method":"turn/completed","params":{"threadId":"original-thread","turn":{"id":"continued-turn","status":"'"$status"'"}}}'
+            printf '{"id":%s,"result":{}}\n' "$id"
+            ;;
+        *'"method":"permissionProfile/list"'*)
+            printf '%s\n' '{"id":'"$id"',"result":{"data":[{"id":":read-only","allowed":true},{"id":":workspace","allowed":true},{"id":":danger-full-access","allowed":true}]}}'
+            ;;
+        *'"method":"configRequirements/read"'*)
+            printf '%s\n' '{"id":'"$id"',"result":{"requirements":null}}'
             ;;
         *'"method":"initialized"'*) ;;
         *'"id":'*) printf '{"id":%s,"result":{}}\n' "$id" ;;
@@ -233,15 +259,106 @@ async fn wait_for_approval(
 ) -> ApprovalRequest {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let ServerEvent::SessionUpserted { session } = updates.recv().await.unwrap() {
-                if session.id == session_id && session.status == SessionStatus::WaitingApproval {
+            match updates.recv().await {
+                Ok(ServerEvent::SessionUpserted { session })
+                    if session.id == session_id
+                        && session.status == SessionStatus::WaitingApproval =>
+                {
                     break *session.pending_approval.unwrap();
                 }
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(error) => panic!("session event stream closed: {error}"),
             }
         }
     })
     .await
     .expect("the continued Codex turn should request approval")
+}
+
+async fn wait_for_approval_id(
+    updates: &mut broadcast::Receiver<ServerEvent>,
+    session_id: &str,
+    approval_id: &str,
+) -> ApprovalRequest {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match updates.recv().await {
+                Ok(ServerEvent::SessionUpserted { session })
+                    if session.id == session_id
+                        && session.status == SessionStatus::WaitingApproval
+                        && session
+                            .pending_approval
+                            .as_ref()
+                            .is_some_and(|pending| pending.id == approval_id) =>
+                {
+                    break *session.pending_approval.unwrap();
+                }
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(error) => panic!("session event stream closed: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("the restarted Codex turn should request its own approval")
+}
+
+async fn waiting_codex_approval(
+    state: &AppState,
+    updates: &mut broadcast::Receiver<ServerEvent>,
+) -> Session {
+    waiting_codex_approval_with_preset(state, updates, None).await
+}
+
+async fn waiting_codex_approval_with_preset(
+    state: &AppState,
+    updates: &mut broadcast::Receiver<ServerEvent>,
+    preset: Option<CodexPermissionPreset>,
+) -> Session {
+    let mut session = codex_worktree_before_turn(state).await;
+    if preset.is_some() {
+        fs::write(state.home.join("bin/permission-preset"), "")
+            .await
+            .unwrap();
+    }
+    session.status = SessionStatus::WaitingInput;
+    session.codex_options = Some(CodexTurnOptions {
+        model: Some(session.model.clone()),
+        permission_mode: Some(
+            preset
+                .map(CodexPermissionPreset::approval_policy)
+                .unwrap_or("on-request")
+                .into(),
+        ),
+        permission_preset: preset,
+        ..Default::default()
+    });
+    state.store.save_session(&session).await.unwrap();
+    // Drop setup events so the runtime start and approval fit in the channel.
+    while updates.try_recv().is_ok() {}
+    dispatch(
+        state,
+        "session.send",
+        Some(json!({"sessionId": session.id, "text": "first request"})),
+    )
+    .await
+    .unwrap();
+    let pending = wait_for_approval(updates, &session.id).await;
+    assert_eq!(pending.id, "approval-1");
+    let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, SessionStatus::WaitingApproval);
+    assert_eq!(saved.turn_id.as_deref(), Some("continued-turn"));
+    saved
+}
+
+fn restart_options(session: &Session, preset: CodexPermissionPreset) -> CodexTurnOptions {
+    CodexTurnOptions {
+        model: Some(session.model.clone()),
+        permission_preset: Some(preset),
+        permission_mode: Some(preset.approval_policy().into()),
+        ..Default::default()
+    }
 }
 
 async fn assert_conversation_preserved(
@@ -1355,4 +1472,382 @@ async fn startup_keeps_queue_paused_after_restart_when_continuation_fails_or_unc
         let _ = consumer.await;
         cleanup(state).await;
     }
+}
+
+#[tokio::test]
+async fn restart_with_permissions_interrupts_pending_approval_and_resumes_empty_input() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let session = waiting_codex_approval(&state, &mut updates).await;
+    let bin = state.home.join("bin");
+
+    let mut saved = session.clone();
+    saved.codex_options = Some(restart_options(&session, CodexPermissionPreset::AutoAcceptEdits));
+    state.store.save_session(&saved).await.unwrap();
+
+    // A stale turn id and an unsaved mode must not stop the live turn.
+    let error = dispatch(
+        &state,
+        "session.restartWithPermissions",
+        Some(json!({
+            "sessionId": session.id,
+            "expectedTurnId": "already-finished",
+            "mode": "auto-accept-edits",
+        })),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.message, "目标回合已结束或已切换");
+    let error = dispatch(
+        &state,
+        "session.restartWithPermissions",
+        Some(json!({
+            "sessionId": session.id,
+            "expectedTurnId": "continued-turn",
+            "mode": "full-access",
+        })),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.message.contains("已保存的权限配置与请求不一致"));
+    assert!(wire(&bin)
+        .await
+        .iter()
+        .all(|frame| frame["method"] != "turn/interrupt"));
+
+    fs::write(bin.join("permission-restart"), "").await.unwrap();
+    while updates.try_recv().is_ok() {}
+    assert_eq!(
+        dispatch(
+            &state,
+            "session.restartWithPermissions",
+            Some(json!({
+                "sessionId": session.id,
+                "expectedTurnId": "continued-turn",
+                "mode": "auto-accept-edits",
+            })),
+        )
+        .await
+        .unwrap(),
+        json!({"ok": true})
+    );
+
+    // The continuation starts a new native turn without the old prompt and
+    // surfaces the next approval instead of auto-approving it.
+    let restarted = wait_for_approval_id(&mut updates, &session.id, "approval-2").await;
+    assert_eq!(restarted.id, "approval-2");
+    let resumed = state.store.get_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(resumed.native_session_id, session.native_session_id);
+    assert_eq!(resumed.turn_id.as_deref(), Some("permission-restart-turn"));
+    assert_eq!(resumed.status, SessionStatus::WaitingApproval);
+    assert!(resumed.pending_approval.is_some());
+
+    // The interrupted approval is no longer live: acting on it writes nothing.
+    let frames_before_old = wire(&bin).await;
+    assert_eq!(
+        dispatch(
+            &state,
+            "session.approve",
+            Some(json!({
+                "sessionId": session.id,
+                "approvalId": "approval-1",
+                "decision": "accept",
+            })),
+        )
+        .await
+        .unwrap(),
+        json!({"ok": true})
+    );
+    assert_eq!(wire(&bin).await.len(), frames_before_old.len());
+
+    let frames = wire(&bin).await;
+    let interrupts: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame["method"] == "turn/interrupt")
+        .collect();
+    assert_eq!(interrupts.len(), 1);
+    assert_eq!(interrupts[0]["params"]["threadId"], "original-thread");
+    assert_eq!(interrupts[0]["params"]["turnId"], "continued-turn");
+    let starts: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame["method"] == "turn/start")
+        .collect();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[0]["params"]["threadId"], "original-thread");
+    assert_eq!(starts[0]["params"]["approvalPolicy"], "on-request");
+    assert!(starts[0]["params"].get("permissions").is_none());
+    assert_eq!(starts[0]["params"]["input"][0]["text"], "first request");
+    assert_eq!(starts[1]["params"]["threadId"], "original-thread");
+    assert_eq!(starts[1]["params"]["input"], json!([]));
+    assert_eq!(starts[1]["params"]["approvalPolicy"], "on-request");
+    assert_eq!(starts[1]["params"]["permissions"], ":workspace");
+    assert_eq!(starts[1]["params"]["approvalsReviewer"], "user");
+    assert!(!starts[1]["params"].to_string().contains("first request"));
+    assert!(frames.iter().all(|frame| {
+        !(frame["id"] == "approval-2" && frame.get("result").is_some())
+    }));
+
+    dispatch(
+        &state,
+        "session.approve",
+        Some(json!({
+            "sessionId": session.id,
+            "approvalId": "approval-2",
+            "decision": "accept",
+        })),
+    )
+    .await
+    .unwrap();
+    let completed = wait_for_input(&mut updates, &session.id).await;
+    assert_eq!(completed.status, SessionStatus::WaitingInput);
+    assert!(completed.pending_approval.is_none());
+
+    let history = state.store.list_events(&session.id, None).await.unwrap();
+    let prompts: Vec<_> = history
+        .iter()
+        .filter(|event| event.kind == SessionEventKind::UserMessage)
+        .map(|event| event.text.as_deref())
+        .collect();
+    assert_eq!(prompts, [Some("original user request"), Some("first request")]);
+    assert!(history.iter().any(|event| {
+        event.kind == SessionEventKind::TurnCompleted
+            && event.status.as_deref() == Some("interrupted")
+            && event
+                .data
+                .as_ref()
+                .is_some_and(|data| data["turn"]["id"] == "continued-turn")
+    }));
+
+    consumer.abort();
+    let _ = consumer.await;
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn restart_with_permissions_is_a_no_op_when_the_turn_already_uses_the_saved_preset() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let session = waiting_codex_approval_with_preset(
+        &state,
+        &mut updates,
+        Some(CodexPermissionPreset::AutoAcceptEdits),
+    )
+    .await;
+    let bin = state.home.join("bin");
+    let before = wire(&bin).await;
+
+    assert_eq!(
+        dispatch(
+            &state,
+            "session.restartWithPermissions",
+            Some(json!({
+                "sessionId": session.id,
+                "expectedTurnId": "continued-turn",
+                "mode": "auto-accept-edits",
+            })),
+        )
+        .await
+        .unwrap(),
+        json!({"ok": true})
+    );
+
+    let after = wire(&bin).await;
+    assert_eq!(after.len(), before.len());
+    assert!(after.iter().all(|frame| frame["method"] != "turn/interrupt"));
+    let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, SessionStatus::WaitingApproval);
+    assert_eq!(saved.turn_id.as_deref(), Some("continued-turn"));
+    assert_eq!(
+        saved
+            .pending_approval
+            .as_ref()
+            .map(|pending| pending.id.as_str()),
+        Some("approval-1")
+    );
+
+    consumer.abort();
+    let _ = consumer.await;
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn restart_with_permissions_rejects_finished_switched_shared_and_invalid_sessions() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let session = waiting_codex_approval(&state, &mut updates).await;
+    let bin = state.home.join("bin");
+    let mut base = session.clone();
+    base.codex_options = Some(restart_options(&session, CodexPermissionPreset::AutoAcceptEdits));
+    let restart = |id: String, turn: &str, mode: &str| {
+        let turn = turn.to_owned();
+        let mode = mode.to_owned();
+        dispatch(
+            &state,
+            "session.restartWithPermissions",
+            Some(json!({"sessionId": id, "expectedTurnId": turn, "mode": mode})),
+        )
+    };
+    let clone = |id: String, edit: &dyn Fn(&mut Session)| {
+        let mut value = base.clone();
+        value.id = id;
+        edit(&mut value);
+        value
+    };
+
+    let mut missing = clone(new_id(), &|_| {});
+    missing.codex_options = None;
+    state.store.save_session(&missing).await.unwrap();
+    let error = restart(missing.id.clone(), "continued-turn", "auto-accept-edits")
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("尚未保存新的权限配置"));
+
+    let mut stale = clone(new_id(), &|_| {});
+    stale.codex_options = Some(restart_options(&session, CodexPermissionPreset::AskForApproval));
+    state.store.save_session(&stale).await.unwrap();
+    let error = restart(stale.id.clone(), "continued-turn", "auto-accept-edits")
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("已保存的权限配置与请求不一致"));
+
+    let mut policy = clone(new_id(), &|_| {});
+    policy.codex_options = Some(CodexTurnOptions {
+        permission_preset: Some(CodexPermissionPreset::AutoAcceptEdits),
+        permission_mode: Some("never".into()),
+        ..Default::default()
+    });
+    state.store.save_session(&policy).await.unwrap();
+    let error = restart(policy.id.clone(), "continued-turn", "auto-accept-edits")
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("已保存的权限策略与请求不一致"));
+
+    let switched = clone(new_id(), &|session| {
+        session.turn_id = Some("other-turn".into());
+    });
+    state.store.save_session(&switched).await.unwrap();
+    let error = restart(switched.id.clone(), "continued-turn", "auto-accept-edits")
+        .await
+        .unwrap_err();
+    assert_eq!(error.message, "目标回合已结束或已切换");
+
+    let finished = clone(new_id(), &|session| {
+        session.status = SessionStatus::WaitingInput;
+        session.turn_id = None;
+    });
+    state.store.save_session(&finished).await.unwrap();
+    let error = restart(finished.id.clone(), "continued-turn", "auto-accept-edits")
+        .await
+        .unwrap_err();
+    assert_eq!(error.message, "当前会话没有可重启的活跃回合");
+
+    let completed = clone(new_id(), &|session| {
+        session.status = SessionStatus::Completed;
+    });
+    state.store.save_session(&completed).await.unwrap();
+    let error = restart(completed.id.clone(), "continued-turn", "auto-accept-edits")
+        .await
+        .unwrap_err();
+    assert_eq!(error.message, "当前会话没有可重启的活跃回合");
+
+    let archived = clone(new_id(), &|session| {
+        session.status = SessionStatus::Archived;
+    });
+    state.store.save_session(&archived).await.unwrap();
+    let error = restart(archived.id.clone(), "continued-turn", "auto-accept-edits")
+        .await
+        .unwrap_err();
+    assert_eq!(error.message, "会话已归档");
+
+    let shared = clone(format!("{}-space-worker", new_id()), &|_| {});
+    state.store.save_session(&shared).await.unwrap();
+    let error = restart(shared.id.clone(), "continued-turn", "auto-accept-edits")
+        .await
+        .unwrap_err();
+    assert_eq!(error.message, "共享 Codex 会话不支持切换权限");
+
+    let dsh = clone(new_id(), &|session| {
+        session.runtime = RuntimeKind::Dsh;
+    });
+    state.store.save_session(&dsh).await.unwrap();
+    let error = restart(dsh.id.clone(), "continued-turn", "auto-accept-edits")
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("只有 Codex 会话支持"));
+
+    let detached = clone(new_id(), &|session| {
+        session.native_session_id = None;
+    });
+    state.store.save_session(&detached).await.unwrap();
+    let error = restart(detached.id.clone(), "continued-turn", "auto-accept-edits")
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("没有可恢复的原生会话"));
+
+    // None of the rejected calls reached the runtime.
+    assert!(wire(&bin)
+        .await
+        .iter()
+        .all(|frame| frame["method"] != "turn/interrupt"));
+    let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, SessionStatus::WaitingApproval);
+    assert_eq!(saved.turn_id.as_deref(), Some("continued-turn"));
+
+    consumer.abort();
+    let _ = consumer.await;
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn restart_with_permissions_does_not_continue_a_turn_that_completed_instead_of_interrupting() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let session = waiting_codex_approval(&state, &mut updates).await;
+    let bin = state.home.join("bin");
+    fs::write(bin.join("complete-instead-of-interrupt"), "")
+        .await
+        .unwrap();
+    let mut saved = session.clone();
+    saved.codex_options = Some(restart_options(&session, CodexPermissionPreset::AutoAcceptEdits));
+    state.store.save_session(&saved).await.unwrap();
+
+    let error = dispatch(
+        &state,
+        "session.restartWithPermissions",
+        Some(json!({
+            "sessionId": session.id,
+            "expectedTurnId": "continued-turn",
+            "mode": "auto-accept-edits",
+        })),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.message, "当前回合已结束，未执行重启");
+
+    let finished = state.store.get_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(finished.status, SessionStatus::WaitingInput);
+    assert_eq!(finished.native_session_id, session.native_session_id);
+    let frames = wire(&bin).await;
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|frame| frame["method"] == "turn/interrupt")
+            .count(),
+        1
+    );
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|frame| frame["method"] == "turn/start")
+            .count(),
+        1
+    );
+
+    consumer.abort();
+    let _ = consumer.await;
+    cleanup(state).await;
 }

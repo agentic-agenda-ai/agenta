@@ -258,7 +258,7 @@ async fn reported_choices(state: &AppState, session_id: &str, field: &str) -> Re
         .map_err(|error| rpc_error(-32000, error))
 }
 
-async fn validate_permission_scope(
+pub(crate) async fn validate_permission_scope(
     state: &AppState,
     session: &Session,
     preset: Option<CodexPermissionPreset>,

@@ -10,6 +10,7 @@ import {
 import type { ConversationContextRef } from "../lib/conversation-context";
 import type { ComposerDraftPatch } from "./TodoConversation";
 import type { SessionConversationMessage } from "./SessionConversation";
+import { Markdown } from "./Markdown";
 import { Button } from "./t3-ui/button";
 import {
   Dialog,
@@ -21,6 +22,7 @@ import {
   DialogTitle,
 } from "./t3-ui/dialog";
 import "./ConversationFeatures.css";
+import "./conversation-rewind-dialog.css";
 
 export function visibleConversationEvents(
   events: SessionEvent[] | undefined,
@@ -82,6 +84,7 @@ function RewindMessageDialog({
   const key = conversationDraftKey("session", session.id);
   const draft = useConversationDraft(key);
   const stash = useConversationDraft(`${key}:stash`);
+  const hasDraft = hasConversationDraft(draft.draft);
   const draftFull = hasConversationDraft(draft.draft) && hasConversationDraft(stash.draft);
   const original = events?.find(
     (entry) => entry.seq === editTarget.seq && entry.kind === "user_message",
@@ -128,16 +131,23 @@ function RewindMessageDialog({
         aria-labelledby={label}
         showCloseButton={!busy}
       >
-        <DialogHeader>
-          <DialogTitle id={label}>{t("从这条消息重来")}</DialogTitle>
-          <DialogDescription>
-            {t("这条消息会回到输入框。后续消息会从当前对话中收起，发送后从这里继续。")}
+        <DialogHeader className="conversation-rewind-header">
+          <DialogTitle id={label} className="conversation-rewind-title">{t("编辑历史消息")}</DialogTitle>
+          <DialogDescription className="conversation-rewind-description">
+            {t("原消息将回到输入框，后续对话会收起。")}
+            {hasDraft ? t("当前草稿会暂存。") : null}
           </DialogDescription>
         </DialogHeader>
-        <DialogPanel>
-          <blockquote className="rounded-xl border border-border bg-secondary px-3.5 py-2.5 text-sm text-foreground">
-            {editTarget.text || t("附件消息")}
-          </blockquote>
+        <DialogPanel className="conversation-rewind-panel">
+          <section
+            className="conversation-rewind-preview"
+            aria-label={t("原消息预览")}
+            tabIndex={0}
+          >
+            {editTarget.text
+              ? <Markdown text={editTarget.text} />
+              : <p className="conversation-rewind-attachment-only">{t("附件消息")}</p>}
+          </section>
           {!canRewind ? (
             <p className="text-xs text-warning-foreground" role="status">
               {t(
@@ -147,12 +157,16 @@ function RewindMessageDialog({
               )}
             </p>
           ) : null}
+          {restoreAvailable ? (
+            <p className="conversation-rewind-hint">{t("仅编辑消息会保留当前文件。")}</p>
+          ) : null}
         </DialogPanel>
-        <DialogFooter>
+        <DialogFooter className="conversation-rewind-footer">
           <Button
             variant="ghost"
             autoFocus
             disabled={busy}
+            className="conversation-rewind-action"
             onClick={onClose}
           >
             {t("取消")}
@@ -161,18 +175,19 @@ function RewindMessageDialog({
             <Button
               variant="outline"
               disabled={busy || !canRewind}
+              className="conversation-rewind-action"
               onClick={() => void rewind(true)}
             >
-              {t("同时恢复到当时的文件")}
+              {t("编辑并恢复文件")}
             </Button>
           ) : null}
           <Button
             variant="default"
-            className="primary"
+            className="primary conversation-rewind-action"
             disabled={busy || !canRewind}
             onClick={() => void rewind(false)}
           >
-            {t("编辑消息，保留当前文件")}
+            {restoreAvailable ? t("仅编辑消息") : t("编辑消息")}
           </Button>
         </DialogFooter>
       </DialogPopup>

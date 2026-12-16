@@ -46,7 +46,7 @@ import { ComposerPalette, type ComposerPaletteItem } from "./ComposerPalette";
 import { RefreshCodexButton } from "./ModelControls";
 import { ComposerAgentPicker, ComposerModelPicker } from "./ComposerModelPicker";
 import { RuntimeIcon } from "./RuntimeIcon";
-import { codexPermissionLabels, isCodexPermissionPreset, reasoningName, useCodexComposer } from "./useCodexComposer";
+import { activeTurnPermissionPreset, codexPermissionLabels, isCodexPermissionPreset, reasoningName, useCodexComposer } from "./useCodexComposer";
 import { readChoicePreferences, removeChoicePreferences, useAcpConversation, writeChoicePreferences } from "./useAcpConversation";
 import { configuredEffort, decodeModelIdentity, formatModelTitle, normalizeEffort, pickEffortForModel, resolveRuntimeModels, runtimesForAccount } from "../lib/model-favorites";
 import { ConversationPrompt, type ComposerKeyDownEvent, type ConversationPromptHandle } from "./ConversationPrompt";
@@ -1025,11 +1025,12 @@ function SessionComposer(props: ConversationComposerProps) {
   const activePermissionMode = settings.permissionMode ?? metadata.permissionMode ?? "on-request";
   const permissionName = (mode: string) => t(mode === "on-request" ? "按需审批" : mode === "never" ? "不弹审批" : mode);
   const currentReviewer = approvalReviewer ?? session?.defaultApprovalReviewer ?? draftAgent?.approvalReviewer;
-  const activePreset: CodexPermissionPreset | undefined =
-    settings.permissionPreset ??
-    (activePermissionMode === "never" && orderedNativePermissions.includes("full-access")
-      ? "full-access"
-      : activePermissionMode === "untrusted"
+  const savedNativePreset = hasCodexNativePermissions && settings.permissionPreset
+    && orderedNativePermissions.includes(settings.permissionPreset) ? settings.permissionPreset : undefined;
+  // `never` is shared by full access and read-only. Only the explicit preset
+  // can identify full access; a legacy policy alone must stay unknown.
+  const legacyActivePreset: CodexPermissionPreset | undefined = hasCodexNativePermissions
+    ? savedNativePreset ?? (activePermissionMode === "untrusted"
         ? "ask-for-approval"
         : activePermissionMode === "on-request"
           ? currentReviewer === "auto_review"
@@ -1037,12 +1038,36 @@ function SessionComposer(props: ConversationComposerProps) {
             : orderedNativePermissions.includes("auto-accept-edits")
               ? "auto-accept-edits"
               : "ask-for-approval"
-          : undefined);
+          : undefined)
+    : undefined;
   const showPermissions = hasCodexNativePermissions || legacyPermissions.length > 1;
   const permissionTitle = t("权限");
   const selectedPermissionName = hasCodexNativePermissions
-    ? (activePreset && orderedNativePermissions.includes(activePreset) ? t(codexPermissionLabels[activePreset]) : permissionTitle)
+    ? savedNativePreset ? t(codexPermissionLabels[savedNativePreset])
+      : pendingPermissionPreset ? t(codexPermissionLabels[pendingPermissionPreset])
+        : legacyActivePreset ? t(codexPermissionLabels[legacyActivePreset])
+          : permissionName(activePermissionMode)
     : pendingPermissionPreset ? t(codexPermissionLabels[pendingPermissionPreset]) : permissionName(activePermissionMode);
+  const activeTurnPermission = useMemo(
+    () => activeTurnPermissionPreset(session, events),
+    [events, session?.id, session?.runtime, session?.turnId],
+  );
+  const turnInProgress = Boolean(session && (session.status === "running" || session.status === "waiting_approval"));
+  const currentPermissionLabel = codex
+    ? activeTurnPermission.kind === "preset"
+      ? t(codexPermissionLabels[activeTurnPermission.preset])
+      : activeTurnPermission.kind === "default"
+        ? t("默认")
+        : selectedPermissionName
+    : selectedPermissionName;
+  const nextPermissionLabel = codex && turnInProgress && savedNativePreset
+    && (activeTurnPermission.kind === "default"
+      || (activeTurnPermission.kind === "preset" && activeTurnPermission.preset !== savedNativePreset))
+    ? t(codexPermissionLabels[savedNativePreset]) : undefined;
+  const currentPermissionMode = codex && turnInProgress
+    ? activeTurnPermission.kind === "preset" ? activeTurnPermission.preset
+      : activeTurnPermission.kind === "default" ? "default" : undefined
+    : undefined;
   const sessionInjectedMemories = useMemo(() => findSessionMemoryContext(events), [events]);
   const draftInjectedMemories = useMemo(
     () => (session
@@ -1163,7 +1188,7 @@ function SessionComposer(props: ConversationComposerProps) {
           }))
         : [];
   const activePermissionValue = hasCodexNativePermissions
-    ? activePreset ?? (orderedNativePermissions.includes("auto-accept-edits") ? "auto-accept-edits" : orderedNativePermissions[0]) ?? "ask-for-approval"
+    ? savedNativePreset ?? pendingPermissionPreset ?? legacyActivePreset ?? ""
     : codex
       ? pendingPermissionPreset ?? activePermissionMode
       : acpPermissionMode
@@ -1184,7 +1209,32 @@ function SessionComposer(props: ConversationComposerProps) {
   const permissionDisabledTitle = codex
     ? offline ?? (codexSetup.saving ? t("正在保存权限…") : undefined)
     : acpModeDisabled;
-  const permissionHint = codex && session && runtimeBusy ? t("权限更改从下一轮生效。") : undefined;
+  const permissionHint = codex && session && turnInProgress ? t("权限更改从下一轮生效。") : undefined;
+  const [permissionRestartError, setPermissionRestartError] = useState<string>();
+  useEffect(() => {
+    setPermissionRestartError(undefined);
+  }, [savedNativePreset, session?.turnId, sessionId]);
+  const canRestartFor = (preset: CodexPermissionPreset) => Boolean(
+    codex && session && connected && !stopping && !codexSetup.saving && turnInProgress
+    && session.nativeSessionId?.trim() && session.turnId
+    && (activeTurnPermission.kind === "default"
+      || (activeTurnPermission.kind === "preset" && activeTurnPermission.preset !== preset)),
+  );
+  const restartAvailable = Boolean(savedNativePreset && canRestartFor(savedNativePreset));
+  const permissionRestartAction = restartAvailable && savedNativePreset ? {
+    label: t("停止本轮并继续"),
+    description: t("会中断当前工具，并在原会话用「{0}」继续。", t(codexPermissionLabels[savedNativePreset])),
+    pending: codexSetup.restartPending,
+    error: permissionRestartError,
+    onRestart: () => { void handleRestartWithPermissions(); },
+  } : undefined;
+
+  async function handleRestartWithPermissions() {
+    if (!savedNativePreset || !restartAvailable) return;
+    setPermissionRestartError(undefined);
+    const result = await codexSetup.restartWithPermissions(savedNativePreset);
+    if (!result.ok) setPermissionRestartError(result.error ?? t("无法停止本轮，请重试。"));
+  }
 
   async function handleSelectUnifiedPermission(value: string) {
     if (permissionDisabled || !permissionOptions.some((option) => option.value === value)) return false;
@@ -1194,7 +1244,11 @@ function SessionComposer(props: ConversationComposerProps) {
     }
     if (codex) {
       const saved = await codexSetup.choosePermission(value);
-      if (saved && permissionHint) toast(t("权限已保存，将从下一轮生效。"), "success");
+      if (saved && permissionHint) {
+        toast(t(isCodexPermissionPreset(value) && canRestartFor(value)
+          ? "权限已保存，本轮不变。可在权限菜单中「停止本轮并继续」。"
+          : "权限已保存，将从下一轮生效。"), "success");
+      }
       return saved;
     }
     return acpPermissionMode ? acpSetup.chooseOption(acpPermissionMode.id, value) : false;
@@ -2497,6 +2551,10 @@ function SessionComposer(props: ConversationComposerProps) {
           permissionTitle={effectivePermissionTitle}
           permissionOptions={permissionOptions}
           permissionSelectedLabel={effectivePermissionLabel}
+          permissionCurrentMode={currentPermissionMode}
+          permissionCurrentLabel={codex && turnInProgress ? currentPermissionLabel : undefined}
+          permissionNextLabel={nextPermissionLabel}
+          permissionRestart={permissionRestartAction}
           permissionDisabled={permissionDisabled}
           permissionDisabledTitle={permissionDisabledTitle}
           permissionHint={permissionHint}
@@ -2813,9 +2871,13 @@ function SessionComposer(props: ConversationComposerProps) {
             {permissionOptions.length > 1 || checkingCodexPermissions ? (
               <ComposerPermissionsMenu
                 variant="context"
-                title={effectivePermissionTitle}
+                title={permissionHint ? t("权限 · 下一轮") : effectivePermissionTitle}
                 value={activePermissionValue}
                 selectedLabel={effectivePermissionLabel}
+                currentMode={currentPermissionMode}
+                currentLabel={codex && turnInProgress ? currentPermissionLabel : undefined}
+                nextLabel={nextPermissionLabel}
+                restart={permissionRestartAction}
                 options={permissionOptions}
                 hint={permissionHint}
                 disabled={checkingCodexPermissions || permissionDisabled}
@@ -2968,6 +3030,7 @@ function PendingConversationApproval({ session, pending, requester, busy, onAppr
     <ApprovalBanner
       pending={pending}
       requester={requester}
+      runtime={session.runtime}
       disabled={Boolean(disabled)}
       submitting={submitting}
       submitted={submitted}
