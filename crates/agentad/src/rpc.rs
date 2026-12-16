@@ -10,7 +10,7 @@ use agenta_core::{
     store::{CreateReplayError, CreateRequest},
 };
 use agenta_protocol::*;
-use agenta_runtime::{codex, RuntimeContext};
+use agenta_runtime::{codex, ContextNotes, RuntimeContext};
 use chrono::Utc;
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
@@ -2313,7 +2313,7 @@ struct AdmittedSend {
 enum TurnInput {
     Message {
         text: String,
-        context_notes: Option<String>,
+        context_notes: Option<ContextNotes>,
         event_data: Option<Value>,
     },
     Resume {
@@ -3495,7 +3495,7 @@ async fn cleanup_session_worktree(state: &AppState, session: &Session) -> Result
 
 #[derive(Default)]
 struct SessionContextNotes {
-    notes: Option<String>,
+    notes: Option<ContextNotes>,
     memory_items: Vec<agenta_core::memory::InjectedMemoryItem>,
 }
 
@@ -3604,7 +3604,7 @@ async fn build_session_context_notes(
     inherited_project_group: bool,
     has_custom_initial_prompt: bool,
     include_acp_persona: bool,
-) -> Result<Option<String>, RpcError> {
+) -> Result<Option<ContextNotes>, RpcError> {
     Ok(
         build_session_context_notes_with_memories(
             state,
@@ -3618,6 +3618,30 @@ async fn build_session_context_notes(
         .await?
         .notes,
     )
+}
+
+/// Adds the canonical tool rules for the current session role. Tool guidance is
+/// only meaningful when a Todo exists, the MCP bridge is installed, and the
+/// session can actually talk to it.
+fn push_agent_tools_guidance(
+    notes: &mut ContextNotes,
+    state: &AppState,
+    session: &Session,
+    runtime: RuntimeKind,
+    todo_present: bool,
+    is_lead: bool,
+) {
+    if !todo_present
+        || state.mcp_bin.is_none()
+        || runtime == RuntimeKind::Fake
+        || crate::space_worker::is_shared_session(&session.id)
+    {
+        return;
+    }
+    notes.push_application(
+        "agenta_tools",
+        agenta_runtime::agent_tools_hint(is_lead, runtime),
+    );
 }
 
 async fn build_group_context_section(
@@ -3652,9 +3676,7 @@ async fn build_group_context_section(
         let members =
             crate::agent_tools::list_group_member_details(state, group, memberships).await?;
         if !members.is_empty() {
-            group_lines.push(
-                "可委派的小组成员及默认配置。调用 delegate 时优先将 agentId 填入 agent，同名时必须用 ID。".into(),
-            );
+            group_lines.push("可委派的小组成员及默认配置：".into());
             for member in members {
                 group_lines.push(format!(
                     "- {} · agentId={} · runtime={} · model={}",
@@ -3672,7 +3694,7 @@ async fn build_group_context_section(
 pub(crate) async fn pending_group_context_notes(
     state: &AppState,
     session: &Session,
-) -> Result<Option<String>, RpcError> {
+) -> Result<Option<ContextNotes>, RpcError> {
     if session.assignment.is_some()
         || session
             .native_session_id
@@ -3718,22 +3740,20 @@ pub(crate) async fn pending_group_context_notes(
     let group_section =
         build_group_context_section(state, &group, &session.agent_id, is_lead, &memberships)
             .await?;
-    let mut sections = vec![
-        "--- Agenta 小组上下文更新（当前会话已关联小组） ---".to_string(),
-        group_section,
-    ];
-    if is_lead && session.todo_id.is_some() && state.mcp_bin.is_some() {
-        sections.push(
-            "- 你是组长。用 delegate 在同一个 Todo 下为成员派发分工，明确分工范围和验证要求。默认复用该成员同一工作区里空闲且已采纳的会话，旧分工记入会话历史；并行修改或上下文无关的任务传 fresh_session=true 新开会话，需要指定具体会话时传 reuse_session_id。并行修改时划分文件边界。保留返回的 assignment_id（成员会话 ID），用它调用 check_delegations、steer_delegation 或 accept_delegation。\n\
-             - 用 check_delegations 查看进度和结论，也可省略 ID 查看全部分工。需修改时用 steer_delegation 补充说明。\n\
-             - 核实成员结果后用 accept_delegation 采纳分工。汇总并验证整体结果后，单独用 request_approval(todoComplete) 提交主 Todo 验收。"
-                .to_string(),
-        );
-    }
-    sections.push(
-        "可随时调用 get_todo_context 查看最新 Todo 与小组成员信息，或调用 recall(scope=\"group\") 读取小组共享记忆。".to_string(),
+    let mut notes = ContextNotes::default();
+    notes.push_untrusted(
+        "agenta_group",
+        format!("--- Agenta 小组上下文更新（当前会话已关联小组） ---\n{group_section}"),
     );
-    Ok(Some(sections.join("\n\n")))
+    push_agent_tools_guidance(
+        &mut notes,
+        state,
+        session,
+        session.runtime,
+        session.todo_id.is_some(),
+        is_lead,
+    );
+    Ok((!notes.is_empty()).then_some(notes))
 }
 
 async fn build_session_context_notes_with_memories(
@@ -3745,7 +3765,7 @@ async fn build_session_context_notes_with_memories(
     has_custom_initial_prompt: bool,
     include_acp_persona: bool,
 ) -> Result<SessionContextNotes, RpcError> {
-    let mut notes = Vec::new();
+    let mut notes = ContextNotes::default();
     let group = match session.group_id.as_deref() {
         Some(group_id) => state.store.get_group(group_id).await.map_err(internal)?,
         None => None,
@@ -3758,13 +3778,16 @@ async fn build_session_context_notes_with_memories(
         && include_acp_persona
         && !agent.system_prompt.trim().is_empty()
     {
-        notes.push(format!("你的角色设定：\n{}", agent.system_prompt.trim()));
+        notes.push_untrusted(
+            "agenta_persona",
+            format!("你的角色设定：\n{}", agent.system_prompt.trim()),
+        );
     }
     if let Some(group) = group.as_ref() {
         let memberships = state.store.list_memberships().await.map_err(internal)?;
-        notes.push(
-            build_group_context_section(state, group, &agent.id, is_lead, &memberships).await?,
-        );
+        let group_section =
+            build_group_context_section(state, group, &agent.id, is_lead, &memberships).await?;
+        notes.push_untrusted("agenta_group", group_section);
     }
     let mut restrictions = Vec::new();
     if !agent.permissions.can_write {
@@ -3777,7 +3800,10 @@ async fn build_session_context_notes_with_memories(
         restrictions.push("禁止访问网络");
     }
     if !restrictions.is_empty() {
-        notes.push(format!("当前会话权限限制：{}。", restrictions.join("；")));
+        notes.push_application(
+            "agenta_permissions",
+            format!("当前会话权限限制：{}。", restrictions.join("；")),
+        );
     }
     if let Some(todo) = todo.filter(|_| has_custom_initial_prompt) {
         let status_label = match todo.status {
@@ -3808,19 +3834,30 @@ async fn build_session_context_notes_with_memories(
         if let Some(due_at) = todo.due_at {
             todo_lines.push(format!("- 截止时间：{}", due_at.to_rfc3339()));
         }
-        notes.push(todo_lines.join("\n"));
+        notes.push_untrusted("agenta_todo", todo_lines.join("\n"));
     }
-    if todo.is_some() && state.mcp_bin.is_some() && agent.runtime != RuntimeKind::Fake {
-        notes.push(agenta_runtime::agent_tools_hint(is_lead, agent.runtime));
-    }
+    push_agent_tools_guidance(
+        &mut notes,
+        state,
+        session,
+        agent.runtime,
+        todo.is_some(),
+        is_lead,
+    );
     if let Some(work) = &session.assignment {
-        notes.push(format!(
-            "你和组长共同完成同一个 Todo。你的分工是「{}」。仅汇报这份分工的进展，完成后直接回复结论、证据和未决问题，交给组长汇总。不要再次委派或申请完成整个 Todo。\n分工说明：{}",
-            work.title, work.prompt
-        ));
+        notes.push_untrusted(
+            "agenta_assignment",
+            format!(
+                "你和组长共同完成同一个 Todo。你的分工是「{}」。仅汇报这份分工的进展，完成后直接回复结论、证据和未决问题，交给组长汇总。不要再次委派或申请完成整个 Todo。\n分工说明：{}",
+                work.title, work.prompt
+            ),
+        );
     }
     if agent.runtime != RuntimeKind::Fake && session.worktree_path.is_some() {
-        notes.push("在 Agenta 聊天里交付截图或文件时，把文件保存到当前会话工作目录内，确认文件存在，再用相对路径发送 Markdown 链接。".into());
+        notes.push_application(
+            "agenta_artifacts",
+            "在 Agenta 聊天里交付截图或文件时，把文件保存到当前会话工作目录内，确认文件存在，再用相对路径发送 Markdown 链接。",
+        );
     }
     let memory_group_id = if inherited_project_group {
         session.group_id.as_deref()
@@ -3838,14 +3875,49 @@ async fn build_session_context_notes_with_memories(
     .await
     .map_err(internal)?
     {
-        notes.push(memory.rendered);
+        notes.push_untrusted("agenta_memory", memory.rendered);
         memory.items
     } else {
         Vec::new()
     };
     Ok(SessionContextNotes {
-        notes: (!notes.is_empty()).then(|| notes.join("\n\n")),
+        notes: (!notes.is_empty()).then_some(notes),
         memory_items,
+    })
+}
+
+/// Codex can resume an existing native thread, so its client starts without
+/// the first-turn context. Reapply only the fixed tool rules; durable memory
+/// and its audit stay attached to the first turn.
+async fn build_codex_reconnect_context_notes(
+    state: &AppState,
+    session: &Session,
+    agent: &Agent,
+    todo: Option<&Todo>,
+) -> Result<SessionContextNotes, RpcError> {
+    if agent.runtime != RuntimeKind::Codex || todo.is_none() || state.mcp_bin.is_none() {
+        return Ok(SessionContextNotes::default());
+    }
+    let group = match session.group_id.as_deref() {
+        Some(group_id) => state.store.get_group(group_id).await.map_err(internal)?,
+        None => None,
+    };
+    let is_lead = session.assignment.is_none()
+        && group
+            .as_ref()
+            .is_some_and(|group| group.lead_agent_id == agent.id);
+    let mut notes = ContextNotes::default();
+    push_agent_tools_guidance(
+        &mut notes,
+        state,
+        session,
+        agent.runtime,
+        todo.is_some(),
+        is_lead,
+    );
+    Ok(SessionContextNotes {
+        notes: (!notes.is_empty()).then_some(notes),
+        memory_items: Vec::new(),
     })
 }
 
@@ -3953,7 +4025,9 @@ async fn runtime_recovery_context_with_memories(
         None => None,
     };
     let shared = crate::space_worker::is_shared_session(&session.id);
-    let context_notes = if !shared && session.native_session_id.is_none() {
+    let context_notes = if shared {
+        SessionContextNotes::default()
+    } else if session.native_session_id.is_none() {
         Box::pin(build_session_context_notes_with_memories(
             state,
             session,
@@ -3962,6 +4036,14 @@ async fn runtime_recovery_context_with_memories(
             false,
             false,
             true,
+        ))
+        .await?
+    } else if session.runtime == RuntimeKind::Codex {
+        Box::pin(build_codex_reconnect_context_notes(
+            state,
+            session,
+            &agent,
+            todo.as_ref(),
         ))
         .await?
     } else {

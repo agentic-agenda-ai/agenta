@@ -512,6 +512,7 @@ async fn delete_refuses_todo_worker_turn_approval_and_evidence_dependencies() {
     )
     .await
     .unwrap()
+    .map(|notes| notes.render())
     .unwrap_or_default();
     assert!(!notes_without_global.contains("全局公共记忆"));
 
@@ -533,8 +534,14 @@ async fn delete_refuses_todo_worker_turn_approval_and_evidence_dependencies() {
     .await
     .unwrap()
     .unwrap();
-    assert!(notes_with_global.contains("## 全局公共记忆"));
-    assert!(notes_with_global.contains("- SG:\n  - `hdfs://sg/promoted`"));
+    assert!(notes_with_global.entries.iter().any(|entry| {
+        entry.key == "agenta_memory"
+            && !entry.trusted
+            && entry.text.contains("## 全局公共记忆")
+    }));
+    let rendered = notes_with_global.render();
+    assert!(rendered.contains("## 全局公共记忆"));
+    assert!(rendered.contains("- SG:\n  - `hdfs://sg/promoted`"));
 
     assert!(agenta_core::memory::delete(&state.store, &global_mem.id)
         .await

@@ -1,4 +1,5 @@
 use super::*;
+use crate::ContextNotes;
 
 fn provider() -> AcpLaunch {
     let script = r#"
@@ -167,7 +168,9 @@ async fn retry_keeps_enriched_payload_and_turn_id_until_native_reattach() -> Res
     for runtime in [RuntimeKind::Dsh, RuntimeKind::Antigravity] {
         let mut ctx = composer_context(std::env::temp_dir());
         ctx.agent.runtime = runtime;
-        ctx.context_notes = Some("Group rules".into());
+        let mut notes = ContextNotes::default();
+        notes.push_untrusted("agenta_group", "Group rules");
+        ctx.context_notes = Some(notes);
         ctx.history_context = Some("Saved history".into());
         let initial = exercise(ctx.clone(), &["retry", "next"]).await?;
         let id = check_turn(&initial[0], "retry", "end_turn", "waiting_input");
@@ -302,6 +305,12 @@ done
     tokio::time::timeout(Duration::from_secs(5), async {
         while events.recv().await.unwrap().status.as_deref() != Some("waiting_input") {}
         assert!(sink.reserve_send());
+        let mut notes = ContextNotes::default();
+        notes.push_untrusted(
+            "agenta_group",
+            "  --- 小组更新 ---\n所在小组：agenta开发  ",
+        );
+        notes.push_application("agenta_tools", "Follow group rules");
         cmd_tx
             .send(RuntimeCommand::Send {
                 text: "Please delegate to Worker".into(),
@@ -310,7 +319,7 @@ done
                 queue_id: None,
                 approval_reviewer: Default::default(),
                 event_data: None,
-                context_notes: Some("  --- 小组更新 ---\n所在小组：agenta开发  ".into()),
+                context_notes: Some(notes),
             })
             .await?;
         let mut user_event = None;
@@ -345,7 +354,7 @@ done
     let sent_text = parsed["params"]["prompt"][0]["text"].as_str().unwrap();
     assert_eq!(
         sent_text,
-        "--- 小组更新 ---\n所在小组：agenta开发\n\nPlease delegate to Worker"
+        "--- 小组更新 ---\n所在小组：agenta开发\n\nFollow group rules\n\nPlease delegate to Worker"
     );
     Ok(())
 }

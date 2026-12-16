@@ -4292,7 +4292,12 @@ pub async fn run(
         history_context: if ctx.resume_session_id.is_none() {
             // Memory belongs to the first message of a new session; a resumed
             // provider session already has its own transcript.
-            match (ctx.context_notes.take(), ctx.history_context.take()) {
+            let notes = ctx
+                .context_notes
+                .take()
+                .map(|notes| notes.render())
+                .filter(|notes| !notes.trim().is_empty());
+            match (notes, ctx.history_context.take()) {
                 (Some(notes), Some(history)) => Some(format!("{notes}\n\n{history}")),
                 (Some(notes), None) => Some(notes),
                 (None, history) => history,
@@ -4494,10 +4499,9 @@ pub async fn run(
                         tx.begin_send();
                         let message = crate::manager::user_message_event_with_data(&session_id, &text, &attachments, queue_id.as_deref(), event_data.as_ref());
                         let prompt_text = context_notes
-                            .as_deref()
-                            .map(str::trim)
+                            .as_ref()
                             .filter(|notes| !notes.is_empty() && !native_slash_prompt(&text))
-                            .map(|notes| format!("{notes}\n\n{text}"));
+                            .map(|notes| format!("{}\n\n{text}", notes.render()));
                         if let Err(error) = client.prompt(prompt_text.as_deref().unwrap_or(&text), &attachments, Some(message), &tx, &ctx).await {
                             simple_event(&tx, &session_id, SessionEventKind::Error, format!("发送失败：{error:#}"));
                             if client.pending_prompt_id.is_none() {

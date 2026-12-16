@@ -9,6 +9,7 @@ mod always_on;
 mod chief_review;
 #[cfg(unix)]
 mod codex_accounts;
+mod context_notes;
 mod conversation_skills;
 mod handoff;
 mod delegation;
@@ -1762,13 +1763,33 @@ async fn group_permissions_intersect_agent_permissions_and_inject_context_notes(
     .await
     .unwrap()
     .unwrap();
-    assert!(notes.contains("AuditTeam"));
-    assert!(notes.contains("审查负责人：统筹拆分与验收"));
-    assert!(notes.contains("只做只读审查，不得改文件"));
-    assert!(notes.contains("Coder（负责单测验证）"));
-    assert!(notes.contains("只读模式，禁止修改文件"));
-    assert!(notes.contains("禁止访问网络"));
-    assert!(notes.contains("Audit security"));
+    let rendered = notes.render();
+    assert!(rendered.contains("AuditTeam"));
+    assert!(rendered.contains("审查负责人：统筹拆分与验收"));
+    assert!(rendered.contains("只做只读审查，不得改文件"));
+    assert!(rendered.contains("Coder（负责单测验证）"));
+    assert!(rendered.contains("只读模式，禁止修改文件"));
+    assert!(rendered.contains("禁止访问网络"));
+    assert!(rendered.contains("Audit security"));
+    assert!(notes.entries.iter().any(|entry| {
+        entry.key == "agenta_group"
+            && !entry.trusted
+            && entry.text.contains("AuditTeam")
+            && entry.text.contains("只做只读审查，不得改文件")
+    }));
+    assert!(notes.entries.iter().any(|entry| {
+        entry.key == "agenta_permissions"
+            && entry.trusted
+            && entry.text.contains("只读模式，禁止修改文件")
+            && entry.text.contains("禁止访问网络")
+    }));
+    assert!(notes.entries.iter().any(|entry| {
+        entry.key == "agenta_todo" && !entry.trusted && entry.text.contains("Audit security")
+    }));
+    assert!(notes
+        .entries
+        .iter()
+        .all(|entry| entry.key != "agenta_tools"));
 
     let recovered = recovery_agent(&state.store, &agent.id, Some(&created_group.id))
         .await

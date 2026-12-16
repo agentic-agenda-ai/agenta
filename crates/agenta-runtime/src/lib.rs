@@ -15,8 +15,8 @@ pub use antigravity_skills::artifact_root as antigravity_artifact_root;
 pub use detect::detect_runtimes;
 pub use lifecycle::{RuntimeEvent, RuntimeEvents};
 pub use manager::{
-    agent_tools_hint, status_event, status_name, McpBridge, RuntimeCommand, RuntimeContext,
-    RuntimeManager,
+    agent_tools_hint, status_event, status_name, ContextEntry, ContextNotes, McpBridge,
+    RuntimeCommand, RuntimeContext, RuntimeManager,
 };
 
 pub mod skill_catalog;

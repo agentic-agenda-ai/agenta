@@ -173,6 +173,14 @@ async fn lead_context_and_hints_show_only_in_group_member_defaults() {
             .await
             .unwrap()
             .unwrap();
+    let rendered = notes.render();
+    assert!(notes.entries.iter().any(|entry| {
+        entry.key == "agenta_group" && !entry.trusted && entry.text.contains(&group.name)
+    }));
+    assert!(notes
+        .entries
+        .iter()
+        .all(|entry| entry.key != "agenta_tools"));
     let details = current["groupMemberDetails"].as_array().unwrap();
     assert_eq!(details.len(), 2);
     assert_eq!(current["groupMembers"].as_array().unwrap().len(), 2);
@@ -192,7 +200,7 @@ async fn lead_context_and_hints_show_only_in_group_member_defaults() {
                 "runtime": member.runtime, "model": member.model,
             })
         );
-        assert!(notes.contains(&format!(
+        assert!(rendered.contains(&format!(
             "{label} · agentId={} · runtime={} · model={}",
             member.id,
             member.runtime.as_str(),
@@ -200,7 +208,7 @@ async fn lead_context_and_hints_show_only_in_group_member_defaults() {
         )));
     }
     for private in [outsider.id.as_str(), "private-account", "private persona"] {
-        assert!(!notes.contains(private) && !current.to_string().contains(private));
+        assert!(!rendered.contains(private) && !current.to_string().contains(private));
     }
     cleanup(state).await;
 }
@@ -1959,8 +1967,7 @@ async fn recovery_rechecks_member_grants_and_current_todo_owner() {
 
 #[tokio::test]
 async fn attaching_group_to_todo_syncs_open_lead_session_and_enables_delegation() {
-    let (mut state, events) = fixture_with_events().await;
-    state.mcp_bin = Some(PathBuf::from("/bin/echo"));
+    let (state, events) = fixture_with_events().await;
     let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
     let mut updates = state.broadcast_tx.subscribe();
     let (group, lead) = team(&state, "Lead", vec![]).await;
@@ -2034,11 +2041,26 @@ async fn attaching_group_to_todo_syncs_open_lead_session_and_enables_delegation(
         .await
         .unwrap()
         .expect("pending group context notes before next turn");
-    assert!(pending_notes.contains(&group.name));
-    assert!(pending_notes.contains("组长"));
-    assert!(pending_notes.contains(&worker.id));
-    assert!(pending_notes.contains("delegate"));
-    assert!(pending_notes.contains("recall(scope=\"group\")"));
+    let rendered = pending_notes.render();
+    assert!(rendered.contains(&group.name));
+    assert!(rendered.contains("组长"));
+    assert!(rendered.contains(&worker.id));
+    assert!(!rendered.contains("delegate"));
+    assert!(!rendered.contains("Agenta 工具"));
+    assert!(pending_notes.entries.iter().any(|entry| {
+        entry.key == "agenta_group"
+            && !entry.trusted
+            && entry.text.contains(&group.name)
+            && entry.text.contains(&worker.id)
+    }));
+    assert!(pending_notes
+        .entries
+        .iter()
+        .all(|entry| entry.key != "agenta_tools"));
+    assert!(pending_notes
+        .entries
+        .iter()
+        .all(|entry| !entry.trusted || !entry.text.contains(&worker.id)));
 
     let current = context(&state, &leader.id).await;
     assert_eq!(current["groupId"], group.id);

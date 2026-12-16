@@ -15,6 +15,60 @@ use tokio::task::JoinHandle;
 
 use crate::{acp, codex, fake, subscription_quotas::SubscriptionQuotas, RuntimeEvent, RuntimeEvents};
 
+/// One ordered section of session context passed from the daemon to a runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextEntry {
+    /// Stable section id such as `agenta_tools` or `agenta_todo`.
+    pub key: &'static str,
+    pub text: String,
+    /// True only for fixed in-program rules. User and external data stays false.
+    pub trusted: bool,
+}
+
+/// Structured session context assembled by the daemon.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContextNotes {
+    pub entries: Vec<ContextEntry>,
+}
+
+impl ContextNotes {
+    /// Fixed Agenta rules that a runtime may place in its trusted channel.
+    pub fn push_application(&mut self, key: &'static str, text: impl Into<String>) {
+        self.entries.push(ContextEntry {
+            key,
+            text: text.into(),
+            trusted: true,
+        });
+    }
+
+    /// Data from the user, group, Todo, or memory. Runtimes must keep it
+    /// separate from trusted instructions.
+    pub fn push_untrusted(&mut self, key: &'static str, text: impl Into<String>) {
+        self.entries.push(ContextEntry {
+            key,
+            text: text.into(),
+            trusted: false,
+        });
+    }
+
+    /// Flatten entries in order for runtimes that only accept a prompt string
+    /// (ACP). Empty sections are skipped.
+    pub fn render(&self) -> String {
+        self.entries
+            .iter()
+            .filter_map(|entry| {
+                let text = entry.text.trim();
+                (!text.is_empty()).then_some(text)
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.iter().all(|entry| entry.text.trim().is_empty())
+    }
+}
+
 /// Everything a runtime needs to start one session.
 #[derive(Debug, Clone)]
 pub struct RuntimeContext {
@@ -49,9 +103,9 @@ pub struct RuntimeContext {
     pub initial_dsh_permission_mode: Option<DshPermissionMode>,
     pub effort_override: Option<String>,
     pub history_context: Option<String>,
-    /// Background prepended to the first user message: durable memory plus a
-    /// short note about the Agent tools. Never replayed on resume.
-    pub context_notes: Option<String>,
+    /// Structured context prepended to the first user message: durable memory,
+    /// group/Todo data, and fixed rules. Never replayed on resume.
+    pub context_notes: Option<ContextNotes>,
     pub permission_mode: Option<String>,
     pub codex_options: Option<CodexTurnOptions>,
     /// Persisted per-runtime environment overrides from `AppSettings.runtime_env`.
@@ -94,7 +148,7 @@ pub enum RuntimeCommand {
         queue_id: Option<String>,
         approval_reviewer: ApprovalReviewer,
         event_data: Option<serde_json::Value>,
-        context_notes: Option<String>,
+        context_notes: Option<ContextNotes>,
     },
     Resume {
         native_session_id: String,
@@ -491,7 +545,7 @@ impl RuntimeManager {
         queue_id: Option<String>,
         approval_reviewer: ApprovalReviewer,
         event_data: Option<serde_json::Value>,
-        context_notes: Option<String>,
+        context_notes: Option<ContextNotes>,
     ) -> Result<()> {
         self.command(
             session_id,
@@ -518,7 +572,7 @@ impl RuntimeManager {
         queue_id: Option<String>,
         approval_reviewer: ApprovalReviewer,
         event_data: Option<serde_json::Value>,
-        context_notes: Option<String>,
+        context_notes: Option<ContextNotes>,
     ) -> Result<()> {
         self.command_inner(
             session_id,
@@ -1096,7 +1150,8 @@ pub fn todo_prompt(todo: &Todo, cwd: &str) -> String {
     prompt
 }
 
-/// Exact kickoff payload shown in the transcript when starting a Todo without a custom user prompt.
+/// Task instruction shown in the transcript when starting a Todo without a
+/// custom user prompt. Hidden runtime context stays out of the preview.
 pub fn kickoff_prompt_preview(ctx: &RuntimeContext, todo: &Todo) -> String {
     let mut parts = Vec::new();
     if matches!(
@@ -1107,55 +1162,38 @@ pub fn kickoff_prompt_preview(ctx: &RuntimeContext, todo: &Todo) -> String {
         parts.push(format!("[系统提示词]\n{}", ctx.agent.system_prompt.trim()));
     }
     parts.push(todo_prompt(todo, &ctx.cwd));
-    if let Some(notes) = ctx
-        .context_notes
-        .as_deref()
-        .filter(|notes| !notes.trim().is_empty())
-    {
-        parts.push(format!("--- 附带上下文（Agenta 记忆与工具说明） ---\n{}", notes.trim()));
-    }
     parts.join("\n\n")
 }
 
-/// Tells the model which Agenta tools exist and when to reach for them. The
-/// MCP server also publishes schemas, but a model that never looks at its tool
-/// list still needs to know that time and memory are available.
+/// Tells the model the Agenta tools' behavioral rules. Tool schemas already
+/// publish parameters, so keep this short and focused on cross-tool policy.
 pub fn agent_tools_hint(is_lead: bool, runtime: RuntimeKind) -> String {
-    let antigravity = runtime == RuntimeKind::Antigravity;
-    let followup_rule = if antigravity {
-        "- schedule_followup：用于长时间等待（如 30 分钟以上、跨天、等外部回复或需要跨重启持久化），为当前会话安排一次自动跟进；调用后请先结束本轮，到点会唤醒这段对话。再次调用会替换该会话的待执行跟进。收到包含时间的成功回执后才能告诉用户已安排。调用失败时向用户说明原因。若只是几分钟内的短时等待（如构建、部署、热身或脚本检查），优先使用运行时内置 schedule 工具保持当前会话运行态。"
+    let wait_rule = if runtime == RuntimeKind::Antigravity {
+        "- 不要 sleep 或轮询。短时等待优先用运行时原生 schedule 保持会话运行态；长时间或需跨重启的等待用 schedule_followup 并结束本轮，收到含时间的成功回执再告知已安排，失败时说明原因；不再需要时用 cancel_followup 取消。"
     } else {
-        "- schedule_followup：需要等待（CI、对方回复、隔一段时间再检查）时，为当前会话安排一次自动跟进；到点会唤醒这段对话。再次调用会替换该会话的待执行跟进。收到包含时间的成功回执后才能告诉用户已安排。调用失败时向用户说明原因。"
+        "- 不要 sleep 或轮询。等待用 schedule_followup 并结束本轮，收到含时间的成功回执再告知已安排，失败时说明原因；不再需要时用 cancel_followup 取消。"
     };
     let mut hint = format!(
-        "Agenta 工具（MCP，服务名 agenta）：\n\
-         - get_todo_context：当前 Todo 的目标与完成标准已在首轮提供，无需起手或短时续跑时重复调用；仅当用户提示已修改 Todo、长时间/定时跟进唤醒需核对最新要求，或组长派工前需查看成员信息时调用。\n\
-         - ask_user：把问题持久保存到「需要我」。后台或还有独立工作可做时用 mode=continue（默认），继续做不依赖答复的工作。前台在线且支持原生提问（如 Codex 的 request_user_input）时，用原生工具在当前回合等回答。没有原生工具且下一步依赖答复时，用 mode=await；收到答复后直接继续，若收到保存回执，Agenta 会将后续答复送回原会话。等待时把依赖用户决定的部分留待答复后执行。\n\
-         {followup_rule}\n\
-         - cancel_followup：不再需要跟进时取消。\n\
-         - recall：只读检索用户记下的记忆（全局公共、本 Todo、小组、个人）。相关记忆已在首轮自动注入，无需起手重查；仅当用户新增或修改了记忆、需要按关键词检索更多历史条目，或上下文丢失背景时再调用；记忆由用户手动维护。\n\
-         - 通过 request_approval 提交 GitHub PR 评论。主会话还可提交 Todo 验收（todoComplete）或飞书最终结果（larkReply）。符合群触发策略的飞书结果可自动投递，其余动作需要用户批准。\n\
-         - link_pull_request：用 gh 建好 PR 后，把 PR 记在当前 Todo 上；CI 失败、review 要求修改或合并时会回到这段对话。\n\
-         - create_todo：发现不属于当前 Todo 的事，记成一个新 Todo 并归到同一个组；它不会自动开始，由用户安排。",
+        "Agenta MCP 工具规则：\n\
+         - 首轮已注入 Todo、小组、记忆和权限；仅 Todo 被修改、长时恢复要核对或要看成员信息时查 get_todo_context，记忆更新、需检索或上下文缺失时查 recall。\n\
+         {wait_rule}\n\
+         - 需要用户决定时用 ask_user 保存到「需要我」；有原生提问工具且用户在线时优先原生，能并行推进用 mode=continue，否则用 mode=await，依赖答复的部分留待答复后。\n\
+         - 外部写入用 request_approval：PR 评论都可以提交，主会话还可用 todoComplete 验收或 larkReply 回复飞书。建好 PR 后用 link_pull_request 记录，Todo 之外的事用 create_todo 记下。",
     );
     if is_lead {
         hint.push_str(
-            "\n- 你是组长。用 delegate 在同一个 Todo 下为成员派发分工，明确分工范围和验证要求。默认复用该成员同一工作区里空闲且已采纳的会话，旧分工记入会话历史，成员能接着之前的上下文做；并行修改或上下文无关的任务传 fresh_session=true 新开会话并划分文件边界，需要指定具体会话时传 reuse_session_id。\
-             保留返回的 assignment_id（成员会话 ID），用它调用 check_delegations、steer_delegation 或 accept_delegation。旧委派沿用子任务的 todo_id。\n\
-             - 用 check_delegations 查看进度和结论，也可省略 ID 查看全部分工。需修改时用 steer_delegation 补充说明。排队或发送中都未确认送达，队列暂停时请提示用户检查，避免重复提交。\n\
-             - 默认情况下，成员回复且小组空闲后 Agenta 会在本会话通知你。等待交付时可先结束本轮，无需轮询或另设定时提醒。收到通知后先检查全部分工。\n\
-             - 核实成员结果后用 accept_delegation 采纳分工。采纳不会完成主 Todo。汇总并验证整体结果后，单独用 request_approval(todoComplete) 提交主 Todo 验收。",
+            "\n- 你是组长：用 delegate 在同一 Todo 下派工，写清范围、文件边界和验证要求，并行修改用 fresh_session=true。\
+             保留 assignment_id，用 check_delegations 看进度、steer_delegation 补充要求、accept_delegation 采纳。\
+             排队或发送中仅表示未确认送达，不要重复提交；队列暂停时才提示用户检查。\
+             成员回复且小组空闲后自动通知，等待时可结束本轮，收到通知先检查全部分工。\
+             采纳不完成主 Todo，汇总验证后再用 request_approval(todoComplete) 验收。",
         );
     } else {
         hint.push_str(
-            "\n- 如果本会话承担组长分配的分工，只处理分工范围内的工作，遇到阻塞直接在回复中说明原因。\
-             完成后直接回复结论、证据和未决问题，交给组长汇总，无需等待采纳。不要再次分派，禁止调用 request_approval(todoComplete)。",
+            "\n- 若本会话承担组长分配的分工，只做分工范围内的工作，遇阻直接说明原因。\
+             完成后直接回复结论、证据和未决问题，交组长汇总，无需等待采纳。\
+             承担分工时不要再次分派，也不要调用 request_approval(todoComplete)。",
         );
-    }
-    if antigravity {
-        hint.push_str("\n不要用 sleep 或轮询等待；几分钟内的短时等待优先用运行时原生 schedule 保持会话运行态，长时间或需跨重启的等待用 schedule_followup。");
-    } else {
-        hint.push_str("\n不要用 sleep 或轮询等待；用 schedule_followup。");
     }
     hint
 }
@@ -1308,27 +1346,88 @@ mod tests {
     }
 
     #[test]
-    fn delegation_hints_separate_member_reports_from_todo_acceptance() {
+    fn context_notes_preserve_order_trust_and_render_for_acp() {
+        let mut notes = ContextNotes::default();
+        assert!(notes.is_empty());
+        assert_eq!(notes.render(), "");
+
+        notes.push_untrusted("agenta_todo", "  Fix reconnect  ");
+        notes.push_application("agenta_tools", "Follow the group workflow");
+        notes.push_untrusted("agenta_memory", "   ");
+        notes.push_application("agenta_permissions", "Read only");
+
+        assert!(!notes.is_empty());
+        assert_eq!(notes.entries.len(), 4);
+        assert_eq!(notes.entries[0].key, "agenta_todo");
+        assert!(!notes.entries[0].trusted);
+        assert_eq!(notes.entries[1].key, "agenta_tools");
+        assert!(notes.entries[1].trusted);
+        assert_eq!(notes.entries[3].key, "agenta_permissions");
+        assert!(notes.entries[3].trusted);
+        assert_eq!(
+            notes.render(),
+            "Fix reconnect\n\nFollow the group workflow\n\nRead only"
+        );
+
+        let mut blank = ContextNotes::default();
+        blank.push_untrusted("agenta_group", " \n ");
+        assert!(blank.is_empty());
+        assert_eq!(blank.render(), "");
+    }
+
+    #[test]
+    fn tool_hints_keep_behavior_rules_short_and_hide_lead_tools_from_members() {
         let lead = agent_tools_hint(true, RuntimeKind::Codex);
-        assert!(lead.contains("同一个 Todo") && lead.contains("assignment_id（成员会话 ID）"));
-        assert!(lead.contains("todo_id") && lead.contains("采纳不会完成主 Todo"));
-        assert!(lead.contains("队列暂停") && lead.contains("提交主 Todo 验收"));
-        assert!(lead.contains("不要用 sleep 或轮询等待；用 schedule_followup。"));
-        assert!(lead.contains("无需起手或短时续跑时重复调用"));
-        assert!(lead.contains("无需起手重查"));
-        assert!(!lead.contains("每次接手或续跑时"));
-        assert!(!lead.contains("接手 Todo 或需要了解背景约束时先调用"));
+        // The previous Codex lead hint was 1470 characters; the condensed
+        // version must stay at or below half that size.
+        assert!(
+            lead.chars().count() * 2 <= 1470,
+            "lead hint is {} chars",
+            lead.chars().count()
+        );
+        assert!(lead.contains("get_todo_context") && lead.contains("recall"));
+        assert!(lead.contains("不要 sleep 或轮询"));
+        assert!(lead.contains("schedule_followup") && lead.contains("cancel_followup"));
+        assert!(lead.contains("ask_user") && lead.contains("mode=continue"));
+        assert!(lead.contains("request_approval") && lead.contains("todoComplete"));
+        assert!(lead.contains("larkReply") && lead.contains("link_pull_request"));
+        assert!(lead.contains("create_todo"));
+        assert!(lead.contains("delegate") && lead.contains("assignment_id"));
+        assert!(lead.contains("fresh_session=true"));
+        assert!(lead.contains("check_delegations"));
+        assert!(lead.contains("steer_delegation"));
+        assert!(lead.contains("accept_delegation"));
+        assert!(lead.contains("队列暂停") && lead.contains("采纳不完成主 Todo"));
+        assert!(lead.contains(
+            "排队或发送中仅表示未确认送达，不要重复提交；队列暂停时才提示用户检查。"
+        ));
+        assert!(lead.contains("自动通知") && lead.contains("先检查全部分工"));
         assert!(!lead.contains("report_progress"));
+        assert!(!lead.contains("reuse_session_id"));
+        assert!(!lead.contains("delay_seconds"));
+        assert!(!lead.contains("原生 schedule"));
+
         let member = agent_tools_hint(false, RuntimeKind::Codex);
         assert!(!member.contains("report_progress"));
-        assert!(member.contains("遇到阻塞直接在回复中说明原因"));
+        assert!(member.contains("若本会话承担组长分配的分工"));
+        assert!(member.contains("只做分工范围内的工作"));
+        assert!(member.contains("遇阻直接说明原因"));
         assert!(member.contains("直接回复结论"));
-        assert!(member.contains("禁止调用 request_approval(todoComplete)"));
-        assert!(member.contains("无需起手或短时续跑时重复调用"));
-        assert!(member.contains("无需起手重查"));
-        assert!(!member.contains("每次接手或续跑时"));
-        assert!(!member.contains("接手 Todo 或需要了解背景约束时先调用"));
-        assert!(!member.contains("accept_delegation"));
+        assert!(member
+            .contains("承担分工时不要再次分派，也不要调用 request_approval(todoComplete)"));
+        for lead_tool in [
+            "delegate",
+            "check_delegations",
+            "steer_delegation",
+            "accept_delegation",
+            "assignment_id",
+            "fresh_session",
+        ] {
+            assert!(
+                !member.contains(lead_tool),
+                "member hint leaked lead tool {lead_tool}"
+            );
+        }
 
         let ag = agent_tools_hint(true, RuntimeKind::Antigravity);
         assert!(ag.contains("原生 schedule"));
@@ -1560,7 +1659,7 @@ done
     }
 
     #[test]
-    fn kickoff_prompt_preview_includes_todo_prompt_and_context_notes() {
+    fn kickoff_prompt_preview_shows_task_instructions_without_hidden_context() {
         let mut todo = Todo::new("排查空输出");
         todo.description = "核对网关日志与上游响应".into();
         todo.done_when = "确认根因并验证".into();
@@ -1607,7 +1706,12 @@ done
             initial_dsh_permission_mode: None,
             effort_override: None,
             history_context: None,
-            context_notes: Some("Agenta 记忆：\n- 历史结论".into()),
+            context_notes: Some({
+                let mut notes = ContextNotes::default();
+                notes.push_untrusted("agenta_memory", "Agenta 记忆：\n- 历史结论");
+                notes.push_application("agenta_tools", "隐藏工具说明");
+                notes
+            }),
             permission_mode: None,
             codex_options: None,
             runtime_env: BTreeMap::new(),
@@ -1615,12 +1719,16 @@ done
         let codex_preview = kickoff_prompt_preview(&ctx, &todo);
         assert!(codex_preview.contains("排查空输出"));
         assert!(codex_preview.contains("确认根因并验证"));
-        assert!(codex_preview.contains("历史结论"));
+        assert!(!codex_preview.contains("历史结论"));
+        assert!(!codex_preview.contains("隐藏工具说明"));
+        assert!(!codex_preview.contains("附带上下文"));
 
         ctx.agent.runtime = agenta_protocol::RuntimeKind::Antigravity;
         ctx.agent.system_prompt = "你是一个专业排查助手。".into();
         let acp_preview = kickoff_prompt_preview(&ctx, &todo);
         assert!(acp_preview.contains("[系统提示词]\n你是一个专业排查助手。"));
+        assert!(acp_preview.contains("排查空输出"));
+        assert!(!acp_preview.contains("历史结论"));
     }
 
     #[test]
