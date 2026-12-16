@@ -27,7 +27,6 @@ import { FastBolt } from "./chat/EffortGlyph";
 import {
   ComposerPermissionsMenu,
   type PermissionOptionItem,
-  type PermissionRestartAction,
 } from "./chat/ComposerPermissions";
 import { Kbd } from "./t3-ui/kbd";
 import "./ComposerModelPicker.css";
@@ -71,10 +70,6 @@ export function ComposerModelPicker({
   permissionTitle,
   permissionOptions,
   permissionSelectedLabel,
-  permissionCurrentMode,
-  permissionCurrentLabel,
-  permissionNextLabel,
-  permissionRestart,
   permissionDisabled,
   permissionDisabledTitle,
   permissionHint,
@@ -109,10 +104,6 @@ export function ComposerModelPicker({
   permissionTitle?: string;
   permissionOptions?: readonly PermissionOptionItem[];
   permissionSelectedLabel?: string;
-  permissionCurrentMode?: string;
-  permissionCurrentLabel?: string;
-  permissionNextLabel?: string;
-  permissionRestart?: PermissionRestartAction;
   permissionDisabled?: boolean;
   permissionDisabledTitle?: string;
   permissionHint?: string;
@@ -162,12 +153,14 @@ export function ComposerModelPicker({
   const effectiveRuntime = optimisticTarget?.runtime ?? activeRuntime;
   const effectiveModelId = optimisticTarget?.modelId ?? activeModelId;
   const effectiveEffort = normalizeEffort(optimisticTarget ? optimisticTarget.effort : activeEffort);
-  const effectiveFast = optimisticTarget?.fast ?? codexFast;
 
   const catalogSelection = useMemo(
     () => effectiveRuntime && effectiveModelId ? resolveModelChoice(models, effectiveRuntime, effectiveModelId) : undefined,
     [effectiveRuntime, effectiveModelId, models],
   );
+  const effectiveFast = catalogSelection?.runtime === "codex" && catalogSelection.codexFast === true
+    ? (optimisticTarget?.fast ?? codexFast)
+    : false;
   const activeModel = useMemo(() => {
     if (!effectiveRuntime || !effectiveModelId) return undefined;
     return catalogSelection ?? unavailableModel(effectiveRuntime, effectiveModelId);
@@ -414,7 +407,7 @@ export function ComposerModelPicker({
   }, [effectivePermissions, permissionName, permissionOptions]);
 
   const showSpeedControl =
-    catalogSelection?.runtime === "codex" && (catalogSelection.codexFast || effectiveFast);
+    catalogSelection?.runtime === "codex" && catalogSelection.codexFast === true;
 
   return (
     <div
@@ -723,10 +716,6 @@ export function ComposerModelPicker({
             selectedLabel={
               permissionSelectedLabel ?? permissionName?.(activePermissionMode) ?? activePermissionMode
             }
-            currentMode={permissionCurrentMode}
-            currentLabel={permissionCurrentLabel}
-            nextLabel={permissionNextLabel}
-            restart={permissionRestart}
             options={fallbackPermissionOptions}
             hint={permissionHint}
             disabled={permissionDisabled ?? (!connected || (isSession && runtimeBusy))}

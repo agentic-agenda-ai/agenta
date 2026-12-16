@@ -4,15 +4,13 @@ import {
   EyeIcon,
   LockIcon,
   PenLineIcon,
-  RotateCcwIcon,
   ShieldCheckIcon,
   ShieldIcon,
   ShieldOffIcon,
 } from "lucide-react";
-import { useId, useState, type ComponentType, type SVGProps } from "react";
+import { useEffect, useId, useState, type ComponentType, type SVGProps } from "react";
 import { cn } from "../../lib/cn";
 import { t } from "../../lib/i18n";
-import { Button } from "../t3-ui/button";
 import { Menu, MenuPopup, MenuTrigger } from "../t3-ui/menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../t3-ui/tooltip";
 
@@ -22,14 +20,6 @@ export interface PermissionOptionItem {
   description: string;
   icon: ComponentType<SVGProps<SVGSVGElement>>;
   disabled?: boolean;
-}
-
-export interface PermissionRestartAction {
-  label: string;
-  description: string;
-  pending: boolean;
-  error?: string;
-  onRestart: () => void;
 }
 
 const KNOWN_ICON_BY_VALUE: Record<string, ComponentType<SVGProps<SVGSVGElement>>> = {
@@ -55,43 +45,23 @@ export function ComposerPermissionsSection({
   value,
   options,
   hint,
-  currentLabel,
-  nextLabel,
-  restart,
   onChange,
 }: {
   title?: string;
   value: string;
   options: readonly PermissionOptionItem[];
   hint?: string;
-  currentLabel?: string;
-  nextLabel?: string;
-  restart?: PermissionRestartAction;
   onChange: (value: string) => void;
 }) {
   const [previewMode, setPreviewMode] = useState<string | null>(null);
   const shownMode = previewMode ?? value;
-  const shown = options.find((option) => option.value === shownMode) ?? (value ? options[0] : undefined);
+  const shown = options.find((option) => option.value === shownMode);
   const descriptionId = useId();
   const hintId = hint ? `${descriptionId}-hint` : undefined;
 
   return (
     <div data-composer-permissions="" className="grid w-72 gap-1.5 px-2 py-1.5">
       <div className="font-medium text-muted-foreground text-xs">{title ?? t("权限")}</div>
-      {currentLabel ? (
-        <div data-permission-turn-state="" className="grid gap-1 rounded-lg bg-input/40 px-2 py-1.5">
-          <div className="flex items-center justify-between gap-2 text-xs">
-            <span className="text-muted-foreground">{t("当前回合")}</span>
-            <span className="font-medium text-foreground">{currentLabel}</span>
-          </div>
-          {nextLabel ? (
-            <div className="flex items-center justify-between gap-2 text-xs">
-              <span className="text-muted-foreground">{t("下一轮")}</span>
-              <span className="font-medium text-warning-foreground">{nextLabel}</span>
-            </div>
-          ) : null}
-        </div>
-      ) : null}
       {hint ? <p id={hintId} className="text-muted-foreground text-xs leading-4">{hint}</p> : null}
       <MenuPrimitive.RadioGroup
         aria-label={title ?? t("权限")}
@@ -141,8 +111,9 @@ export function ComposerPermissionsSection({
           {option.description}
         </span>
       ))}
-      {shown ? (
-        <div className="grid gap-0.5" aria-hidden="true">
+      <div data-permission-preview="" className="grid gap-0.5" aria-hidden="true">
+        {shown ? (
+          <>
           <span
             className={
               shownMode === value ? "text-foreground text-sm font-medium" : "text-muted-foreground text-sm"
@@ -153,26 +124,15 @@ export function ComposerPermissionsSection({
           <span className="min-h-8 text-muted-foreground text-xs leading-4">
             {shown.description}
           </span>
-        </div>
-      ) : (
-        <span className="text-muted-foreground text-xs leading-4">
-          {t("当前权限未记录，请选择下一轮权限。")}
-        </span>
-      )}
-      {restart ? (
-        <div data-permission-restart=""
-          className="mt-1 grid gap-1.5 rounded-lg border border-warning/30 bg-warning/5 px-2 py-1.5">
-          <p className="m-0 text-muted-foreground text-[11px] leading-4">{restart.description}</p>
-          <Button type="button" size="sm" variant="outline" className="justify-self-start"
-            disabled={restart.pending} onClick={restart.onRestart}>
-            <RotateCcwIcon className="size-3.5" aria-hidden="true" />
-            {restart.pending ? t("正在停止本轮…") : restart.label}
-          </Button>
-          {restart.error ? (
-            <p className="m-0 text-error-foreground text-[11px] leading-4" role="alert">{restart.error}</p>
-          ) : null}
-        </div>
-      ) : null}
+          </>
+        ) : shownMode === "default" ? (
+          <span className="text-muted-foreground text-sm">{t("默认")}</span>
+        ) : (
+          <span className="text-muted-foreground text-xs leading-4">
+            {t("当前权限未记录，请选择权限。")}
+          </span>
+        )}
+      </div>
     </div>
   );
 }
@@ -186,10 +146,6 @@ export function ComposerPermissionsMenu({
   disabledTitle,
   tooltip,
   hint,
-  currentMode,
-  currentLabel,
-  nextLabel,
-  restart,
   variant = "context",
   className,
   onChange,
@@ -202,24 +158,20 @@ export function ComposerPermissionsMenu({
   disabledTitle?: string;
   tooltip?: string;
   hint?: string;
-  currentMode?: string;
-  currentLabel?: string;
-  nextLabel?: string;
-  restart?: PermissionRestartAction;
   variant?: "context" | "picker-footer";
   className?: string;
   onChange: (value: string) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const triggerMode = currentMode ?? value;
-  const SelectedIcon = iconForPermissionMode(triggerMode);
+  const SelectedIcon = iconForPermissionMode(value);
   const currentOption = options.find((option) => option.value === value);
-  const displayLabel = currentLabel ?? selectedLabel;
   const effectiveTooltip = disabled
     ? disabledTitle
-    : nextLabel
-      ? `${t("当前：{0} · 下轮：{1}", displayLabel, nextLabel)}${hint ? ` · ${hint}` : ""}`
-      : tooltip ?? (hint ? `${displayLabel} · ${hint}` : currentOption ? `${title}：${currentOption.label} — ${currentOption.description}` : title);
+    : tooltip ?? (hint ? `${selectedLabel} · ${hint}` : currentOption ? `${title}：${currentOption.label} — ${currentOption.description}` : title);
+
+  useEffect(() => {
+    if (disabled) setOpen(false);
+  }, [disabled]);
 
   const trigger = (
     <MenuTrigger
@@ -228,11 +180,8 @@ export function ComposerPermissionsMenu({
         <button
           type="button"
           data-composer-permissions-trigger=""
-          data-mode={triggerMode}
-          data-active-label={currentLabel}
-          data-next-label={nextLabel}
-          aria-label={[title, displayLabel !== title && displayLabel, nextLabel && t("下轮 · {0}", nextLabel)]
-            .filter(Boolean).join(" ")}
+          data-mode={value}
+          aria-label={[title, selectedLabel !== title && selectedLabel].filter(Boolean).join(" ")}
           className={cn(
             variant === "picker-footer"
               ? "ms-auto flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground outline-none hover:bg-foreground/[0.09] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset data-popup-open:bg-foreground/[0.09] data-popup-open:text-foreground disabled:pointer-events-none disabled:opacity-50"
@@ -243,10 +192,7 @@ export function ComposerPermissionsMenu({
       }
     >
       <SelectedIcon className="size-3.5 shrink-0" aria-hidden="true" />
-      <span className="composer-footer-permission-current">{displayLabel}</span>
-      {nextLabel ? (
-        <span className="composer-footer-permission-next" data-permission-next="">{t("下轮 · {0}", nextLabel)}</span>
-      ) : null}
+      <span className="composer-footer-permission-current">{selectedLabel}</span>
       <ChevronUpIcon
         className={cn("size-3 shrink-0 transition-transform", variant === "context" && !open && "rotate-180")}
         aria-hidden="true"
@@ -279,9 +225,6 @@ export function ComposerPermissionsMenu({
           value={value}
           options={options}
           hint={hint}
-          currentLabel={currentLabel}
-          nextLabel={nextLabel}
-          restart={restart}
           onChange={(nextValue) => {
             onChange(nextValue);
             setOpen(false);

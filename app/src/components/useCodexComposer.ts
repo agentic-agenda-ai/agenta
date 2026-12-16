@@ -58,12 +58,13 @@ export function activeTurnPermissionPreset(
   return { kind: "unknown" };
 }
 
-export type PermissionRestartResult = { ok: true } | { ok: false; error?: string };
-
-// The composer unmounts when the user switches conversation tabs. Keep the
-// accepted restart request here so returning to the same turn cannot send it
-// twice while the native interrupt is still in flight.
-const restartRequests = new Map<string, string>();
+export type PermissionChangeResult = {
+  ok: boolean;
+  saved?: boolean;
+  restarted?: boolean;
+  error?: string;
+  stale?: boolean;
+};
 
 export function useCodexComposer(session: Session | undefined, agent: Agent | undefined, models: ModelInfo[],
   workspaceId: string | undefined, preferAgentPreset: boolean, permissions: {
@@ -83,12 +84,10 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
   const [draft, setDraft] = useState<{ key: string; options: CodexTurnOptions }>();
   const [saved, setSaved] = useState<Session>();
   const [saving, setSaving] = useState(false);
-  const [restarting, setRestarting] = useState(false);
-  const [restartRequestedTurnId, setRestartRequestedTurnId] = useState<string | undefined>(
-    () => session && restartRequests.get(session.id) === session.turnId ? session.turnId ?? undefined : undefined,
-  );
   const lock = useRef(false);
-  const restartLock = useRef(false);
+  const requestSeq = useRef(0);
+  const sessionIdRef = useRef(session?.id);
+  sessionIdRef.current = session?.id;
   const current = saved && session && saved.id === session.id && saved.agentId === session.agentId
     && saved.codexAccountId === session.codexAccountId && saved.updatedAt >= session.updatedAt ? saved : session;
   const remembered = !preferAgentPreset && scope ? readChoicePreferences<CodexTurnOptions>(projectKey) : undefined;
@@ -108,19 +107,10 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
   const sessionId = session?.id;
 
   useEffect(() => {
-    if (!session) {
-      setRestartRequestedTurnId(undefined);
-      return;
-    }
-    const requested = restartRequests.get(session.id);
-    const active = session.status === "running" || session.status === "waiting_approval";
-    if (requested && active && requested === session.turnId) {
-      setRestartRequestedTurnId(requested);
-      return;
-    }
-    if (requested) restartRequests.delete(session.id);
-    setRestartRequestedTurnId(undefined);
-  }, [session?.id, session?.status, session?.turnId]);
+    requestSeq.current += 1;
+    lock.current = false;
+    setSaving(false);
+  }, [sessionId]);
   const groupId = session?.groupId ?? permissions.groupId;
   const needsProbe = permissions.discover && !permissions.reported;
   const probeKey = JSON.stringify([sessionId, agentKey, scope, groupId, session?.worktreePath, agent?.updatedAt]);
@@ -142,27 +132,30 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
     return () => { live = false; };
   }, [agentId, catalog?.key, groupId, needsProbe, probeKey, rpc, scope, sessionId]);
 
-  async function update(next: CodexTurnOptions, permission?: string) {
+  async function update(next: CodexTurnOptions) {
     if (lock.current) return false;
     if (!session) {
       setDraft({ key: draftKey, options: next });
       if (!permissions.standalone && next.permissionMode) writeChoicePreferences(recentKey, { permissionMode: next.permissionMode });
       return true;
     }
+    const target = session;
+    const token = ++requestSeq.current;
     lock.current = true;
     setSaving(true);
     try {
-      const nextSession = permission
-        ? (await rpc<{ session: Session }>("session.configurePermissions", { sessionId: session.id, mode: permission })).session
-        : await rpc<Session>("session.configureCodex", { sessionId: session.id, options: next });
+      const nextSession = await rpc<Session>("session.configureCodex", { sessionId: target.id, options: next });
+      if (requestSeq.current !== token || sessionIdRef.current !== target.id) return false;
       setSaved(nextSession);
       if (!permissions.standalone && next.permissionMode) writeChoicePreferences(recentKey, { permissionMode: next.permissionMode });
       return true;
     } catch {
       return false;
     } finally {
-      lock.current = false;
-      setSaving(false);
+      if (requestSeq.current === token) {
+        lock.current = false;
+        setSaving(false);
+      }
     }
   }
 
@@ -181,44 +174,70 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
     });
   }
 
-  function choosePermission(mode: string) {
-    if (isCodexPermissionPreset(mode)) {
-      return permissionPresets?.includes(mode)
-        ? update({ ...options, permissionMode: undefined, permissionPreset: mode }, mode)
-        : Promise.resolve(false);
+  async function choosePermission(mode: string, request: {
+    restartTurn?: boolean;
+  } = {}): Promise<PermissionChangeResult> {
+    if (lock.current) return { ok: false, saved: false, stale: true };
+    if (isCodexPermissionPreset(mode) && !permissionPresets?.includes(mode)) return { ok: false, saved: false };
+    const next: CodexTurnOptions = isCodexPermissionPreset(mode)
+      ? { ...options, permissionMode: undefined, permissionPreset: mode }
+      : { ...options, permissionMode: mode, permissionPreset: undefined };
+    if (!session) {
+      setDraft({ key: draftKey, options: next });
+      if (!permissions.standalone && next.permissionMode) writeChoicePreferences(recentKey, { permissionMode: next.permissionMode });
+      return { ok: true, saved: true, restarted: false };
     }
-    return update({ ...options, permissionMode: mode, permissionPreset: undefined }, mode);
-  }
-
-  async function restartWithPermissions(mode: CodexPermissionPreset): Promise<PermissionRestartResult> {
-    const turnId = session?.turnId;
-    if (restartLock.current || !session || session.runtime !== "codex" || !session.nativeSessionId?.trim()
-      || !turnId || (session.status !== "running" && session.status !== "waiting_approval")) {
-      return { ok: false };
-    }
-    restartLock.current = true;
-    setRestarting(true);
+    const target = session;
+    const expectedTurnId = target.turnId?.trim() || undefined;
+    const restartTurn = Boolean(
+      request.restartTurn && isCodexPermissionPreset(mode)
+      && target.runtime === "codex" && target.nativeSessionId?.trim() && expectedTurnId
+      && (target.status === "running" || target.status === "waiting_approval"),
+    );
+    const token = ++requestSeq.current;
+    lock.current = true;
+    setSaving(true);
+    let configured = false;
     try {
-      await rpc<unknown>("session.restartWithPermissions", {
-        sessionId: session.id,
-        expectedTurnId: turnId,
+      const response = await rpc<{ session: Session }>("session.configurePermissions", {
+        sessionId: target.id,
         mode,
       }, { quiet: true });
-      restartRequests.set(session.id, turnId);
-      setRestartRequestedTurnId(turnId);
-      return { ok: true };
+      configured = true;
+      const live = requestSeq.current === token && sessionIdRef.current === target.id;
+      if (live) {
+        setSaved(response.session);
+        if (!permissions.standalone && next.permissionMode) writeChoicePreferences(recentKey, { permissionMode: next.permissionMode });
+      }
+      if (restartTurn && expectedTurnId) {
+        await rpc<unknown>("session.restartWithPermissions", {
+          sessionId: target.id,
+          expectedTurnId,
+          mode,
+        }, { quiet: true });
+      }
+      if (!live || requestSeq.current !== token || sessionIdRef.current !== target.id) {
+        return { ok: false, saved: true, stale: true };
+      }
+      return { ok: true, saved: true, restarted: restartTurn };
     } catch (error) {
-      return { ok: false, error: error instanceof Error && error.message ? error.message : undefined };
+      const stale = requestSeq.current !== token || sessionIdRef.current !== target.id;
+      return {
+        ok: false,
+        saved: configured,
+        stale: stale || undefined,
+        error: stale || !(error instanceof Error) || !error.message ? undefined : error.message,
+      };
     } finally {
-      restartLock.current = false;
-      setRestarting(false);
+      if (requestSeq.current === token) {
+        lock.current = false;
+        setSaving(false);
+      }
     }
   }
 
   return {
     options, saving, update, chooseModel, choosePermission, permissionPresets,
-    restartWithPermissions,
-    restartPending: restarting || Boolean(restartRequestedTurnId && restartRequestedTurnId === session?.turnId),
     resetDraft: () => setDraft(undefined),
     saveProjectDefault: (model: string) => writeChoicePreferences(projectKey, {
       ...options, model, planMode: undefined, permissionPreset: undefined,

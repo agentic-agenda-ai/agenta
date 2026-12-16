@@ -74,6 +74,12 @@ function installFixture() {
     queue: { messages: [], paused: false, sendingId: null, error: null },
     fileFailure: false, clipboard: "", clipboardBlocked: false,
     permissionPresets: ["ask-for-approval", "auto-accept-edits", "approve-for-me", "full-access"],
+    setModelFast(modelId, codexFast) {
+      const model = snapshot.runtimes.find((entry) => entry.kind === "codex")?.models.find((entry) => entry.id === modelId);
+      if (!model) return;
+      if (codexFast === undefined) delete model.codexFast;
+      else model.codexFast = codexFast;
+    },
   };
   Object.defineProperty(navigator, "clipboard", { value: {
     async writeText(text) {
@@ -412,6 +418,155 @@ async function run() {
     await shows(".transcript-rows", "Recovered across the socket gap");
     await shows(".transcript-rows", "Arrived before the history snapshot");
     log("CONV-HISTORY-RESYNC");
+
+    const settleUi = () => page(() => new Promise((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const fastBoltVisible = () => page(() => Boolean(document.querySelector(".composer-model-trigger-traits svg")));
+    const closeModelPicker = async () => {
+      await page(() => document.querySelector(".composer-model-picker")?.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
+      await until(() => !document.querySelector(".composer-model-picker"));
+    };
+    const paletteFastState = async () => {
+      await fill(field, "/");
+      await until(() => Boolean(document.querySelector(".composer-palette:popover-open")));
+      const state = await page(() => {
+        const option = [...document.querySelectorAll(".composer-palette:popover-open .composer-palette__option")]
+          .find((entry) => entry.querySelector(".composer-palette__command")?.textContent?.trim() === "/fast");
+        return {
+          visible: Boolean(option),
+          checked: Boolean(option?.querySelector(".composer-palette__check")),
+        };
+      });
+      await fill(field, "");
+      await until(() => !document.querySelector(".composer-palette:popover-open"));
+      return state;
+    };
+    const openModelPicker = async () => {
+      await click(".composer-model-trigger");
+      await until(() => Boolean(document.querySelector(".composer-model-picker:popover-open")));
+    };
+    const speedSegments = () => page(() => [...document.querySelectorAll(".composer-model-picker .picker-speed-segment")]
+      .map((button) => ({ text: button.textContent.trim(), checked: button.getAttribute("aria-checked") === "true" })));
+    const setFixtureFastCapability = async (codexFast) => {
+      const before = await count("app.bootstrap");
+      await page((codexFast) => {
+        window.fixture.setModelFast("fixture-model", codexFast);
+        window.fixture.resyncHistory();
+      }, codexFast);
+      await until((previous) => window.fixture.calls.filter((call) => call.method === "app.bootstrap").length > previous,
+        before);
+      await settleUi();
+    };
+
+    // A thread can report priority even when the catalog model has no fast capability.
+    await page(() => {
+      window.fixture.update({ codexOptions: null });
+      window.fixture.event("status", { composer: { model: "fixture-model", serviceTier: "priority" } });
+    });
+    await settleUi();
+    assert.equal(await fastBoltVisible(), false, "unsupported model + priority must not show the fast bolt");
+    assert.equal((await paletteFastState()).visible, false, "unsupported model must not offer /fast");
+    await openModelPicker();
+    assert.deepEqual(await speedSegments(), [], "unsupported model must not show speed controls");
+    await closeModelPicker();
+
+    // A stale fast option on an unsupported model must not surface in the UI.
+    await page(() => {
+      window.fixture.update({ codexOptions: { model: "fixture-model", fast: true } });
+      window.fixture.event("status", { composer: { model: "fixture-model", serviceTier: "priority" } });
+    });
+    await settleUi();
+    assert.equal(await fastBoltVisible(), false, "residual fast must not light up an unsupported model");
+    assert.equal((await paletteFastState()).visible, false, "residual fast must not expose /fast for an unsupported model");
+    await openModelPicker();
+    assert.deepEqual(await speedSegments(), [], "residual fast must not expose speed controls for an unsupported model");
+    await closeModelPicker();
+
+    // A model absent from the catalog has no capability either.
+    await page(() => {
+      window.fixture.update({ model: "fixture-missing", codexOptions: null });
+      window.fixture.event("status", { composer: { model: "fixture-missing", serviceTier: "priority" } });
+    });
+    await settleUi();
+    assert.equal(await fastBoltVisible(), false, "missing model must not show the fast bolt");
+    assert.equal((await paletteFastState()).visible, false, "missing model must not offer /fast");
+    await openModelPicker();
+    assert.deepEqual(await speedSegments(), [], "missing model must not show speed controls");
+    await closeModelPicker();
+    await page(() => {
+      window.fixture.update({ model: "fixture-model", reasoningEffort: "medium", effort: "medium", codexOptions: null });
+      window.fixture.event("status", { composer: { model: "fixture-model", serviceTier: "priority" } });
+    });
+    await settleUi();
+
+    // Positive case: catalog-supported model + priority keeps the normal fast UI.
+    await setFixtureFastCapability(true);
+    await page(() => {
+      window.fixture.update({ codexOptions: null });
+      window.fixture.event("status", { composer: { model: "fixture-model", serviceTier: "priority" } });
+    });
+    await until(() => Boolean(document.querySelector(".composer-model-trigger-traits svg")));
+    const supportedPalette = await paletteFastState();
+    assert.equal(supportedPalette.visible, true, "supported model should offer /fast");
+    assert.equal(supportedPalette.checked, true, "priority should mark /fast as active");
+    await openModelPicker();
+    const supportedSpeeds = await speedSegments();
+    assert.equal(supportedSpeeds.length, 2, "supported model should show speed controls");
+    assert.equal(supportedSpeeds[1].checked, true, "priority should keep fast selected for a supported model");
+    assert.equal(supportedSpeeds[0].checked, false);
+    const targetCallsBefore = await count("session.configureTarget");
+    await click(".picker-model-row [role=option] .picker-model-name", "Alternative model");
+    await shows(".composer-model-trigger", "Alternative model");
+    await until((previous) => window.fixture.calls.filter((call) => call.method === "session.configureTarget").length > previous,
+      targetCallsBefore);
+    assert.equal((await lastCall("session.configureTarget")).fast, false,
+      "switching to an unsupported model must clear fast");
+    assert.equal(await fastBoltVisible(), false, "switched unsupported model must not show the fast bolt");
+    assert.deepEqual(await speedSegments(), [], "switched unsupported model must hide speed controls");
+    await closeModelPicker();
+    await page(() => {
+      window.fixture.update({ model: "fixture-model", reasoningEffort: "medium", effort: "medium", codexOptions: null });
+      window.fixture.event("status", { composer: { model: "fixture-model", serviceTier: "priority" } });
+    });
+    await shows(".composer-model-trigger", "Fixture model");
+    await until(() => Boolean(document.querySelector(".composer-model-trigger-traits svg")));
+
+    // Draft target switches and sends must also respect catalog capability.
+    await click("nav button", "draft");
+    await shows(".composer-model-trigger", "Fixture model");
+    await openModelPicker();
+    assert.equal((await speedSegments()).length, 2, "supported draft model should expose speed controls");
+    await click(".picker-speed-segment:last-child");
+    await until(() => Boolean(document.querySelector(".composer-model-trigger-traits svg")));
+    await click(".picker-model-row [role=option] .picker-model-name", "Alternative model");
+    await shows(".composer-model-trigger", "Alternative model");
+    await settleUi();
+    assert.equal(await fastBoltVisible(), false, "draft switch to an unsupported model must clear fast");
+    assert.deepEqual(await speedSegments(), [], "draft switch to an unsupported model must hide speed controls");
+    await closeModelPicker();
+    await fill(field, "Draft fast check");
+    const createsBefore = await count("session.create");
+    await click(".composer-send-actions .send-button");
+    await until((previous) => window.fixture.calls.filter((call) => call.method === "session.create").length > previous,
+      createsBefore);
+    const createCall = await lastCall("session.create");
+    assert.equal(createCall.codexOptions.fast, false,
+      "draft send must not pass fast=true for an unsupported model");
+    assert.equal(createCall.codexOptions.model, "fixture-alt");
+    await shows("#navigation", "started:created");
+
+    await click("nav button", "project");
+    await shows(".composer-model-trigger", "Fixture model");
+    await setFixtureFastCapability(undefined);
+    await page(() => {
+      window.fixture.update({ model: "fixture-model", reasoningEffort: "medium", effort: "medium", codexOptions: null });
+      window.fixture.event("status", { composer: { model: "fixture-model", serviceTier: null } });
+    });
+    await settleUi();
+    assert.equal(await fastBoltVisible(), false, "restored fixture should not show the fast bolt");
+    log("CONV-FAST-CAPABILITY");
+
     assert.equal(await page(() => Boolean(document.querySelector('button[aria-label="对话操作"]'))), false);
     await click(".detail-header button", "返回原 Todo");
     await shows("#navigation", "todo:todo:project");
@@ -1459,118 +1614,302 @@ async function run() {
     await click("nav button", "project");
     await shows(".composer-footer-permission", "自动接受编辑");
     const probesBeforeTurn = await count(approvalProbe);
+    const configureCount = () => count("session.configurePermissions");
+    const restartCount = () => count("session.restartWithPermissions");
+    const waitRestart = (total) => until((total) => window.fixture.calls
+      .filter((call) => call.method === "session.restartWithPermissions").length >= total, total);
+    const showsErrorToast = (text) => until((text) => [...document.querySelectorAll('[data-toast="error"]')]
+      .some((toast) => toast.textContent?.includes(text)), text);
+    const permissionTurn = (turnId, preset, extra = {}) => page((turnId, preset, extra) => {
+      window.fixture.event("turn_started", { turn: { id: turnId }, activePermissionPreset: preset });
+      window.fixture.update({
+        status: "running", turnId, nativeSessionId: "native-permission", pendingApproval: null,
+        codexOptions: { permissionMode: preset === "full-access" ? "never" : "on-request", permissionPreset: preset },
+        ...extra,
+      });
+    }, turnId, preset, extra);
+
+    await permissionTurn("permission-turn", "auto-accept-edits");
+    await shows('.composer-footer-permission[data-mode="auto-accept-edits"]:enabled', "自动接受编辑");
+    assert.equal(await page(() => document.querySelector(".composer-footer-permission")?.textContent?.trim()),
+      "自动接受编辑", "Running turn shows a single permission label");
+    assert.equal(await page(() => Boolean(document.querySelector(
+      "[data-permission-next], [data-permission-turn-state], [data-permission-restart]"))), false);
+    await click(".composer-footer-permission");
+    await shows("[data-composer-permissions]", "切换权限会中断当前工具并自动继续。");
+    assert.equal(await page(() => {
+      const menu = document.querySelector("[data-composer-permissions]");
+      return Boolean(menu) && !menu.innerText.includes("下轮") && !menu.innerText.includes("停止本轮") &&
+        !menu.querySelector("[data-permission-next], [data-permission-turn-state], [data-permission-restart]");
+    }), true);
+    const beforeSingle = {
+      configure: await configureCount(), restart: await restartCount(),
+      send: await count("session.send"), approve: await count("session.approve"), steer: await count("session.steer"),
+    };
     await page(() => {
       window.fixture.hold["session.configurePermissions"] = true;
-      window.fixture.update({ status: "running", turnId: "permission-turn", nativeSessionId: null });
-      window.fixture.event("turn_started", {
-        turn: { id: "permission-turn" },
-        activePermissionPreset: "auto-accept-edits",
-      });
+      window.fixture.hold["session.restartWithPermissions"] = true;
     });
-    await click(".composer-footer-permission");
-    await shows("[data-composer-permissions]", "权限更改从下一轮生效。");
-    await shows("[data-permission-turn-state]", "当前回合");
-    await shows("[data-permission-turn-state]", "自动接受编辑");
-    assert.equal(await page(() => Boolean(document.querySelector("[data-permission-restart]"))), false,
-      "Restart needs a native thread");
-    await page(() => window.fixture.update({ nativeSessionId: "native-permission" }));
     await click('[data-composer-permissions] [role="menuitemradio"][aria-label="完全访问"]');
     await waitCall("session.configurePermissions");
     assert.equal((await lastCall("session.configurePermissions")).mode, "full-access");
-    assert.equal(await count(approvalProbe), probesBeforeTurn, "Running should keep the discovered permission choices");
+    assert.equal(await restartCount(), beforeSingle.restart);
+    assert.equal(await page(() => document.querySelector(".composer-footer-permission")?.disabled), true,
+      "Footer stays locked while saving permissions");
+    await page(() => document.querySelector(".composer-footer-permission")?.click());
+    await delay(40);
+    assert.equal(await configureCount(), beforeSingle.configure + 1);
+    assert.equal(await restartCount(), beforeSingle.restart);
     await release("session.configurePermissions");
-    await shows('.composer-footer-permission[data-mode="auto-accept-edits"]:enabled', "自动接受编辑");
-    await shows('.composer-footer-permission [data-permission-next]', "下轮 · 完全访问");
-    await until((text) => [...document.querySelectorAll("[data-toast]")]
-      .some((toast) => toast.textContent?.includes(text)), "可在权限菜单中「停止本轮并继续」");
-
-    await click(".composer-footer-permission");
-    await shows("[data-permission-turn-state]", "自动接受编辑");
-    await shows("[data-permission-turn-state]", "完全访问");
-    await shows("[data-permission-restart]", "会中断当前工具，并在原会话用「完全访问」继续。");
-    await shows("[data-permission-restart] button", "停止本轮并继续");
-    const restartsBefore = await count("session.restartWithPermissions");
-    await page(() => { window.fixture.fail["session.restartWithPermissions"] = 1; });
-    await click("[data-permission-restart] button");
-    await shows("[data-permission-restart] [role=alert]", "Fixture request failed");
-    assert.equal(await count("session.restartWithPermissions"), restartsBefore + 1);
-    await click("[data-permission-restart] button");
-    await until((total) => window.fixture.calls
-      .filter((call) => call.method === "session.restartWithPermissions").length >= total, restartsBefore + 2);
-    const restartCall = await lastCall("session.restartWithPermissions");
-    assert.equal(restartCall.sessionId, "project");
-    assert.equal(restartCall.expectedTurnId, "permission-turn");
-    assert.equal(restartCall.mode, "full-access");
-    await shows("[data-permission-restart] button", "正在停止本轮…");
-    assert.equal(await page(() => document.querySelector("[data-permission-restart] button").disabled), true);
-
-    await click("nav button", "draft");
-    await click("nav button", "project");
-    await shows('.composer-footer-permission[data-mode="auto-accept-edits"]:enabled', "自动接受编辑");
-    await shows('.composer-footer-permission [data-permission-next]', "下轮 · 完全访问");
-    await click(".composer-footer-permission");
-    await shows("[data-permission-restart] button", "正在停止本轮…");
-    assert.equal(await page(() => document.querySelector("[data-permission-restart] button").disabled), true,
-      "A restart request survives switching conversation tabs");
-    await click(".composer-footer-permission");
-    await until(() => !document.querySelector("[data-composer-permissions]"));
-
-    await page(() => {
-      window.fixture.update({ status: "running", turnId: "permission-turn-2" });
-      window.fixture.event("turn_started", {
-        turn: { id: "permission-turn-2" },
-        activePermissionPreset: "full-access",
-      });
+    await waitCall("session.restartWithPermissions");
+    assert.deepEqual(await lastCall("session.restartWithPermissions"), {
+      sessionId: "project", expectedTurnId: "permission-turn", mode: "full-access",
     });
+    assert.equal(await page(() => document.querySelector(".composer-footer-permission")?.disabled), true,
+      "Footer stays locked through automatic continuation");
+    await page(() => document.querySelector(".composer-footer-permission")?.click());
+    await delay(40);
+    assert.equal(await configureCount(), beforeSingle.configure + 1);
+    assert.equal(await restartCount(), beforeSingle.restart + 1);
+    await release("session.restartWithPermissions");
+    await until(() => Boolean(document.querySelector('.composer-footer-permission[data-mode="auto-accept-edits"]:enabled')));
+    assert.equal(await count("session.send"), beforeSingle.send);
+    assert.equal(await count("session.approve"), beforeSingle.approve);
+    assert.equal(await count("session.steer"), beforeSingle.steer);
+    assert.equal(await count(approvalProbe), probesBeforeTurn, "Running should keep the discovered permission choices");
+    await permissionTurn("permission-turn-2", "full-access");
     await shows('.composer-footer-permission[data-mode="full-access"]:enabled', "完全访问");
-    assert.equal(await page(() => Boolean(document.querySelector(".composer-footer-permission [data-permission-next]"))), false);
 
-    await value(field, "");
-    await shows(".composer-attachments", "first.txt");
-    await onlyComposerAction('.send-button[data-action="queue"]:enabled');
-    await click(".composer-model-trigger");
-    await click('.composer-model-picker [data-composer-permissions-trigger]:enabled');
-    await shows("[data-composer-permissions]", "权限更改从下一轮生效。");
-    await click('[data-composer-permissions] [role="menuitemradio"][aria-label="自动接受编辑"]');
-    await shows('.composer-footer-permission[data-mode="full-access"]:enabled', "完全访问");
-    await shows('.composer-footer-permission [data-permission-next]', "下轮 · 自动接受编辑");
-    assert.equal(await page(() => document.querySelector(
-      '.composer-model-picker [data-composer-permissions-trigger]')?.dataset.mode), "full-access",
-    "The picker trigger should reflect the running turn");
-    await click('.composer-model-picker [data-composer-permissions-trigger]:enabled');
-    await shows("[data-permission-turn-state]", "完全访问");
-    await shows("[data-permission-turn-state]", "自动接受编辑");
-    await shows("[data-permission-restart]", "停止本轮并继续");
-    await shows("[data-permission-restart]", "会中断当前工具，并在原会话用「自动接受编辑」继续。");
-    await click('.composer-model-picker [data-composer-permissions-trigger]:enabled');
+    const sameBefore = { configure: await configureCount(), restart: await restartCount() };
+    await click(".composer-footer-permission");
+    await click('[data-composer-permissions] [role="menuitemradio"][aria-label="完全访问"]');
     await until(() => !document.querySelector("[data-composer-permissions]"));
+    await delay(50);
+    assert.equal(await configureCount(), sameBefore.configure, "Selecting the current preset does not save");
+    assert.equal(await restartCount(), sameBefore.restart, "Selecting the current preset does not restart");
+
+    const pickerBefore = { configure: await configureCount(), restart: await restartCount() };
+    await click(".composer-model-trigger");
+    await until(() => Boolean(document.querySelector(".composer-model-picker:popover-open")));
+    await click(".composer-model-picker [data-composer-permissions-trigger]:enabled");
+    await shows("[data-composer-permissions]", "切换权限会中断当前工具并自动继续。");
+    await click('[data-composer-permissions] [role="menuitemradio"][aria-label="自动接受编辑"]');
+    await until((n) => window.fixture.calls.filter((call) => call.method === "session.configurePermissions").length >= n,
+      pickerBefore.configure + 1);
+    await waitRestart(pickerBefore.restart + 1);
+    assert.deepEqual(await lastCall("session.restartWithPermissions"), {
+      sessionId: "project", expectedTurnId: "permission-turn-2", mode: "auto-accept-edits",
+    });
+    await until(() => Boolean(document.querySelector(
+      '.composer-model-picker [data-composer-permissions-trigger][data-mode="full-access"]:enabled')));
+    assert.equal(await page(() => document.querySelector(
+      ".composer-model-picker [data-composer-permissions-trigger]")?.textContent?.includes("下轮")), false);
     await page(() => {
       const picker = document.querySelector(".composer-model-picker");
       if (picker) picker.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
     });
     await until(() => !document.querySelector(".composer-model-picker"));
-    await page(() => window.fixture.update({ status: "waiting_input", turnId: null }));
+    await permissionTurn("permission-turn-3", "auto-accept-edits");
     await shows('.composer-footer-permission[data-mode="auto-accept-edits"]:enabled', "自动接受编辑");
-    assert.equal(await page(() => Boolean(document.querySelector(".composer-footer-permission [data-permission-next]"))), false);
 
-    await page(() => {
-      window.fixture.update({ status: "running", turnId: "permission-turn-3" });
-      window.fixture.event("turn_started", {
-        turn: { id: "permission-turn-3" },
-        activePermissionPreset: null,
-      });
+    const slashBefore = { configure: await configureCount(), restart: await restartCount() };
+    await page((selector) => document.querySelector(selector)?.focus(), field);
+    await fill(field, "/permissions");
+    await page(() => document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "Enter", bubbles: true, cancelable: true,
+    })));
+    await shows(".composer-palette:popover-open", "完全访问");
+    assert.equal(await page(() => Boolean(document.querySelector(
+      ".composer-palette:popover-open .composer-palette__note")?.textContent?.includes("切换权限会中断当前工具并自动继续。"))), true);
+    await until(() => {
+      const option = [...document.querySelectorAll(".composer-palette:popover-open [role=option]")]
+        .find((entry) => entry.textContent.includes("完全访问"));
+      if (!option) return false;
+      option.click();
+      return true;
+    });
+    await until((n) => window.fixture.calls.filter((call) => call.method === "session.configurePermissions").length >= n,
+      slashBefore.configure + 1);
+    await waitRestart(slashBefore.restart + 1);
+    assert.deepEqual(await lastCall("session.restartWithPermissions"), {
+      sessionId: "project", expectedTurnId: "permission-turn-3", mode: "full-access",
+    });
+    await shows('.composer-footer-permission[data-mode="auto-accept-edits"]:enabled', "自动接受编辑");
+    await value(field, "");
+    await permissionTurn("permission-turn-4", "full-access");
+    await shows('.composer-footer-permission[data-mode="full-access"]:enabled', "完全访问");
+
+    await page(() => { window.fixture.fail["session.configurePermissions"] = 1; });
+    const failBefore = {
+      configure: await configureCount(), restart: await restartCount(),
+    };
+    await click(".composer-footer-permission");
+    await click('[data-composer-permissions] [role="menuitemradio"][aria-label="自动接受编辑"]');
+    await until((n) => window.fixture.calls.filter((call) => call.method === "session.configurePermissions").length >= n,
+      failBefore.configure + 1);
+    await showsErrorToast("Fixture request failed");
+    assert.equal(await restartCount(), failBefore.restart);
+    await shows('.composer-footer-permission[data-mode="full-access"]:enabled', "完全访问");
+
+    const retryBefore = {
+      configure: await configureCount(), restart: await restartCount(),
+    };
+    await page(() => { window.fixture.fail["session.restartWithPermissions"] = 1; });
+    await click(".composer-footer-permission");
+    await click('[data-composer-permissions] [role="menuitemradio"][aria-label="自动接受编辑"]');
+    await waitRestart(retryBefore.restart + 1);
+    await showsErrorToast("Fixture request failed");
+    await shows('.composer-footer-permission[data-mode="full-access"]:enabled', "完全访问");
+    assert.equal(await page(() => document.querySelector(".composer-footer-permission")?.textContent?.trim()), "完全访问");
+    await click("nav button", "draft");
+    await until(() => document.activeElement?.matches('.todo-composer [data-composer-input="true"]'));
+    await click("nav button", "project");
+    await shows('.composer-footer-permission[data-mode="full-access"]:enabled', "完全访问");
+    await click(".composer-footer-permission");
+    await click('[data-composer-permissions] [role="menuitemradio"][aria-label="自动接受编辑"]');
+    await until((n) => window.fixture.calls.filter((call) => call.method === "session.configurePermissions").length >= n,
+      retryBefore.configure + 2);
+    await waitRestart(retryBefore.restart + 2);
+    assert.deepEqual(await lastCall("session.restartWithPermissions"), {
+      sessionId: "project", expectedTurnId: "permission-turn-4", mode: "auto-accept-edits",
+    });
+    await shows('.composer-footer-permission[data-mode="full-access"]:enabled', "完全访问");
+
+    await permissionTurn("divergent-turn", "ask-for-approval", {
+      codexOptions: { permissionMode: "never", permissionPreset: "full-access" },
+    });
+    await shows('.composer-footer-permission[data-mode="ask-for-approval"]:enabled', "需审批");
+    assert.equal(await page(() => document.querySelector(".composer-footer-permission")?.textContent?.trim()), "需审批");
+    await click("nav button", "draft");
+    await until(() => document.activeElement?.matches('.todo-composer [data-composer-input="true"]'));
+    await click("nav button", "project");
+    await shows('.composer-footer-permission[data-mode="ask-for-approval"]:enabled', "需审批");
+    assert.equal(await page(() => document.querySelector(".composer-footer-permission")?.textContent?.trim()), "需审批");
+    const divergentBefore = { configure: await configureCount(), restart: await restartCount() };
+    await click(".composer-footer-permission");
+    await shows("[data-composer-permissions]", "切换权限会中断当前工具并自动继续。");
+    await click('[data-composer-permissions] [role="menuitemradio"][aria-label="完全访问"]');
+    await until((n) => window.fixture.calls.filter((call) => call.method === "session.configurePermissions").length >= n,
+      divergentBefore.configure + 1);
+    await waitRestart(divergentBefore.restart + 1);
+    assert.deepEqual(await lastCall("session.restartWithPermissions"), {
+      sessionId: "project", expectedTurnId: "divergent-turn", mode: "full-access",
+    });
+
+    await permissionTurn("default-turn", null, {
+      codexOptions: { permissionMode: "never", permissionPreset: "full-access" },
     });
     await shows('.composer-footer-permission[data-mode="default"]:enabled', "默认");
-    await shows('.composer-footer-permission [data-permission-next]', "下轮 · 自动接受编辑");
+    assert.equal(await page(() => document.querySelector(".composer-footer-permission")?.textContent?.trim()), "默认");
+    await click(".composer-footer-permission");
+    await shows("[data-composer-permissions]", "切换权限会中断当前工具并自动继续。");
+    assert.equal(await page(() => document.querySelector("[data-permission-preview]")?.textContent?.trim()), "默认");
+    assert.equal(await page(() => document.querySelector("[data-permission-preview]")?.textContent?.includes("需审批")), false);
+    const defaultBefore = { configure: await configureCount(), restart: await restartCount() };
+    await click('[data-composer-permissions] [role="menuitemradio"][aria-label="完全访问"]');
+    await until((n) => window.fixture.calls.filter((call) => call.method === "session.configurePermissions").length >= n,
+      defaultBefore.configure + 1);
+    await waitRestart(defaultBefore.restart + 1);
+    assert.deepEqual(await lastCall("session.restartWithPermissions"), {
+      sessionId: "project", expectedTurnId: "default-turn", mode: "full-access",
+    });
+
+    await page(() => {
+      window.fixture.event("turn_started", { turn: { id: "unknown-turn" } });
+      window.fixture.update({
+        status: "running", turnId: "unknown-turn", nativeSessionId: "native-permission", pendingApproval: null,
+        codexOptions: { permissionMode: "never", permissionPreset: "full-access" },
+      });
+    });
+    await shows('.composer-footer-permission[data-mode="full-access"]:enabled', "完全访问");
+    const unknownBefore = { configure: await configureCount(), restart: await restartCount() };
+    await click(".composer-footer-permission");
+    await click('[data-composer-permissions] [role="menuitemradio"][aria-label="完全访问"]');
+    await delay(50);
+    assert.equal(await configureCount(), unknownBefore.configure);
+    assert.equal(await restartCount(), unknownBefore.restart);
+
+    for (const [turnId, kind] of [["approval-command-turn", "command"], ["approval-file-turn", "file_change"]]) {
+      await page((turnId, kind) => {
+        window.fixture.event("turn_started", { turn: { id: turnId }, activePermissionPreset: "auto-accept-edits" });
+        window.fixture.update({
+          status: "waiting_approval", turnId, nativeSessionId: "native-permission",
+          pendingApproval: {
+            id: "pending-" + kind, sessionId: "project", kind,
+            title: kind === "command" ? "需要批准：执行命令" : "需要批准：修改文件",
+            detail: "Fixture permission", command: kind === "command" ? "echo fixture" : null, cwd: "/fixture",
+            options: [{ id: "accept", label: "允许", tone: "primary" }, { id: "decline", label: "拒绝", tone: "danger" }],
+            createdAt: "2026-12-04T08:00:00Z",
+          },
+          codexOptions: { permissionMode: "on-request", permissionPreset: "auto-accept-edits" },
+        });
+      }, turnId, kind);
+      await shows('.composer-footer-permission[data-mode="auto-accept-edits"]:enabled', "自动接受编辑");
+      const approvalBefore = {
+        configure: await configureCount(), restart: await restartCount(), approve: await count("session.approve"),
+      };
+      await click(".composer-footer-permission");
+      await shows("[data-composer-permissions]", "切换权限会中断当前工具并自动继续。");
+      await click('[data-composer-permissions] [role="menuitemradio"][aria-label="完全访问"]');
+      await until((n) => window.fixture.calls.filter((call) => call.method === "session.configurePermissions").length >= n,
+        approvalBefore.configure + 1);
+      await waitRestart(approvalBefore.restart + 1);
+      assert.deepEqual(await lastCall("session.restartWithPermissions"), {
+        sessionId: "project", expectedTurnId: turnId, mode: "full-access",
+      });
+      assert.equal(await count("session.approve"), approvalBefore.approve);
+    }
+
+    await page(() => {
+      window.fixture.event("turn_started", { turn: { id: "question-turn" }, activePermissionPreset: "auto-accept-edits" });
+      window.fixture.event("question_requested", {
+        requestId: "permission-question", turnId: "question-turn", blocking: true,
+        questions: [{ id: "q", header: "Confirm", question: "Which input?", allowCustom: true, options: [{ label: "Default" }] }],
+      });
+      window.fixture.update({
+        status: "running", turnId: "question-turn", nativeSessionId: "native-permission", pendingApproval: null,
+        codexOptions: { permissionMode: "on-request", permissionPreset: "auto-accept-edits" },
+      });
+    });
+    await shows(".conversation-interaction", "Which input?");
+    await shows('.composer-footer-permission[data-mode="auto-accept-edits"]:disabled', "自动接受编辑");
+    const questionBefore = { configure: await configureCount(), restart: await restartCount() };
+    await page(() => document.querySelector(".composer-footer-permission")?.click());
+    await delay(50);
+    assert.equal(await page(() => Boolean(document.querySelector("[data-composer-permissions]"))), false);
+    assert.equal(await configureCount(), questionBefore.configure);
+    assert.equal(await restartCount(), questionBefore.restart);
+    await page(() => window.fixture.event("question_resolved", { requestId: "permission-question" }));
+    await shows('.composer-footer-permission[data-mode="auto-accept-edits"]:enabled', "自动接受编辑");
+
+    await page(() => {
+      window.fixture.event("turn_started", { turn: { id: "mcp-turn" }, activePermissionPreset: "auto-accept-edits" });
+      window.fixture.update({
+        status: "waiting_approval", turnId: "mcp-turn", nativeSessionId: "native-permission",
+        pendingApproval: {
+          id: "mcp-form", sessionId: "project", kind: "elicitation", title: "请求填写表单", detail: "Allow calendar access?",
+          command: null, cwd: null,
+          options: [{ id: "accept", label: "提交并允许", tone: "primary" }, { id: "decline", label: "拒绝", tone: "danger" }],
+          elicitation: { mode: "form", serverName: "calendar", rawMode: "form", url: null, fields: [], unsupportedReason: null },
+          createdAt: "2026-12-04T08:00:00Z",
+        },
+        codexOptions: { permissionMode: "on-request", permissionPreset: "auto-accept-edits" },
+      });
+    });
+    await shows(".approval-card [data-approval-source]", "MCP · calendar");
+    await shows('.composer-footer-permission[data-mode="auto-accept-edits"]:disabled', "自动接受编辑");
+    const mcpBefore = { configure: await configureCount(), restart: await restartCount() };
+    await page(() => document.querySelector(".composer-footer-permission")?.click());
+    await delay(50);
+    assert.equal(await page(() => Boolean(document.querySelector("[data-composer-permissions]"))), false);
+    assert.equal(await configureCount(), mcpBefore.configure);
+    assert.equal(await restartCount(), mcpBefore.restart);
 
     await page(() => window.fixture.update({
-      status: "waiting_input", turnId: null, codexOptions: { permissionMode: "never" },
+      status: "waiting_input", turnId: null, pendingApproval: null, codexOptions: null,
     }));
-    await shows(".composer-footer-permission", "不弹审批");
-    assert.equal(await page(() => document.querySelector(".composer-footer-permission")?.textContent?.includes("完全访问")), false);
-    await page(() => window.fixture.update({ status: "waiting_input", turnId: null, codexOptions: null }));
     await click("nav button", "draft");
-    log("COMPOSER-CODEX-PERMISSION-NEXT-TURN");
+    log("COMPOSER-CODEX-PERMISSION-INSTANT");
 
     const press = (key) => page((key) => document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", {
       key, bubbles: true, cancelable: true,
@@ -1805,9 +2144,11 @@ async function run() {
     });
     await shows(".composer-model-trigger", "Fixture model");
     await shows(".composer-footer-permission", "自动接受编辑");
+    assert.equal(await page(() => document.querySelector(".composer-footer-permission")?.textContent?.trim()), "自动接受编辑");
     await click(".composer-footer-permission");
     const footerMenu = "[data-composer-permissions]";
     await shows(footerMenu, "自动批准编辑，其他操作前询问。");
+    assert.equal(await page((selector) => document.querySelector(selector)?.innerText.includes("切换权限会中断当前工具并自动继续。"), footerMenu), false);
     assert.equal(await page((selector) => {
       const menu = document.querySelector(selector);
       const anchor = document.querySelector(".composer-footer-permission");
@@ -1833,6 +2174,9 @@ async function run() {
     await press("Enter");
     await shows(".composer-palette:popover-open", "完全访问");
     assert.equal(await page(() => document.querySelectorAll(".composer-palette:popover-open [role=option]").length), 4);
+    const draftPermissionBefore = {
+      configure: await count("session.configurePermissions"), restart: await count("session.restartWithPermissions"),
+    };
     await until(() => {
       const option = [...document.querySelectorAll(".composer-palette:popover-open [role=option]")]
         .find((entry) => entry.textContent.includes("完全访问"));
@@ -1841,6 +2185,9 @@ async function run() {
       return true;
     });
     await shows(".composer-footer-permission", "完全访问");
+    assert.equal(await page(() => document.querySelector(".composer-footer-permission")?.textContent?.trim()), "完全访问");
+    assert.equal(await count("session.configurePermissions"), draftPermissionBefore.configure);
+    assert.equal(await count("session.restartWithPermissions"), draftPermissionBefore.restart);
     await value(field, "");
     await page(() => { window.fixture.hold["session.create"] = true; });
     await fill(field, "Start scoped conversation");
@@ -2287,6 +2634,9 @@ async function run() {
       return labels.includes("需审批") && labels.includes("自动接受编辑") && labels.includes("完全访问");
     });
     const acpOptBefore = await count("session.configureAcpOption");
+    const acpPermissionBefore = {
+      configure: await count("session.configurePermissions"), restart: await count("session.restartWithPermissions"),
+    };
     await click('[data-composer-permissions] [role="menuitemradio"][aria-label="完全访问"]');
     await until((n) => window.fixture.calls.filter((c) => c.method === "session.configureAcpOption").length > n, acpOptBefore);
     assert.deepEqual(await lastCall("session.configureAcpOption"), {
@@ -2295,6 +2645,8 @@ async function run() {
       value: "full-access",
     });
     await shows('.composer-footer-permission[data-mode="full-access"]:enabled', "完全访问");
+    assert.equal(await count("session.configurePermissions"), acpPermissionBefore.configure);
+    assert.equal(await count("session.restartWithPermissions"), acpPermissionBefore.restart);
     log("CONV-DSH-PERMISSIONS");
 
     // CONV-ELICITATION: interactive authorization cards

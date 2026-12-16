@@ -807,7 +807,8 @@ function SessionComposer(props: ConversationComposerProps) {
             ? rawPreferredEffort
             : pickEffortForModel(activeModelEntry, rawPreferredEffort)))
     : normalizeEffort(rawPreferredEffort);
-  const selectedFast = codex
+  const supportsFast = codex && selectedModel?.codexFast === true;
+  const selectedFast = supportsFast
     ? (activeDraftTarget?.fast !== undefined
         ? activeDraftTarget.fast
         : settings.fast ?? (metadata.serviceTier === "priority" || metadata.serviceTier === "fast"))
@@ -857,6 +858,10 @@ function SessionComposer(props: ConversationComposerProps) {
   const wasStopping = useRef(stopping);
   const stopClickGuardUntil = useRef(0);
   const composing = useRef(false);
+  const permissionSwitchLock = useRef<{ sessionId: string | undefined; token: number } | undefined>(undefined);
+  const permissionSwitchSeq = useRef(0);
+  const liveSessionIdRef = useRef(sessionId);
+  liveSessionIdRef.current = sessionId;
   const commandsId = useId();
   const inputHintId = useId();
   const attachmentHelpId = useId();
@@ -1042,32 +1047,24 @@ function SessionComposer(props: ConversationComposerProps) {
     : undefined;
   const showPermissions = hasCodexNativePermissions || legacyPermissions.length > 1;
   const permissionTitle = t("权限");
-  const selectedPermissionName = hasCodexNativePermissions
-    ? savedNativePreset ? t(codexPermissionLabels[savedNativePreset])
-      : pendingPermissionPreset ? t(codexPermissionLabels[pendingPermissionPreset])
-        : legacyActivePreset ? t(codexPermissionLabels[legacyActivePreset])
-          : permissionName(activePermissionMode)
-    : pendingPermissionPreset ? t(codexPermissionLabels[pendingPermissionPreset]) : permissionName(activePermissionMode);
   const activeTurnPermission = useMemo(
     () => activeTurnPermissionPreset(session, events),
     [events, session?.id, session?.runtime, session?.turnId],
   );
   const turnInProgress = Boolean(session && (session.status === "running" || session.status === "waiting_approval"));
-  const currentPermissionLabel = codex
-    ? activeTurnPermission.kind === "preset"
-      ? t(codexPermissionLabels[activeTurnPermission.preset])
-      : activeTurnPermission.kind === "default"
-        ? t("默认")
-        : selectedPermissionName
-    : selectedPermissionName;
-  const nextPermissionLabel = codex && turnInProgress && savedNativePreset
-    && (activeTurnPermission.kind === "default"
-      || (activeTurnPermission.kind === "preset" && activeTurnPermission.preset !== savedNativePreset))
-    ? t(codexPermissionLabels[savedNativePreset]) : undefined;
-  const currentPermissionMode = codex && turnInProgress
-    ? activeTurnPermission.kind === "preset" ? activeTurnPermission.preset
-      : activeTurnPermission.kind === "default" ? "default" : undefined
-    : undefined;
+  const blockingPermissionInteraction = Boolean(question)
+    || Boolean(session?.pendingApproval && session.pendingApproval.kind !== "command" && session.pendingApproval.kind !== "file_change");
+  const permissionBlocked = codex && turnInProgress && blockingPermissionInteraction;
+  const canAutoRestart = Boolean(
+    codex && hasCodexNativePermissions && session && turnInProgress && !stopping && !permissionBlocked
+    && session.nativeSessionId?.trim() && session.turnId,
+  );
+  const basePermissionLabel = hasCodexNativePermissions
+    ? savedNativePreset ? t(codexPermissionLabels[savedNativePreset])
+      : pendingPermissionPreset ? t(codexPermissionLabels[pendingPermissionPreset])
+        : legacyActivePreset ? t(codexPermissionLabels[legacyActivePreset])
+          : permissionName(activePermissionMode)
+    : pendingPermissionPreset ? t(codexPermissionLabels[pendingPermissionPreset]) : permissionName(activePermissionMode);
   const sessionInjectedMemories = useMemo(() => findSessionMemoryContext(events), [events]);
   const draftInjectedMemories = useMemo(
     () => (session
@@ -1187,71 +1184,66 @@ function SessionComposer(props: ConversationComposerProps) {
             icon: iconForPermissionMode(choice.value),
           }))
         : [];
-  const activePermissionValue = hasCodexNativePermissions
+  const basePermissionValue = hasCodexNativePermissions
     ? savedNativePreset ?? pendingPermissionPreset ?? legacyActivePreset ?? ""
     : codex
       ? pendingPermissionPreset ?? activePermissionMode
       : acpPermissionMode
         ? selectOptionValue(acpPermissionMode.id, acpPermissionMode.currentValue) ?? acpPermissionMode.choices[0]?.value ?? ""
         : activePermissionMode;
+  // A running turn's actual permission wins over the saved next-turn value,
+  // so a failed or interrupted switch stays truthful and can be retried.
+  const activeTurnKnown = codex && hasCodexNativePermissions && turnInProgress
+    && activeTurnPermission.kind !== "unknown";
+  const activePermissionValue = activeTurnKnown
+    ? activeTurnPermission.kind === "preset" ? activeTurnPermission.preset : "default"
+    : basePermissionValue;
   const effectivePermissionTitle = !codex && acpPermissionMode
     ? t(acpPermissionMode.name)
     : permissionTitle;
-  const effectivePermissionLabel = codex
-    ? selectedPermissionName
-    : acpPermissionMode
-      ? t(
-          acpPermissionMode.choices.find((choice) => choice.value === activePermissionValue)?.name ??
-            acpPermissionMode.name,
-        )
-      : selectedPermissionName;
-  const permissionDisabled = busy || !connected || (!codex && Boolean(acpModeDisabled));
+  const basePermissionDisplayLabel = !codex && acpPermissionMode
+    ? t(acpPermissionMode.choices.find((choice) => choice.value === basePermissionValue)?.name ?? acpPermissionMode.name)
+    : basePermissionLabel;
+  const effectivePermissionLabel = activeTurnKnown
+    ? activeTurnPermission.kind === "preset"
+      ? t(codexPermissionLabels[activeTurnPermission.preset])
+      : t("默认")
+    : basePermissionDisplayLabel;
+  const permissionDisabled = busy || !connected || permissionBlocked || (!codex && Boolean(acpModeDisabled));
   const permissionDisabledTitle = codex
-    ? offline ?? (codexSetup.saving ? t("正在保存权限…") : undefined)
+    ? offline ?? (codexSetup.saving ? t("正在切换权限…") : permissionBlocked ? t("请先处理当前提问或表单") : undefined)
     : acpModeDisabled;
-  const permissionHint = codex && session && turnInProgress ? t("权限更改从下一轮生效。") : undefined;
-  const [permissionRestartError, setPermissionRestartError] = useState<string>();
-  useEffect(() => {
-    setPermissionRestartError(undefined);
-  }, [savedNativePreset, session?.turnId, sessionId]);
-  const canRestartFor = (preset: CodexPermissionPreset) => Boolean(
-    codex && session && connected && !stopping && !codexSetup.saving && turnInProgress
-    && session.nativeSessionId?.trim() && session.turnId
-    && (activeTurnPermission.kind === "default"
-      || (activeTurnPermission.kind === "preset" && activeTurnPermission.preset !== preset)),
-  );
-  const restartAvailable = Boolean(savedNativePreset && canRestartFor(savedNativePreset));
-  const permissionRestartAction = restartAvailable && savedNativePreset ? {
-    label: t("停止本轮并继续"),
-    description: t("会中断当前工具，并在原会话用「{0}」继续。", t(codexPermissionLabels[savedNativePreset])),
-    pending: codexSetup.restartPending,
-    error: permissionRestartError,
-    onRestart: () => { void handleRestartWithPermissions(); },
-  } : undefined;
-
-  async function handleRestartWithPermissions() {
-    if (!savedNativePreset || !restartAvailable) return;
-    setPermissionRestartError(undefined);
-    const result = await codexSetup.restartWithPermissions(savedNativePreset);
-    if (!result.ok) setPermissionRestartError(result.error ?? t("无法停止本轮，请重试。"));
-  }
+  const permissionHint = canAutoRestart ? t("切换权限会中断当前工具并自动继续。") : undefined;
 
   async function handleSelectUnifiedPermission(value: string) {
-    if (permissionDisabled || !permissionOptions.some((option) => option.value === value)) return false;
-    if (session && targetFlushPromiseRef.current) {
-      await targetFlushPromiseRef.current.catch(() => undefined);
-      if (!mounted.current) return false;
-    }
-    if (codex) {
-      const saved = await codexSetup.choosePermission(value);
-      if (saved && permissionHint) {
-        toast(t(isCodexPermissionPreset(value) && canRestartFor(value)
-          ? "权限已保存，本轮不变。可在权限菜单中「停止本轮并继续」。"
-          : "权限已保存，将从下一轮生效。"), "success");
+    if (permissionDisabled || (permissionSwitchLock.current && permissionSwitchLock.current.sessionId === sessionId)
+      || !permissionOptions.some((option) => option.value === value)) return false;
+    if (value === activePermissionValue) return true;
+    if (!codex) {
+      if (session && targetFlushPromiseRef.current) {
+        await targetFlushPromiseRef.current.catch(() => undefined);
+        if (!mounted.current) return false;
       }
-      return saved;
+      return acpPermissionMode ? acpSetup.chooseOption(acpPermissionMode.id, value) : false;
     }
-    return acpPermissionMode ? acpSetup.chooseOption(acpPermissionMode.id, value) : false;
+    const token = ++permissionSwitchSeq.current;
+    permissionSwitchLock.current = { sessionId, token };
+    const targetSessionId = sessionId;
+    try {
+      if (session && targetFlushPromiseRef.current) {
+        await targetFlushPromiseRef.current.catch(() => undefined);
+        if (!mounted.current || liveSessionIdRef.current !== targetSessionId) return false;
+      }
+      const result = await codexSetup.choosePermission(value, { restartTurn: canAutoRestart });
+      if (!mounted.current || liveSessionIdRef.current !== targetSessionId || result.stale) return false;
+      if (!result.ok) {
+        toast(t(result.error ?? "切换权限失败，请重试。"), "error");
+        return false;
+      }
+      return true;
+    } finally {
+      if (permissionSwitchLock.current?.token === token) permissionSwitchLock.current = undefined;
+    }
   }
   const nativeItems: ComposerPaletteItem[] = nativeCommands
     .filter((command) => !command.name.startsWith("$"))
@@ -1314,7 +1306,7 @@ function SessionComposer(props: ConversationComposerProps) {
     }] : []),
     ...(showPermissions ? [{
       id: "permissions", title: permissionTitle, command: hasCodexNativePermissions ? "/permissions" : undefined, icon: "status" as const, submenu: true,
-      detail: selectedPermissionName,
+      detail: effectivePermissionLabel,
       description: permissionHint,
       disabled: permissionDisabled,
       disabledReason: permissionDisabledTitle,
@@ -1333,7 +1325,7 @@ function SessionComposer(props: ConversationComposerProps) {
       ...item, section: standalone ? providerName : "Agenta",
       command: nativeCommands.some((command) => `/${command.name}` === item.command) ? undefined : item.command,
     })),
-    ...(codex && (selectedModel?.codexFast || selectedFast) ? [{
+    ...(supportsFast ? [{
       id: "fast", title: t("快速模式"), command: "/fast", icon: "fast" as const, section: providerName,
       description: t(selectedFast ? "恢复标准速度" : "下一轮使用快速服务档"),
       checked: selectedFast, disabled: busy || !connected, disabledReason: offline,
@@ -1413,7 +1405,7 @@ function SessionComposer(props: ConversationComposerProps) {
       id: value, title: t(approvalReviewerLabel[value]), icon: "status", checked: (approvalReviewer ?? session?.defaultApprovalReviewer) === value,
       description: t(value === "auto_review" ? "Codex 自己判断，结论会记录在对话里。" : "每次需要授权时都来问你。"),
     })) },
-    permissions: { title: permissionHint ? t("权限 · 下一轮") : permissionTitle, items: permissionOptions.map((option) => ({
+    permissions: { title: permissionTitle, items: permissionOptions.map((option) => ({
       id: option.value, title: option.label, icon: "status", checked: activePermissionValue === option.value,
       description: option.description, disabled: permissionDisabled, disabledReason: permissionDisabledTitle,
     })) },
@@ -1727,13 +1719,16 @@ function SessionComposer(props: ConversationComposerProps) {
           )
         : [];
       reading = false;
+      const draftFast = supportsFast
+        ? (activeDraftTarget?.fast ?? settings.fast ?? undefined)
+        : false;
       const codexOptions = !session && codex && (Object.keys(settings).length || activeDraftTarget)
         ? {
             ...settings,
             planMode: undefined,
             model: activeModelId,
             reasoningEffort: selectedEffort,
-            ...(activeDraftTarget?.fast !== undefined ? { fast: activeDraftTarget.fast } : {}),
+            ...(draftFast !== undefined ? { fast: draftFast } : {}),
           }
         : undefined;
       const acpOptions = !session && acp
@@ -2027,21 +2022,26 @@ function SessionComposer(props: ConversationComposerProps) {
     effort?: string;
     fast?: boolean;
   }) {
+    const targetModel = unifiedModels.find((entry) => entry.runtime === runtime && entry.id === modelId);
+    const targetSupportsFast = runtime === "codex" && targetModel?.codexFast === true;
+    const nextFast = runtime === "codex"
+      ? (targetSupportsFast ? (fast ?? settings.fast ?? undefined) : false)
+      : undefined;
     if (!session) {
-      setDraftOverride({ key: targetDraftKey, runtime, modelId, effort, fast });
+      setDraftOverride({ key: targetDraftKey, runtime, modelId, effort, fast: nextFast });
       if (runtime === "codex") {
         void codexSetup.update({
           ...settings,
           model: modelId,
           reasoningEffort: effort,
-          fast: fast ?? settings.fast,
+          fast: nextFast,
         });
       } else if ((runtime === "dsh" || runtime === "antigravity") && modelId !== acpSetup.model) {
         void acpSetup.chooseModel(modelId);
       }
       return;
     }
-    pendingTargetRef.current = { runtime, modelId, effort, fast };
+    pendingTargetRef.current = { runtime, modelId, effort, fast: nextFast };
     await flushTargetQueue();
   }
 
@@ -2220,12 +2220,15 @@ function SessionComposer(props: ConversationComposerProps) {
       case "review": return openPanel("review", "commands");
       case "status": return openPanel("status", "commands");
       case "compact": void transmit("/compact", "command"); return;
-      case "fast":
+      case "fast": {
+        if (!supportsFast) break;
+        const nextFast = !selectedFast;
         if (!session && activeDraftTarget) {
-          setDraftOverride({ ...activeDraftTarget, fast: !selectedFast });
+          setDraftOverride({ ...activeDraftTarget, fast: nextFast });
         }
-        void codexSetup.update({ ...settings, model: activeModelId, reasoningEffort: selectedEffort, fast: !selectedFast });
+        void codexSetup.update({ ...settings, model: activeModelId, reasoningEffort: selectedEffort, fast: nextFast });
         break;
+      }
       case "chat": onUseTemporary?.(); break;
       default: {
         const command = nativeCommands.find((entry) => `provider:${entry.name}` === item.id);
@@ -2551,10 +2554,6 @@ function SessionComposer(props: ConversationComposerProps) {
           permissionTitle={effectivePermissionTitle}
           permissionOptions={permissionOptions}
           permissionSelectedLabel={effectivePermissionLabel}
-          permissionCurrentMode={currentPermissionMode}
-          permissionCurrentLabel={codex && turnInProgress ? currentPermissionLabel : undefined}
-          permissionNextLabel={nextPermissionLabel}
-          permissionRestart={permissionRestartAction}
           permissionDisabled={permissionDisabled}
           permissionDisabledTitle={permissionDisabledTitle}
           permissionHint={permissionHint}
@@ -2606,10 +2605,11 @@ function SessionComposer(props: ConversationComposerProps) {
               : t("没有匹配的技能")
             : panel === "prs" ? t("没有可引用的 Pull Request")
             : undefined}
-          note={panel === "commands" && providerCommandsPending
-            ? t(!session && !acpSetup.catalog ? "正在查询运行时能力…"
-              : standalone || session?.nativeSessionId ? "当前运行时尚未上报扩展操作" : "当前可使用 Agenta 操作，扩展操作由运行时提供。")
-            : undefined} />
+          note={panel === "permissions" ? permissionHint
+            : panel === "commands" && providerCommandsPending
+              ? t(!session && !acpSetup.catalog ? "正在查询运行时能力…"
+                : standalone || session?.nativeSessionId ? "当前运行时尚未上报扩展操作" : "当前可使用 Agenta 操作，扩展操作由运行时提供。")
+              : undefined} />
       ) : null}
       <ConversationContextStrip context={draft.context} disabled={editingLocked} onOpen={openReference}
         onRemove={(reference) => setDraft((current) => ({
@@ -2871,13 +2871,9 @@ function SessionComposer(props: ConversationComposerProps) {
             {permissionOptions.length > 1 || checkingCodexPermissions ? (
               <ComposerPermissionsMenu
                 variant="context"
-                title={permissionHint ? t("权限 · 下一轮") : effectivePermissionTitle}
+                title={effectivePermissionTitle}
                 value={activePermissionValue}
                 selectedLabel={effectivePermissionLabel}
-                currentMode={currentPermissionMode}
-                currentLabel={codex && turnInProgress ? currentPermissionLabel : undefined}
-                nextLabel={nextPermissionLabel}
-                restart={permissionRestartAction}
                 options={permissionOptions}
                 hint={permissionHint}
                 disabled={checkingCodexPermissions || permissionDisabled}

@@ -258,22 +258,38 @@ async function run() {
       assert.equal((await state()).open, false);
     });
 
-    await check("stale fast mode can be cleared but unavailable capabilities cannot be enabled", async () => {
-      await reset({ activeModelId: "nova", codexFast: true });
+    await check("stale fast mode stays hidden without a fast-capable catalog model", async () => {
+      const checkedSpeeds = () => page(() => [...document.querySelectorAll(".picker-speed-segment")]
+        .map((button) => button.getAttribute("aria-checked") === "true"));
+
+      await reset({ activeModelId: "nova", activeEffort: "medium", codexFast: true });
       assert.deepEqual((await state()).levels, ["medium"]);
-      assert.deepEqual((await state()).speeds, [false, true]);
-      await click('.picker-speed-segment:last-child');
+      assert.deepEqual((await state()).speeds, []);
       assert.deepEqual((await state()).calls, []);
+      await page(() => window.modelPickerFixture.update({ busy: true }));
+      assert.deepEqual((await state()).speeds, []);
+      assert.deepEqual((await state()).calls, []);
+      await page(() => window.modelPickerFixture.update({ busy: false }));
+      assert.deepEqual((await state()).speeds, []);
+      assert.deepEqual((await state()).calls, []);
+
+      await reset({ activeModelId: "nova-plus", activeEffort: "high", codexFast: true });
+      assert.deepEqual((await state()).speeds, [false, false]);
+      assert.deepEqual(await checkedSpeeds(), [false, true]);
       await click('.picker-speed-segment:first-child');
-      assert.deepEqual((await state()).calls, [{ runtime: "codex", modelId: "nova", effort: "medium", fast: false }]);
+      assert.deepEqual((await state()).calls, [{ runtime: "codex", modelId: "nova-plus", effort: "high", fast: false }]);
+      assert.deepEqual(await checkedSpeeds(), [true, false]);
       await page(() => window.modelPickerFixture.update({ busy: true }));
       await page(() => window.modelPickerFixture.update({ busy: false }));
-      assert.deepEqual((await state()).speeds, [false, true]);
-      await page(() => window.modelPickerFixture.update({ codexFast: false }));
-      assert.deepEqual((await state()).speeds, []);
+      assert.deepEqual(await checkedSpeeds(), [false, true]);
+      await reset({ activeModelId: "nova-plus", activeEffort: "high", codexFast: false });
+      assert.deepEqual(await checkedSpeeds(), [true, false]);
+      await click('.picker-speed-segment:last-child');
+      assert.deepEqual((await state()).calls, [{ runtime: "codex", modelId: "nova-plus", effort: "high", fast: true }]);
+      assert.deepEqual(await checkedSpeeds(), [false, true]);
     });
 
-    await check("permission controls keep the caller's allowed modes and next-turn policy", async () => {
+    await check("permission controls keep the caller's allowed modes and disabled state", async () => {
       await reset({ runtimeBusy: true, permissionDisabled: false });
       await click("[data-composer-permissions-trigger]");
       const choices = await page(() => [...document.querySelectorAll('[role=menuitemradio]')]
