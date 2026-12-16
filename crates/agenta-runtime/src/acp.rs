@@ -8,6 +8,7 @@
 
 mod agenta_tools;
 
+use crate::elicitation;
 use crate::manager::{
     attachment_prompt, composer_event, native_session_event, resume_notice, status_event,
     RuntimeAttachment, RuntimeCommand, RuntimeContext, CONTINUE_IN_CONTEXT_PROMPT,
@@ -15,15 +16,15 @@ use crate::manager::{
 use crate::RuntimeEvents;
 use crate::{acp_skills, skill_catalog};
 use agenta_protocol::{
-    AcpOptionSelection, AntigravityPermissionMode, ApprovalKind, ApprovalOption, ApprovalRequest,
-    DshPermissionMode, ModelInfo, RuntimeAuthStatus, RuntimeKind, SessionEvent, SessionEventKind,
-    SessionStatus,
+    AcpOptionSelection, AntigravityPermissionMode, ApprovalElicitation, ApprovalKind,
+    ApprovalOption, ApprovalRequest, DshPermissionMode, ElicitationMode, ModelInfo,
+    RuntimeAuthStatus, RuntimeKind, SessionEvent, SessionEventKind, SessionStatus,
 };
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::Utc;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -774,6 +775,7 @@ fn antigravity_auto_allow(
         ApprovalKind::FileChange => permissions.can_write,
         ApprovalKind::Command => permissions.can_run_commands,
         ApprovalKind::UserInput => false,
+        ApprovalKind::Elicitation => false,
         ApprovalKind::Other => permissions.can_write && permissions.can_run_commands,
     }
 }
@@ -803,6 +805,7 @@ fn dsh_auto_allow(
             ApprovalKind::FileChange => permissions.can_write,
             ApprovalKind::Command => permissions.can_run_commands,
             ApprovalKind::UserInput => false,
+            ApprovalKind::Elicitation => false,
             ApprovalKind::Other => permissions.can_write && permissions.can_run_commands,
         },
     }
@@ -1019,6 +1022,10 @@ impl ProbeConnection {
                 if method == "session/request_permission" {
                     write_line(&mut self.stdin, &json!({
                         "jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}
+                    })).await?;
+                } else if method == "elicitation/create" {
+                    write_line(&mut self.stdin, &json!({
+                        "jsonrpc": "2.0", "id": id, "result": {"action": "cancel"}
                     })).await?;
                 } else {
                     respond_error_line(&mut self.stdin, id.clone()).await?;
@@ -1657,10 +1664,47 @@ async fn respond_error_line(stdin: &mut ChildStdin, id: Value) -> Result<()> {
 }
 
 struct PendingPermission {
+    approval_id: String,
+    request: ApprovalRequest,
     request_id: Value,
     options: Vec<Value>,
     kind: ApprovalKind,
     read_turn: Option<String>,
+}
+
+struct PendingElicitation {
+    approval_id: String,
+    request: ApprovalRequest,
+    request_id: Value,
+    elicitation: ApprovalElicitation,
+}
+
+enum PendingApproval {
+    Permission(PendingPermission),
+    Elicitation(PendingElicitation),
+}
+
+impl PendingApproval {
+    fn approval_id(&self) -> &str {
+        match self {
+            Self::Permission(pending) => &pending.approval_id,
+            Self::Elicitation(pending) => &pending.approval_id,
+        }
+    }
+
+    fn request(&self) -> &ApprovalRequest {
+        match self {
+            Self::Permission(pending) => &pending.request,
+            Self::Elicitation(pending) => &pending.request,
+        }
+    }
+
+    fn request_id(&self) -> &Value {
+        match self {
+            Self::Permission(pending) => &pending.request_id,
+            Self::Elicitation(pending) => &pending.request_id,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1720,7 +1764,7 @@ struct AcpClient {
     pending_question: Option<PendingAcpQuestion>,
     suppressed_question_tools: HashSet<String>,
     history_context: Option<String>,
-    pending_permissions: HashMap<String, PendingPermission>,
+    pending_permissions: VecDeque<PendingApproval>,
     antigravity_full_access: bool,
     dsh_permission_mode: Option<DshPermissionMode>,
     started_tools: HashSet<String>,
@@ -2073,18 +2117,21 @@ impl AcpClient {
             );
             if parsed != DshPermissionMode::Default {
                 let approvals = self.pending_permissions.iter()
-                    .filter(|(_, pending)| {
-                        dsh_auto_allow(
+                    .filter_map(|pending| {
+                        let PendingApproval::Permission(pending) = pending else {
+                            return None;
+                        };
+                        (dsh_auto_allow(
                             pending.kind,
                             parsed,
                             pending.kind == ApprovalKind::UserInput,
                             &ctx.agent.permissions,
-                        ) && permission_allow_option(&pending.options).is_some()
+                        ) && permission_allow_option(&pending.options).is_some())
+                            .then(|| pending.approval_id.clone())
                     })
-                    .map(|(id, _)| id.clone())
                     .collect::<Vec<_>>();
                 for approval_id in approvals {
-                    self.approve(&approval_id, "accept", tx, ctx).await?;
+                    self.approve(&approval_id, "accept", None, tx, ctx).await?;
                 }
             }
             return Ok(self.confirmation());
@@ -2112,15 +2159,18 @@ impl AcpClient {
             );
             if self.antigravity_full_access {
                 let approvals = self.pending_permissions.iter()
-                    .filter(|(_, pending)| {
-                        antigravity_auto_allow(pending.kind, self.antigravity_full_access,
+                    .filter_map(|pending| {
+                        let PendingApproval::Permission(pending) = pending else {
+                            return None;
+                        };
+                        (antigravity_auto_allow(pending.kind, self.antigravity_full_access,
                             pending.kind == ApprovalKind::UserInput, &ctx.agent.permissions)
-                            && permission_allow_option(&pending.options).is_some()
+                            && permission_allow_option(&pending.options).is_some())
+                            .then(|| pending.approval_id.clone())
                     })
-                    .map(|(id, _)| id.clone())
                     .collect::<Vec<_>>();
                 for approval_id in approvals {
-                    self.approve(&approval_id, "accept", tx, ctx).await?;
+                    self.approve(&approval_id, "accept", None, tx, ctx).await?;
                 }
             }
         }
@@ -2252,6 +2302,9 @@ impl AcpClient {
                         stop
                     }
                 };
+                // A completed prompt must not leave native elicitation requests
+                // hanging if the agent ended the turn without answering them.
+                self.cancel_pending_permissions(tx, &ctx.session_id).await;
                 let status = self.finish_prompt(tx, &ctx.session_id, stop, next_steer.is_some());
                 if let Some(steer) = next_steer {
                     self.dispatch_steer(steer, tx, ctx).await;
@@ -2759,12 +2812,15 @@ impl AcpClient {
                 {
                     if let Some(option_id) = permission_allow_option(&options)
                     {
+                        let was_head = self.pending_permissions.is_empty();
                         self.respond(id, json!({"outcome": {"outcome": "selected", "optionId": option_id}})).await?;
-                        let mut event = SessionEvent::new(session_id, 0, SessionEventKind::ApprovalResolved);
-                        event.title = Some(title.to_owned());
-                        event.status = Some("accept".into());
-                        event.data = Some(json!({"approvalId": approval_id, "decision": "accept", "automatic": true}));
-                        emit(tx, event);
+                        if was_head {
+                            let mut event = SessionEvent::new(session_id, 0, SessionEventKind::ApprovalResolved);
+                            event.title = Some(title.to_owned());
+                            event.status = Some("accept".into());
+                            event.data = Some(json!({"approvalId": approval_id, "decision": "accept", "automatic": true}));
+                            emit(tx, event);
+                        }
                         return Ok(());
                     }
                 }
@@ -2822,25 +2878,21 @@ impl AcpClient {
                     command,
                     cwd: Some(tool_cwd(&tool).unwrap_or(&ctx.cwd).to_owned()),
                     options: approval_options,
+                    elicitation: None,
                     created_at: Utc::now(),
                 };
-                self.pending_permissions.insert(
-                    approval_id,
-                    PendingPermission {
+                self.queue_approval(
+                    PendingApproval::Permission(PendingPermission {
+                        approval_id,
+                        request,
                         request_id: id,
                         options,
                         kind,
                         read_turn: read_turn.map(|turn| turn.turn_id.clone()),
-                    },
+                    }),
+                    tx,
+                    session_id,
                 );
-                let mut event =
-                    SessionEvent::new(session_id, 0, SessionEventKind::ApprovalRequested);
-                event.title = Some(request.title.clone());
-                event.text = Some(request.detail.clone());
-                event.status = Some("pending".to_string());
-                event.data = Some(serde_json::to_value(&request).unwrap_or_default());
-                emit(tx, event);
-                emit(tx, status_event(session_id, SessionStatus::WaitingApproval));
             }
             "fs/read_text_file" | "fs/write_text_file" => {
                 self.respond_error(
@@ -2859,12 +2911,63 @@ impl AcpClient {
                     .await?;
             }
             "elicitation/create" => {
-                self.respond(id, json!({"action": "decline"})).await?;
-                simple_event(
+                if self.session_id.is_some()
+                    && params["sessionId"]
+                        .as_str()
+                        .is_some_and(|id| Some(id) != self.session_id.as_deref())
+                {
+                    self.respond(id, json!({"action": "cancel"})).await?;
+                    return Ok(());
+                }
+                let parsed = elicitation::from_acp(&params);
+                elicitation::log_request(method, &id, &parsed);
+                let approval_id = id
+                    .as_str()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| id.to_string());
+                let server = parsed
+                    .server_name
+                    .clone()
+                    .unwrap_or_else(|| ctx.agent.name.clone());
+                let title = match parsed.mode {
+                    ElicitationMode::Unsupported => {
+                        format!("{server} 的授权请求不受支持")
+                    }
+                    ElicitationMode::Url => format!("{server} 请求完成授权"),
+                    ElicitationMode::Form if parsed.fields.is_empty() => {
+                        format!("{server} 请求确认")
+                    }
+                    ElicitationMode::Form => format!("{server} 请求填写表单"),
+                };
+                let detail = match (&parsed.mode, &parsed.unsupported_reason) {
+                    (ElicitationMode::Unsupported, Some(reason)) => reason.clone(),
+                    _ => params
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Agent 正在等待你的输入。")
+                        .to_string(),
+                };
+                let request = ApprovalRequest {
+                    id: approval_id.clone(),
+                    session_id: session_id.clone(),
+                    kind: ApprovalKind::Elicitation,
+                    title,
+                    detail,
+                    command: None,
+                    cwd: None,
+                    options: elicitation::approval_options(&parsed),
+                    elicitation: Some(parsed.clone()),
+                    created_at: Utc::now(),
+                };
+                self.queue_approval(
+                    PendingApproval::Elicitation(PendingElicitation {
+                        approval_id,
+                        request,
+                        request_id: id,
+                        elicitation: parsed,
+                    }),
                     tx,
                     session_id,
-                    SessionEventKind::Notice,
-                    "Agent 请求表单输入；Agenta 暂不支持，已自动拒绝。",
                 );
             }
             other => {
@@ -2880,14 +2983,48 @@ impl AcpClient {
         Ok(())
     }
 
+    fn has_pending_request(&self, request_id: &Value) -> bool {
+        self.pending_permissions
+            .iter()
+            .any(|pending| pending.request_id() == request_id)
+    }
+
+    fn queue_approval(
+        &mut self,
+        pending: PendingApproval,
+        tx: &RuntimeEvents,
+        session_id: &str,
+    ) {
+        if self.has_pending_request(pending.request_id()) {
+            return;
+        }
+        let was_empty = self.pending_permissions.is_empty();
+        let request = pending.request().clone();
+        self.pending_permissions.push_back(pending);
+        if was_empty {
+            emit_approval_request(tx, session_id, request);
+        }
+    }
+
+    fn promote_next_approval(&self, tx: &RuntimeEvents, session_id: &str) {
+        if let Some(next) = self.pending_permissions.front() {
+            emit_approval_request(tx, session_id, next.request().clone());
+        }
+    }
+
     async fn approve(
         &mut self,
         approval_id: &str,
         decision: &str,
+        content: Option<&Value>,
         tx: &RuntimeEvents,
         ctx: &RuntimeContext,
     ) -> Result<()> {
-        let Some(pending) = self.pending_permissions.remove(approval_id) else {
+        let Some(index) = self
+            .pending_permissions
+            .iter()
+            .position(|pending| pending.approval_id() == approval_id)
+        else {
             simple_event(
                 tx,
                 &ctx.session_id,
@@ -2896,59 +3033,91 @@ impl AcpClient {
             );
             return Ok(());
         };
-        let grant = decision == agenta_tools::READ_TURN && pending.read_turn.is_some() &&
-            self.active_prompt.as_ref().map(|turn| &turn.turn_id) == pending.read_turn.as_ref();
-        let selected = if grant || decision == "accept" || decision == "approved" {
-            permission_allow_option(&pending.options).and_then(|id| {
-                pending.options.iter().find(|option| option["optionId"] == id).cloned()
-            })
-        } else if decision == "decline" || decision == "rejected" {
-            pending
-                .options
-                .iter()
-                .find(|option| {
+        let (result, grant) = match &self.pending_permissions[index] {
+            PendingApproval::Permission(pending) => {
+                let grant = decision == agenta_tools::READ_TURN
+                    && pending.read_turn.is_some()
+                    && self.active_prompt.as_ref().map(|turn| &turn.turn_id)
+                        == pending.read_turn.as_ref();
+                let selected = if grant || decision == "accept" || decision == "approved" {
+                    permission_allow_option(&pending.options).and_then(|id| {
+                        pending
+                            .options
+                            .iter()
+                            .find(|option| option["optionId"] == id)
+                            .cloned()
+                    })
+                } else if decision == "decline" || decision == "rejected" {
+                    pending
+                        .options
+                        .iter()
+                        .find(|option| {
+                            option
+                                .get("kind")
+                                .and_then(Value::as_str)
+                                .map(|kind| kind.starts_with("reject"))
+                                .unwrap_or(false)
+                        })
+                        .cloned()
+                } else {
+                    pending
+                        .options
+                        .iter()
+                        .find(|option| {
+                            option.get("optionId").and_then(Value::as_str) == Some(decision)
+                        })
+                        .cloned()
+                };
+                let result = match selected.and_then(|option| {
                     option
-                        .get("kind")
+                        .get("optionId")
                         .and_then(Value::as_str)
-                        .map(|kind| kind.starts_with("reject"))
-                        .unwrap_or(false)
-                })
-                .cloned()
-        } else {
-            pending
-                .options
-                .iter()
-                .find(|option| option.get("optionId").and_then(Value::as_str) == Some(decision))
-                .cloned()
+                        .map(ToString::to_string)
+                }) {
+                    Some(option_id) => json!({
+                        "outcome": {"outcome": "selected", "optionId": option_id}
+                    }),
+                    None => json!({"outcome": {"outcome": "cancelled"}}),
+                };
+                (result, grant)
+            }
+            PendingApproval::Elicitation(pending) => {
+                if index > 0 {
+                    return Err(anyhow!("请先处理当前审批"));
+                }
+                (
+                    elicitation::acp_response(&pending.elicitation, decision, content)
+                        .map_err(|error| anyhow!(error))?,
+                    false,
+                )
+            }
         };
-        let result = match selected.and_then(|option| {
-            option
-                .get("optionId")
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-        }) {
-            Some(option_id) => json!({
-                "outcome": {"outcome": "selected", "optionId": option_id}
-            }),
-            None => json!({"outcome": {"outcome": "cancelled"}}),
-        };
-        self.respond(pending.request_id, result).await?;
+        let request_id = self.pending_permissions[index].request_id().clone();
+        self.respond(request_id, result).await?;
+        self.pending_permissions.remove(index);
         if grant {
             if let Some(turn) = self.active_prompt.as_mut() {
                 turn.allow_todo_reads = true;
             }
         }
-        let mut event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::ApprovalResolved);
-        event.title = Some("审批结果".to_string());
-        event.status = Some(decision.to_string());
-        event.data = Some(json!({"approvalId": approval_id, "decision": decision}));
-        emit(tx, event);
-        let status = if self.pending_permissions.is_empty() {
-            SessionStatus::Running
-        } else {
-            SessionStatus::WaitingApproval
-        };
-        emit(tx, status_event(&ctx.session_id, status));
+        let remaining = self.pending_permissions.len();
+        if index == 0 {
+            let mut event =
+                SessionEvent::new(&ctx.session_id, 0, SessionEventKind::ApprovalResolved);
+            event.title = Some("审批结果".to_string());
+            event.status = Some(decision.to_string());
+            event.data = Some(json!({
+                "approvalId": approval_id,
+                "decision": decision,
+                "remaining": remaining,
+            }));
+            emit(tx, event);
+            if remaining > 0 {
+                self.promote_next_approval(tx, &ctx.session_id);
+            } else {
+                emit(tx, status_event(&ctx.session_id, SessionStatus::Running));
+            }
+        }
         Ok(())
     }
 
@@ -3242,16 +3411,25 @@ impl AcpClient {
     }
 
     async fn cancel_pending_permissions(&mut self, tx: &RuntimeEvents, session_id: &str) {
-        for (id, pending) in std::mem::take(&mut self.pending_permissions) {
-            let _ = self
-                .respond(
+        for pending in std::mem::take(&mut self.pending_permissions) {
+            let (id, request_id, result, decision) = match pending {
+                PendingApproval::Permission(pending) => (
+                    pending.approval_id,
                     pending.request_id,
                     json!({"outcome": {"outcome": "cancelled"}}),
-                )
-                .await;
+                    "cancelled",
+                ),
+                PendingApproval::Elicitation(pending) => (
+                    pending.approval_id,
+                    pending.request_id,
+                    json!({"action": "cancel"}),
+                    "cancel",
+                ),
+            };
+            let _ = self.respond(request_id, result).await;
             let mut event = SessionEvent::new(session_id, 0, SessionEventKind::ApprovalResolved);
-            event.status = Some("cancelled".into());
-            event.data = Some(json!({"approvalId": id, "decision": "cancelled"}));
+            event.status = Some(decision.into());
+            event.data = Some(json!({"approvalId": id, "decision": decision}));
             emit(tx, event);
         }
     }
@@ -3272,6 +3450,16 @@ fn permission_allow_option(options: &[Value]) -> Option<&str> {
             .get("optionId")?
             .as_str()
     })
+}
+
+fn emit_approval_request(tx: &RuntimeEvents, session_id: &str, request: ApprovalRequest) {
+    let mut event = SessionEvent::new(session_id, 0, SessionEventKind::ApprovalRequested);
+    event.title = Some(request.title.clone());
+    event.text = Some(request.detail.clone());
+    event.status = Some("pending".to_string());
+    event.data = Some(serde_json::to_value(&request).unwrap_or_default());
+    emit(tx, event);
+    emit(tx, status_event(session_id, SessionStatus::WaitingApproval));
 }
 
 fn tool_command(update: &Value) -> Option<&str> {
@@ -4112,7 +4300,7 @@ pub async fn run(
         } else {
             None
         },
-        pending_permissions: HashMap::new(),
+        pending_permissions: VecDeque::new(),
         antigravity_full_access: false,
         dsh_permission_mode: None,
         started_tools: HashSet::new(),
@@ -4521,9 +4709,15 @@ pub async fn run(
                             simple_event(&tx, &session_id, SessionEventKind::Error, format!("打断失败：{error:#}"));
                         }
                     }
-                    RuntimeCommand::Approve { approval_id, decision } => {
-                        if let Err(error) = client.approve(&approval_id, &decision, &tx, &ctx).await {
-                            simple_event(&tx, &session_id, SessionEventKind::Error, format!("审批失败：{error:#}"));
+                    RuntimeCommand::Approve { approval_id, decision, content, reply } => {
+                        let result = client
+                            .approve(&approval_id, &decision, content.as_ref(), &tx, &ctx)
+                            .await;
+                        if let Err(error) = &result {
+                            tracing::warn!(error = %error, approval_id, "acp approval failed");
+                        }
+                        if let Some(reply) = reply {
+                            let _ = reply.send(result);
                         }
                     }
                     RuntimeCommand::Hibernate { native_id, reply } => {
@@ -4582,6 +4776,7 @@ pub async fn run(
                     // session as finished without emitting a terminal status.
                     None => {
                         client.finish_thought(&tx, &session_id);
+                        client.cancel_pending_permissions(&tx, &session_id).await;
                         client.finish_prompt(&tx, &session_id, "failed", false);
                         return Err(anyhow!("{} 已关闭输出", launch.label));
                     }
@@ -4589,6 +4784,7 @@ pub async fn run(
             }
             status = child.wait() => {
                 client.finish_thought(&tx, &session_id);
+                client.cancel_pending_permissions(&tx, &session_id).await;
                 let code = status.map(|s| s.code()).unwrap_or(None);
                 simple_event(
                     &tx,
@@ -4603,6 +4799,7 @@ pub async fn run(
         }
     }
     client.finish_thought(&tx, &session_id);
+    client.cancel_pending_permissions(&tx, &session_id).await;
     Ok(())
 }
 
@@ -5407,6 +5604,29 @@ done
         Ok(())
     }
 
+    #[tokio::test]
+    async fn probe_answers_elicitation_with_cancel() -> Result<()> {
+        let script = r#"
+printf '%s\n' '{"jsonrpc":"2.0","id":7,"method":"elicitation/create","params":{"sessionId":"native","message":"Need input"}}'
+IFS= read -r reply
+printf '%s\n' "$reply"
+"#;
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let stdin = child.stdin.take().unwrap();
+        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut probe = ProbeConnection { stdin, lines };
+        let echoed = probe.next_message().await?.unwrap();
+        assert_eq!(echoed["id"], 7);
+        assert_eq!(echoed["result"], json!({"action": "cancel"}));
+        child.kill().await?;
+        Ok(())
+    }
+
     #[test]
     fn acp_authentication_classifier_uses_structured_errors_and_narrow_messages() {
         let error = AcpRequestError::new(
@@ -5725,6 +5945,7 @@ done
         assert!(!antigravity_auto_allow(ApprovalKind::FileChange, true, false, &perms));
         assert!(antigravity_auto_allow(ApprovalKind::Command, true, false, &perms));
         assert!(!antigravity_auto_allow(ApprovalKind::UserInput, true, false, &perms));
+        assert!(!antigravity_auto_allow(ApprovalKind::Elicitation, true, false, &perms));
         assert!(!antigravity_auto_allow(ApprovalKind::Other, true, false, &perms));
         assert!(!antigravity_auto_allow(ApprovalKind::Command, true, true, &perms));
 
@@ -5755,6 +5976,7 @@ done
         assert!(dsh_auto_allow(ApprovalKind::Command, DshPermissionMode::FullAccess, false, &perms));
         assert!(dsh_auto_allow(ApprovalKind::Other, DshPermissionMode::FullAccess, false, &perms));
         assert!(!dsh_auto_allow(ApprovalKind::UserInput, DshPermissionMode::FullAccess, false, &perms));
+        assert!(!dsh_auto_allow(ApprovalKind::Elicitation, DshPermissionMode::FullAccess, false, &perms));
         assert!(!dsh_auto_allow(ApprovalKind::Command, DshPermissionMode::FullAccess, true, &perms));
 
         perms.can_write = false;

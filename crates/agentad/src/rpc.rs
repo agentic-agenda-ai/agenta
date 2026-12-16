@@ -818,9 +818,14 @@ async fn dispatch_inner(
             let params: ApproveParams = parse(params)?;
             state
                 .runtime_manager
-                .approve(&params.session_id, params.approval_id, params.decision)
+                .approve(
+                    &params.session_id,
+                    params.approval_id,
+                    params.decision,
+                    params.content,
+                )
                 .await
-                .map_err(internal)?;
+                .map_err(|error| invalid_params(error.to_string()))?;
             Ok(json!({"ok": true}))
         }
         "session.events" => {

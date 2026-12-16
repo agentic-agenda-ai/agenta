@@ -93,8 +93,15 @@ function CopyButton({ value, label, caption }: { value: string; label: string; c
 }
 
 function FileLink({ target, open, children }: { target: string; open: OpenFile; children: ReactNode }) {
-  return <button type="button" className="conversation-file-link chat-markdown-file-link"
-    title={target} onClick={() => open(target)}>{children}</button>;
+  // Chromium lays out buttons as atomic inline blocks even with display:inline,
+  // which breaks ordered-list wrapping around long paths.
+  return <span role="button" tabIndex={0} className="conversation-file-link chat-markdown-file-link"
+    title={target} onClick={() => open(target)}
+    onKeyDown={(event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      open(target);
+    }}>{children}</span>;
 }
 
 function fenceInfo(node: MarkdownToJSX.CodeBlockNode) {

@@ -174,7 +174,14 @@ impl RuntimeEvents {
                 _ => {}
             },
             SessionEventKind::ApprovalRequested => a.approval = true,
-            SessionEventKind::ApprovalResolved => a.approval = false,
+            SessionEventKind::ApprovalResolved => {
+                let remaining = event
+                    .data
+                    .as_ref()
+                    .and_then(|data| data["remaining"].as_u64())
+                    .unwrap_or(0);
+                a.approval = remaining > 0;
+            }
             SessionEventKind::QuestionRequested => a.questions += 1,
             SessionEventKind::QuestionResolved => a.questions = a.questions.saturating_sub(1),
             SessionEventKind::TurnStarted => {

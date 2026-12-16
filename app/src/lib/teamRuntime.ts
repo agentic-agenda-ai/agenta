@@ -31,6 +31,7 @@ export function approvalLabel(session: Session) {
     case "user_input": return t("待回答");
     case "command": return t("待命令审批");
     case "file_change": return t("待文件审批");
+    case "elicitation": return t("待授权");
     case "other": return t("待工具授权");
   }
 }

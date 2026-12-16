@@ -118,7 +118,7 @@ function ReviewDetails({ action, session, sessions, currentCriteria, onOpenLink,
 }) {
   const { bootstrap } = useApp();
   const [artifact, setArtifact] = useState<ConversationArtifact>();
-  const fileLink = useRef<HTMLButtonElement>(null);
+  const fileLink = useRef<HTMLElement>(null);
   const openFile = useOpenConversationFile(session, undefined, setArtifact);
   const snapshot = action.completionSnapshot;
   const checks = action.chiefReview?.checks ?? [];
@@ -220,7 +220,7 @@ function ReviewDetails({ action, session, sessions, currentCriteria, onOpenLink,
             <dt>{t(action.sessionId ? "执行 Agent 的交付说明" : "交付说明")}</dt>
             <dd className="todo-review-markdown">
               <Markdown text={action.detail} onOpenFile={openFile && ((path) => {
-                fileLink.current = document.activeElement instanceof HTMLButtonElement ? document.activeElement : null;
+                fileLink.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
                 void openFile(path);
               })} />
             </dd>

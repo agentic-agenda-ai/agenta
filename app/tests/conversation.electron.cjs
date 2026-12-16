@@ -69,7 +69,7 @@ function installFixture() {
     stat: "report.md | 1 +",
   };
   const fixture = window.fixture = {
-    calls: [], delayed: {}, hold: { "session.events": true }, fail: {}, opens: [], inspections: {}, sources,
+    calls: [], delayed: {}, hold: { "session.events": true }, fail: {}, opens: [], externalOpens: [], inspections: {}, sources,
     lastSequence: events.project.length,
     queue: { messages: [], paused: false, sendingId: null, error: null },
     fileFailure: false, clipboard: "", clipboardBlocked: false,
@@ -99,6 +99,9 @@ function installFixture() {
     },
     async openSkill(params, action) {
       fixture.opens.push({ params: JSON.parse(JSON.stringify(params)), action });
+    },
+    async openExternal(url) {
+      fixture.externalOpens.push(url);
     },
     getPathForFile: (file) => file.name,
     inspectLocalPath: (path) => new Promise((resolve) => { fixture.inspections[path] = resolve; }),
@@ -1995,6 +1998,221 @@ async function run() {
     });
     await shows('.composer-footer-permission[data-mode="full-access"]:enabled', "完全访问");
     log("CONV-DSH-PERMISSIONS");
+
+    // CONV-ELICITATION: interactive authorization cards
+    await click("nav button", "project");
+    const setApproval = (approval) => page((value) => {
+      window.fixture.update({ status: "waiting_approval", turnId: "elicitation-turn", pendingApproval: value });
+    }, approval);
+    const selectValue = (selector, value) => page((selector, value) => {
+      const element = document.querySelector(selector);
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(element, value);
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    }, selector, value);
+    const approvalOptions = [
+      { id: "accept", label: "提交并允许", tone: "primary" },
+      { id: "decline", label: "拒绝", tone: "danger" },
+      { id: "cancel", label: "取消", tone: "default" },
+    ];
+
+    await setApproval({
+      id: "elicit-simple", sessionId: "project", kind: "elicitation", title: "请求确认",
+      detail: "Allow calendar access?", command: null, cwd: null,
+      options: [
+        { id: "accept", label: "本次允许", tone: "primary" },
+        { id: "decline", label: "拒绝", tone: "danger" },
+        { id: "cancel", label: "取消", tone: "default" },
+      ],
+      elicitation: {
+        mode: "form", serverName: "calendar", rawMode: "form", url: null, fields: [], unsupportedReason: null,
+      },
+      createdAt: "2026-12-16T00:00:00Z",
+    });
+    await shows(".approval-card h3", "calendar · 请求确认");
+    await shows(".approval-card .todo-approval-detail", "Allow calendar access?");
+    await shows(".approval-actions", "本次允许");
+    await shows(".approval-actions", "拒绝");
+    await shows(".approval-actions", "取消");
+    const simpleApprovals = await count("session.approve");
+    await click(".approval-actions button", "本次允许");
+    await until((previous) => window.fixture.calls.filter((call) => call.method === "session.approve").length > previous,
+      simpleApprovals);
+    assert.deepEqual(await lastCall("session.approve"), {
+      sessionId: "project", approvalId: "elicit-simple", decision: "accept",
+    });
+
+    const elicitationFields = [
+      { name: "name", label: "Name", kind: "string", required: true, minLength: 2, maxLength: 5, defaultValue: "Ada", options: [] },
+      { name: "email", label: "Email", kind: "string", required: false, format: "email", options: [] },
+      { name: "count", label: "Count", kind: "integer", required: true, minimum: 1, maximum: 3, defaultValue: 2, options: [] },
+      { name: "enabled", label: "Enabled", kind: "boolean", required: false, defaultValue: true, options: [] },
+      { name: "color", label: "Color", kind: "single_select", required: true, options: [
+        { value: "blue", label: "Blue" }, { value: "red", label: "Red" },
+      ] },
+      { name: "tags", label: "Tags", kind: "multi_select", required: true, minItems: 1, maxItems: 2, options: [
+        { value: "a", label: "Alpha" }, { value: "b", label: "Beta" },
+      ] },
+    ];
+    await setApproval({
+      id: "elicit-form", sessionId: "project", kind: "elicitation", title: "请求填写表单",
+      detail: "Allow calendar access?", command: null, cwd: null, options: approvalOptions,
+      elicitation: {
+        mode: "form", serverName: "calendar", rawMode: "form", url: null,
+        fields: elicitationFields, unsupportedReason: null,
+      },
+      createdAt: "2026-12-16T00:00:00Z",
+    });
+    await exists('.approval-elicitation-fields input[name="name"]');
+    assert.equal(await page(() => document.querySelector('input[name="name"]').value), "Ada");
+    assert.equal(await page(() => document.querySelector('input[name="count"]').value), "2");
+    assert.equal(await page(() => document.querySelector('input[name="enabled"]').checked), true);
+    assert.equal(await page(() => document.querySelector('select[name="color"]').value), "");
+    assert.equal(await page(() => document.querySelector('select[name="color"] option').textContent), "请选择…");
+    const beforeInvalid = await count("session.approve");
+    await fill('input[name="name"]', "");
+    await click(".approval-actions button", "提交并允许");
+    await shows(".approval-card [role=alert]", "字段 Name 不能为空");
+    assert.equal(await count("session.approve"), beforeInvalid);
+    await fill('input[name="name"]', "Ada");
+    await selectValue('select[name="color"]', "blue");
+    await click(".approval-elicitation-fields label", "Alpha");
+    await click(".approval-actions button", "提交并允许");
+    await until((previous) => window.fixture.calls.filter((call) => call.method === "session.approve").length > previous,
+      beforeInvalid);
+    assert.deepEqual(await lastCall("session.approve"), {
+      sessionId: "project", approvalId: "elicit-form", decision: "accept",
+      content: { name: "Ada", count: 2, enabled: true, color: "blue", tags: ["a"] },
+    });
+
+    await setApproval({
+      id: "elicit-retry", sessionId: "project", kind: "elicitation", title: "重试表单",
+      detail: "Retry the calendar form.", command: null, cwd: null, options: approvalOptions,
+      elicitation: {
+        mode: "form", serverName: "calendar", rawMode: "form", url: null,
+        fields: elicitationFields, unsupportedReason: null,
+      },
+      createdAt: "2026-12-16T00:00:00Z",
+    });
+    await exists('input[name="name"]');
+    await fill('input[name="name"]', "Grace");
+    await selectValue('select[name="color"]', "red");
+    await click(".approval-elicitation-fields label", "Beta");
+    await page(() => { window.fixture.fail["session.approve"] = 1; });
+    await click(".approval-actions button", "提交并允许");
+    await shows(".approval-actions [role=alert]", "无法提交审批决定");
+    await shows(".approval-actions [role=alert]", "Fixture request failed");
+    assert.equal(await page(() => document.querySelector('input[name="name"]').value), "Grace");
+    assert.equal(await page(() => document.querySelector('select[name="color"]').value), "red");
+    assert.equal(await page(() => [...document.querySelectorAll('input[name="tags"]')]
+      .filter((input) => input.checked).map((input) => input.value).join(",")), "b");
+    assert.equal(await page(() => document.querySelector(".approval-actions button").disabled), false);
+    const afterFailure = await count("session.approve");
+    await click(".approval-actions button", "提交并允许");
+    await until((previous) => window.fixture.calls.filter((call) => call.method === "session.approve").length > previous,
+      afterFailure);
+    assert.deepEqual(await lastCall("session.approve"), {
+      sessionId: "project", approvalId: "elicit-retry", decision: "accept",
+      content: { name: "Grace", count: 2, enabled: true, color: "red", tags: ["b"] },
+    });
+
+    await setApproval({
+      id: "elicit-decline", sessionId: "project", kind: "elicitation", title: "拒绝表单",
+      detail: "Decline without filling the form.", command: null, cwd: null, options: approvalOptions,
+      elicitation: {
+        mode: "form", serverName: "calendar", rawMode: "form", url: null,
+        fields: elicitationFields, unsupportedReason: null,
+      },
+      createdAt: "2026-12-16T00:00:00Z",
+    });
+    await fill('input[name="name"]', "");
+    const beforeDecline = await count("session.approve");
+    await click(".approval-actions button", "拒绝");
+    await until((previous) => window.fixture.calls.filter((call) => call.method === "session.approve").length > previous,
+      beforeDecline);
+    assert.deepEqual(await lastCall("session.approve"), {
+      sessionId: "project", approvalId: "elicit-decline", decision: "decline",
+    });
+
+    const authorizationUrl = "https://example.com/oauth/authorize?token=secret#frag";
+    await setApproval({
+      id: "elicit-url", sessionId: "project", kind: "elicitation", title: "请求完成授权",
+      detail: "Open the authorization page.", command: null, cwd: null,
+      options: [
+        { id: "accept", label: "已完成授权", tone: "primary" },
+        { id: "decline", label: "拒绝", tone: "danger" },
+        { id: "cancel", label: "取消", tone: "default" },
+      ],
+      elicitation: {
+        mode: "url", serverName: "calendar", rawMode: "url", url: authorizationUrl,
+        fields: [], unsupportedReason: null,
+      },
+      createdAt: "2026-12-16T00:00:00Z",
+    });
+    await shows(".approval-card", "example.com/oauth/authorize");
+    const urlCardText = await page(() => document.querySelector(".approval-card").innerText);
+    assert.equal(urlCardText.includes("token=secret"), false);
+    assert.equal(urlCardText.includes("#frag"), false);
+    const opensBefore = await page(() => window.fixture.externalOpens.length);
+    await click(".approval-card button", "打开授权链接");
+    await until((previous) => window.fixture.externalOpens.length > previous, opensBefore);
+    assert.equal(await page(() => window.fixture.externalOpens.at(-1)), authorizationUrl);
+    const beforeUrlAccept = await count("session.approve");
+    await click(".approval-actions button", "已完成授权");
+    await until((previous) => window.fixture.calls.filter((call) => call.method === "session.approve").length > previous,
+      beforeUrlAccept);
+    assert.deepEqual(await lastCall("session.approve"), {
+      sessionId: "project", approvalId: "elicit-url", decision: "accept",
+    });
+
+    await setApproval({
+      id: "elicit-url-decline", sessionId: "project", kind: "elicitation", title: "再次授权",
+      detail: "Open the authorization page again.", command: null, cwd: null,
+      options: [
+        { id: "accept", label: "已完成授权", tone: "primary" },
+        { id: "decline", label: "拒绝", tone: "danger" },
+        { id: "cancel", label: "取消", tone: "default" },
+      ],
+      elicitation: {
+        mode: "url", serverName: "calendar", rawMode: "url", url: authorizationUrl,
+        fields: [], unsupportedReason: null,
+      },
+      createdAt: "2026-12-16T00:00:00Z",
+    });
+    const beforeUrlDecline = await count("session.approve");
+    await click(".approval-actions button", "拒绝");
+    await until((previous) => window.fixture.calls.filter((call) => call.method === "session.approve").length > previous,
+      beforeUrlDecline);
+    assert.deepEqual(await lastCall("session.approve"), {
+      sessionId: "project", approvalId: "elicit-url-decline", decision: "decline",
+    });
+
+    const unsupportedReason = "该请求包含不支持的字段：嵌套对象";
+    await setApproval({
+      id: "elicit-unsupported", sessionId: "project", kind: "elicitation", title: "请求授权",
+      detail: unsupportedReason, command: null, cwd: null,
+      options: [
+        { id: "decline", label: "拒绝", tone: "danger" },
+        { id: "cancel", label: "取消", tone: "default" },
+      ],
+      elicitation: {
+        mode: "unsupported", serverName: "calendar", rawMode: "object", url: null,
+        fields: [], unsupportedReason,
+      },
+      createdAt: "2026-12-16T00:00:00Z",
+    });
+    await shows(".approval-card", unsupportedReason);
+    const unsupportedText = await page(() => document.querySelector(".approval-card").innerText);
+    assert.equal(unsupportedText.split(unsupportedReason).length - 1, 1);
+    assert.equal(await page(() => [...document.querySelectorAll(".approval-actions button")]
+      .some((button) => button.textContent.includes("提交并允许") || button.textContent.includes("本次允许"))), false);
+    const beforeUnsupported = await count("session.approve");
+    await click(".approval-actions button", "拒绝");
+    await until((previous) => window.fixture.calls.filter((call) => call.method === "session.approve").length > previous,
+      beforeUnsupported);
+    assert.deepEqual(await lastCall("session.approve"), {
+      sessionId: "project", approvalId: "elicit-unsupported", decision: "decline",
+    });
+    log("CONV-ELICITATION");
   } finally {
     win.destroy();
   }

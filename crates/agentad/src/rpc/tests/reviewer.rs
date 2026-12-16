@@ -224,11 +224,11 @@ async fn busy_codex_permission_changes_preserve_the_active_turn_and_approval() {
     ] {
         session.status = status;
         session.turn_id = (status != SessionStatus::Starting).then(|| "current-turn".into());
-        session.pending_approval = (status == SessionStatus::WaitingApproval).then(|| ApprovalRequest {
+        session.pending_approval = (status == SessionStatus::WaitingApproval).then(|| Box::new(ApprovalRequest {
             id: "existing-approval".into(), session_id: session.id.clone(), kind: ApprovalKind::Other,
             title: "Pending tool".into(), detail: String::new(), command: None, cwd: None,
-            options: vec![], created_at: Utc::now(),
-        });
+            options: vec![], elicitation: None, created_at: Utc::now(),
+        }));
         state.store.save_session(&session).await.unwrap();
         let change = dispatch(&state, "session.configurePermissions", Some(json!({
             "sessionId": session.id, "mode": mode,
@@ -335,11 +335,11 @@ async fn stopped_antigravity_modes_are_validated_and_persisted() {
     assert!(saved.acp_options.as_ref().unwrap().iter().any(|selection| selection.config_id == "mode" && selection.value == "plan"));
     let mut pending = saved;
     pending.status = SessionStatus::WaitingApproval;
-    pending.pending_approval = Some(ApprovalRequest {
+    pending.pending_approval = Some(Box::new(ApprovalRequest {
         id: "question".into(), session_id: pending.id.clone(), kind: ApprovalKind::Other,
         title: "Choose an option".into(), detail: String::new(), command: None, cwd: None,
-        options: vec![], created_at: Utc::now(),
-    });
+        options: vec![], elicitation: None, created_at: Utc::now(),
+    }));
     state.store.save_session(&pending).await.unwrap();
     let mut receipt = SessionEvent::new(&session.id, 0, SessionEventKind::ApprovalResolved);
     receipt.data = Some(json!({"approvalId": "another-tool", "decision": "accept", "automatic": true}));

@@ -100,6 +100,7 @@ fn approval(
                 tone: "danger".to_string(),
             },
         ],
+        elicitation: None,
         created_at: Utc::now(),
     };
     let mut event = SessionEvent::new(session_id, 0, SessionEventKind::ApprovalRequested);
@@ -322,10 +323,18 @@ pub async fn run(
             RuntimeCommand::Approve {
                 approval_id,
                 decision,
+                reply,
+                ..
             } => {
                 if pending_approval.as_deref() != Some(approval_id.as_str()) {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(()));
+                    }
                     notice(&tx, &session_id, "这个审批已经处理过了。");
                     continue;
+                }
+                if let Some(reply) = reply {
+                    let _ = reply.send(Ok(()));
                 }
                 pending_approval = None;
                 let mut resolved =

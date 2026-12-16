@@ -207,8 +207,18 @@ export default function StandaloneChat({
     }
   }
 
-  async function approve(target: Session, approvalId: string, decision: string) {
-    await rpc("session.approve", { sessionId: target.id, approvalId, decision });
+  async function approve(
+    target: Session,
+    approvalId: string,
+    decision: string,
+    content?: Record<string, unknown>,
+  ) {
+    await rpc("session.approve", {
+      sessionId: target.id,
+      approvalId,
+      decision,
+      ...(content !== undefined ? { content } : {}),
+    });
     void refresh().catch(() => {});
     return true;
   }

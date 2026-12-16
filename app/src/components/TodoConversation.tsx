@@ -2920,7 +2920,12 @@ type ConversationApprovalProps = {
   session: Session;
   requester?: string;
   busy?: boolean;
-  onApprove: (session: Session, approvalId: string, decision: string) => void | Promise<void | boolean>;
+  onApprove: (
+    session: Session,
+    approvalId: string,
+    decision: string,
+    content?: Record<string, unknown>,
+  ) => void | Promise<void | boolean>;
 };
 
 export function ConversationApproval(props: ConversationApprovalProps) {
@@ -2937,19 +2942,22 @@ function PendingConversationApproval({ session, pending, requester, busy, onAppr
   const [submitting, setSubmitting] = useState(false);
   const [submitted, setSubmitted] = useState(false);
   const [failed, setFailed] = useState(false);
+  const [failureMessage, setFailureMessage] = useState<string>();
   const approvalInFlight = useRef(false);
   const disabled = connection !== "online" || submitting || submitted || busy;
 
-  async function decide(decision: string) {
+  async function decide(decision: string, content?: Record<string, unknown>) {
     if (disabled || approvalInFlight.current) return;
     approvalInFlight.current = true;
     setSubmitting(true);
     setFailed(false);
+    setFailureMessage(undefined);
     try {
       // Legacy handlers can handle an RPC error internally and return void.
-      if (await onApprove(session, pending.id, decision) === true) setSubmitted(true);
-    } catch {
+      if (await onApprove(session, pending.id, decision, content) === true) setSubmitted(true);
+    } catch (error) {
       setFailed(true);
+      setFailureMessage(error instanceof Error && error.message ? error.message : undefined);
     } finally {
       approvalInFlight.current = false;
       setSubmitting(false);
@@ -2964,8 +2972,9 @@ function PendingConversationApproval({ session, pending, requester, busy, onAppr
       submitting={submitting}
       submitted={submitted}
       failed={failed}
+      errorMessage={failureMessage}
       online={connection === "online"}
-      onDecide={(decision) => void decide(decision)}
+      onDecide={(decision, content) => void decide(decision, content)}
     />
   );
 }

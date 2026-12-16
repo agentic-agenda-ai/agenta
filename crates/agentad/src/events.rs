@@ -190,16 +190,24 @@ pub(crate) async fn record_locked(
             SessionEventKind::ApprovalRequested if current => {
                 if let Some(data) = event.data.clone() {
                     if let Ok(request) = serde_json::from_value::<ApprovalRequest>(data) {
-                        session.pending_approval = Some(request);
+                        session.pending_approval = Some(Box::new(request));
                     }
                 }
             }
             SessionEventKind::ApprovalResolved if current => {
                 let resolved_id = event.data.as_ref().and_then(|data| data.get("approvalId")).and_then(serde_json::Value::as_str);
+                let remaining = event
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("remaining"))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
                 if session.pending_approval.as_ref().is_none_or(|pending| resolved_id.is_none_or(|id| pending.id == id)) {
-                    session.pending_approval = None;
-                    if session.status == SessionStatus::WaitingApproval {
-                        session.status = SessionStatus::Running;
+                    if remaining == 0 {
+                        session.pending_approval = None;
+                        if session.status == SessionStatus::WaitingApproval {
+                            session.status = SessionStatus::Running;
+                        }
                     }
                 }
             }

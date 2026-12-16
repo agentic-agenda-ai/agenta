@@ -1564,15 +1564,26 @@ export function MainWindow() {
     return () => setRetainedApprovalTodo((current) => current === retention ? null : current);
   }
 
-  async function approve(session: Session, approvalId: string, decision: string) {
+  async function approve(
+    session: Session,
+    approvalId: string,
+    decision: string,
+    content?: Record<string, unknown>,
+  ) {
     const revertSelection = retainTodoForDecision(session.todoId);
     try {
-      await rpc("session.approve", { sessionId: session.id, approvalId, decision });
-    } catch {
+      await rpc("session.approve", {
+        sessionId: session.id,
+        approvalId,
+        decision,
+        ...(content !== undefined ? { content } : {}),
+      });
+    } catch (error) {
       revertSelection();
-      return;
+      throw error;
     }
     await refresh().catch(() => {});
+    return true;
   }
 
   async function resolveAction(action: PendingAction, params: ResolveActionParams) {

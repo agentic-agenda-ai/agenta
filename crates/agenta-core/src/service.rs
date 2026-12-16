@@ -2435,7 +2435,7 @@ mod tests {
         }
 
         let mut session = save_running_codex(&store, "snapshot-approval").await;
-        session.pending_approval = Some(agenta_protocol::ApprovalRequest {
+        session.pending_approval = Some(Box::new(agenta_protocol::ApprovalRequest {
             id: "approval".into(),
             session_id: session.id.clone(),
             kind: agenta_protocol::ApprovalKind::Command,
@@ -2444,8 +2444,9 @@ mod tests {
             command: None,
             cwd: None,
             options: Vec::new(),
+            elicitation: None,
             created_at: Utc::now(),
-        });
+        }));
         store.save_session(&session).await.unwrap();
         assert_eq!(recover_active_sessions(&store).await.unwrap(), 1);
         let session = store.get_session(&session.id).await.unwrap().unwrap();

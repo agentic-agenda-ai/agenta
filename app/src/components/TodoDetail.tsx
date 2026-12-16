@@ -183,7 +183,12 @@ export function TodoDetail({
   setSelectedSessionId: Dispatch<SetStateAction<string | null>>;
   conversationRequest: number;
   followNextStep: boolean;
-  onApprove: (session: Session, approvalId: string, decision: string) => void;
+  onApprove: (
+    session: Session,
+    approvalId: string,
+    decision: string,
+    content?: Record<string, unknown>,
+  ) => void | Promise<void | boolean>;
   onResolveAction: (action: PendingAction, params: ResolveActionParams) => Promise<PendingAction>;
   onSessionProject?: (workspace: Workspace, sessionId: string) => void;
   messageTarget?: MessageTarget & { request: number };

@@ -736,6 +736,7 @@ async function run() {
     const setField = async (selector, value) => {
       const isComposer = await page(async (selector, value) => {
         const input = document.querySelector(selector);
+        if (!input) throw new Error(`setField could not find ${selector}`);
         if (input.hasAttribute("data-composer-input")) {
           input.focus();
           const range = document.createRange();
@@ -820,11 +821,11 @@ async function run() {
     await until(() => window.innerWidth === 1200);
     await shows(`${action} .todo-review-markdown h2`, "Delivered the test evidence");
     await shows(`${action} .todo-review-markdown li code`, "cargo test");
-    await page((action) => document.querySelector(`${action} .todo-review-markdown button`).focus(), action);
-    await click(`${action} .todo-review-markdown button`, "验收报告");
+    await page((action) => document.querySelector(`${action} .todo-review-markdown .conversation-file-link`).focus(), action);
+    await click(`${action} .todo-review-markdown .conversation-file-link`, "验收报告");
     await shows('[role="dialog"] .conversation-artifact-preview h1', "Test evidence file");
     await click('[role="dialog"] .modal-head button', "×");
-    await until((action) => document.activeElement.matches(`${action} .todo-review-markdown button`), action);
+    await until((action) => document.activeElement.matches(`${action} .todo-review-markdown .conversation-file-link`), action);
     // TASK-009, TASK-010: retry history in place and distinguish a closed question from an answer.
     await shows(".todo-approvals [role=alert]", "History read unavailable");
     await click(".todo-approvals button", "重试");

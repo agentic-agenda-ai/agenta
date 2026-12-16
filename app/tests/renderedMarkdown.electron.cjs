@@ -226,6 +226,46 @@ async function run() {
       assert.equal(await page(() => window.markdownFixture.opened.at(-1)), "/tmp/report.rs:12");
     });
 
+    await check("ordered lists keep long file links inline with their trailing text", async () => {
+      const path = "/Users/bytedance/.agenta/scratch/2026-12-16/very-long-session-name/agenta-elicitation.md";
+      await render(`1. ${path}  这个问题也要解决一下`);
+      const geometry = await page(() => {
+        const link = document.querySelector("#first li .conversation-file-link");
+        if (!link) return null;
+        const item = link.closest("li");
+        const walker = document.createTreeWalker(item, NodeFilter.SHOW_TEXT);
+        let trailing;
+        while (walker.nextNode()) {
+          if (walker.currentNode.textContent.includes("这个问题也要解决一下")) {
+            trailing = walker.currentNode;
+            break;
+          }
+        }
+        if (!trailing) return null;
+        const range = document.createRange();
+        range.selectNodeContents(trailing);
+        const rects = [...link.getClientRects()];
+        return {
+          tag: link.tagName,
+          text: link.textContent,
+          rectCount: rects.length,
+          lastTop: rects.at(-1)?.top,
+          trailingTop: range.getBoundingClientRect().top,
+          itemTop: item.getBoundingClientRect().top,
+        };
+      });
+      assert.ok(geometry, "expected a rendered file link");
+      assert.equal(geometry.tag, "SPAN");
+      assert.equal(geometry.text, path);
+      assert.ok(geometry.rectCount > 1, `expected a wrapped inline link: ${JSON.stringify(geometry)}`);
+      assert.ok(Math.abs(geometry.trailingTop - geometry.lastTop) <= 2,
+        `expected trailing text on the link's last line: ${JSON.stringify(geometry)}`);
+      assert.ok(geometry.lastTop > geometry.itemTop,
+        `expected the link to wrap below the first line: ${JSON.stringify(geometry)}`);
+      await click("#first li .conversation-file-link", path);
+      assert.equal(await page(() => window.markdownFixture.opened.at(-1)), path);
+    });
+
     await check("links and images route to the file callback only when appropriate", async () => {
       const source = lines(
         "`Makefile:7-9` · [Local](file://localhost/tmp/notes%20here.md?x=1#L2C3) · ![Plot](sandbox:/mnt/data/one%23two.png)",

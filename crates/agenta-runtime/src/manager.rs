@@ -136,6 +136,8 @@ pub enum RuntimeCommand {
     Approve {
         approval_id: String,
         decision: String,
+        content: Option<serde_json::Value>,
+        reply: Option<oneshot::Sender<Result<()>>>,
     },
     Hibernate {
         native_id: Option<String>,
@@ -618,15 +620,22 @@ impl RuntimeManager {
         session_id: &str,
         approval_id: String,
         decision: String,
+        content: Option<serde_json::Value>,
     ) -> Result<()> {
+        let (reply, acknowledgement) = oneshot::channel();
         self.command(
             session_id,
             RuntimeCommand::Approve {
                 approval_id,
                 decision,
+                content,
+                reply: Some(reply),
             },
         )
-        .await
+        .await?;
+        acknowledgement
+            .await
+            .map_err(|_| anyhow!("会话已结束，未收到审批确认"))?
     }
 
     pub async fn configure_acp_model(&self, session_id: &str, model_id: String) -> Result<()> {
@@ -969,6 +978,8 @@ impl RuntimeManager {
                             let _ = cmd_tx.try_send(RuntimeCommand::Approve {
                                 approval_id: approval_id.to_string(),
                                 decision: "decline".to_string(),
+                                content: None,
+                                reply: None,
                             });
                         }
                     }

@@ -4,6 +4,7 @@ mod acp_skills;
 mod antigravity_skills;
 pub mod codex;
 pub mod detect;
+pub mod elicitation;
 pub mod fake;
 mod lifecycle;
 pub mod manager;

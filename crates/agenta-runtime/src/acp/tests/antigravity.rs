@@ -69,6 +69,17 @@ for line in sys.stdin:
         if 'expected_config' in fixture:
             assert configured == fixture['expected_config'], configured
         prompt_id = request_id
+        if fixture.get('elicitation'):
+            elicitation = fixture['elicitation']
+            params = {'sessionId': 'native', 'message': elicitation.get('message', 'Need input')}
+            if 'mode' in elicitation:
+                params['mode'] = elicitation['mode']
+            if 'url' in elicitation:
+                params['url'] = elicitation['url']
+            if 'requestedSchema' in elicitation:
+                params['requestedSchema'] = elicitation['requestedSchema']
+            send({'id': 920, 'method': 'elicitation/create', 'params': params})
+            continue
         if fixture.get('mcp'):
             ask_mcp(910, 'get_todo_context')
             continue
@@ -84,6 +95,15 @@ for line in sys.stdin:
         continue
     elif method == 'session/close':
         break
+    elif request_id == 920:
+        expected = fixture['elicitation'].get('expect', {})
+        assert request['result'].get('action') == expected.get('action', 'accept'), request['result']
+        if 'content' in expected:
+            assert request['result'].get('content') == expected['content'], request['result']
+        if expected.get('no_content'):
+            assert 'content' not in request['result'], request['result']
+        send({'id': prompt_id, 'result': {'stopReason': 'end_turn'}})
+        continue
     elif request_id in (910, 911, 912):
         assert request['result']['outcome']['optionId'] == 'once'
         if request_id == 912:
@@ -136,6 +156,8 @@ async fn first_prompt_events(ctx: RuntimeContext, fixture: Value) -> Result<Vec<
                     .send(RuntimeCommand::Approve {
                         approval_id: event.data.as_ref().unwrap()["id"].as_str().unwrap().into(),
                         decision: "accept".into(),
+                        content: None,
+                        reply: None,
                     })
                     .await?;
             }
@@ -154,6 +176,17 @@ async fn first_prompt_events(ctx: RuntimeContext, fixture: Value) -> Result<Vec<
         Ok(history)
     })
     .await?
+}
+
+async fn next_approval(
+    received: &mut crate::lifecycle::TestEvents,
+) -> SessionEvent {
+    loop {
+        let event = received.recv().await.unwrap();
+        if event.kind == SessionEventKind::ApprovalRequested {
+            return event;
+        }
+    }
 }
 
 fn confirmed_mode(events: &[SessionEvent]) -> Option<(&str, &str)> {
@@ -441,6 +474,8 @@ async fn only_approved_todo_reads_are_automatic_and_only_during_one_turn() -> Re
                         .send(RuntimeCommand::Approve {
                             approval_id: id,
                             decision: decision.into(),
+                            content: None,
+                            reply: None,
                         })
                         .await?;
                 }
@@ -502,6 +537,8 @@ async fn full_access_switch_keeps_restricted_pending_commands_manual() -> Result
             .send(RuntimeCommand::Approve {
                 approval_id: "900".into(),
                 decision: "yes".into(),
+                content: None,
+                reply: None,
             })
             .await?;
         loop {
@@ -584,6 +621,8 @@ async fn full_access_keeps_user_input_interactive() -> Result<()> {
                     .send(RuntimeCommand::Approve {
                         approval_id: event.data.unwrap()["id"].as_str().unwrap().into(),
                         decision: "accept".into(),
+                        content: None,
+                        reply: None,
                     })
                     .await?;
                 break;
@@ -698,4 +737,214 @@ async fn dsh_initial_permission_mode_applies_and_respects_restrictions() -> Resu
                 .is_some_and(|text| text.contains("受 Agent 或小组权限限制"))
     }));
     Ok(())
+}
+
+#[tokio::test]
+async fn antigravity_elicitation_form_validates_content_before_responding() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut ctx = composer_context(std::env::temp_dir());
+        ctx.initial_prompt = Some("Run the command".into());
+        let fixture = json!({
+            "modes": [],
+            "elicitation": {
+                "message": "Allow calendar access?",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {"name": {"type": "string", "minLength": 2}},
+                    "required": ["name"]
+                },
+                "expect": {"action": "accept", "content": {"name": "Ada"}}
+            }
+        });
+        let (commands, receiver) = mpsc::channel(8);
+        let (events, mut received) = crate::lifecycle::test_channel();
+        let task = tokio::spawn(run(ctx, receiver, events, startup_provider(fixture)));
+        let requested = next_approval(&mut received).await;
+        let data = requested.data.unwrap();
+        assert_eq!(data["kind"], "elicitation");
+        assert_eq!(data["elicitation"]["mode"], "form");
+        assert_eq!(data["title"], "Agent 请求填写表单");
+        let approval_id = data["id"].as_str().unwrap().to_string();
+
+        let (reply, acknowledgement) = tokio::sync::oneshot::channel();
+        commands
+            .send(RuntimeCommand::Approve {
+                approval_id: approval_id.clone(),
+                decision: "accept".into(),
+                content: Some(json!({})),
+                reply: Some(reply),
+            })
+            .await?;
+        let error = acknowledgement.await?.unwrap_err();
+        assert!(error.to_string().contains("缺少必填字段"));
+
+        let (reply, acknowledgement) = tokio::sync::oneshot::channel();
+        commands
+            .send(RuntimeCommand::Approve {
+                approval_id,
+                decision: "accept".into(),
+                content: Some(json!({"name": "Ada", "extra": 1})),
+                reply: Some(reply),
+            })
+            .await?;
+        acknowledgement.await??;
+        let mut resolved = false;
+        while let Some(event) = received.recv().await {
+            if event.kind == SessionEventKind::ApprovalResolved {
+                resolved = event.data.as_ref().is_some_and(|data| data["decision"] == "accept");
+            }
+            if event.kind == SessionEventKind::TurnCompleted {
+                break;
+            }
+        }
+        assert!(resolved);
+        commands.send(RuntimeCommand::Stop).await?;
+        task.await??;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn antigravity_elicitation_url_accept_omits_content() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut ctx = composer_context(std::env::temp_dir());
+        ctx.initial_prompt = Some("Run the command".into());
+        let fixture = json!({
+            "modes": [],
+            "elicitation": {
+                "mode": "url",
+                "url": "https://example.com/auth?token=secret",
+                "expect": {"action": "accept", "no_content": true}
+            }
+        });
+        let (commands, receiver) = mpsc::channel(8);
+        let (events, mut received) = crate::lifecycle::test_channel();
+        let task = tokio::spawn(run(ctx, receiver, events, startup_provider(fixture)));
+        let requested = next_approval(&mut received).await;
+        let data = requested.data.unwrap();
+        assert_eq!(data["elicitation"]["mode"], "url");
+        assert_eq!(data["elicitation"]["url"], "https://example.com/auth?token=secret");
+        assert_eq!(data["options"][0]["label"], "已完成授权");
+        let (reply, acknowledgement) = tokio::sync::oneshot::channel();
+        commands
+            .send(RuntimeCommand::Approve {
+                approval_id: data["id"].as_str().unwrap().into(),
+                decision: "accept".into(),
+                content: None,
+                reply: Some(reply),
+            })
+            .await?;
+        acknowledgement.await??;
+        while let Some(event) = received.recv().await {
+            if event.kind == SessionEventKind::TurnCompleted {
+                break;
+            }
+        }
+        commands.send(RuntimeCommand::Stop).await?;
+        task.await??;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn antigravity_unsupported_elicitation_only_allows_decline_or_cancel() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut ctx = composer_context(std::env::temp_dir());
+        ctx.initial_prompt = Some("Run the command".into());
+        let fixture = json!({
+            "modes": [],
+            "elicitation": {
+                "mode": "weird",
+                "requestedSchema": {"type": "object", "properties": {}},
+                "expect": {"action": "decline"}
+            }
+        });
+        let (commands, receiver) = mpsc::channel(8);
+        let (events, mut received) = crate::lifecycle::test_channel();
+        let task = tokio::spawn(run(ctx, receiver, events, startup_provider(fixture)));
+        let requested = next_approval(&mut received).await;
+        let data = requested.data.unwrap();
+        assert_eq!(data["elicitation"]["mode"], "unsupported");
+        assert!(data["elicitation"]["unsupportedReason"].as_str().unwrap().contains("不支持"));
+        assert_eq!(
+            data["options"].as_array().unwrap().iter().map(|option| option["id"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["decline", "cancel"]
+        );
+        let (reply, acknowledgement) = tokio::sync::oneshot::channel();
+        commands
+            .send(RuntimeCommand::Approve {
+                approval_id: data["id"].as_str().unwrap().into(),
+                decision: "accept".into(),
+                content: None,
+                reply: Some(reply),
+            })
+            .await?;
+        assert!(acknowledgement.await?.is_err());
+        let (reply, acknowledgement) = tokio::sync::oneshot::channel();
+        commands
+            .send(RuntimeCommand::Approve {
+                approval_id: data["id"].as_str().unwrap().into(),
+                decision: "decline".into(),
+                content: None,
+                reply: Some(reply),
+            })
+            .await?;
+        acknowledgement.await??;
+        while let Some(event) = received.recv().await {
+            if event.kind == SessionEventKind::TurnCompleted {
+                break;
+            }
+        }
+        commands.send(RuntimeCommand::Stop).await?;
+        task.await??;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn dsh_full_access_never_auto_approves_elicitation() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut ctx = composer_context(std::env::temp_dir());
+        ctx.agent.runtime = RuntimeKind::Dsh;
+        ctx.agent.permissions.can_write = true;
+        ctx.agent.permissions.can_run_commands = true;
+        ctx.agent.dsh_permission_mode = Some(DshPermissionMode::FullAccess);
+        ctx.initial_dsh_permission_mode = Some(DshPermissionMode::FullAccess);
+        ctx.initial_prompt = Some("Run the command".into());
+        let fixture = json!({
+            "modes": [],
+            "elicitation": {
+                "requestedSchema": {"type": "object", "properties": {}},
+                "expect": {"action": "accept"}
+            }
+        });
+        let (commands, receiver) = mpsc::channel(8);
+        let (events, mut received) = crate::lifecycle::test_channel();
+        let task = tokio::spawn(run(ctx, receiver, events, startup_provider(fixture)));
+        let requested = next_approval(&mut received).await;
+        let data = requested.data.unwrap();
+        assert_eq!(data["kind"], "elicitation");
+        let (reply, acknowledgement) = tokio::sync::oneshot::channel();
+        commands
+            .send(RuntimeCommand::Approve {
+                approval_id: data["id"].as_str().unwrap().into(),
+                decision: "accept".into(),
+                content: None,
+                reply: Some(reply),
+            })
+            .await?;
+        acknowledgement.await??;
+        while let Some(event) = received.recv().await {
+            if event.kind == SessionEventKind::TurnCompleted {
+                break;
+            }
+        }
+        commands.send(RuntimeCommand::Stop).await?;
+        task.await??;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await?
 }

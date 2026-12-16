@@ -86,6 +86,7 @@ dependencies = [
  "serde_yaml",
  "tokio",
  "tracing",
+ "url",
  "uuid",
  "walkdir",
 ]

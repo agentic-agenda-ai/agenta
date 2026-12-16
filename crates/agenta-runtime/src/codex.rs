@@ -1,3 +1,4 @@
+use crate::elicitation;
 use crate::manager::{
     attachment_prompt, composer_event, native_session_event, queued_user_message_event, resume_notice,
     status_event, user_message_event_with_data, PermissionUpdate, RuntimeAttachment, RuntimeCommand,
@@ -6,12 +7,12 @@ use crate::manager::{
 use crate::RuntimeEvents;
 use agenta_protocol::{
     ApprovalKind, ApprovalOption, ApprovalRequest, ApprovalReviewer, CodexPermissionPreset,
-    CodexTurnOptions, SessionEvent, SessionEventKind, SessionStatus,
+    CodexTurnOptions, ElicitationMode, SessionEvent, SessionEventKind, SessionStatus,
 };
 use anyhow::{anyhow, ensure, Context, Result};
 use chrono::Utc;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
@@ -78,8 +79,10 @@ fn is_resume_model_mismatch_warning(message: &str) -> bool {
 }
 
 struct PendingApproval {
+    request: ApprovalRequest,
     request_id: Value,
     method: String,
+    elicitation: Option<agenta_protocol::ApprovalElicitation>,
 }
 
 struct PendingQuestion {
@@ -216,7 +219,7 @@ struct CodexClient {
     composer: Map<String, Value>,
     thread_permissions: Map<String, Value>,
     model_rerouted: bool,
-    pending: HashMap<String, PendingApproval>,
+    pending: VecDeque<PendingApproval>,
     pending_questions: HashMap<String, PendingQuestion>,
     interrupting_turn: Option<(u64, String)>,
     permission_requirements_read: Option<u64>,
@@ -265,7 +268,7 @@ impl CodexClient {
             composer: Map::new(),
             thread_permissions: Map::new(),
             model_rerouted: false,
-            pending: HashMap::new(),
+            pending: VecDeque::new(),
             pending_questions: HashMap::new(),
             interrupting_turn: None,
             permission_requirements_read: None,
@@ -855,6 +858,9 @@ impl CodexClient {
                 self.native_thread_active = false;
                 self.turn_generation += 1;
                 self.interrupting_turn = None;
+                let _ = self
+                    .cancel_pending_elicitations(tx, session_id, false)
+                    .await;
                 self.pending.clear();
                 let native_turn = self.native_turn.take();
                 if status == "completed"
@@ -1025,8 +1031,28 @@ impl CodexClient {
             }
             "serverRequest/resolved" => {
                 if let Some(request_id) = params.get("requestId") {
-                    self.pending
-                        .retain(|_, approval| approval.request_id != *request_id);
+                    let position = self
+                        .pending
+                        .iter()
+                        .position(|approval| approval.request_id == *request_id);
+                    if let Some(index) = position {
+                        let pending = self.pending.remove(index).unwrap();
+                        if index == 0 {
+                            let remaining = self.pending.len();
+                            emit_approval_resolved(
+                                tx,
+                                session_id,
+                                &pending.request.id,
+                                "cancel",
+                                remaining,
+                            );
+                            if remaining > 0 {
+                                self.promote_next_approval(tx, session_id);
+                            } else {
+                                emit(tx, status_event(session_id, SessionStatus::Running));
+                            }
+                        }
+                    }
                     let question_id = self.pending_questions.iter().find_map(|(id, question)| {
                         (question.native_id == *request_id).then(|| id.clone())
                     });
@@ -1278,6 +1304,15 @@ impl CodexClient {
         let session_id = &ctx.session_id;
         match method {
             "item/commandExecution/requestApproval" | "execCommandApproval" => {
+                if !self.approval_thread_matches(&params) {
+                    let cancel = if method.starts_with("item/") {
+                        json!({"decision": "cancel"})
+                    } else {
+                        json!("abort")
+                    };
+                    self.respond(id, cancel).await?;
+                    return Ok(());
+                }
                 let approval_id = id
                     .as_str()
                     .map(ToString::to_string)
@@ -1306,19 +1341,30 @@ impl CodexClient {
                     command: Some(command),
                     cwd: Some(cwd),
                     options: approval_options(),
+                    elicitation: None,
                     created_at: Utc::now(),
                 };
-                self.pending.insert(
-                    approval_id,
+                self.queue_approval(
                     PendingApproval {
+                        request,
                         request_id: id,
                         method: method.to_string(),
+                        elicitation: None,
                     },
+                    tx,
+                    session_id,
                 );
-                emit_approval(tx, session_id, request);
-                emit(tx, status_event(session_id, SessionStatus::WaitingApproval));
             }
             "item/fileChange/requestApproval" | "applyPatchApproval" => {
+                if !self.approval_thread_matches(&params) {
+                    let cancel = if method.starts_with("item/") {
+                        json!({"decision": "cancel"})
+                    } else {
+                        json!("abort")
+                    };
+                    self.respond(id, cancel).await?;
+                    return Ok(());
+                }
                 let approval_id = id
                     .as_str()
                     .map(ToString::to_string)
@@ -1340,28 +1386,79 @@ impl CodexClient {
                         .and_then(Value::as_str)
                         .map(ToString::to_string),
                     options: approval_options(),
+                    elicitation: None,
                     created_at: Utc::now(),
                 };
-                self.pending.insert(
-                    approval_id,
+                self.queue_approval(
                     PendingApproval {
+                        request,
                         request_id: id,
                         method: method.to_string(),
+                        elicitation: None,
                     },
+                    tx,
+                    session_id,
                 );
-                emit_approval(tx, session_id, request);
-                emit(tx, status_event(session_id, SessionStatus::WaitingApproval));
             }
             "item/tool/requestUserInput" => {
                 self.request_user_input(id, params, tx, session_id).await?;
             }
             "mcpServer/elicitation/request" => {
-                self.respond(id, json!({"action": "decline"})).await?;
-                simple_event(
+                let parsed = elicitation::from_codex(&params);
+                elicitation::log_request(method, &id, &parsed);
+                if !self.approval_thread_matches(&params) {
+                    self.respond(
+                        id,
+                        json!({"action": "cancel", "content": null, "_meta": null}),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                let approval_id = id
+                    .as_str()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| id.to_string());
+                let server = parsed
+                    .server_name
+                    .clone()
+                    .unwrap_or_else(|| "MCP 服务".to_string());
+                let title = match parsed.mode {
+                    ElicitationMode::Unsupported => format!("{server} 的授权请求不受支持"),
+                    ElicitationMode::Url => format!("{server} 请求完成授权"),
+                    ElicitationMode::Form if parsed.fields.is_empty() => {
+                        format!("{server} 请求确认")
+                    }
+                    ElicitationMode::Form => format!("{server} 请求填写表单"),
+                };
+                let detail = match (&parsed.mode, &parsed.unsupported_reason) {
+                    (ElicitationMode::Unsupported, Some(reason)) => reason.clone(),
+                    _ => params
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("需要你的确认后才能继续。")
+                        .to_string(),
+                };
+                let request = ApprovalRequest {
+                    id: approval_id,
+                    session_id: session_id.clone(),
+                    kind: ApprovalKind::Elicitation,
+                    title,
+                    detail,
+                    command: None,
+                    cwd: None,
+                    options: elicitation::approval_options(&parsed),
+                    elicitation: Some(parsed.clone()),
+                    created_at: Utc::now(),
+                };
+                self.queue_approval(
+                    PendingApproval {
+                        request,
+                        request_id: id,
+                        method: method.to_string(),
+                        elicitation: Some(parsed),
+                    },
                     tx,
                     session_id,
-                    SessionEventKind::Notice,
-                    "MCP 请求输入已自动拒绝（M1 暂不支持）。",
                 );
             }
             "item/permissions/requestApproval" => {
@@ -1491,14 +1588,104 @@ impl CodexClient {
             .any(|question| question.request.blocking())
     }
 
+    fn approval_thread_matches(&self, params: &Value) -> bool {
+        params
+            .get("threadId")
+            .and_then(Value::as_str)
+            .is_none_or(|thread| self.thread_id.as_deref() == Some(thread))
+    }
+
+    fn has_pending_request(&self, request_id: &Value) -> bool {
+        self.pending
+            .iter()
+            .any(|pending| pending.request_id == *request_id)
+    }
+
+    /// New approvals only surface when they reach the queue head. The native
+    /// request stays pending until then.
+    fn queue_approval(
+        &mut self,
+        pending: PendingApproval,
+        tx: &RuntimeEvents,
+        session_id: &str,
+    ) {
+        if self.has_pending_request(&pending.request_id) {
+            return;
+        }
+        let was_empty = self.pending.is_empty();
+        let request = pending.request.clone();
+        self.pending.push_back(pending);
+        if was_empty {
+            emit_approval(tx, session_id, request);
+            emit(tx, status_event(session_id, SessionStatus::WaitingApproval));
+        }
+    }
+
+    fn promote_next_approval(&self, tx: &RuntimeEvents, session_id: &str) {
+        if let Some(next) = self.pending.front() {
+            emit_approval(tx, session_id, next.request.clone());
+            emit(tx, status_event(session_id, SessionStatus::WaitingApproval));
+        }
+    }
+
+    /// Interrupts and turn teardown must answer pending elicitations with
+    /// `cancel` before dropping them. `promote_next` re-surfaces the next
+    /// queued approval after an interrupted head, while teardown callers
+    /// clear the queue and report it as empty.
+    async fn cancel_pending_elicitations(
+        &mut self,
+        tx: &RuntimeEvents,
+        session_id: &str,
+        promote_next: bool,
+    ) -> Result<()> {
+        let mut head = None;
+        let mut index = 0;
+        while index < self.pending.len() {
+            if self.pending[index].elicitation.is_some() {
+                let pending = self.pending.remove(index).unwrap();
+                let _ = self
+                    .respond(
+                        pending.request_id,
+                        json!({"action": "cancel", "content": null, "_meta": null}),
+                    )
+                    .await;
+                if index == 0 {
+                    head = Some(pending.request);
+                }
+            } else {
+                index += 1;
+            }
+        }
+        if let Some(request) = head {
+            let remaining = self.pending.len();
+            if promote_next {
+                emit_approval_resolved(tx, session_id, &request.id, "cancel", remaining);
+                if remaining > 0 {
+                    self.promote_next_approval(tx, session_id);
+                } else if self.turn_id.is_some() {
+                    emit(tx, status_event(session_id, SessionStatus::Running));
+                }
+            } else {
+                // Callers clear the queue right after, so report it as empty.
+                emit_approval_resolved(tx, session_id, &request.id, "cancel", 0);
+            }
+        }
+        Ok(())
+    }
+
     async fn approve(
         &mut self,
         approval_id: &str,
         decision: &str,
+        content: Option<&Value>,
         tx: &RuntimeEvents,
         ctx: &RuntimeContext,
     ) -> Result<()> {
-        let Some(pending) = self.pending.remove(approval_id) else {
+        let Some(index) = self
+            .pending
+            .iter()
+            .position(|pending| pending.request.id == approval_id)
+        else {
             simple_event(
                 tx,
                 &ctx.session_id,
@@ -1507,7 +1694,18 @@ impl CodexClient {
             );
             return Ok(());
         };
+        ensure!(index == 0, "请先处理当前审批");
+        let pending = self.pending.front().unwrap();
+        let request_id = pending.request_id.clone();
         let result = match pending.method.as_str() {
+            "mcpServer/elicitation/request" => {
+                let elicitation = pending
+                    .elicitation
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("审批缺少表单定义"))?;
+                elicitation::codex_response(elicitation, decision, content)
+                    .map_err(|error| anyhow!(error))?
+            }
             "item/commandExecution/requestApproval" => json!({
                 "decision": match decision {
                     "accept" => "accept",
@@ -1534,13 +1732,15 @@ impl CodexClient {
             }),
             _ => json!({}),
         };
-        self.respond(pending.request_id, result).await?;
-        let mut event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::ApprovalResolved);
-        event.title = Some("审批结果".to_string());
-        event.status = Some(decision.to_string());
-        event.data = Some(json!({"approvalId": approval_id, "decision": decision}));
-        emit(tx, event);
-        emit(tx, status_event(&ctx.session_id, SessionStatus::Running));
+        self.respond(request_id, result).await?;
+        self.pending.pop_front();
+        let remaining = self.pending.len();
+        emit_approval_resolved(tx, &ctx.session_id, approval_id, decision, remaining);
+        if remaining > 0 {
+            self.promote_next_approval(tx, &ctx.session_id);
+        } else {
+            emit(tx, status_event(&ctx.session_id, SessionStatus::Running));
+        }
         Ok(())
     }
 
@@ -1762,6 +1962,9 @@ impl CodexClient {
     }
 
     async fn interrupt(&mut self, tx: &RuntimeEvents, ctx: &RuntimeContext) -> Result<()> {
+        let _ = self
+            .cancel_pending_elicitations(tx, &ctx.session_id, true)
+            .await;
         let turn_id = self
             .turn_id
             .clone()
@@ -2277,6 +2480,24 @@ fn emit_approval(tx: &RuntimeEvents, session_id: &str, request: ApprovalRequest)
     event.text = Some(request.detail.clone());
     event.status = Some("pending".to_string());
     event.data = Some(serde_json::to_value(&request).unwrap_or_default());
+    emit(tx, event);
+}
+
+fn emit_approval_resolved(
+    tx: &RuntimeEvents,
+    session_id: &str,
+    approval_id: &str,
+    decision: &str,
+    remaining: usize,
+) {
+    let mut event = SessionEvent::new(session_id, 0, SessionEventKind::ApprovalResolved);
+    event.title = Some("审批结果".to_string());
+    event.status = Some(decision.to_string());
+    event.data = Some(json!({
+        "approvalId": approval_id,
+        "decision": decision,
+        "remaining": remaining,
+    }));
     emit(tx, event);
 }
 
@@ -3198,9 +3419,15 @@ pub async fn run(
                             simple_event(&tx, &session_id, SessionEventKind::Error, format!("打断失败：{error:#}"));
                         }
                     }
-                    RuntimeCommand::Approve { approval_id, decision } => {
-                        if let Err(error) = client.approve(&approval_id, &decision, &tx, &ctx).await {
-                            simple_event(&tx, &session_id, SessionEventKind::Error, format!("审批失败：{error:#}"));
+                    RuntimeCommand::Approve { approval_id, decision, content, reply } => {
+                        let result = client
+                            .approve(&approval_id, &decision, content.as_ref(), &tx, &ctx)
+                            .await;
+                        if let Err(error) = &result {
+                            tracing::warn!(error = %error, approval_id, "codex approval failed");
+                        }
+                        if let Some(reply) = reply {
+                            let _ = reply.send(result);
                         }
                     }
                     RuntimeCommand::Hibernate { native_id, reply } => {
@@ -3213,6 +3440,10 @@ pub async fn run(
                     }
                     RuntimeCommand::Stop => {
                         client.cancel_questions(&tx, &session_id, |_| true);
+                        let _ = client
+                            .cancel_pending_elicitations(&tx, &session_id, false)
+                            .await;
+                        client.pending.clear();
                         let _ = child.kill().await;
                         emit(&tx, status_event(&session_id, SessionStatus::Interrupted));
                         break;
@@ -3228,11 +3459,16 @@ pub async fn run(
                     }
                     None => {
                         client.cancel_questions(&tx, &session_id, |_| true);
+                        let _ = client
+                            .cancel_pending_elicitations(&tx, &session_id, false)
+                            .await;
+                        client.pending.clear();
                         return Err(anyhow!("Codex app-server 已关闭输出"));
                     }
                 }
             }
             status = child.wait() => {
+                client.pending.clear();
                 let code = status.map(|s| s.code()).unwrap_or(None);
                 simple_event(
                     &tx,
@@ -3246,6 +3482,7 @@ pub async fn run(
         }
     }
     client.cancel_questions(&tx, &session_id, |_| true);
+    client.pending.clear();
     Ok(())
 }
 
@@ -3255,7 +3492,7 @@ mod composer_tests {
     use agenta_protocol::{Agent, Effort, RuntimeKind, Todo};
     use std::path::PathBuf;
 
-    fn context(cwd: &Path) -> RuntimeContext {
+    pub(super) fn context(cwd: &Path) -> RuntimeContext {
         RuntimeContext {
             mcp: None,
             session_id: "session".into(),
@@ -3377,7 +3614,7 @@ mod composer_tests {
         );
     }
 
-    fn wire_client() -> (
+    pub(super) fn wire_client() -> (
         CodexClient,
         tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
         tokio::process::Child,
@@ -3394,7 +3631,7 @@ mod composer_tests {
         (client, stdout, child)
     }
 
-    async fn read_wire(
+    pub(super) async fn read_wire(
         stdout: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     ) -> Value {
         serde_json::from_str(&stdout.next_line().await.unwrap().unwrap()).unwrap()
@@ -3651,14 +3888,17 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
         );
         assert!(events.try_recv().is_err());
         assert!(!client.has_blocking_question());
-        assert!(client.pending.contains_key("approval"));
+        assert!(client
+            .pending
+            .iter()
+            .any(|pending| pending.request.id == "approval"));
         assert_eq!(client.turn_id.as_deref(), Some("active"));
         assert!(client
             .answer_question(request_id, answers("Blue"), &tx, &ctx.session_id)
             .await
             .is_err());
         client
-            .approve("approval", "accept", &tx, &ctx)
+            .approve("approval", "accept", None, &tx, &ctx)
             .await
             .unwrap();
         assert_eq!(
@@ -4535,13 +4775,23 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
             .await
             .is_err());
         client.native_turn = None;
-        client.pending.insert(
-            "approval".into(),
-            PendingApproval {
-                request_id: json!("approval"),
-                method: "item/commandExecution/requestApproval".into(),
+        client.pending.push_back(PendingApproval {
+            request: ApprovalRequest {
+                id: "approval".into(),
+                session_id: ctx.session_id.clone(),
+                kind: ApprovalKind::Command,
+                title: String::new(),
+                detail: String::new(),
+                command: None,
+                cwd: None,
+                options: Vec::new(),
+                elicitation: None,
+                created_at: Utc::now(),
             },
-        );
+            request_id: json!("approval"),
+            method: "item/commandExecution/requestApproval".into(),
+            elicitation: None,
+        });
         assert!(client
             .send_steer("next", "Needs approval", &[])
             .await
@@ -5104,6 +5354,7 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
 #[cfg(all(test, unix))]
 mod skill_tests {
     use super::*;
+    use super::composer_tests::{context, read_wire, wire_client};
     use std::fs;
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
@@ -5254,6 +5505,335 @@ mod skill_tests {
             child.kill().await.unwrap();
         }
         fs::remove_dir_all(temp).unwrap();
+    }
+
+    fn elicitation_request(id: Value, thread: &str, mode: &str, schema: Value) -> Value {
+        json!({
+            "id": id,
+            "method": "mcpServer/elicitation/request",
+            "params": {
+                "threadId": thread,
+                "serverName": "calendar",
+                "mode": mode,
+                "message": "Allow calendar access?",
+                "requestedSchema": schema,
+            }
+        })
+    }
+
+    fn form_schema() -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "title": "Name", "minLength": 2},
+                "count": {"type": "integer", "minimum": 1, "maximum": 3},
+                "color": {"type": "string", "enum": ["red", "blue"]}
+            },
+            "required": ["name", "count"]
+        })
+    }
+
+    #[tokio::test]
+    async fn codex_elicitation_accepts_form_content_and_preserves_native_id() {
+        let ctx = context(&std::env::temp_dir());
+        let (mut client, mut wire, _child) = wire_client();
+        let (tx, mut events) = crate::lifecycle::test_channel();
+        client.turn_id = Some("active".into());
+
+        client
+            .handle_message(elicitation_request(json!(7), "thread", "form", form_schema()), &tx, &ctx)
+            .await
+            .unwrap();
+        let requested = events.try_recv().unwrap();
+        assert_eq!(requested.kind, SessionEventKind::ApprovalRequested);
+        let data = requested.data.unwrap();
+        assert_eq!(data["kind"], "elicitation");
+        assert_eq!(data["elicitation"]["mode"], "form");
+        assert_eq!(data["elicitation"]["fields"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            data["options"].as_array().unwrap().iter().map(|option| option["id"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["accept", "decline", "cancel"]
+        );
+        assert_eq!(events.try_recv().unwrap().status.as_deref(), Some("waiting_approval"));
+
+        // A missing required field is reported to the caller without removing
+        // the approval or writing a native response.
+        let error = client
+            .approve("7", "accept", Some(&json!({})), &tx, &ctx)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("缺少必填字段"));
+        assert_eq!(client.pending.len(), 1);
+        assert!(tokio::time::timeout(Duration::from_millis(25), wire.next_line()).await.is_err());
+
+        let error = client
+            .approve("7", "accept", Some(&json!({"name": "Ada", "count": 9})), &tx, &ctx)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("不能大于 3"));
+
+        client
+            .approve(
+                "7",
+                "accept",
+                Some(&json!({"name": "Ada", "count": 2, "color": "blue", "extra": "drop"})),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            read_wire(&mut wire).await,
+            json!({
+                "jsonrpc": "2.0", "id": 7,
+                "result": {"action": "accept", "content": {"name": "Ada", "count": 2, "color": "blue"}, "_meta": null}
+            })
+        );
+        let resolved = events.try_recv().unwrap();
+        assert_eq!(resolved.kind, SessionEventKind::ApprovalResolved);
+        assert_eq!(resolved.data.unwrap()["remaining"], 0);
+        assert_eq!(events.try_recv().unwrap().status.as_deref(), Some("running"));
+
+        // A duplicate click is idempotent and never writes a second response.
+        client.approve("7", "accept", None, &tx, &ctx).await.unwrap();
+        assert_eq!(events.try_recv().unwrap().kind, SessionEventKind::Notice);
+        assert!(tokio::time::timeout(Duration::from_millis(25), wire.next_line()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn codex_elicitation_queue_surfaces_only_the_head_and_promotes_fifo() {
+        let ctx = context(&std::env::temp_dir());
+        let (mut client, mut wire, _child) = wire_client();
+        let (tx, mut events) = crate::lifecycle::test_channel();
+        client.turn_id = Some("active".into());
+        let simple = json!({"type": "object", "properties": {}});
+
+        client
+            .handle_message(elicitation_request(json!(1), "thread", "form", simple.clone()), &tx, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(events.try_recv().unwrap().data.unwrap()["id"], "1");
+        assert_eq!(events.try_recv().unwrap().status.as_deref(), Some("waiting_approval"));
+        client
+            .handle_message(elicitation_request(json!(2), "thread", "form", simple), &tx, &ctx)
+            .await
+            .unwrap();
+        assert!(events.try_recv().is_err());
+
+        client.approve("1", "accept", None, &tx, &ctx).await.unwrap();
+        assert_eq!(read_wire(&mut wire).await["id"], 1);
+        let resolved = events.try_recv().unwrap();
+        assert_eq!(resolved.data.unwrap()["remaining"], 1);
+        let promoted = events.try_recv().unwrap();
+        assert_eq!(promoted.kind, SessionEventKind::ApprovalRequested);
+        assert_eq!(promoted.data.unwrap()["id"], "2");
+        assert_eq!(events.try_recv().unwrap().status.as_deref(), Some("waiting_approval"));
+        assert!(events.try_recv().is_err());
+
+        client.approve("2", "decline", None, &tx, &ctx).await.unwrap();
+        assert_eq!(read_wire(&mut wire).await["id"], 2);
+        let resolved = events.try_recv().unwrap();
+        assert_eq!(resolved.data.unwrap()["remaining"], 0);
+        assert_eq!(events.try_recv().unwrap().status.as_deref(), Some("running"));
+    }
+
+    #[tokio::test]
+    async fn codex_command_and_file_approvals_keep_their_legacy_replies() {
+        let ctx = context(&std::env::temp_dir());
+        let (mut client, mut wire, _child) = wire_client();
+        let (tx, mut events) = crate::lifecycle::test_channel();
+        client.turn_id = Some("active".into());
+
+        client
+            .handle_message(
+                json!({
+                    "id": "cmd",
+                    "method": "item/commandExecution/requestApproval",
+                    "params": {"threadId": "thread", "command": "ls"}
+                }),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let requested = events.try_recv().unwrap();
+        assert_eq!(requested.data.unwrap()["kind"], "command");
+        assert_eq!(events.try_recv().unwrap().status.as_deref(), Some("waiting_approval"));
+
+        client
+            .handle_message(
+                json!({
+                    "id": "file",
+                    "method": "item/fileChange/requestApproval",
+                    "params": {"threadId": "thread", "reason": "patch"}
+                }),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(events.try_recv().is_err());
+
+        client.approve("cmd", "accept", None, &tx, &ctx).await.unwrap();
+        assert_eq!(
+            read_wire(&mut wire).await,
+            json!({"jsonrpc": "2.0", "id": "cmd", "result": {"decision": "accept"}})
+        );
+        assert_eq!(events.try_recv().unwrap().data.unwrap()["remaining"], 1);
+        let promoted = events.try_recv().unwrap();
+        assert_eq!(promoted.data.unwrap()["kind"], "file_change");
+        assert_eq!(events.try_recv().unwrap().status.as_deref(), Some("waiting_approval"));
+
+        client.approve("file", "decline", None, &tx, &ctx).await.unwrap();
+        assert_eq!(
+            read_wire(&mut wire).await,
+            json!({"jsonrpc": "2.0", "id": "file", "result": {"decision": "decline"}})
+        );
+        assert_eq!(events.try_recv().unwrap().data.unwrap()["remaining"], 0);
+        assert_eq!(events.try_recv().unwrap().status.as_deref(), Some("running"));
+    }
+
+    #[tokio::test]
+    async fn codex_unsupported_elicitation_and_thread_mismatch_never_accept() {
+        let ctx = context(&std::env::temp_dir());
+        let (mut client, mut wire, _child) = wire_client();
+        let (tx, mut events) = crate::lifecycle::test_channel();
+        client.turn_id = Some("active".into());
+
+        client
+            .handle_message(elicitation_request(json!("u"), "thread", "weird", json!({})), &tx, &ctx)
+            .await
+            .unwrap();
+        let requested = events.try_recv().unwrap();
+        let data = requested.data.unwrap();
+        assert_eq!(data["elicitation"]["mode"], "unsupported");
+        assert!(data["elicitation"]["unsupportedReason"].as_str().unwrap().contains("不支持"));
+        assert_eq!(
+            data["options"].as_array().unwrap().iter().map(|option| option["id"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["decline", "cancel"]
+        );
+        assert_eq!(events.try_recv().unwrap().status.as_deref(), Some("waiting_approval"));
+        assert!(client.approve("u", "accept", None, &tx, &ctx).await.is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(25), wire.next_line()).await.is_err());
+        client.approve("u", "decline", None, &tx, &ctx).await.unwrap();
+        assert_eq!(
+            read_wire(&mut wire).await["result"],
+            json!({"action": "decline", "content": null, "_meta": null})
+        );
+        assert_eq!(events.try_recv().unwrap().kind, SessionEventKind::ApprovalResolved);
+        assert_eq!(events.try_recv().unwrap().status.as_deref(), Some("running"));
+
+        // A request for another thread is answered immediately and never queued.
+        client
+            .handle_message(elicitation_request(json!("mismatch"), "other", "form", json!({})), &tx, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_wire(&mut wire).await["result"],
+            json!({"action": "cancel", "content": null, "_meta": null})
+        );
+        assert!(events.try_recv().is_err());
+        assert!(client.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn codex_interrupt_and_server_resolution_clean_the_elicitation_queue() {
+        let ctx = context(&std::env::temp_dir());
+        let (mut client, mut wire, _child) = wire_client();
+        let (tx, mut events) = crate::lifecycle::test_channel();
+        client.turn_id = Some("active".into());
+        let simple = json!({"type": "object", "properties": {}});
+
+        client
+            .handle_message(elicitation_request(json!(1), "thread", "form", simple.clone()), &tx, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(events.try_recv().unwrap().kind, SessionEventKind::ApprovalRequested);
+        assert_eq!(events.try_recv().unwrap().status.as_deref(), Some("waiting_approval"));
+        client
+            .handle_message(elicitation_request(json!(2), "thread", "form", simple), &tx, &ctx)
+            .await
+            .unwrap();
+        assert!(events.try_recv().is_err());
+
+        client
+            .handle_notification("serverRequest/resolved", json!({"threadId": "thread", "requestId": 1}), &tx, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(events.try_recv().unwrap().data.unwrap()["remaining"], 1);
+        assert_eq!(events.try_recv().unwrap().data.unwrap()["id"], "2");
+        assert_eq!(events.try_recv().unwrap().status.as_deref(), Some("waiting_approval"));
+
+        client.interrupt(&tx, &ctx).await.unwrap();
+        assert_eq!(
+            read_wire(&mut wire).await["result"],
+            json!({"action": "cancel", "content": null, "_meta": null})
+        );
+        assert_eq!(read_wire(&mut wire).await["method"], "turn/interrupt");
+        let resolved = events.try_recv().unwrap();
+        assert_eq!(resolved.kind, SessionEventKind::ApprovalResolved);
+        assert_eq!(resolved.status.as_deref(), Some("cancel"));
+        assert_eq!(events.try_recv().unwrap().status.as_deref(), Some("running"));
+        assert!(client.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn codex_interrupt_cancels_head_elicitation_and_promotes_following_approval() {
+        let ctx = context(&std::env::temp_dir());
+        let (mut client, mut wire, _child) = wire_client();
+        let (tx, mut events) = crate::lifecycle::test_channel();
+        client.turn_id = Some("active".into());
+        let simple = json!({"type": "object", "properties": {}});
+
+        client
+            .handle_message(elicitation_request(json!(1), "thread", "form", simple), &tx, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(events.try_recv().unwrap().kind, SessionEventKind::ApprovalRequested);
+        assert_eq!(events.try_recv().unwrap().status.as_deref(), Some("waiting_approval"));
+        client
+            .handle_message(
+                json!({
+                    "id": 2,
+                    "method": "item/commandExecution/requestApproval",
+                    "params": {"threadId": "thread", "command": "ls"}
+                }),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(events.try_recv().is_err());
+        assert_eq!(client.pending.len(), 2);
+
+        client.interrupt(&tx, &ctx).await.unwrap();
+
+        assert_eq!(
+            read_wire(&mut wire).await,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {"action": "cancel", "content": null, "_meta": null}
+            })
+        );
+        assert_eq!(read_wire(&mut wire).await["method"], "turn/interrupt");
+        let resolved = events.try_recv().unwrap();
+        assert_eq!(resolved.kind, SessionEventKind::ApprovalResolved);
+        assert_eq!(resolved.status.as_deref(), Some("cancel"));
+        assert_eq!(resolved.data.as_ref().unwrap()["remaining"], 1);
+        let promoted = events.try_recv().unwrap();
+        assert_eq!(promoted.kind, SessionEventKind::ApprovalRequested);
+        assert_eq!(promoted.data.as_ref().unwrap()["id"], "2");
+        assert_eq!(promoted.data.as_ref().unwrap()["kind"], "command");
+        assert_eq!(events.try_recv().unwrap().status.as_deref(), Some("waiting_approval"));
+        assert_eq!(events.try_recv().unwrap().kind, SessionEventKind::Notice);
+        assert_eq!(client.pending.len(), 1);
+        assert_eq!(client.pending.front().unwrap().request_id, json!(2));
+
+        client.approve("2", "decline", None, &tx, &ctx).await.unwrap();
+        assert_eq!(read_wire(&mut wire).await["id"], 2);
+        assert_eq!(events.try_recv().unwrap().data.as_ref().unwrap()["remaining"], 0);
+        assert_eq!(events.try_recv().unwrap().status.as_deref(), Some("running"));
     }
 }
 

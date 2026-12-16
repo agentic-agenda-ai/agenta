@@ -49,8 +49,15 @@ while IFS= read -r frame; do
             else
                 printf '%s\n' '{"method":"turn/started","params":{"threadId":"original-thread","turn":{"id":"continued-turn","status":"inProgress"}}}'
                 printf '{"id":%s,"result":{"turn":{"id":"continued-turn","status":"inProgress"}}}\n' "$id"
-                printf '%s\n' '{"id":"approval-1","method":"item/commandExecution/requestApproval","params":{"threadId":"original-thread","turnId":"continued-turn","command":"echo ready"}}'
+                if [ -f "$fixture_dir/elicitation" ]; then
+                    printf '%s\n' '{"id":"approval-1","method":"mcpServer/elicitation/request","params":{"threadId":"original-thread","turnId":"continued-turn","serverName":"fixture","mode":"form","message":"Name?","requestedSchema":{"type":"object","properties":{"name":{"type":"string","title":"Name"}},"required":["name"]}}}'
+                else
+                    printf '%s\n' '{"id":"approval-1","method":"item/commandExecution/requestApproval","params":{"threadId":"original-thread","turnId":"continued-turn","command":"echo ready"}}'
+                fi
             fi
+            ;;
+        *'"id":"approval-1"'*'"action":"accept"'*'"content":'*)
+            printf '%s\n' '{"method":"turn/completed","params":{"threadId":"original-thread","turn":{"id":"continued-turn","status":"completed"}}}'
             ;;
         *'"id":"approval-1"'*'"decision":"accept"'*)
             printf '%s\n' '{"method":"turn/completed","params":{"threadId":"original-thread","turn":{"id":"continued-turn","status":"completed"}}}'
@@ -228,7 +235,7 @@ async fn wait_for_approval(
         loop {
             if let ServerEvent::SessionUpserted { session } = updates.recv().await.unwrap() {
                 if session.id == session_id && session.status == SessionStatus::WaitingApproval {
-                    break session.pending_approval.unwrap();
+                    break *session.pending_approval.unwrap();
                 }
             }
         }
@@ -344,6 +351,89 @@ async fn model_switch_resumes_the_original_codex_thread_with_the_new_model() {
         .text
         .as_deref()
         .is_none_or(|text| !text.starts_with("This session was recorded with model"))));
+
+    consumer.abort();
+    let _ = consumer.await;
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn session_approve_forwards_elicitation_content_and_rejects_invalid_forms() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut session = codex_worktree_before_turn(&state).await;
+    session.status = SessionStatus::WaitingInput;
+    state.store.save_session(&session).await.unwrap();
+    let bin = state.home.join("bin");
+    fs::write(bin.join("elicitation"), "").await.unwrap();
+
+    let mut updates = state.broadcast_tx.subscribe();
+    dispatch(
+        &state,
+        "session.send",
+        Some(json!({"sessionId": session.id, "text": "Need approval"})),
+    )
+    .await
+    .unwrap();
+    let pending = wait_for_approval(&mut updates, &session.id).await;
+    assert_eq!(pending.kind, agenta_protocol::ApprovalKind::Elicitation);
+    let elicitation = pending.elicitation.as_ref().unwrap();
+    assert_eq!(elicitation.mode, agenta_protocol::ElicitationMode::Form);
+    assert_eq!(elicitation.fields.len(), 1);
+    assert_eq!(elicitation.fields[0].name, "name");
+    assert!(elicitation.fields[0].required);
+
+    // Invalid form content is surfaced to the caller and leaves the approval
+    // pending so the user can correct it.
+    let error = dispatch(
+        &state,
+        "session.approve",
+        Some(json!({
+            "sessionId": session.id, "approvalId": pending.id,
+            "decision": "accept", "content": {}
+        })),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.message.contains("缺少必填字段"));
+    let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, SessionStatus::WaitingApproval);
+    assert_eq!(saved.pending_approval.unwrap().id, pending.id);
+
+    let error = dispatch(
+        &state,
+        "session.approve",
+        Some(json!({
+            "sessionId": session.id, "approvalId": pending.id,
+            "decision": "acceptForSession"
+        })),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.message.contains("不支持的审批决定"));
+
+    dispatch(
+        &state,
+        "session.approve",
+        Some(json!({
+            "sessionId": session.id, "approvalId": pending.id,
+            "decision": "accept", "content": {"name": "Ada", "extra": 1}
+        })),
+    )
+    .await
+    .unwrap();
+    let completed = wait_for_input(&mut updates, &session.id).await;
+    assert_eq!(completed.status, SessionStatus::WaitingInput);
+
+    let frames = wire(&bin).await;
+    let reply = frames
+        .iter()
+        .find(|frame| frame["id"] == "approval-1" && frame.get("result").is_some())
+        .unwrap();
+    assert_eq!(
+        reply["result"],
+        json!({"action": "accept", "content": {"name": "Ada"}, "_meta": null})
+    );
 
     consumer.abort();
     let _ = consumer.await;
