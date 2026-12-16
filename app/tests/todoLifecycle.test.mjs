@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { todayTodos, upcomingTodos } from "../src/lib/todoAgenda.ts";
 import {
-  conversationSessionFollowups, todoAttention, todoDueByEndOfDay, todoNextSteps, todoSessionFollowupDetails,
-  todoSessionFollowups, todoStepLabel,
+  conversationSessionFollowups, isChiefReviewActive, isChiefReviewQueued, isChiefReviewRunning,
+  todoAttention, todoDueByEndOfDay, todoNextSteps, todoSessionFollowupDetails, todoSessionFollowups, todoStepLabel,
 } from "../src/lib/todoLifecycle.ts";
 
 const date = "2026-12-04T08:00:00Z";
@@ -198,7 +198,11 @@ test("active chief review stays running without entering needs-me attention unti
     kind: "running", actionId: chiefPending.id, sessionId: session.id, label: "总管初审中",
   });
   const queued = { ...chiefPending, chiefReview: { ...chiefPending.chiefReview, status: "pending" } };
-  assert.equal(step(todo, [session], new Map(), [queued]).label, "等待总管初审");
+  const queuedStep = step(todo, [session], new Map(), [queued]);
+  assert.equal(todoAttention(queuedStep), undefined);
+  assert.deepEqual(queuedStep, {
+    kind: "running", actionId: queued.id, sessionId: session.id, label: "等待总管初审", queued: true,
+  });
 
   const chiefPassed = {
     ...chiefPending,
@@ -206,6 +210,64 @@ test("active chief review stays running without entering needs-me attention unti
   };
   const reviewStep = step(todo, [session], new Map(), [chiefPassed]);
   assert.equal(todoAttention(reviewStep), "review");
+});
+
+test("queued chief review waits without spinning or masking real execution, while manual acceptance stays first", () => {
+  const chiefReview = {
+    status: "pending", agentId: "a0", agentName: "助手", round: 1, maxRounds: 2,
+    summary: "", checks: [], updatedAt: date,
+  };
+  const queued = { ...review, id: "cr-queued", chiefReview };
+  const running = { ...queued, id: "cr-running", chiefReview: { ...chiefReview, status: "running" } };
+  const passed = { ...queued, id: "cr-passed", chiefReview: { ...chiefReview, status: "passed", summary: "OK" } };
+
+  assert.equal(isChiefReviewQueued(queued), true);
+  assert.equal(isChiefReviewRunning(queued), false);
+  assert.equal(isChiefReviewActive(queued), true);
+  assert.equal(isChiefReviewQueued(running), false);
+  assert.equal(isChiefReviewRunning(running), true);
+  assert.equal(isChiefReviewActive(running), true);
+  assert.equal(isChiefReviewActive(passed), false);
+  assert.equal(isChiefReviewActive({ ...queued, status: "approved" }), false);
+
+  // pending -> running -> manual review
+  assert.equal(step(todo, [session], new Map(), [queued]).queued, true);
+  assert.equal(step(todo, [session], new Map(), [running]).label, "总管初审中");
+  const manual = step(todo, [session], new Map(), [passed]);
+  assert.equal(manual.kind, "review");
+  assert.equal(todoAttention(manual), "review");
+
+  // A real running session must not be hidden by a queued review.
+  const executing = { ...session, id: "s-running", status: "running", updatedAt: "2026-12-04T09:00:00Z" };
+  assert.deepEqual(todoNextSteps([todo], [session, executing], new Map(), [queued], [], () => "模型正在重连…").get(todo.id), {
+    kind: "running", sessionId: executing.id, label: "模型正在重连…",
+  });
+  assert.deepEqual(step(todo, [session, executing], new Map(), [queued]), {
+    kind: "running", sessionId: executing.id,
+  });
+
+  // Old manual acceptance wins over a queued review, even when the review is older.
+  const manualReview = { ...review, id: "manual-old", createdAt: "2026-12-04T10:00:00Z" };
+  const olderQueued = { ...queued, createdAt: date };
+  const chosen = step(todo, [session, executing], new Map(), [olderQueued, manualReview]);
+  assert.equal(chosen.kind, "review");
+  assert.equal(chosen.actionId, manualReview.id);
+  assert.equal(chosen.runningSessionId, executing.id);
+
+  // An actually running chief review takes precedence over a queued one for the same Todo.
+  const olderQueuedReview = { ...queued, id: "queued-old", createdAt: date };
+  const runningReview = { ...running, id: "running-new", createdAt: "2026-12-04T10:00:00Z" };
+  const active = step(todo, [session], new Map(), [olderQueuedReview, runningReview]);
+  assert.equal(active.kind, "running");
+  assert.equal(active.actionId, runningReview.id);
+  assert.equal(active.label, "总管初审中");
+  assert.equal(active.queued, undefined);
+
+  // Completed Todos keep re-conversation behavior and ignore queued reviews.
+  assert.deepEqual(step(completedTodo, [executing], new Map(), [queued]), {
+    kind: "running", sessionId: executing.id,
+  });
+  assert.equal(step(completedTodo, [session], new Map(), [queued]), undefined);
 });
 
 test("a question links to the oldest answer card, after permissions but before acceptance", () => {

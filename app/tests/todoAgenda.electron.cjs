@@ -119,7 +119,17 @@ function installFixture() {
             emit({ type: "sessionUpserted", session: entry });
           };
           window.agendaFixture.addPendingAction = (action) => {
-            pendingActions.push(action);
+            const index = pendingActions.findIndex((item) => item.id === action.id);
+            if (index >= 0) pendingActions[index] = action;
+            else pendingActions.push(action);
+            emit({ type: "pendingActionUpserted", action });
+          };
+          window.agendaFixture.setChiefReview = (actionId, status) => {
+            const index = pendingActions.findIndex((item) => item.id === actionId);
+            if (index < 0) throw new Error(`Missing pending action ${actionId}`);
+            const action = { ...pendingActions[index],
+              chiefReview: { ...pendingActions[index].chiefReview, status, updatedAt: new Date().toISOString() } };
+            pendingActions[index] = action;
             emit({ type: "pendingActionUpserted", action });
           };
           window.agendaFixture.removeTag = () => {
@@ -1327,6 +1337,58 @@ async function run() {
     await waitFor('.side-nav .side-item[aria-label="空项目"] [data-sidebar-signal="draft"]');
     assert.deepEqual(await sidebarSignals("空项目"), ["draft"], "Personal project row surfaces draft signal");
     assert.deepEqual(await sidebarSignals("全部 Todo"), [], "全部 Todo keeps omitting duplicate sidebar markers");
+
+    // Draft + unread results stay visible while a queued chief review moves
+    // pending -> running -> passed without counting as running until running.
+    const runningBeforeQueue = (await activityCounts()).running;
+    await page(() => {
+      const now = new Date().toISOString();
+      const { addTodo, addSession, addPendingAction } = window.agendaFixture;
+      addTodo("queued-chief", "Queued chief review", { projectId: "empty", status: "in_progress" });
+      addSession("queued-chief-session", "queued-chief", "Queued chief delivery", "waiting_input");
+      addPendingAction({
+        id: "queued-chief-action", todoId: "queued-chief", sessionId: "queued-chief-session",
+        title: "Queued chief delivery", action: { kind: "todoComplete" }, status: "pending",
+        autoAuthorized: false, createdAt: now,
+        chiefReview: { status: "pending", agentId: "agenda-agent", agentName: "Fixture agent",
+          round: 1, maxRounds: 2, summary: "", checks: [], updatedAt: now },
+      });
+    });
+    await settled();
+    await page(() => window.agendaFixture.setSessionUnread("queued-chief-session", true));
+    await settled();
+    const queuedRow = () => page((selector) => {
+      const status = document.querySelector(`${selector} .todo-item-heading .todo-item-next`);
+      return { text: status?.textContent?.trim() ?? null, spinner: Boolean(status?.querySelector(".running-spinner")) };
+    }, row("queued-chief"));
+    assert.deepEqual(await sidebarSignals("空项目"), ["draft", "results"],
+      "Queued chief review does not count as running while draft and unread results remain");
+    assert.equal((await activityCounts()).running, runningBeforeQueue);
+    assert.deepEqual(await queuedRow(), { text: "等待总管初审", spinner: false },
+      "Queued chief review shows its waiting text without a spinner");
+    await page(() => window.agendaFixture.setChiefReview("queued-chief-action", "running"));
+    await settled();
+    assert.deepEqual(await sidebarSignals("空项目"), ["results", "running"],
+      "Running chief review adds the project running signal");
+    assert.equal((await activityCounts()).running, runningBeforeQueue + 1,
+      "Only an actually running chief review increments running activity");
+    assert.deepEqual(await queuedRow(), { text: "总管初审中", spinner: true });
+    await page(() => window.agendaFixture.setChiefReview("queued-chief-action", "passed"));
+    await settled();
+    assert.deepEqual(await sidebarSignals("空项目"), ["draft", "results"],
+      "Finishing chief review clears the running signal and restores draft + unread markers");
+    assert.equal((await activityCounts()).running, runningBeforeQueue,
+      "Finishing chief review decrements running activity");
+    assert.deepEqual(await queuedRow(), { text: "待验收", spinner: false });
+    await page(() => window.agendaFixture.setSessionUnread("queued-chief-session", false));
+    await settled();
+    assert.deepEqual(await sidebarSignals("空项目"), ["draft"]);
+
+    await view("tasks");
+    await click(row("empty-draft"));
+    await page(() => [...document.querySelectorAll(".todo-detail-nav button.tab")]
+      .find((button) => button.textContent.trim() === "对话").click());
+    await waitFor('.todo-session-body [data-composer-input="true"][data-markdown-value*="Draft sidebar note"]');
     await page(async () => {
       const input = document.querySelector('.todo-session-body [data-composer-input="true"]');
       input.focus();

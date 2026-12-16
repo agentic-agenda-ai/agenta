@@ -239,9 +239,7 @@ export function ChatTabStrip({
               ? draftKeys.has(conversationDraftKey("session", tab.sessionId))
               : tab.kind === "draft" && todoId
                 ? draftKeys.has(conversationDraftKey("todo", `${todoId}:${tab.draftId}`))
-                  || (tab.draftId === "draft-1"
-                    && sessions.every((entry) => entry.status === "archived")
-                    && draftKeys.has(conversationDraftKey("todo", todoId)))
+                  || (tab.draftId === "draft-1" && draftKeys.has(conversationDraftKey("todo", todoId)))
                 : false;
             const indicator = tabSession
               ? sessionNavigationIndicator(

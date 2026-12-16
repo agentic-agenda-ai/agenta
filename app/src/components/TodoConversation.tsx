@@ -566,12 +566,21 @@ export type ComposerDraftPatch = {
   reference?: ConversationContextRef;
 };
 
+export type DraftConversationTarget = {
+  runtime?: RuntimeKind;
+  modelId?: string;
+  effort?: string;
+  fast?: boolean;
+};
+
 type ConversationComposerProps = ConversationIdentityProps & {
   standalone?: boolean;
   contextControl?: ReactNode;
   availableAgents?: Agent[];
   onSelectDraftAgent?: (agentId: string) => void;
   onDraftTargetChange?: (target: { runtime?: RuntimeKind; modelId?: string }) => void;
+  onDraftOverrideChange?: (target: DraftConversationTarget | undefined) => void;
+  draftTarget?: DraftConversationTarget;
   preferAgentPreset?: boolean;
   connected: boolean;
   submitting: boolean;
@@ -610,7 +619,7 @@ export function ConversationComposer(props: ConversationComposerProps) {
 }
 
 function SessionComposer(props: ConversationComposerProps) {
-  const { session: rawSession, draftAgent, onSelectDraftAgent, onDraftTargetChange, events, connected, submitting, stopping: stopRequested, draftKey, draftPatch, onDraftPatchApplied, todoId, groupId,
+  const { session: rawSession, draftAgent, onSelectDraftAgent, onDraftTargetChange, onDraftOverrideChange, draftTarget, events, connected, submitting, stopping: stopRequested, draftKey, draftPatch, onDraftPatchApplied, todoId, groupId,
     onSend, onStop, inputRef, canSubmit = true, submitBlock, workspaceIsGit = false, workspaceName, workspaceDefaultBranch, defaultCheckoutMode, defaultBaseBranch, checkoutChoice, onCheckoutChoiceChange, reviewWorkspaceId, onUseTemporary, onOpenChanges, bannerSlot,
     focusOnMount = true, preferAgentPreset = false, standalone = false, contextControl } = props;
   const resolvedDefaultCheckoutMode: SessionCheckoutMode = defaultCheckoutMode ?? (standalone ? "local" : "worktree");
@@ -682,7 +691,17 @@ function SessionComposer(props: ConversationComposerProps) {
     effort?: string;
     fast?: boolean;
   };
-  const [draftOverride, setDraftOverride] = useState<DraftTargetOverride>();
+  const [draftOverride, setDraftOverride] = useState<DraftTargetOverride | undefined>(() =>
+    !session && draftTarget?.runtime && draftTarget.modelId
+      ? {
+          key: targetDraftKey,
+          runtime: draftTarget.runtime,
+          modelId: draftTarget.modelId,
+          effort: draftTarget.effort,
+          fast: draftTarget.fast,
+        }
+      : undefined,
+  );
   const [workspaceDefaultVersion, setWorkspaceDefaultVersion] = useState(0);
   const workspaceTargetDefaultKey = allowedWorkspaceId && effectiveAgent?.id
     ? `agenta.workspace.targetDefault:${agentKey}:${allowedWorkspaceId}`
@@ -813,6 +832,15 @@ function SessionComposer(props: ConversationComposerProps) {
         ? activeDraftTarget.fast
         : settings.fast ?? (metadata.serviceTier === "priority" || metadata.serviceTier === "fast"))
     : false;
+  useEffect(() => {
+    if (session) return;
+    onDraftOverrideChange?.(draftOverride?.key === targetDraftKey ? {
+      runtime: draftOverride.runtime,
+      modelId: draftOverride.modelId,
+      effort: draftOverride.effort,
+      fast: draftOverride.fast,
+    } : undefined);
+  }, [draftOverride, onDraftOverrideChange, session, targetDraftKey]);
   const activeRuntimeImages = scopedRuntimes.find((entry) => entry.kind === effectiveRuntime)?.capabilities.images;
   const images = session?.runtime === effectiveRuntime
     ? (metadata.images ?? activeRuntimeImages)

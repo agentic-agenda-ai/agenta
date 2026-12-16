@@ -46,7 +46,11 @@ export function TodoGroupTitle({ id, label, count }: { id: string; label: string
 }
 
 export function TodoStepIcon({ step }: { step: TodoNextStep }) {
-  if (step.kind === "running") return <span ref={syncElementAnimations} className="running-spinner" aria-hidden="true" />;
+  if (step.kind === "running") {
+    return step.queued
+      ? <Clock3 size={14} aria-hidden="true" />
+      : <span ref={syncElementAnimations} className="running-spinner" aria-hidden="true" />;
+  }
   if (step.kind === "followup") return <Clock3 className="followup-clock" size={14} aria-hidden="true" />;
   if (isTurnOutcome(step.kind)) return null;
   const Icon = step.kind === "attention" && step.actionId ? MessageCircleQuestion
@@ -145,6 +149,8 @@ export function TodoRow({
   const upcomingLabel = entry?.bucket === "planned" ? "计划开始"
     : entry?.bucket === "followup" ? "下次跟进" : "截止";
   const decision = todoAttention(step);
+  const queuedChiefReview = step?.kind === "running" && Boolean(step.queued);
+  const activelyRunning = step?.kind === "running" && !queuedChiefReview;
   const hasConcurrentRunning = Boolean(decision && step && "runningSessionId" in step && step.runningSessionId);
   const closed = todo.status === "done" || todo.status === "archived";
   const showStage = entry || layout === "quadrant";
@@ -153,7 +159,7 @@ export function TodoRow({
   const stepLabel = step?.kind === "followup"
     ? matchingFollowup ? t("等待定时跟进") : followupLabel(step.at)
     : info?.label;
-  const stepClass = decision ? "need-line" : step?.kind === "running" ? "todo-running-line"
+  const stepClass = decision ? "need-line" : activelyRunning ? "todo-running-line"
     : step?.kind === "followup" ? "todo-followup-line" : step?.kind === "unread" ? "todo-unread-line" : "todo-next-line";
   const due = todo.dueAt && dateTime(todo.dueAt);
   const overdue = !closed && todo.dueAt && Date.parse(todo.dueAt) < Date.now();
@@ -171,6 +177,7 @@ export function TodoRow({
     <TodoTurnResult outcome={step.kind} />
   ) : step && info ? (
     <span className={`todo-item-next ${stepClass}`} data-step={step.kind} data-due={info.due}
+      data-queued={queuedChiefReview ? "" : undefined}
       data-concurrent-running={hasConcurrentRunning ? "" : undefined}
       title={[info.label, hasConcurrentRunning ? t("Agent 执行中") : undefined, info.hint].filter(Boolean).join(" · ")}>
       {hasConcurrentRunning ? (
@@ -218,7 +225,7 @@ export function TodoRow({
       type="button"
       data-todo-id={todo.id}
       data-closed={closed ? "" : undefined}
-      className={`todo-row todo-item${selected ? " selected" : ""}${step?.kind === "running" || hasConcurrentRunning ? " is-running" : ""}${step?.kind === "unread" || result ? " is-unread" : ""}`}
+      className={`todo-row todo-item${selected ? " selected" : ""}${activelyRunning || hasConcurrentRunning ? " is-running" : ""}${step?.kind === "unread" || result ? " is-unread" : ""}`}
       aria-current={selected || undefined}
       onClick={(event) => {
         event.currentTarget.focus({ preventScroll: true });

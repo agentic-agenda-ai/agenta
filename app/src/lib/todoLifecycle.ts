@@ -7,7 +7,7 @@ export type TodoNextStep =
   | { kind: "approval"; title: string; sessionId?: string; actionId?: string; runningSessionId?: string }
   | { kind: "review"; title: string; actionId: string; runningSessionId?: string }
   | { kind: "attention"; reason: string | null; actionId?: string; sessionId?: string; runningSessionId?: string }
-  | { kind: "running"; sessionId: string; label?: string; actionId?: string }
+  | { kind: "running"; sessionId: string; label?: string; actionId?: string; queued?: boolean }
   | { kind: "prerequisite"; id: string; title?: string }
   | { kind: "followup"; at: string; timezone: string; prompt: string }
   | { kind: "unread"; sessionId: string }
@@ -44,18 +44,29 @@ export const todoStepLabel: Record<Exclude<TodoNextStep["kind"], "followup">, st
   ...turnOutcomeLabel,
 };
 
-export function isChiefReviewActive(action: PendingAction): boolean {
-  const status = action.chiefReview?.status;
+export function isChiefReviewQueued(action: PendingAction): boolean {
   return action.action.kind === "todoComplete"
     && action.status === "pending"
-    && (status === "pending" || status === "running");
+    && action.chiefReview?.status === "pending";
+}
+
+export function isChiefReviewRunning(action: PendingAction): boolean {
+  return action.action.kind === "todoComplete"
+    && action.status === "pending"
+    && action.chiefReview?.status === "running";
+}
+
+export function isChiefReviewActive(action: PendingAction): boolean {
+  return isChiefReviewQueued(action) || isChiefReviewRunning(action);
 }
 
 // The row, the first decision card and the collaboration graph must agree.
 function decisionOrder(action: PendingAction) {
   if (action.action.kind === "askUser") return 1;
   if (action.action.kind !== "todoComplete") return 0;
-  return isChiefReviewActive(action) ? 3 : 2;
+  if (isChiefReviewRunning(action)) return 3;
+  if (isChiefReviewQueued(action)) return 4;
+  return 2;
 }
 
 export function compareTodoRequests(a: PendingAction, b: PendingAction) {
@@ -307,12 +318,19 @@ export function todoNextSteps(
         ...(executing ? { runningSessionId: executing.id } : {}),
       });
     } else if (request) {
-      steps.set(todo.id, {
-        kind: "running",
-        actionId: request.id,
-        sessionId: request.sessionId,
-        label: request.chiefReview?.status === "pending" ? "等待总管初审" : "总管初审中",
-      });
+      if (isChiefReviewQueued(request) && executing) {
+        // A queued review must not mask a conversation that is actually running.
+        steps.set(todo.id, runningTodoStep(executing, runningLabel?.(executing)));
+      } else {
+        const queued = isChiefReviewQueued(request);
+        steps.set(todo.id, {
+          kind: "running",
+          actionId: request.id,
+          sessionId: request.sessionId,
+          label: queued ? "等待总管初审" : "总管初审中",
+          ...(queued ? { queued: true } : {}),
+        });
+      }
     } else if (executing) {
       steps.set(todo.id, runningTodoStep(executing, runningLabel?.(executing)));
     } else if (prerequisite) {

@@ -34,7 +34,7 @@ import { usePreferences } from "../lib/preferences";
 import { matchesShortcut, shortcutAria, shortcutLabel, type CaptureShortcutState } from "../lib/shortcuts";
 import { emptyTodoFilters, filterTodos, matchesAssignee, matchesWorkspace, pendingApprovalsByTodo, temporaryWorkspaceId } from "../lib/todos";
 import { collectDraftTargets, useDraftKeys } from "../lib/conversation-drafts";
-import { conversationSessionFollowups, isChiefReviewActive, isScheduledTodoFollowup, sessionTurnOutcome,
+import { conversationSessionFollowups, isChiefReviewRunning, isScheduledTodoFollowup, sessionTurnOutcome,
   todoAttention, todoNextSteps, turnOutcomeLabel, type ActiveSessionFollowup, type TodoUnreadResult } from "../lib/todoLifecycle";
 import {
   compareSessionsByRecency, conversationRowStatus, conversationRunningLabel, type ConversationRowStatus,
@@ -757,7 +757,7 @@ export function MainWindow() {
     }
 
     for (const action of bootstrap?.pendingActions ?? []) {
-      if (!isChiefReviewActive(action) || !action.todoId) continue;
+      if (!isChiefReviewRunning(action) || !action.todoId) continue;
       const todo = todosById.get(action.todoId);
       if (!todo || todo.status === "archived" || todo.status === "done") continue;
       const anchor = todoListAnchor(todo, todosById);

@@ -44,6 +44,7 @@ import { workspaceArtifactReferences } from "../lib/conversation-artifacts";
 import {
   closeConversationTab,
   conversationTabKey,
+  nextDraftId,
   openConversationTab,
   promoteDraftTab,
   syncSessionTabs,
@@ -284,10 +285,15 @@ export function useConversationTabs(initialSessionId?: string) {
     [initialSessionId],
   );
   const [saved, setSaved] = useState<ConversationTabsState>();
-  const draftCounter = useRef(1);
+  const knownDraftIds = useRef(new Set<string>());
   const state = saved ?? initial;
+  const latestTabs = useRef(state.tabs);
+  latestTabs.current = state.tabs;
   const open = useCallback(
-    (tab: ConversationTab) => setSaved((previous) => openConversationTab(previous ?? initial, tab)),
+    (tab: ConversationTab) => {
+      if (tab.kind === "draft") knownDraftIds.current.add(tab.draftId);
+      setSaved((previous) => openConversationTab(previous ?? initial, tab));
+    },
     [initial],
   );
   const close = useCallback(
@@ -302,8 +308,10 @@ export function useConversationTabs(initialSessionId?: string) {
         initialDraftId?: string;
         initialDraftTitle?: string;
         closedSessionIds?: ReadonlySet<string>;
+        draftIds?: readonly string[];
       },
     ) => {
+      for (const draftId of options?.draftIds ?? []) knownDraftIds.current.add(draftId);
       setSaved((previous) => syncSessionTabs(previous ?? initial, sessionIds, options));
     },
     [initial],
@@ -316,8 +324,12 @@ export function useConversationTabs(initialSessionId?: string) {
   );
   const openNewDraft = useCallback(
     (title?: string) => {
-      draftCounter.current += 1;
-      const draftId = `draft-${draftCounter.current}`;
+      const existing = new Set(knownDraftIds.current);
+      for (const tab of latestTabs.current) {
+        if (tab.kind === "draft") existing.add(tab.draftId);
+      }
+      const draftId = nextDraftId(existing);
+      knownDraftIds.current.add(draftId);
       const tab: ConversationTab = {
         kind: "draft",
         draftId,

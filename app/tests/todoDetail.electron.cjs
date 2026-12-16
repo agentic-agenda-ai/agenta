@@ -146,9 +146,10 @@ function installFixture() {
   const snapshot = {
     settings: { onboarded: true, theme: "dark", inputCommands: [] },
     agents: [
-      { id: origin.agentId, name: "Actual executor", runtime: "fake" },
-      { id: reviewTodo.assigneeAgentId, name: "Default executor", runtime: "fake" },
-      { id: "member-agent", name: "Review member", runtime: "dsh" },
+      { id: origin.agentId, name: "Actual executor", runtime: "fake", model: "fake-smart" },
+      { id: reviewTodo.assigneeAgentId, name: "Default executor", runtime: "fake", model: "fake-smart" },
+      { id: "member-agent", name: "Review member", runtime: "dsh",
+        model: JSON.stringify(["aicolate", "deepseek-ai/deepseek-v41-flash-1017-online"]) },
     ],
     groups: [
       { id: reviewTodo.groupId, name: "Engineering", emoji: "⚙️", allowedWorkspaceIds: [] },
@@ -594,7 +595,9 @@ function installFixture() {
             params.todoId === "checkout-todo-e2e" || params.todoId === "checkout-local-todo-e2e";
           const effectiveBase = params.baseBranch ?? todoEntry?.baseBranch ?? "main";
           const created = {
-            id: isCheckoutE2e ? seqId : "created-todo-session",
+            id: isCheckoutE2e || snapshot.sessions.some((entry) => entry.id === "created-todo-session")
+              ? seqId
+              : "created-todo-session",
             todoId: params.todoId,
             ...(isCheckoutE2e
               ? {
@@ -1656,6 +1659,25 @@ async function run() {
     await click(".todo-row", "Direct agent fixture");
     await tab("对话");
     await until(() => Boolean(document.querySelector('.todo-session-body [data-composer-input="true"]')));
+    const ownerMeta = await page(() => {
+      const meta = document.querySelector(".todo-detail-header .todo-detail-meta");
+      const owner = meta?.querySelector(".todo-detail-owner");
+      const name = owner?.querySelector(":scope > :last-child");
+      return {
+        facts: [...(meta?.querySelectorAll(".todo-detail-fact") ?? [])].map((el) => el.className),
+        hasGroup: Boolean(meta?.querySelector(".todo-detail-group")),
+        nameText: name?.textContent ?? "",
+        nameWidth: name?.clientWidth ?? 0,
+        nameScrollWidth: name?.scrollWidth ?? 0,
+      };
+    });
+    assert.equal(ownerMeta.hasGroup, false, "Direct agent fixture has no group");
+    assert.equal(ownerMeta.facts.length, 1, "Owner is the only meta fact without a group");
+    assert.ok(ownerMeta.facts[0].includes("todo-detail-owner"));
+    assert.equal(ownerMeta.nameText, "Review member");
+    assert.ok(ownerMeta.nameWidth > 0, `Owner name should have visible width, got ${ownerMeta.nameWidth}`);
+    assert.ok(ownerMeta.nameScrollWidth <= ownerMeta.nameWidth + 1,
+      `Owner name should not be clipped (client=${ownerMeta.nameWidth}, scroll=${ownerMeta.nameScrollWidth})`);
     await setField('.todo-session-body [data-composer-input="true"]', "Unsent todo draft");
     await rowHasDraft("Direct agent fixture", true);
     await click(".todo-row", "Editable fixture");
@@ -1719,6 +1741,124 @@ async function run() {
       `List pane width should not change when .todo-draft-badge toggles (before=${draftLayoutBefore.listWidth}, after=${draftLayoutAfter.listWidth})`,
     );
     await click(".todo-row", "Delegation fixture");
+    // Draft tabs on a Todo with real sessions survive Todo switches, stay isolated per Todo,
+    // and leave no residual draft tab after an in-place send.
+    await shows(".detail-pane h1", "Delegation fixture");
+    await tab("对话");
+    const draftTabs = '.conversation-reader-tab[data-tab-kind="draft"]';
+    const draftInput = '.todo-session-body [data-composer-input="true"]';
+    const draftLabels = () => page((selector) => [...document.querySelectorAll(selector)]
+      .map((tab) => tab.querySelector(".conversation-tab-label")?.textContent?.trim() ?? ""), draftTabs);
+    const waitDraftTabs = (count) => until((selector, count) => {
+      const tabs = [...document.querySelectorAll(selector)];
+      return tabs.length === count && tabs.every((tab) =>
+        Boolean(tab.querySelector(".conversation-tab-draft-badge")) &&
+        (tab.querySelector(".conversation-tab-label")?.textContent?.trim() ?? "").length > 0);
+    }, draftTabs, count);
+    const selectDraft = (index) => page((selector, index) => {
+      const tab = document.querySelectorAll(selector)[index];
+      if (tab && !tab.hasAttribute("data-active")) tab.querySelector('button[role="tab"]')?.click();
+    }, draftTabs, index);
+    const openDraft = async (text) => {
+      await click(".todo-new-session", "新会话");
+      await until(() => Boolean(document.querySelector('.conversation-reader-tab[data-tab-kind="draft"][data-active]')));
+      await setField(draftInput, text);
+      await until((selector) => Boolean(document.querySelector(`${selector}[data-active] .conversation-tab-draft-badge`)), draftTabs);
+    };
+    const readDraftBodies = async (expected) => {
+      const entries = [];
+      for (let index = 0; index < expected.length; index += 1) {
+        await selectDraft(index);
+        await until((selector, expected) => expected.includes(document.querySelector(selector)?.getAttribute("data-markdown-value")),
+          draftInput, expected);
+        entries.push({
+          index,
+          body: await page((selector) => document.querySelector(selector)?.getAttribute("data-markdown-value") ?? "", draftInput),
+        });
+      }
+      return entries;
+    };
+    const sessionCreate = (todoId, prompt) => until((todoId, prompt) =>
+      window.todoDetailFixture.calls.some((call) => call.method === "session.create" &&
+        call.params?.todoId === todoId && call.params?.initialPrompt === prompt), todoId, prompt);
+
+    await openDraft("Draft alpha body");
+    await shows(".composer-agent-trigger", "Default executor");
+    await click(".composer-agent-trigger", "Default executor");
+    await click('.composer-agent-picker [role="option"]', "Review member");
+    await shows(".composer-agent-trigger", "Review member");
+    await fieldHas(draftInput, "Draft alpha body");
+    await openDraft("Draft beta body");
+    await shows(".composer-agent-trigger", "Default executor");
+
+    await click(".todo-row", "Today follow-up fixture");
+    await shows(".detail-pane h1", "Today follow-up fixture");
+    await tab("对话");
+    await until((selector) => !document.querySelector(selector), draftTabs);
+    await openDraft("Draft gamma body");
+
+    await click(".todo-row", "Delegation fixture");
+    await shows(".detail-pane h1", "Delegation fixture");
+    await tab("对话");
+    await waitDraftTabs(2);
+    assert.deepEqual(await draftLabels(), ["新会话", "新会话"],
+      "Draft tab labels survive switching Todos");
+    const restoredDrafts = await readDraftBodies(["Draft alpha body", "Draft beta body"]);
+    assert.deepEqual(restoredDrafts.map(({ body }) => body).sort(), ["Draft alpha body", "Draft beta body"],
+      "Each draft keeps its own body after switching Todos");
+    assert.equal(await page((selector) => [...document.querySelectorAll(selector)]
+      .some((tab) => tab.textContent.includes("Draft gamma")), draftTabs), false,
+      "Draft bodies never cross Todos");
+
+    const alphaDraft = restoredDrafts.find(({ body }) => body === "Draft alpha body");
+    await selectDraft(alphaDraft.index);
+    await fieldHas(draftInput, "Draft alpha body");
+    await click(".todo-composer .send-button", "");
+    await sessionCreate("lead", "Draft alpha body");
+    await until(() => {
+      const drafts = [...document.querySelectorAll('.conversation-reader-tab[data-tab-kind="draft"]')];
+      const promoted = [...document.querySelectorAll(".conversation-reader-tab[data-session-id]")]
+        .find((tab) => tab.textContent.includes("Draft alpha body"));
+      return drafts.length === 1 && Boolean(promoted) && !promoted.querySelector(".conversation-tab-draft-badge");
+    });
+
+    await click(".todo-row", "Today follow-up fixture");
+    await shows(".detail-pane h1", "Today follow-up fixture");
+    await tab("对话");
+    await waitDraftTabs(1);
+    assert.deepEqual((await readDraftBodies(["Draft gamma body"])).map(({ body }) => body), ["Draft gamma body"]);
+    await click(".todo-composer .send-button", "");
+    await sessionCreate("today", "Draft gamma body");
+    await until(() => !document.querySelector('.conversation-reader-tab[data-tab-kind="draft"]'));
+
+    await click(".todo-row", "Delegation fixture");
+    await shows(".detail-pane h1", "Delegation fixture");
+    await tab("对话");
+    await waitDraftTabs(1);
+    assert.deepEqual(await draftLabels(), ["新会话"]);
+    assert.deepEqual((await readDraftBodies(["Draft beta body"])).map(({ body }) => body), ["Draft beta body"],
+      "Sending a draft in place leaves no residual draft tab after returning");
+    assert.equal(await page(() => [...document.querySelectorAll(".conversation-reader-tab")].some((tab) =>
+      tab.getAttribute("data-tab-kind") === "session" && tab.textContent.includes("Draft alpha body") &&
+      !tab.querySelector(".conversation-tab-draft-badge"))), true, "Promoted session stays");
+
+    // Send the remaining draft so later scenarios start without open draft tabs.
+    await click(".todo-composer .send-button", "");
+    await sessionCreate("lead", "Draft beta body");
+    await until(() => !document.querySelector('.conversation-reader-tab[data-tab-kind="draft"]'));
+    await click(".todo-row", "Today follow-up fixture");
+    await shows(".detail-pane h1", "Today follow-up fixture");
+    await tab("对话");
+    await until(() => !document.querySelector('.conversation-reader-tab[data-tab-kind="draft"]'));
+    await click(".todo-row", "Delegation fixture");
+    await shows(".detail-pane h1", "Delegation fixture");
+    await tab("对话");
+    await until(() => {
+      const tabs = [...document.querySelectorAll(".conversation-reader-tab")];
+      return !tabs.some((tab) => tab.getAttribute("data-tab-kind") === "draft") &&
+        tabs.some((tab) => tab.getAttribute("data-tab-kind") === "session" && tab.textContent.includes("Draft alpha body")) &&
+        tabs.some((tab) => tab.getAttribute("data-tab-kind") === "session" && tab.textContent.includes("Draft beta body"));
+    });
     await tab("协作关系");
     await click(delegateEdge);
     await click(runningActivity, "DSH review transcript");

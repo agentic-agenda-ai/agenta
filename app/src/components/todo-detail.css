@@ -83,7 +83,8 @@
 }
 .todo-detail-header .todo-detail-fact::before { content: none; }
 .todo-detail-meta svg, .todo-attention-banner-main svg, .todo-heading-actions svg { flex: none; }
-.todo-detail-meta :is(.todo-detail-owner, .todo-detail-group) { min-width: 0; max-width: min(44%, 190px); }
+/* The meta row shrinks to its content, so a percentage cap cycles against itself; size against the heading container instead. */
+.todo-detail-meta :is(.todo-detail-owner, .todo-detail-group) { min-width: 0; max-width: min(190px, 40cqi); }
 .todo-detail-owner > :first-child { display: flex; }
 .todo-detail-owner > :last-child, .todo-detail-group > span, .todo-parent-link > span,
 .todo-properties summary > span {

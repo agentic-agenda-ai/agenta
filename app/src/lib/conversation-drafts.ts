@@ -20,7 +20,15 @@ const storeName = "drafts";
 let databasePromise: Promise<IDBDatabase> | undefined;
 let activeDraftKeys: ReadonlySet<string> = new Set();
 const draftKeyListeners = new Set<() => void>();
+let draftIndexReady = false;
+const draftIndexReadyListeners = new Set<() => void>();
 let draftIndexHydrationStarted = false;
+
+function markDraftIndexReady() {
+  if (draftIndexReady) return;
+  draftIndexReady = true;
+  draftIndexReadyListeners.forEach((listener) => listener());
+}
 
 function isTrackableDraftKey(key: string): boolean {
   return !key.endsWith(":stash");
@@ -298,7 +306,10 @@ export async function flushConversationDrafts() {
 }
 
 function hydrateDraftIndex() {
-  if (draftIndexHydrationStarted || typeof indexedDB === "undefined") return;
+  if (draftIndexHydrationStarted || typeof indexedDB === "undefined") {
+    if (typeof indexedDB === "undefined") markDraftIndexReady();
+    return;
+  }
   draftIndexHydrationStarted = true;
   void database().then((db) => new Promise<Set<string>>((resolve, reject) => {
     const found = new Set<string>();
@@ -335,11 +346,14 @@ function hydrateDraftIndex() {
       if (hasConversationDraft(entry.getSnapshot().draft)) next.add(key);
       else next.delete(key);
     }
-    if (next.size === activeDraftKeys.size && Array.from(next).every((key) => activeDraftKeys.has(key))) return;
-    activeDraftKeys = next;
-    draftKeyListeners.forEach((listener) => listener());
+    if (next.size !== activeDraftKeys.size || Array.from(next).some((key) => !activeDraftKeys.has(key))) {
+      activeDraftKeys = next;
+      draftKeyListeners.forEach((listener) => listener());
+    }
+    markDraftIndexReady();
   }).catch(() => {
     draftIndexHydrationStarted = false;
+    markDraftIndexReady();
   });
 }
 
@@ -351,6 +365,16 @@ function subscribeDraftKeys(listener: () => void) {
 
 export function useDraftKeys(): ReadonlySet<string> {
   return useSyncExternalStore(subscribeDraftKeys, () => activeDraftKeys, () => activeDraftKeys);
+}
+
+function subscribeDraftIndexReady(listener: () => void) {
+  draftIndexReadyListeners.add(listener);
+  hydrateDraftIndex();
+  return () => { draftIndexReadyListeners.delete(listener); };
+}
+
+export function useDraftIndexReady(): boolean {
+  return useSyncExternalStore(subscribeDraftIndexReady, () => draftIndexReady, () => false);
 }
 
 export type ParsedConversationDraftKey =

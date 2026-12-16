@@ -10,9 +10,14 @@ export type ConversationTab =
 export type ConversationTabsState = { tabs: ConversationTab[]; activeKey?: string };
 
 export const closedSessionTabsStoragePrefix = "agenta:closed-session-tabs:v1:";
+export const activeDraftStoragePrefix = "agenta:todo-active-draft:v1:";
 
 export function closedSessionTabsKey(todoId: string): string {
   return `${closedSessionTabsStoragePrefix}${todoId}`;
+}
+
+export function activeDraftKey(todoId: string): string {
+  return `${activeDraftStoragePrefix}${todoId}`;
 }
 
 function tabStorage(): Pick<Storage, "getItem" | "setItem" | "removeItem"> | undefined {
@@ -48,6 +53,59 @@ export function writeClosedSessionTabs(
   } catch {
     // A full or disabled localStorage must not break tab navigation.
   }
+}
+
+export function readActiveDraftId(
+  todoId: string,
+  storage: Pick<Storage, "getItem"> | undefined = tabStorage(),
+): string | undefined {
+  if (!storage) return undefined;
+  try {
+    const value = storage.getItem(activeDraftKey(todoId));
+    return typeof value === "string" && value.trim() ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function writeActiveDraftId(
+  todoId: string,
+  draftId: string | undefined,
+  storage: Pick<Storage, "setItem" | "removeItem"> | undefined = tabStorage(),
+): void {
+  if (!storage) return;
+  try {
+    if (!draftId) storage.removeItem(activeDraftKey(todoId));
+    else storage.setItem(activeDraftKey(todoId), draftId);
+  } catch {
+    // Unavailable storage must not break draft selection.
+  }
+}
+
+function draftSequence(id: string): number | undefined {
+  const match = /^draft-(\d+)$/.exec(id);
+  return match ? Number(match[1]) : undefined;
+}
+
+export function compareDraftIds(a: string, b: string): number {
+  const left = draftSequence(a);
+  const right = draftSequence(b);
+  if (left !== undefined && right !== undefined) return left - right;
+  if (left !== undefined) return -1;
+  if (right !== undefined) return 1;
+  return a.localeCompare(b);
+}
+
+export function nextDraftId(existing: Iterable<string>): string {
+  const ids = new Set(existing);
+  let max = 1;
+  for (const id of ids) {
+    const sequence = draftSequence(id);
+    if (sequence !== undefined) max = Math.max(max, sequence);
+  }
+  let next = max + 1;
+  while (ids.has(`draft-${next}`)) next += 1;
+  return `draft-${next}`;
 }
 
 export function conversationTabKey(tab: ConversationTab): string {
@@ -91,21 +149,34 @@ export function syncSessionTabs(
     initialDraftId?: string;
     initialDraftTitle?: string;
     closedSessionIds?: ReadonlySet<string>;
+    draftIds?: readonly string[];
   },
 ): ConversationTabsState {
   const validSessionIds = new Set(sessionIds);
   const closed = options?.closedSessionIds;
   const closedSessions = [...validSessionIds].filter((id) => closed?.has(id));
   const openSessions = [...validSessionIds].filter((id) => !closed?.has(id));
-  const hasDraft = state.tabs.some((tab) => tab.kind === "draft");
+  const contentDraftIds = options?.draftIds ? [...new Set(options.draftIds)] : undefined;
+  const contentDraftIdSet = contentDraftIds ? new Set(contentDraftIds) : undefined;
+  const activeTab = state.tabs.find((tab) => conversationTabKey(tab) === state.activeKey);
+  const activeDraftId = activeTab?.kind === "draft" ? activeTab.draftId : undefined;
+  const hasDraft = state.tabs.some((tab) => tab.kind === "draft") || Boolean(contentDraftIds?.length);
   // A closed session stays collapsed unless hiding it would empty the strip.
   const keepClosedId = closedSessions.length > 0 && openSessions.length === 0 && !hasDraft
     ? closedSessions[closedSessions.length - 1]
     : undefined;
   const hiddenSessionIds = new Set(closedSessions.filter((id) => id !== keepClosedId));
-  const kept = state.tabs.filter((tab) =>
-    tab.kind === "draft" || (validSessionIds.has(tab.sessionId) && !hiddenSessionIds.has(tab.sessionId)),
-  );
+  const seenDraftIds = new Set<string>();
+  const kept = state.tabs.filter((tab) => {
+    if (tab.kind === "draft") {
+      if (seenDraftIds.has(tab.draftId)) return false;
+      seenDraftIds.add(tab.draftId);
+      if (!contentDraftIdSet) return true;
+      // Keep content-bearing drafts and the active draft; empty inactive drafts do not accumulate.
+      return contentDraftIdSet.has(tab.draftId) || tab.draftId === activeDraftId;
+    }
+    return validSessionIds.has(tab.sessionId) && !hiddenSessionIds.has(tab.sessionId);
+  });
   const presentSessionTabs = new Set(
     kept.filter((tab): tab is SessionTab => tab.kind === "session").map((tab) => tab.sessionId),
   );
@@ -133,12 +204,22 @@ export function syncSessionTabs(
     nextTabs = kept;
   }
 
-  if (nextTabs.length === 0 && options?.ensureOneDraft) {
+  if (nextTabs.length === 0 && options?.ensureOneDraft && !contentDraftIds?.length) {
     nextTabs = [{
       kind: "draft",
       draftId: options.initialDraftId ?? "draft-1",
       title: options.initialDraftTitle,
     }];
+  }
+
+  if (contentDraftIds) {
+    const presentDraftIds = new Set(
+      nextTabs.filter((tab): tab is DraftConversationTab => tab.kind === "draft").map((tab) => tab.draftId),
+    );
+    const missingDrafts = contentDraftIds
+      .filter((draftId) => !presentDraftIds.has(draftId))
+      .map((draftId) => ({ kind: "draft" as const, draftId }));
+    if (missingDrafts.length > 0) nextTabs = [...nextTabs, ...missingDrafts];
   }
 
   if (validSessionIds.size > 1) {

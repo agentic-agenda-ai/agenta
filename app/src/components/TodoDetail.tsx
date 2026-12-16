@@ -51,8 +51,11 @@ import { reviewTeamProgress, todoStepInfo } from "../lib/todoPresentation";
 import { TodoStageIcon, TodoStepIcon, TodoTurnResult } from "./TodoList";
 import { useAutoMarkSessionRead, useAutoMarkTodoCompletionRead } from "../lib/notifications";
 import {
+  compareDraftIds,
   conversationTabKey,
+  readActiveDraftId,
   readClosedSessionTabs,
+  writeActiveDraftId,
   writeClosedSessionTabs,
   type ConversationTab,
 } from "../lib/conversation-tabs";
@@ -61,7 +64,7 @@ import { ConversationArtifactWorkspace, useConversationTabs } from "./Conversati
 import { PendingQuestionBanner } from "./ConversationInteraction";
 import { ConversationOverview } from "./ConversationOverview";
 import { sessionTurnActive } from "./StandaloneSessionActions";
-import { canStopConversation, ConversationApproval, ConversationComposer, ConversationIdentity, TodoConversation, type ComposerSendInput } from "./TodoConversation";
+import { canStopConversation, ConversationApproval, ConversationComposer, ConversationIdentity, TodoConversation, type ComposerSendInput, type DraftConversationTarget } from "./TodoConversation";
 import { findPendingQuestion, isBlockingQuestion } from "./conversation-composer-state";
 import type { ConversationPromptHandle } from "./ConversationPrompt";
 import type { DraftCheckoutChoice } from "./chat/ComposerCheckoutMenu";
@@ -76,7 +79,13 @@ import { AddAgentIcon, AddDirectoryIcon, AddGroupIcon, AgentBadge, GroupBadge, U
 import { ChoiceSelect } from "./ChoiceControls";
 import { GroupFormModal } from "./GroupsView";
 import { MultiChoicePicker } from "./MultiChoicePicker";
-import { conversationDraftKey, setConversationDraft } from "../lib/conversation-drafts";
+import {
+  conversationDraftKey,
+  parseConversationDraftKey,
+  setConversationDraft,
+  useDraftIndexReady,
+  useDraftKeys,
+} from "../lib/conversation-drafts";
 import { useConversationActions } from "./useConversationActions";
 import type { MessageTarget } from "./ConversationSearch";
 import { SessionChangesPanel, reviewReference } from "./SessionChangesPanel";
@@ -105,6 +114,54 @@ const statusOptions: TodoStatus[] = [
 ];
 
 const priorityOptions: Priority[] = ["low", "medium", "high", "urgent"];
+
+type StoredTodoDraftSettings = {
+  agents?: Record<string, string>;
+  overrides?: Record<string, DraftConversationTarget>;
+  checkouts?: Record<string, DraftCheckoutChoice>;
+};
+
+const todoDraftSettingsPrefix = "agenta:todo-draft-settings:v1:";
+
+function readTodoDraftSettings(todoId: string): StoredTodoDraftSettings {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(`${todoDraftSettingsPrefix}${todoId}`) ?? "null");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const stored = parsed as StoredTodoDraftSettings;
+    const record = <T,>(value: unknown): Record<string, T> | undefined =>
+      value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, T> : undefined;
+    return {
+      agents: record<string>(stored.agents),
+      overrides: record<DraftConversationTarget>(stored.overrides),
+      checkouts: record<DraftCheckoutChoice>(stored.checkouts),
+    };
+  } catch {
+    return {};
+  }
+}
+
+function writeTodoDraftSettings(todoId: string, settings: StoredTodoDraftSettings): void {
+  try {
+    const hasEntries = Object.values(settings).some((entries) => entries && Object.keys(entries).length > 0);
+    if (!hasEntries) {
+      localStorage.removeItem(`${todoDraftSettingsPrefix}${todoId}`);
+      return;
+    }
+    localStorage.setItem(`${todoDraftSettingsPrefix}${todoId}`, JSON.stringify(settings));
+  } catch {
+    // Draft settings are a convenience; storage failures must not block composing.
+  }
+}
+
+function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
+  if (!(key in record)) return record;
+  const { [key]: _, ...rest } = record;
+  return rest;
+}
+
+function pickKeys<T>(record: Record<string, T>, keys: ReadonlySet<string>): Record<string, T> {
+  return Object.fromEntries(Object.entries(record).filter(([key]) => keys.has(key)));
+}
 
 function openingTab(
   todo: Todo,
@@ -208,9 +265,19 @@ export function TodoDetail({
     ));
   const [recentSessions, setRecentSessions] = useState<Session[]>([]);
   const [deletedSessionIds, setDeletedSessionIds] = useState<string[]>([]);
-  const [draftAgents, setDraftAgents] = useState<Record<string, string>>({});
+  const draftKeys = useDraftKeys();
+  const draftIndexReady = useDraftIndexReady();
+  const [initialDraftSettings] = useState(() => readTodoDraftSettings(todo.id));
+  const [draftAgents, setDraftAgents] = useState<Record<string, string>>(() => initialDraftSettings.agents ?? {});
   const [draftTargets, setDraftTargets] = useState<Record<string, { runtime?: RuntimeKind; modelId?: string }>>({});
-  const [draftCheckouts, setDraftCheckouts] = useState<Record<string, DraftCheckoutChoice>>({});
+  const [draftOverrides, setDraftOverrides] = useState<Record<string, DraftConversationTarget>>(
+    () => initialDraftSettings.overrides ?? {},
+  );
+  const [draftCheckouts, setDraftCheckouts] = useState<Record<string, DraftCheckoutChoice>>(
+    () => initialDraftSettings.checkouts ?? {},
+  );
+  const [draftRestoreSettled, setDraftRestoreSettled] = useState(false);
+  const [rememberedDraftId] = useState(() => readActiveDraftId(todo.id));
   const [historySessionId, setHistorySessionId] = useState<string | null>(null);
   const [evidence, setEvidence] = useState<EvidenceLocation>();
   const [transcriptError, setTranscriptError] = useState<string>();
@@ -294,6 +361,29 @@ export function TodoDetail({
     () => sortedAllSessions.filter((session) => session.status === "archived"),
     [sortedAllSessions],
   );
+  const todoDraftIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const key of draftKeys) {
+      const parsed = parseConversationDraftKey(key);
+      if (parsed?.scope === "todo" && parsed.todoId === todo.id) ids.add(parsed.draftId ?? "draft-1");
+    }
+    return [...ids].sort(compareDraftIds);
+  }, [draftKeys, todo.id]);
+  const todoDraftKeyFor = useCallback(
+    (draftId: string): string => {
+      const scoped = conversationDraftKey("todo", `${todo.id}:${draftId}`);
+      if (draftId !== "draft-1") return scoped;
+      const legacy = conversationDraftKey("todo", todo.id);
+      if (draftKeys.has(scoped)) return scoped;
+      if (draftKeys.has(legacy)) return legacy;
+      return sortedActiveSessions.length === 0 ? legacy : scoped;
+    },
+    [draftKeys, sortedActiveSessions.length, todo.id],
+  );
+  const settleDraftRestore = useCallback(() => {
+    setDraftRestoreSettled(true);
+  }, []);
+  const forgetRememberedDraft = useCallback(() => writeActiveDraftId(todo.id, undefined), [todo.id]);
   const archived = todo.status === "archived";
   const closed = archived || todo.status === "done";
   const online = connection === "online";
@@ -399,8 +489,8 @@ export function TodoDetail({
   const draftAgentChoice = activeDraftId ? (draftAgents[activeDraftId] ?? "") : "";
   const composerKey = currentConversation
     ? conversationDraftKey("session", currentConversation.id)
-    : activeDraftId && !(activeDraftId === "draft-1" && sortedActiveSessions.length === 0)
-      ? conversationDraftKey("todo", `${todo.id}:${activeDraftId}`)
+    : activeDraftId
+      ? todoDraftKeyFor(activeDraftId)
       : conversationDraftKey("todo", todo.id);
   const actions = useConversationActions(displayedSession, displayedSessionId ? eventsBySession[displayedSessionId] : undefined,
     !readOnly, readOnly ? undefined : onForkedConversation);
@@ -441,6 +531,18 @@ export function TodoDetail({
     },
     [draftTargetSlot],
   );
+  const updateDraftOverride = useCallback(
+    (target: DraftConversationTarget | undefined) => {
+      setDraftOverrides((prev) => {
+        if (!target) return omitKey(prev, draftTargetSlot);
+        const existing = prev[draftTargetSlot];
+        if (existing?.runtime === target.runtime && existing?.modelId === target.modelId &&
+            existing?.effort === target.effort && existing?.fast === target.fast) return prev;
+        return { ...prev, [draftTargetSlot]: target };
+      });
+    },
+    [draftTargetSlot],
+  );
   const draftMemories = useMemo(
     () => (archived || displayedSession
       ? undefined
@@ -451,7 +553,7 @@ export function TodoDetail({
         })),
     [archived, bootstrap?.memories, displayedSession, draftAgent, todo.groupId, todo.id],
   );
-  const heroRuntime = draftTargets[draftTargetSlot]?.runtime ?? draftAgent?.runtime;
+  const heroRuntime = draftOverrides[draftTargetSlot]?.runtime ?? draftTargets[draftTargetSlot]?.runtime ?? draftAgent?.runtime;
   const todoProjectItem = bootstrap?.projects ? todoProject(todo, bootstrap.projects) : undefined;
   const workspaces =
     bootstrap?.workspaces.filter((workspace) => todo.workspaceIds.includes(workspace.id)) ?? [];
@@ -515,11 +617,36 @@ export function TodoDetail({
   const changesBusy = Boolean(finishing || cleaning || sending || canStopConversation(displayedSession) ||
     displayedSession?.pendingApproval);
   const canChangeWorktree = online && !readOnly && !changesBusy && !diffLoading;
+  const draftPriorityBlocked = Boolean(
+    requestedTab ||
+    selectedSessionId ||
+    (messageTarget?.sessionId && sessions.some((session) => session.id === messageTarget.sessionId)) ||
+    runtimeApproval ||
+    attentionSession ||
+    questionSession ||
+    pendingRequests.length ||
+    running ||
+    runningConversation ||
+    nextStep?.kind === "approval" ||
+    nextStep?.kind === "attention" ||
+    nextStep?.kind === "running" ||
+    (followNextStep && nextStep && nextStep.kind !== "continue"),
+  );
 
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
+
+  useEffect(() => {
+    if (!draftIndexReady) return;
+    const content = new Set(todoDraftIds);
+    writeTodoDraftSettings(todo.id, {
+      agents: pickKeys(draftAgents, content),
+      overrides: pickKeys(draftOverrides, content),
+      checkouts: pickKeys(draftCheckouts, content),
+    });
+  }, [draftAgents, draftCheckouts, draftIndexReady, draftOverrides, todo.id, todoDraftIds]);
 
   useAutoMarkSessionRead(displayedSession, online && tab === "sessions" && !evidenceSession && !historySession, rpc, detailBody);
   useAutoMarkTodoCompletionRead(todo, online && tab === "overview", rpc, detailBody);
@@ -540,18 +667,60 @@ export function TodoDetail({
         initialDraftId: "draft-1",
         initialDraftTitle: t("新会话"),
         closedSessionIds,
+        ...(draftIndexReady ? { draftIds: todoDraftIds } : {}),
       },
     );
   }, [
+    activeDraftId,
     archived,
     closedSessionIds,
+    draftIndexReady,
     evidenceSession,
     historySession,
     sessionTabs.syncSessions,
     sortedActiveSessions,
     sortedAllSessions,
     startBlock,
+    todoDraftIds,
   ]);
+
+  useLayoutEffect(() => {
+    if (draftRestoreSettled) return;
+    if (archived || evidenceSession || historySession) {
+      setDraftRestoreSettled(true);
+      return;
+    }
+    if (!draftIndexReady) return;
+    const draftId = rememberedDraftId;
+    const canRestoreDraft = Boolean(draftId && todoDraftIds.includes(draftId) && !draftPriorityBlocked);
+    const activeDraft = sessionTabs.active?.kind === "draft" ? sessionTabs.active.draftId : undefined;
+    if (canRestoreDraft && activeDraft !== draftId) {
+      sessionTabs.open({ kind: "draft", draftId: draftId! });
+      return;
+    }
+    setDraftRestoreSettled(true);
+  }, [
+    activeDraftId,
+    archived,
+    draftIndexReady,
+    draftPriorityBlocked,
+    draftRestoreSettled,
+    evidenceSession,
+    historySession,
+    rememberedDraftId,
+    sessionTabs.active?.kind,
+    sessionTabs.open,
+    todoDraftIds,
+  ]);
+
+  useEffect(() => {
+    if (!draftIndexReady || !activeDraftId) return;
+    if (todoDraftIds.includes(activeDraftId)) {
+      writeActiveDraftId(todo.id, activeDraftId);
+    } else if (readActiveDraftId(todo.id) === activeDraftId) {
+      writeActiveDraftId(todo.id, undefined);
+    }
+  }, [activeDraftId, draftIndexReady, todo.id, todoDraftIds]);
 
   useEffect(() => {
     writeClosedSessionTabs(todo.id, closedSessionIds);
@@ -588,10 +757,11 @@ export function TodoDetail({
   }, [selectedSessionId]);
 
   useEffect(() => {
-    if (tab === "sessions" && !readOnly && activeSessionId && !selectedSessionId && !activeDraftId && !sending && !creating) {
+    if (draftRestoreSettled && tab === "sessions" && !readOnly && activeSessionId && !selectedSessionId &&
+        !activeDraftId && !sending && !creating) {
       setSelectedSessionId(activeSessionId);
     }
-  }, [activeSessionId, selectedSessionId, activeDraftId, sending, creating, readOnly, tab, setSelectedSessionId]);
+  }, [activeDraftId, activeSessionId, creating, draftRestoreSettled, readOnly, selectedSessionId, sending, tab, setSelectedSessionId]);
 
   useEffect(() => {
     setTranscriptError(undefined);
@@ -612,9 +782,6 @@ export function TodoDetail({
   }, [online, questionHistories, loadEvents]);
 
   const resetForSelection = useEffectEvent(() => {
-    setDraftAgents({});
-    setDraftTargets({});
-    setDraftCheckouts({});
     setHistorySessionId(null);
     setEvidence(undefined);
     // The same request counter also opens explicit session links. Only a Todo row
@@ -625,6 +792,8 @@ export function TodoDetail({
     }
     setTab(requestedTab ?? openingTab(todo, nextStep, selectedSessionId, sortedActiveSessions.length > 0, unreadSessions.length > 0));
     if (selectedSessionId) {
+      settleDraftRestore();
+      forgetRememberedDraft();
       reopenSessionTab(selectedSessionId);
       sessionTabs.open({ kind: "session", sessionId: selectedSessionId });
     }
@@ -666,15 +835,19 @@ export function TodoDetail({
   }, [displayedSessionId]);
 
   function showCurrentConversation(sessionId?: string, focus = false) {
+    settleDraftRestore();
     if (sessionId) {
+      forgetRememberedDraft();
       setSelectedSessionId(sessionId);
       reopenSessionTab(sessionId);
       sessionTabs.open({ kind: "session", sessionId });
     } else {
       if (selectedSessionId === historySession?.id) setSelectedSessionId(activeSessionId ?? null);
       if (activeSessionId) {
+        forgetRememberedDraft();
         sessionTabs.open({ kind: "session", sessionId: activeSessionId });
       } else {
+        setSelectedSessionId(null);
         const draftTab = sessionTabs.tabs.find((entry) => entry.kind === "draft");
         if (draftTab) sessionTabs.open(draftTab);
         else if (!archived && !startBlock) sessionTabs.openNewDraft(t("新会话"));
@@ -709,17 +882,38 @@ export function TodoDetail({
     focusEvidence(evidence.focusId);
   }
 
+  function clearDraftSelections(draftId: string) {
+    setDraftAgents((prev) => omitKey(prev, draftId));
+    setDraftTargets((prev) => omitKey(prev, draftId));
+    setDraftOverrides((prev) => omitKey(prev, draftId));
+    setDraftCheckouts((prev) => omitKey(prev, draftId));
+  }
+
   function handleNewDraft() {
     if (archived || startBlock || readOnly) return;
-    sessionTabs.openNewDraft(t("新会话"));
+    settleDraftRestore();
+    const isEmptyDraft = (tab: ConversationTab): tab is Extract<ConversationTab, { kind: "draft" }> =>
+      tab.kind === "draft" && draftIndexReady && !todoDraftIds.includes(tab.draftId);
+    const active = sessionTabs.active;
+    const emptyDraft = draftIndexReady ? sessionTabs.tabs.find(isEmptyDraft) : undefined;
+    if (!(active?.kind === "draft" && isEmptyDraft(active))) {
+      if (emptyDraft) {
+        sessionTabs.open(emptyDraft);
+        clearDraftSelections(emptyDraft.draftId);
+      } else {
+        const draftId = sessionTabs.openNewDraft(t("新会话"));
+        clearDraftSelections(draftId);
+      }
+    }
     setHistorySessionId(null);
     setEvidence(undefined);
+    setSelectedSessionId(null);
     setTab("sessions");
-    if (selectedSessionId === historySession?.id) setSelectedSessionId(activeSessionId ?? null);
     requestAnimationFrame(() => composeRef.current?.focus());
   }
 
   function selectConversation(session: Session, focus = true) {
+    forgetRememberedDraft();
     if (session.status === "archived") {
       setEvidence(undefined);
       setHistorySessionId(session.id);
@@ -761,11 +955,6 @@ export function TodoDetail({
         setRecentSessions((prev) => [...prev.filter((entry) => entry.id !== session.id), session]);
         if (submittingDraftId) {
           sessionTabs.promoteDraft(submittingDraftId, session.id);
-          setDraftCheckouts((prev) => {
-            if (!(submittingDraftId in prev)) return prev;
-            const { [submittingDraftId]: _, ...rest } = prev;
-            return rest;
-          });
         }
         showCurrentConversation(session.id, true);
       }
@@ -812,16 +1001,6 @@ export function TodoDetail({
           setRecentSessions((prev) => [...prev.filter((entry) => entry.id !== created.id), created]);
           if (submittingDraftId) {
             sessionTabs.promoteDraft(submittingDraftId, created.id);
-            setDraftAgents((prev) => {
-              if (!(submittingDraftId in prev)) return prev;
-              const { [submittingDraftId]: _, ...rest } = prev;
-              return rest;
-            });
-            setDraftCheckouts((prev) => {
-              if (!(submittingDraftId in prev)) return prev;
-              const { [submittingDraftId]: _, ...rest } = prev;
-              return rest;
-            });
           }
           setSelectedSessionId(created.id);
         }
@@ -1249,9 +1428,18 @@ export function TodoDetail({
               tabs: sessionTabs,
               changes: tabChangesPanel,
               onNewDraft: !archived && !startBlock && !readOnly ? handleNewDraft : undefined,
-              canCloseTab: () => sessionTabs.tabs.length > 1,
+              canCloseTab: (tab) => {
+                if (tab.kind === "draft" && (!draftIndexReady || todoDraftIds.includes(tab.draftId))) return false;
+                return sessionTabs.tabs.length > 1;
+              },
               onOpenTab: (entry) => {
+                settleDraftRestore();
+                if (entry.kind === "draft") {
+                  setSelectedSessionId(null);
+                  return;
+                }
                 if (entry.kind !== "session") return;
+                forgetRememberedDraft();
                 reopenSessionTab(entry.sessionId);
                 setSelectedSessionId(entry.sessionId);
               },
@@ -2008,8 +2196,12 @@ export function TodoDetail({
             onSelectDraftAgent={(agentId) => {
               if (!activeDraftId) return;
               setDraftAgents((prev) => ({ ...prev, [activeDraftId]: agentId }));
+              setDraftTargets((prev) => omitKey(prev, activeDraftId));
+              setDraftOverrides((prev) => omitKey(prev, activeDraftId));
             }}
             onDraftTargetChange={updateDraftTarget}
+            onDraftOverrideChange={updateDraftOverride}
+            draftTarget={activeDraftId ? draftOverrides[activeDraftId] : undefined}
             events={events} connected={online}
             followup={displayedSession && sessionFollowupDetails.get(displayedSession.id)}
             followupAt={displayedSession && sessionFollowups.get(displayedSession.id)}
