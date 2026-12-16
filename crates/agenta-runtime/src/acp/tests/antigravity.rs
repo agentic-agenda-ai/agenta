@@ -69,6 +69,12 @@ for line in sys.stdin:
         if 'expected_config' in fixture:
             assert configured == fixture['expected_config'], configured
         prompt_id = request_id
+        if 'assistant_chunks' in fixture:
+            for chunk in fixture['assistant_chunks']:
+                update({'sessionUpdate': 'agent_message_chunk',
+                        'content': {'type': 'text', 'text': chunk}})
+            send({'id': prompt_id, 'result': {'stopReason': fixture.get('stop_reason', 'end_turn')}})
+            continue
         if fixture.get('elicitation'):
             elicitation = fixture['elicitation']
             params = {'sessionId': 'native', 'message': elicitation.get('message', 'Need input')}
@@ -85,6 +91,9 @@ for line in sys.stdin:
             continue
         if any('question' in block.get('text', '') for block in request['params']['prompt']):
             tool_id = 'interaction_1'
+        if fixture.get('reply_before_tool'):
+            update({'sessionUpdate': 'agent_message_chunk',
+                    'content': {'type': 'text', 'text': fixture['reply_before_tool']}})
         update({'sessionUpdate': 'tool_call', 'toolCallId': tool_id,
                 'title': 'Run command', 'kind': 'execute', 'status': 'pending',
                 'rawInput': {'CommandLine': 'printf ok', 'WorkingDirectory': '/tmp/project'}})
@@ -92,6 +101,9 @@ for line in sys.stdin:
             'sessionId': 'native', 'toolCall': {'toolCallId': tool_id},
             'options': [{'optionId': 'yes', 'kind': 'allow_once', 'name': 'Allow'},
                         {'optionId': 'no', 'kind': 'reject_once', 'name': 'Reject'}]}})
+        continue
+    elif method == 'session/cancel':
+        send({'id': prompt_id, 'result': {'stopReason': fixture.get('cancel_stop', 'cancelled')}})
         continue
     elif method == 'session/close':
         break
@@ -115,11 +127,21 @@ for line in sys.stdin:
         assert request['result']['outcome']['optionId'] == 'yes'
         update({'sessionUpdate': 'tool_call_update', 'toolCallId': tool_id,
                 'status': 'in_progress', 'rawOutput': {'output': 'o'}})
-        update({'sessionUpdate': 'tool_call_update', 'toolCallId': tool_id,
-                'status': 'completed', 'rawOutput': {'output': 'ok', 'exit_code': 0}})
+        if fixture.get('tool_failed'):
+            update({'sessionUpdate': 'tool_call_update', 'toolCallId': tool_id,
+                    'status': 'failed',
+                    'rawOutput': {'output': 'command failed: exit code 1', 'exit_code': 1}})
+        else:
+            update({'sessionUpdate': 'tool_call_update', 'toolCallId': tool_id,
+                    'status': 'completed', 'rawOutput': {'output': 'ok', 'exit_code': 0}})
         update({'sessionUpdate': 'tool_call', 'toolCallId': 'plan_1', 'title': 'Run update_steps',
                 'kind': 'other', 'rawInput': {'steps': [{'title': 'Verify', 'status': 'done'}]}})
-        send({'id': prompt_id, 'result': {'stopReason': 'end_turn'}})
+        for chunk in fixture.get('chunks_after_tool', []):
+            update({'sessionUpdate': 'agent_message_chunk',
+                    'content': {'type': 'text', 'text': chunk}})
+        if fixture.get('wait_for_cancel'):
+            continue
+        send({'id': prompt_id, 'result': {'stopReason': fixture.get('stop_reason', 'end_turn')}})
         continue
     else:
         raise RuntimeError(request)
@@ -150,6 +172,7 @@ async fn first_prompt_events(ctx: RuntimeContext, fixture: Value) -> Result<Vec<
         let (events, mut received) = crate::lifecycle::test_channel();
         let task = tokio::spawn(run(ctx, receiver, events, startup_provider(fixture)));
         let mut history = Vec::new();
+        let mut completed = false;
         while let Some(event) = received.recv().await {
             if event.kind == SessionEventKind::ApprovalRequested {
                 commands
@@ -161,7 +184,13 @@ async fn first_prompt_events(ctx: RuntimeContext, fixture: Value) -> Result<Vec<
                     })
                     .await?;
             }
-            let done = event.kind == SessionEventKind::TurnCompleted;
+            completed |= event.kind == SessionEventKind::TurnCompleted;
+            let done = completed
+                && event.kind == SessionEventKind::Status
+                && matches!(
+                    event.status.as_deref(),
+                    Some("waiting_input" | "failed" | "interrupted")
+                );
             history.push(event);
             if done {
                 break;
@@ -169,10 +198,9 @@ async fn first_prompt_events(ctx: RuntimeContext, fixture: Value) -> Result<Vec<
         }
         let _ = commands.send(RuntimeCommand::Stop).await;
         task.await??;
-        assert_eq!(
-            history.last().map(|event| event.kind),
-            Some(SessionEventKind::TurnCompleted)
-        );
+        assert!(history
+            .iter()
+            .any(|event| event.kind == SessionEventKind::TurnCompleted));
         Ok(history)
     })
     .await?
@@ -943,6 +971,215 @@ async fn dsh_full_access_never_auto_approves_elicitation() -> Result<()> {
             }
         }
         commands.send(RuntimeCommand::Stop).await?;
+        task.await??;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await?
+}
+
+fn event_texts<'a>(events: &'a [SessionEvent], kind: SessionEventKind) -> Vec<&'a str> {
+    events
+        .iter()
+        .filter(|event| event.kind == kind)
+        .filter_map(|event| event.text.as_deref())
+        .collect()
+}
+
+fn turn_completed(events: &[SessionEvent]) -> &SessionEvent {
+    events
+        .iter()
+        .find(|event| event.kind == SessionEventKind::TurnCompleted)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn antigravity_network_warning_after_tool_fails_turn_without_duplicate_delta() -> Result<()> {
+    let warning = "\n⚠ There was a network issue connecting to the server, please try again.\n";
+    let events = first_prompt_events(
+        preset_context(AntigravityPermissionMode::Default),
+        json!({"reply_before_tool": "检查完成，", "chunks_after_tool": [warning]}),
+    )
+    .await?;
+
+    let turn_id = events
+        .iter()
+        .find(|event| event.kind == SessionEventKind::TurnStarted)
+        .and_then(|event| event.data.as_ref()?["turn"]["id"].as_str())
+        .unwrap();
+    assert!(events
+        .iter()
+        .any(|event| event.kind == SessionEventKind::ToolCompleted));
+    assert_eq!(
+        event_texts(&events, SessionEventKind::AssistantDelta),
+        vec!["检查完成，"]
+    );
+    assert_eq!(
+        event_texts(&events, SessionEventKind::AssistantMessage),
+        vec!["检查完成，"]
+    );
+    let error = events
+        .iter()
+        .find(|event| event.kind == SessionEventKind::Error)
+        .unwrap();
+    assert_eq!(
+        error.text.as_deref(),
+        Some("Antigravity 网络连接异常，本轮回复未完成。")
+    );
+    let data = error.data.as_ref().unwrap();
+    assert_eq!(data["turnId"], json!(turn_id));
+    assert_eq!(data["willRetry"], json!(false));
+    assert_eq!(data["modelConnectionLost"], json!(true));
+    assert_eq!(turn_completed(&events).status.as_deref(), Some("failed"));
+    assert_eq!(events.last().unwrap().status.as_deref(), Some("failed"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn antigravity_network_warning_restores_when_not_an_exact_tail() -> Result<()> {
+    let warning = "⚠ There was a network issue connecting to the server, please try again.";
+    let tail = format!("\n{warning}\n");
+    for answer in [
+        format!("引用：{warning}"),
+        format!("> {warning}"),
+        format!("日志里显示：\n{warning}\n现在已经恢复。"),
+    ] {
+        let mut ctx = composer_context(std::env::temp_dir());
+        ctx.initial_prompt = Some("解释".into());
+        let events = first_prompt_events(ctx, json!({"assistant_chunks": [&answer]})).await?;
+        assert!(
+            !events.iter().any(|event| event.kind == SessionEventKind::Error),
+            "{answer}"
+        );
+        assert_eq!(
+            event_texts(&events, SessionEventKind::AssistantMessage),
+            vec![answer.as_str()],
+            "{answer}"
+        );
+        assert_eq!(turn_completed(&events).status.as_deref(), Some("end_turn"));
+        assert_eq!(events.last().unwrap().status.as_deref(), Some("waiting_input"));
+    }
+
+    let mut ctx = composer_context(std::env::temp_dir());
+    ctx.initial_prompt = Some("继续".into());
+    let events = first_prompt_events(
+        ctx,
+        json!({"assistant_chunks": [tail.as_str(), "后续说明。"]}),
+    )
+    .await?;
+    assert!(!events.iter().any(|event| event.kind == SessionEventKind::Error));
+    assert_eq!(
+        event_texts(&events, SessionEventKind::AssistantDelta),
+        vec![tail.as_str(), "后续说明。"]
+    );
+    assert!(event_texts(&events, SessionEventKind::AssistantMessage)
+        .iter()
+        .any(|text| text.contains(warning) && text.contains("后续说明。")));
+    assert_eq!(turn_completed(&events).status.as_deref(), Some("end_turn"));
+
+    let mut ctx = composer_context(std::env::temp_dir());
+    ctx.initial_prompt = Some("继续".into());
+    let events = first_prompt_events(
+        ctx,
+        json!({"assistant_chunks": [tail.as_str()], "stop_reason": "max_tokens"}),
+    )
+    .await?;
+    assert!(!events.iter().any(|event| event.kind == SessionEventKind::Error));
+    assert_eq!(
+        event_texts(&events, SessionEventKind::AssistantDelta),
+        vec![tail.as_str()]
+    );
+    let completed = turn_completed(&events);
+    assert_eq!(completed.status.as_deref(), Some("failed"));
+    assert_eq!(completed.data.as_ref().unwrap()["stopReason"], "max_tokens");
+    Ok(())
+}
+
+#[tokio::test]
+async fn other_acp_and_ordinary_command_failures_are_not_network_errors() -> Result<()> {
+    let warning = "\n⚠ There was a network issue connecting to the server, please try again.\n";
+    let mut ctx = composer_context(std::env::temp_dir());
+    ctx.agent.runtime = RuntimeKind::Dsh;
+    ctx.initial_prompt = Some("解释".into());
+    let events = first_prompt_events(ctx, json!({"assistant_chunks": [warning]})).await?;
+    assert!(!events.iter().any(|event| event.kind == SessionEventKind::Error));
+    assert_eq!(
+        event_texts(&events, SessionEventKind::AssistantDelta),
+        vec![warning]
+    );
+    assert_eq!(turn_completed(&events).status.as_deref(), Some("end_turn"));
+    assert_eq!(events.last().unwrap().status.as_deref(), Some("waiting_input"));
+
+    let events = first_prompt_events(
+        preset_context(AntigravityPermissionMode::Default),
+        json!({"tool_failed": true, "reply_before_tool": "命令执行失败，退出码 1。"}),
+    )
+    .await?;
+    assert!(!events.iter().any(|event| event.kind == SessionEventKind::Error));
+    assert!(events.iter().any(|event| event.kind == SessionEventKind::ToolCompleted
+        && event.data.as_ref().is_some_and(|data| data["exitCode"] == 1)));
+    assert_eq!(turn_completed(&events).status.as_deref(), Some("end_turn"));
+    assert_eq!(events.last().unwrap().status.as_deref(), Some("waiting_input"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn antigravity_cancel_restores_buffered_warning_without_network_failure() -> Result<()> {
+    let warning = "\n⚠ There was a network issue connecting to the server, please try again.\n";
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (commands, receiver) = mpsc::channel(8);
+        let (events, mut received) = crate::lifecycle::test_channel();
+        let task = tokio::spawn(run(
+            preset_context(AntigravityPermissionMode::Default),
+            receiver,
+            events,
+            startup_provider(json!({
+                "reply_before_tool": "处理中",
+                "chunks_after_tool": [warning],
+                "wait_for_cancel": true,
+            })),
+        ));
+        let mut history: Vec<SessionEvent> = Vec::new();
+        let mut interrupted = false;
+        while let Some(event) = received.recv().await {
+            if event.kind == SessionEventKind::ApprovalRequested {
+                commands
+                    .send(RuntimeCommand::Approve {
+                        approval_id: event.data.as_ref().unwrap()["id"].as_str().unwrap().into(),
+                        decision: "accept".into(),
+                        content: None,
+                        reply: None,
+                    })
+                    .await?;
+            }
+            if !interrupted && event.kind == SessionEventKind::Plan {
+                commands
+                    .send(RuntimeCommand::Interrupt {
+                        expected_anchor: None,
+                    })
+                    .await?;
+                interrupted = true;
+            }
+            let done = event.kind == SessionEventKind::Status
+                && matches!(
+                    event.status.as_deref(),
+                    Some("waiting_input" | "failed" | "interrupted")
+                )
+                && history
+                    .iter()
+                    .any(|event| event.kind == SessionEventKind::TurnCompleted);
+            history.push(event);
+            if done {
+                break;
+            }
+        }
+        assert!(interrupted);
+        assert!(!history
+            .iter()
+            .any(|event| event.kind == SessionEventKind::Error));
+        assert!(event_texts(&history, SessionEventKind::AssistantDelta).contains(&warning));
+        assert_eq!(turn_completed(&history).status.as_deref(), Some("cancelled"));
+        assert_eq!(history.last().unwrap().status.as_deref(), Some("interrupted"));
+        let _ = commands.send(RuntimeCommand::Stop).await;
         task.await??;
         Ok::<(), anyhow::Error>(())
     })

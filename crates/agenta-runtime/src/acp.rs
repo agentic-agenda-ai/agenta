@@ -170,6 +170,22 @@ fn antigravity_missing_model(text: &str) -> bool {
         .is_some_and(|key| !key.is_empty() && !key.contains(char::is_whitespace))
 }
 
+const ANTIGRAVITY_NETWORK_WARNING: &str =
+    "There was a network issue connecting to the server, please try again.";
+
+fn is_antigravity_network_warning_line(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix('⚠') else {
+        return false;
+    };
+    rest.trim_start_matches('\u{fe0f}').strip_prefix(' ') == Some(ANTIGRAVITY_NETWORK_WARNING)
+}
+
+// Antigravity sends this warning as its own complete chunk and still returns
+// end_turn. Hold it until the turn ends so it cannot surface as a second error.
+fn is_antigravity_network_warning_chunk(text: &str) -> bool {
+    is_antigravity_network_warning_line(text.trim())
+}
+
 fn is_transient_prompt_error(message: &str) -> (bool, bool) {
     let lower = message.to_ascii_lowercase();
     if [
@@ -1738,6 +1754,11 @@ struct PendingAcpQuestion {
     questions: Vec<(String, String)>,
 }
 
+struct PendingAcpWarning {
+    text: String,
+    message_id: Value,
+}
+
 struct ActiveAcpPrompt {
     turn_id: String,
     allow_todo_reads: bool,
@@ -1770,6 +1791,7 @@ struct AcpClient {
     started_tools: HashSet<String>,
     tool_meta: HashMap<String, Value>,
     assistant_text: String,
+    pending_warning: Option<PendingAcpWarning>,
     thought: Option<ThoughtBlock>,
     /// `session/load` replays history. Suppress those updates so Agenta does
     /// not duplicate the timeline it already persisted.
@@ -2223,6 +2245,7 @@ impl AcpClient {
                 self.finish_thought(tx, &ctx.session_id);
                 self.cancel_pending_permissions(tx, &ctx.session_id).await;
                 let stop = if let Some(error) = message.get("error") {
+                    self.flush_pending_warning(tx, &ctx.session_id);
                     let Some(active) = self.active_prompt.as_mut() else {
                         return Ok(());
                     };
@@ -2282,11 +2305,23 @@ impl AcpClient {
                         .pointer("/result/stopReason")
                         .and_then(Value::as_str)
                         .unwrap_or("unknown");
-                    if ctx.agent.runtime == RuntimeKind::Antigravity
-                        && matches!(stop, "end_turn" | "completed")
-                        && antigravity_missing_model(&self.assistant_text)
+                    let antigravity_end = ctx.agent.runtime == RuntimeKind::Antigravity
+                        && matches!(stop, "end_turn" | "completed");
+                    let pending_network_warning = if antigravity_end
+                        && self.pending_question.is_none()
+                        && next_steer.is_none()
+                        && !self
+                            .active_prompt
+                            .as_ref()
+                            .is_some_and(|active| active.cancel_requested)
                     {
+                        self.pending_warning.take()
+                    } else {
+                        None
+                    };
+                    if antigravity_end && antigravity_missing_model(&self.assistant_text) {
                         self.assistant_text.clear();
+                        self.pending_warning = None;
                         let event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Error)
                             .text("Antigravity 无法加载当前模型。请在输入框的模型菜单中切换模型后重试。")
                             .data(json!({
@@ -2294,6 +2329,20 @@ impl AcpClient {
                                 "reason": "model_unavailable",
                                 "willRetry": false,
                                 "modelConnectionLost": false,
+                            }));
+                        emit(tx, event);
+                        "failed"
+                    } else if let Some(pending) = pending_network_warning {
+                        let kept = self.assistant_text.len().saturating_sub(pending.text.len());
+                        let trimmed = self.assistant_text[..kept].trim_end().len();
+                        self.assistant_text.truncate(trimmed);
+                        self.flush_assistant(tx, &ctx.session_id);
+                        let event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Error)
+                            .text("Antigravity 网络连接异常，本轮回复未完成。")
+                            .data(json!({
+                                "turnId": self.active_prompt.as_ref().map(|p| &p.turn_id),
+                                "willRetry": false,
+                                "modelConnectionLost": true,
                             }));
                         emit(tx, event);
                         "failed"
@@ -2318,7 +2367,17 @@ impl AcpClient {
         Ok(())
     }
 
+    fn flush_pending_warning(&mut self, tx: &RuntimeEvents, session_id: &str) {
+        if let Some(pending) = self.pending_warning.take() {
+            let mut event = SessionEvent::new(session_id, 0, SessionEventKind::AssistantDelta);
+            event.text = Some(pending.text);
+            event.data = Some(json!({"messageId": pending.message_id}));
+            emit(tx, event);
+        }
+    }
+
     fn flush_assistant(&mut self, tx: &RuntimeEvents, session_id: &str) {
+        self.flush_pending_warning(tx, session_id);
         if !self.assistant_text.trim().is_empty() {
             let mut event = SessionEvent::new(session_id, 0, SessionEventKind::AssistantMessage);
             event.text = Some(std::mem::take(&mut self.assistant_text));
@@ -2420,6 +2479,19 @@ impl AcpClient {
                 }
                 if self.suppress_updates {
                     return Ok(());
+                }
+                if self.pending_warning.is_some()
+                    && matches!(
+                        kind,
+                        "agent_message_chunk"
+                            | AGENT_THOUGHT_CHUNK
+                            | "tool_call"
+                            | "tool_call_update"
+                            | "plan"
+                            | "compaction_update"
+                    )
+                {
+                    self.flush_pending_warning(tx, session_id);
                 }
                 if matches!(
                     kind,
@@ -2537,13 +2609,25 @@ impl AcpClient {
                         if let Some(text) = update.pointer("/content/text").and_then(Value::as_str)
                         {
                             self.assistant_text.push_str(text);
-                            let mut event =
-                                SessionEvent::new(session_id, 0, SessionEventKind::AssistantDelta);
-                            event.text = Some(text.to_string());
-                            event.data = Some(json!({
-                                "messageId": update.get("messageId"),
-                            }));
-                            emit(tx, event);
+                            if ctx.agent.runtime == RuntimeKind::Antigravity
+                                && is_antigravity_network_warning_chunk(text)
+                            {
+                                self.pending_warning = Some(PendingAcpWarning {
+                                    text: text.to_string(),
+                                    message_id: update
+                                        .get("messageId")
+                                        .cloned()
+                                        .unwrap_or(Value::Null),
+                                });
+                            } else {
+                                let mut event =
+                                    SessionEvent::new(session_id, 0, SessionEventKind::AssistantDelta);
+                                event.text = Some(text.to_string());
+                                event.data = Some(json!({
+                                    "messageId": update.get("messageId"),
+                                }));
+                                emit(tx, event);
+                            }
                         }
                     }
                     AGENT_THOUGHT_CHUNK => self.append_thought(update, tx, session_id),
@@ -2653,6 +2737,7 @@ impl AcpClient {
                 }
             }
             "error" => {
+                self.flush_pending_warning(tx, session_id);
                 let error = params.get("error").unwrap_or(&params);
                 emit_acp_error(tx, session_id, AcpRequestError::new("ACP", error));
             }
@@ -3171,6 +3256,7 @@ impl AcpClient {
             continuation,
         });
         self.assistant_text.clear();
+        self.pending_warning = None;
         match message {
             Some(message)
                 if message
@@ -3233,6 +3319,7 @@ impl AcpClient {
             Ok(id) => {
                 self.pending_prompt_id = Some(id);
                 self.assistant_text.clear();
+                self.pending_warning = None;
                 let mut running = status_event(&ctx.session_id, SessionStatus::Running);
                 running.data = Some(json!({"turnId": turn_id}));
                 emit(tx, running);
@@ -3261,6 +3348,7 @@ impl AcpClient {
         stop: &str,
         superseded: bool,
     ) -> SessionStatus {
+        self.flush_pending_warning(tx, session_id);
         self.pending_prompt_id = None;
         self.pending_retry_deadline = None;
         self.pending_queued_deadline = None;
@@ -4311,6 +4399,7 @@ pub async fn run(
         started_tools: HashSet::new(),
         tool_meta: HashMap::new(),
         assistant_text: String::new(),
+        pending_warning: None,
         thought: None,
         suppress_updates: false,
     };
@@ -6278,6 +6367,29 @@ done
         assert!(!antigravity_missing_model(&format!("引用：{warning}")));
         assert!(!antigravity_missing_model(&format!("{warning}\n解释")));
         assert_failed_resumed_prompt(warning, Some("model_unavailable")).await
+    }
+
+    #[test]
+    fn antigravity_network_warning_only_matches_complete_standalone_chunk() {
+        let warning = "⚠ There was a network issue connecting to the server, please try again.";
+        for text in [
+            format!("\n{warning}\n"),
+            warning.to_string(),
+            "\n⚠\u{fe0f} There was a network issue connecting to the server, please try again.\n"
+                .to_string(),
+        ] {
+            assert!(is_antigravity_network_warning_chunk(&text), "{text}");
+        }
+        for text in [
+            format!("引用：{warning}"),
+            format!("日志：\n{warning}"),
+            format!("> {warning}"),
+            format!("{warning}\n解释"),
+            "命令失败：network issue connecting to the server".to_string(),
+            "⚠ failed to construct executor: unknown model key X: model not found".to_string(),
+        ] {
+            assert!(!is_antigravity_network_warning_chunk(&text), "{text}");
+        }
     }
 
     async fn assert_failed_resumed_prompt(message: &str, reason: Option<&str>) -> Result<()> {

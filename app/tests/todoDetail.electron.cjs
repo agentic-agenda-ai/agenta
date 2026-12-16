@@ -2676,6 +2676,124 @@ async function run() {
     await until(() => window.todoDetailFixture.calls.some(({ method, params }) =>
       method === "delegation.create" && params.title === "独立会话校验" && params.freshSession === true));
 
+    // An unaccepted Antigravity member turn that ends in a real runtime error
+    // must read as failed (never completed) and keep the native resume entry.
+    await until(() => {
+      const close = document.querySelector(".team-dialog .close");
+      if (!close) return true;
+      if (close.disabled) return false;
+      close.click();
+      return false;
+    });
+    await until(() => !document.querySelector(".team-dialog"));
+    await click(".side-item", "全部 Todo");
+    await page(() => {
+      const now = new Date().toISOString();
+      const createdAt = "2026-12-04T08:00:00Z";
+      const todo = {
+        id: "failed-turn-e2e", title: "Failed Antigravity turn E2E", status: "in_progress",
+        description: "Verify a failed Antigravity member turn and native resume entry",
+        doneWhen: "Show failed turn and resume original session", priority: "high",
+        quadrant: "urgent_important", progress: 0, temporaryWorkspace: true,
+        tags: [], workspaceIds: [], plan: [], pullRequests: [], prerequisiteIds: [],
+        projectId: "personal", groupId: "delegation-team", assigneeAgentId: "default-agent",
+        createdAt, updatedAt: now,
+      };
+      const lead = {
+        id: "failed-turn-lead-e2e", todoId: todo.id, groupId: todo.groupId, agentId: "default-agent",
+        title: "Failed turn lead", status: "waiting_input", runtime: "antigravity", model: "gemini-4-neon",
+        effort: "high", nativeSessionId: "native-lead-e2e", lastTurnOutcome: "completed",
+        createdAt, updatedAt: createdAt, unread: false, eventCount: 1, defaultApprovalReviewer: "user",
+      };
+      const member = {
+        id: "failed-turn-member-e2e", todoId: todo.id, groupId: todo.groupId, agentId: "member-agent",
+        title: "Antigravity member failure", status: "running", runtime: "antigravity",
+        model: "gemini-4-neon", effort: "high", nativeSessionId: "native-member-e2e",
+        turnId: "member-turn-e2e", lastTurnOutcome: "completed", createdAt, updatedAt: now,
+        unread: false, eventCount: 1, defaultApprovalReviewer: "user",
+        assignment: {
+          sourceAgentId: "default-agent", sourceSessionId: "failed-turn-lead-e2e",
+          title: "验证 Antigravity 失败回合", prompt: "验证失败回合与成员原会话续跑入口", progress: null,
+        },
+      };
+      const { pushEvent } = window.todoDetailFixture;
+      window.todoDetailFixture.failedMember = member;
+      pushEvent({ type: "todoUpserted", todo });
+      pushEvent({ type: "sessionUpserted", session: lead });
+      pushEvent({ type: "sessionUpserted", session: member });
+    });
+    await click(".todo-row", "Failed Antigravity turn E2E");
+    await tab("对话");
+    await click(".team-trigger", "份分工");
+    await click('.team-entry[data-session-id="failed-turn-member-e2e"]', "验证 Antigravity 失败回合");
+    await click(".team-toolbar button", "打开会话");
+    await shows(".session-conversation", "Antigravity member failure");
+    await shows(".todo-conversation-status", "Agent 正在运行…");
+
+    await page(() => {
+      const now = new Date().toISOString();
+      const sessionId = "failed-turn-member-e2e";
+      const { pushEvent } = window.todoDetailFixture;
+      pushEvent({ type: "sessionEvent", event: {
+        id: "failed-turn-assistant-e2e", sessionId, seq: 2, kind: "assistant_message",
+        text: "检查完成，", createdAt: now, data: null,
+      } });
+      pushEvent({ type: "sessionEvent", event: {
+        id: "failed-turn-error-e2e", sessionId, seq: 3, kind: "error",
+        text: "Antigravity 连接服务器时发生网络问题，本轮回复未能完成，未自动重试。请稍后重试。",
+        createdAt: now,
+        data: { turnId: "member-turn-e2e", willRetry: false, modelConnectionLost: true },
+      } });
+      pushEvent({ type: "sessionEvent", event: {
+        id: "failed-turn-completed-e2e", sessionId, seq: 4, kind: "turn_completed",
+        status: "failed", createdAt: now, data: { turn: { id: "member-turn-e2e" } },
+      } });
+      pushEvent({ type: "sessionEvent", event: {
+        id: "failed-turn-status-e2e", sessionId, seq: 5, kind: "status",
+        status: "failed", createdAt: now, data: null,
+      } });
+      const member = window.todoDetailFixture.failedMember;
+      Object.assign(member, { status: "failed", lastTurnOutcome: "failed", turnId: null,
+        updatedAt: now, eventCount: 5 });
+      pushEvent({ type: "sessionUpserted", session: { ...member } });
+    });
+    await shows(".session-conversation", "Antigravity 连接服务器时发生网络问题");
+    await shows(".todo-conversation-status", "执行失败");
+    assert.equal(await page(() => document.querySelector(".todo-conversation-status")?.innerText.includes("本轮已完成")), false);
+    assert.equal(await page(() => document.querySelector(".todo-conversation-status")?.dataset.tone), "error");
+    assert.equal(await page(() => {
+      const input = document.querySelector('.todo-session-body [data-composer-input="true"]');
+      return Boolean(input) && (input.getAttribute("data-markdown-value") ?? "") === "";
+    }), true, "Resume entry requires an empty draft");
+    await until(() => {
+      const button = document.querySelector(".composer-send-actions .composer-resume");
+      return Boolean(button && !button.disabled && button.getClientRects().length &&
+        button.getAttribute("aria-label")?.includes("继续原会话"));
+    });
+    assert.equal(await page(() => document.querySelectorAll(".composer-send-actions .composer-resume").length), 1);
+
+    const resumeBefore = await page(() => window.todoDetailFixture.calls.filter((call) => call.method === "session.resume").length);
+    const sendBefore = await page(() => window.todoDetailFixture.calls.filter((call) => call.method === "session.send").length);
+    await click(".composer-send-actions .composer-resume", "继续");
+    await until((before) => window.todoDetailFixture.calls.filter((call) => call.method === "session.resume").length === before + 1,
+      resumeBefore);
+    await shows(".todo-conversation-status", "正在恢复原会话…");
+    assert.equal(await page(() => {
+      const button = document.querySelector(".composer-send-actions .composer-resume");
+      return Boolean(button?.disabled && button.getAttribute("aria-busy") === "true");
+    }), true, "Resume button stays disabled while the request is in flight");
+    assert.deepEqual(await page(() => window.todoDetailFixture.calls.filter((call) => call.method === "session.resume").slice(-1)),
+      [{ method: "session.resume", params: { sessionId: "failed-turn-member-e2e" } }]);
+    assert.equal(await page(() => window.todoDetailFixture.calls.filter((call) => call.method === "session.resume").length),
+      resumeBefore + 1, "Only one session.resume is sent");
+    assert.equal(await page(() => window.todoDetailFixture.calls.filter((call) => call.method === "session.send").length),
+      sendBefore, "Resuming does not send a new message");
+    await page(() => window.todoDetailFixture.finishResume());
+    await until(() => Boolean(document.querySelector(".composer-send-actions .composer-stop")));
+    await shows(".todo-conversation-status", "Agent 正在运行…");
+    assert.equal(await page(() => window.todoDetailFixture.calls.filter((call) => call.method === "session.resume").length),
+      resumeBefore + 1);
+
     assert.deepEqual(errors, []);
     console.log("PASS: TASK-001–017, multi-session side-by-side drafts, chief review evidence, and existing Todo flows");
   } finally {
