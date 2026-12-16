@@ -68,19 +68,6 @@
   color: var(--text-accent);
   background: var(--accent-soft);
 }
-.todo-detail-running-link {
-  border: 0;
-  font-family: inherit;
-  cursor: pointer;
-  transition: background-color 120ms ease;
-}
-.todo-detail-running-link:hover {
-  background: color-mix(in srgb, var(--accent) 18%, transparent);
-}
-.todo-detail-running-link:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
 .todo-detail-header .todo-detail-fact::before { content: none; }
 .todo-detail-meta svg, .todo-attention-banner-main svg, .todo-heading-actions svg { flex: none; }
 /* The meta row shrinks to its content, so a percentage cap cycles against itself; size against the heading container instead. */

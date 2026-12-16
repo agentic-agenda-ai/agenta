@@ -1921,8 +1921,35 @@ async function run() {
     await until(() => Boolean(document.querySelector('.conversation-reader-tab[data-session-id="older-running"]')));
     await until((key) => !JSON.parse(localStorage.getItem(key) ?? "[]").includes("older-running"), closedKey);
 
+    const nonConversationTabs = ["概览", "协作关系", "计划", "变更", "定时跟进", "记忆"];
+    const detailHeaderSnapshot = () => page(() => {
+      const header = document.querySelector(".todo-detail-header");
+      return {
+        title: header?.querySelector("h1.todo-heading")?.innerText ?? "",
+        meta: header?.querySelector(".todo-detail-meta")?.innerText ?? "",
+        text: header?.innerText ?? "",
+        runningChips: header?.querySelectorAll('.todo-detail-running-link, .todo-detail-step[data-step="running"]').length ?? 0,
+        reviewChips: [...(header?.querySelectorAll('.todo-detail-step[data-step="review"]') ?? [])]
+          .map((el) => el.innerText.trim()),
+        stageChips: [...(header?.querySelectorAll(".todo-detail-stage") ?? [])].map((el) => el.innerText.trim()),
+        stageLinks: header?.querySelectorAll(".todo-stage-link").length ?? 0,
+        actions: [...(header?.querySelectorAll(".todo-heading-actions button") ?? [])]
+          .map((el) => el.innerText.trim()),
+      };
+    });
+    const assertQuietRunningHeader = async (pageLabel) => {
+      const header = await detailHeaderSnapshot();
+      assert.equal(header.title, "DSH review", `${pageLabel}: should stay on the DSH review Todo`);
+      assert.ok(header.meta.includes("Actual executor"),
+        `${pageLabel}: header meta must stay rendered so absence checks cannot pass vacuously`);
+      assert.equal(header.runningChips, 0, `${pageLabel}: ordinary running must not add a running chip or link`);
+      assert.equal(header.stageChips.length, 0, `${pageLabel}: ordinary running must not add an in-progress stage chip`);
+      assert.equal(["Agent 执行中", "进行中", "查看对话"].some((label) => header.text.includes(label)), false,
+        `${pageLabel}: ordinary running header should stay quiet, got ${JSON.stringify(header.text)}`);
+    };
+
     // Unified Todo multi-session UX: live running spinner on both active and inactive running tabs,
-    // deduplicated header step while viewing the conversation,
+    // quiet running header on every Todo page (matching the conversation view),
     // no top-right "..." button, double-click inline rename, tab right-click menu,
     // and unified "会话与产物" active/archived actions.
     assert.equal(await page(() => Boolean(document.querySelector('button[aria-label="会话更多操作"]'))), false);
@@ -1936,10 +1963,18 @@ async function run() {
       !document.querySelector('.todo-detail-header .todo-detail-step[data-step="running"]') &&
       !document.querySelector('.todo-detail-header .todo-detail-stage'),
     );
-    await tab("概览");
-    await shows(".todo-detail-header .todo-detail-step[data-step=\"running\"]", "Agent 执行中");
+    for (const pageLabel of nonConversationTabs) {
+      await tab(pageLabel);
+      await shows(".todo-detail-nav [aria-pressed=true]", pageLabel);
+      await assertQuietRunningHeader(pageLabel);
+    }
     await tab("对话");
-    await until(() => !document.querySelector('.todo-detail-header .todo-detail-step[data-step="running"]'));
+    await until(() =>
+      Boolean(document.querySelector('.conversation-reader-tab[data-session-id="session-running"][data-active][data-session-state="running"] .running-spinner')) &&
+      !document.querySelector('.todo-detail-header .todo-detail-step[data-step="running"]') &&
+      !document.querySelector('.todo-detail-header .todo-detail-stage'),
+    );
+    await assertQuietRunningHeader("对话");
 
     // T3-style heading toolbar: pure icons, no duplicated trigger in the tab strip.
     const headingToolbar = await page(() => {
@@ -2047,7 +2082,23 @@ async function run() {
       ],
     );
 
-    // Dual-state (pending review + concurrent running session): overview header shows clickable Agent 执行中 link.
+    const assertDualReviewHeader = async (pageLabel) => {
+      const header = await detailHeaderSnapshot();
+      assert.equal(header.title, "DSH review", `${pageLabel}: should stay on the DSH review Todo`);
+      assert.ok(header.meta.includes("Actual executor"),
+        `${pageLabel}: header meta must stay rendered so absence checks cannot pass vacuously`);
+      assert.ok(header.reviewChips.some((text) => text.includes("待验收")),
+        `${pageLabel}: review status should stay the primary header state, got ${JSON.stringify(header.reviewChips)}`);
+      assert.equal(header.runningChips, 0, `${pageLabel}: concurrent running must not add a running link`);
+      assert.equal(header.text.includes("Agent 执行中"), false, `${pageLabel}: concurrent running must not show Agent 执行中`);
+      assert.equal(header.stageChips.length, 0, `${pageLabel}: review step should replace the generic stage chip`);
+      assert.equal(header.stageLinks, 0, `${pageLabel}: review pages must not add a 查看交付 button`);
+      assert.equal(header.actions.some((text) => text.includes("查看交付")), false,
+        `${pageLabel}: review pages must not add a 查看交付 button, got ${JSON.stringify(header.actions)}`);
+    };
+
+    // Dual-state (pending review + concurrent running session): every page keeps 待验收 as the
+    // primary header state without an extra running link or delivery shortcut.
     const dualReview = {
       id: "running-dual-review",
       todoId: "running",
@@ -2060,14 +2111,33 @@ async function run() {
       createdAt: "2026-12-04T09:10:00Z",
     };
     await page((action) => window.todoDetailFixture.pushEvent({ type: "pendingActionUpserted", action }), dualReview);
-    await tab("概览");
-    await shows('.todo-detail-header .todo-detail-step[data-step="review"]', "待验收");
-    await shows('.todo-detail-header .todo-detail-running-link[data-step="running"]', "Agent 执行中");
-    await until(() => Boolean(document.querySelector('.todo-detail-header .todo-detail-running-link .running-spinner')));
-    await click('.todo-detail-header .todo-detail-running-link');
     await until(() =>
-      Boolean(document.querySelector('.conversation-reader-tab[data-session-id="session-running"][data-active][data-session-state="running"] .running-spinner')),
+      document.querySelector('.todo-detail-header .todo-detail-step[data-step="review"]')?.innerText.includes("待验收"),
     );
+    for (const pageLabel of nonConversationTabs) {
+      await tab(pageLabel);
+      await shows(".todo-detail-nav [aria-pressed=true]", pageLabel);
+      await assertDualReviewHeader(pageLabel);
+    }
+    await tab("对话");
+    await shows(".todo-detail-nav [aria-pressed=true]", "对话");
+    await assertDualReviewHeader("对话");
+    await until(() => {
+      const spinner = document.querySelector(
+        '.conversation-reader-tab[data-session-id="session-running"][data-session-state="running"] .running-spinner',
+      );
+      return Boolean(spinner?.getClientRects().length);
+    });
+    await tab("概览");
+    await shows(".todo-detail-nav [aria-pressed=true]", "概览");
+    await assertDualReviewHeader("概览");
+    await until(() => {
+      const card = document.querySelector("#todo-action-running-dual-review");
+      const approve = [...(card?.querySelectorAll("button") ?? [])].find((button) =>
+        button.textContent.includes("验收完成"));
+      return Boolean(card?.getClientRects().length && card.innerText.includes("Dual-state review") &&
+        approve?.getClientRects().length);
+    });
     await page((action) => window.todoDetailFixture.pushEvent({
       type: "pendingActionUpserted",
       action: { ...action, status: "rejected" },
