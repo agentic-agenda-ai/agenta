@@ -727,6 +727,11 @@ async function run() {
     }, selector, label);
     const shows = (selector, label) => until((selector, label) =>
       document.querySelector(selector)?.innerText.includes(label), selector, label);
+    const buttonIcon = (selector, label) => page((selector, label) => {
+      const button = [...document.querySelectorAll(selector)]
+        .find((entry) => entry.textContent.includes(label));
+      return button?.querySelector("svg")?.getAttribute("class") ?? "";
+    }, selector, label);
     const tab = (label) => click(".todo-detail-nav .tab", label);
     const fieldHas = (selector, value) => until((selector, value) => {
       const el = document.querySelector(selector);
@@ -858,10 +863,12 @@ async function run() {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(input, feedback);
       input.dispatchEvent(new Event("input", { bubbles: true }));
     }, field, feedback);
+    assert.match(await buttonIcon(`${action} .todo-contribution button`, "查看分工"), /lucide-history/);
     await click(`${action} .todo-contribution button`, "查看分工");
     await shows(".todo-workflow-body", "Member evidence");
     await click(".todo-history-banner button", "返回审批与验收");
     await until((selector, feedback) => document.querySelector(selector)?.value === feedback, field, feedback);
+    assert.match(await buttonIcon(`${action} button`, "查看提交会话"), /lucide-history/);
     await click(`${action} button`, "查看提交会话");
     await shows(".todo-workflow-body", "Submitting conversation");
     await click(".todo-history-banner button", "返回审批与验收");
@@ -881,6 +888,111 @@ async function run() {
     await click(".todo-overview-tools button", "复制交接摘要");
     await until(() => window.todoDetailFixture.clipboard.includes("进行中")
       && !window.todoDetailFixture.clipboard.includes("待验收"));
+
+    // A pending todoComplete with an unarchived submitter session jumps to the
+    // live conversation and composer, restoring a collapsed tab.
+    const liveReviewTodo = {
+      id: "live-review-e2e", title: "Live review fixture", description: "Verify live submit session navigation",
+      doneWhen: "Verify live acceptance", doneWhenRevision: "live-v1", status: "needs_me",
+      priority: "medium", quadrant: "urgent_important", tags: [], workspaceIds: [],
+      temporaryWorkspace: true, pullRequests: [], progress: 0, plan: [],
+      createdAt: "2026-12-04T10:00:00Z", updatedAt: "2026-12-04T10:00:00Z",
+    };
+    const liveSubmitSession = {
+      id: "live-submit-session", todoId: liveReviewTodo.id, title: "Live submitting conversation",
+      status: "waiting_input", runtime: "fake", model: "fake-smart", effort: "medium",
+      createdAt: "2026-12-04T10:00:00Z", updatedAt: "2026-12-04T10:00:00Z",
+      unread: false, eventCount: 1, defaultApprovalReviewer: "user",
+    };
+    const liveSubmission = {
+      id: "live-submission-e2e", sessionId: liveSubmitSession.id, todoId: liveReviewTodo.id,
+      title: "Review live submission", action: { kind: "todoComplete" }, status: "pending",
+      autoAuthorized: false, createdAt: "2026-12-04T10:00:00Z",
+      detail: "## Live delivery\n\nReady for live review.",
+      completionSnapshot: {
+        doneWhen: liveReviewTodo.doneWhen, doneWhenRevision: liveReviewTodo.doneWhenRevision,
+        branch: "agenta/live-review", pullRequests: [],
+      },
+    };
+    await page((todo, session, action) => {
+      const { pushEvent } = window.todoDetailFixture;
+      pushEvent({ type: "todoUpserted", todo });
+      pushEvent({ type: "sessionUpserted", session });
+      pushEvent({ type: "pendingActionUpserted", action });
+    }, liveReviewTodo, liveSubmitSession, liveSubmission);
+    await click(".side-item", "全部 Todo");
+    await click(".todo-row", "Live review fixture");
+    await shows(".todo-detail-nav [aria-pressed=true]", "概览");
+    const liveAction = "#todo-action-live-submission-e2e";
+    await shows(`${liveAction} .todo-action-source`, "执行 Agent 提交 · Live submitting conversation");
+    assert.match(await buttonIcon(`${liveAction} button`, "查看提交会话"), /lucide-message-circle/);
+    await tab("对话");
+    await until(() => Boolean(document.querySelector('.conversation-reader-tab[data-session-id="live-submit-session"][data-active]')));
+    await click(".todo-new-session", "新会话");
+    await until(() => Boolean(document.querySelector('.conversation-reader-tab[data-tab-kind="draft"][data-active]')));
+    await click('.conversation-reader-tab[data-session-id="live-submit-session"] .conversation-tab-close');
+    await until(() => !document.querySelector('.conversation-reader-tab[data-session-id="live-submit-session"]'));
+    const liveClosedKey = "agenta:closed-session-tabs:v1:live-review-e2e";
+    await until((key) => JSON.parse(localStorage.getItem(key) ?? "[]").includes("live-submit-session"), liveClosedKey);
+    await tab("概览");
+    await click(`${liveAction} button`, "退回修改");
+    const liveFeedback = "Keep the live feedback draft.";
+    await setField("#feedback-live-submission-e2e", liveFeedback);
+    await click(`${liveAction} button`, "查看提交会话");
+    await shows(".todo-detail-nav [aria-pressed=true]", "对话");
+    await until(() => Boolean(document.querySelector('.conversation-reader-tab[data-session-id="live-submit-session"][data-active]')));
+    await shows(".transcript-rows", "Live submitting conversation");
+    assert.equal(await page(() => Boolean(document.querySelector(".todo-history-banner"))), false,
+      "A live submitter session opens the real conversation instead of read-only evidence");
+    assert.equal(await page(() => Boolean(document.querySelector(".todo-session-body [data-composer-input='true']"))), true);
+    await until(() => document.activeElement?.matches(".todo-session-body [data-composer-input='true']"));
+    await until((key) => !JSON.parse(localStorage.getItem(key) ?? "[]").includes("live-submit-session"), liveClosedKey);
+    await tab("概览");
+    await fieldHas("#feedback-live-submission-e2e", liveFeedback);
+
+    // Processed acceptance records also open the live conversation when the
+    // original session and Todo are both unarchived.
+    await page((action) => window.todoDetailFixture.pushEvent({
+      type: "pendingActionUpserted",
+      action: {
+        ...action, id: "live-history-e2e", title: "Earlier live submission", status: "rejected",
+        createdAt: "2026-12-04T08:30:00Z", resolvedAt: "2026-12-04T09:00:00Z", result: "Earlier feedback",
+      },
+    }), liveSubmission);
+    await click("details.approval-history summary", "已处理的请求");
+    await shows("#todo-action-live-history-e2e", "Earlier live submission");
+    assert.match(await buttonIcon("#todo-action-live-history-e2e button", "查看提交会话"), /lucide-message-circle/);
+    await click("#todo-action-live-history-e2e button", "查看提交会话");
+    await shows(".todo-detail-nav [aria-pressed=true]", "对话");
+    await until(() => Boolean(document.querySelector('.conversation-reader-tab[data-session-id="live-submit-session"][data-active]')));
+    assert.equal(await page(() => Boolean(document.querySelector(".todo-history-banner"))), false,
+      "A processed submission with a live session opens the real conversation");
+    assert.equal(await page(() => Boolean(document.querySelector(".todo-session-body [data-composer-input='true']"))), true);
+    await tab("概览");
+    await fieldHas("#feedback-live-submission-e2e", liveFeedback);
+
+    // A completed (still unarchived) Todo keeps live navigation from its accepted record.
+    const liveAccepted = {
+      ...liveSubmission, id: "live-accepted-e2e", title: "Accepted live submission",
+      status: "approved", createdAt: "2026-12-04T10:05:00Z", resolvedAt: "2026-12-04T10:10:00Z",
+    };
+    await page((todo, action) => {
+      const { pushEvent } = window.todoDetailFixture;
+      pushEvent({ type: "todoUpserted", todo: {
+        ...todo, status: "done", completedAt: action.resolvedAt, updatedAt: action.resolvedAt,
+      } });
+      pushEvent({ type: "pendingActionUpserted", action });
+    }, liveReviewTodo, liveAccepted);
+    await shows(".todo-detail-meta", "已完成");
+    const acceptedCard = "#todo-action-live-accepted-e2e";
+    await shows(".approval-history", "最近一次验收");
+    await shows(acceptedCard, "Accepted live submission");
+    assert.match(await buttonIcon(`${acceptedCard} button`, "查看提交会话"), /lucide-message-circle/);
+    await click(`${acceptedCard} button`, "查看提交会话");
+    await shows(".todo-detail-nav [aria-pressed=true]", "对话");
+    await until(() => Boolean(document.querySelector('.conversation-reader-tab[data-session-id="live-submit-session"][data-active]')));
+    assert.equal(await page(() => Boolean(document.querySelector(".todo-history-banner"))), false);
+    assert.equal(await page(() => Boolean(document.querySelector(".todo-session-body [data-composer-input='true']"))), true);
 
     await click(".side-item", "全部 Todo");
     await click(".todo-row", "Editable fixture");
@@ -1051,9 +1163,27 @@ async function run() {
     await until(() => ![...document.querySelectorAll(".memory-inherited-section .memory-markdown h2")]
       .some((el) => el.textContent.includes("SG 集群")));
 
+    // An archived Todo keeps its submission record read-only even when the
+    // original session is still unarchived.
+    await page(() => window.todoDetailFixture.pushEvent({
+      type: "pendingActionUpserted",
+      action: {
+        id: "archived-submission-e2e", todoId: "archive", sessionId: "archived-session",
+        title: "Archived delivery", detail: "Archived delivery details",
+        action: { kind: "todoComplete" }, status: "rejected",
+        createdAt: "2026-12-04T08:00:00Z", resolvedAt: "2026-12-04T09:00:00Z", result: "Archived feedback",
+      },
+    }));
     await click(".side-item", "已归档 Todo");
     await click(".todo-row", "Archived fixture");
     await shows("#todo-restore-hint", "恢复后进入待开始");
+    await click("details.approval-history summary", "已处理的请求");
+    await shows("#todo-action-archived-submission-e2e", "Archived delivery");
+    assert.match(await buttonIcon("#todo-action-archived-submission-e2e button", "查看提交会话"), /lucide-history/);
+    await click("#todo-action-archived-submission-e2e button", "查看提交会话");
+    await shows(".todo-history-banner", "只读回看");
+    assert.equal(await page(() => Boolean(document.querySelector(".todo-session-body [data-composer-input='true']"))), false);
+    await click(".todo-history-banner button", "返回审批与验收");
     await click(".todo-overview-tools button", "复制交接摘要");
     const archivedCopy = "# Archived fixture\n\n- **状态** — 已归档";
     await until((expected) => window.todoDetailFixture.clipboard === expected, archivedCopy);
@@ -2027,6 +2157,12 @@ async function run() {
       { whiteSpace: "pre-wrap", repeatedInHeader: false, hasBorder: true },
     );
 
+    assert.match(await buttonIcon("#todo-action-qa-action-e2e button", "查看提交会话"), /lucide-history/);
+    await click("#todo-action-qa-action-e2e button", "查看提交会话");
+    await shows(".todo-history-banner", "只读回看");
+    await shows(".todo-history-banner button", "返回审批与验收");
+    assert.equal(await page(() => Boolean(document.querySelector(".todo-session-body [data-composer-input='true']"))), false);
+    await click(".todo-history-banner button", "返回审批与验收");
     await click("#todo-action-qa-action-e2e button", "去会话中回答");
     await until(() =>
       Boolean(document.querySelector('.conversation-reader-tab[data-session-id="qa-session-2"][data-session-state="waiting_question"] .conversation-tab-attention-dot')),

@@ -402,6 +402,10 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
       ? echoed ? t("执行 Agent 提交") : t("执行 Agent 提交 · {0}", sessionTitle)
       : echoed ? t("来自本 Todo 的会话") : t("来源会话 · {0}", sessionTitle);
     const unavailable = t("来源会话不可用");
+    const liveCompletion = Boolean(
+      session && completion && todo.status !== "archived" &&
+      session.todoId === todo.id && session.status !== "archived" && onJumpToSession,
+    );
     return session ? (
       <>
         <span className="approval-session-badge" title={sessionTitle}>
@@ -419,8 +423,16 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
             <MessageCircle size={14} aria-hidden="true" />{t("去会话中回答")}
           </button>
         ) : null}
-        <button type="button" className="ghost-button todo-quiet" onClick={() => onOpenSession(session, todoActionCardId(action.id))}>
-          <History size={14} aria-hidden="true" />{t("查看提交会话")}
+        <button
+          type="button"
+          className="ghost-button todo-quiet"
+          onClick={() => liveCompletion && onJumpToSession
+            ? onJumpToSession(session)
+            : onOpenSession(session, todoActionCardId(action.id))}
+        >
+          {liveCompletion
+            ? <MessageCircle size={14} aria-hidden="true" />
+            : <History size={14} aria-hidden="true" />}{t("查看提交会话")}
         </button>
       </>
     ) : <span className="settings-row-meta">{completion ? t("执行 Agent 提交 · {0}", unavailable) : unavailable}</span>;
