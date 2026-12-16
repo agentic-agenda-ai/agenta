@@ -357,12 +357,15 @@ async function run() {
     const value = (selector, text) => until((selector, text) => {
       const el = document.querySelector(selector);
       if (!el) return false;
-      return (el.hasAttribute("data-composer-input") ? el.getAttribute("data-markdown-value") : el.value) === text;
+      if (el.hasAttribute("data-composer-input") || el.hasAttribute("data-markdown-value") || el.isContentEditable) {
+        return el.getAttribute("data-markdown-value") === text;
+      }
+      return el.value === text;
     }, selector, text);
     const fill = async (selector, text) => {
       const isComposer = await page(async (selector, text) => {
         const input = document.querySelector(selector);
-        if (input.hasAttribute("data-composer-input")) {
+        if (input.hasAttribute("data-composer-input") || input.hasAttribute("data-markdown-value") || input.isContentEditable) {
           input.focus();
           const range = document.createRange();
           range.selectNodeContents(input);
@@ -2363,9 +2366,31 @@ async function run() {
       getSelection().collapse(editor, 0);
       editor.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", altKey: true, bubbles: true, cancelable: true }));
     }, field);
-    const queueEditor = '.conversation-queue textarea[aria-label="编辑排队消息"]';
+    const queueEditor = '.conversation-queue [aria-label="编辑排队消息"]';
+    await exists(queueEditor);
     await value(queueEditor, "Queue latest");
+    assert.deepEqual(await page((selector) => {
+      const editor = document.querySelector(selector);
+      return {
+        editable: editor?.isContentEditable === true,
+        contentEditable: editor?.getAttribute("contenteditable"),
+        markdown: editor?.getAttribute("data-markdown-value"),
+        queueMarker: editor?.hasAttribute("data-composer-input") ?? true,
+        composerMarkers: document.querySelectorAll("[data-composer-input]").length,
+        mainComposer: Boolean(document.querySelector('[data-composer-input="true"][aria-label="发送消息"]')),
+      };
+    }, queueEditor), {
+      editable: true,
+      contentEditable: "true",
+      markdown: "Queue latest",
+      queueMarker: false,
+      composerMarkers: 1,
+      mainComposer: true,
+    });
+    const settleQueueEditor = () => page(() => new Promise((done) =>
+      requestAnimationFrame(() => requestAnimationFrame(done))));
     await fill(queueEditor, "Queue edit to save");
+    await settleQueueEditor();
     const submitQueueEdit = () => page((selector) => {
       document.querySelector(selector).dispatchEvent(new KeyboardEvent("keydown", {
         key: "Enter", metaKey: true, bubbles: true, cancelable: true,
@@ -2375,13 +2400,19 @@ async function run() {
     const queueEditCount = await count("session.queueEdit");
     await submitQueueEdit();
     await until((count) => window.fixture.calls.filter(({ method }) => method === "session.queueEdit").length === count + 1, queueEditCount);
-    await exists(`${queueEditor}:enabled`);
+    await until((selector) => {
+      const editor = document.querySelector(selector);
+      return Boolean(editor && editor.isContentEditable && editor.getAttribute("aria-disabled") !== "true");
+    }, queueEditor);
     await value(queueEditor, "Queue edit to save");
     assert.equal(await page(() => window.fixture.queue.messages[0].text), "Queue latest");
     await submitQueueEdit();
     await shows(".conversation-queue", "Queue edit to save");
+    await until((selector) => !document.querySelector(selector), queueEditor);
     await click(".conversation-queue .conversation-queue-row button", "编辑");
+    await exists(queueEditor);
     await fill(queueEditor, "Keep this racing edit");
+    await settleQueueEditor();
     await page(() => window.fixture.updateQueue({ messages: [], paused: false, error: null, sendingId: null }));
     await shows(".composer-stash-preview", "Keep this racing edit");
     await value(field, "");

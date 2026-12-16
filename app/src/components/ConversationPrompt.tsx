@@ -88,6 +88,8 @@ export type ConversationPromptProps = {
   disabled?: boolean;
   readOnly?: boolean;
   editingDisabled?: boolean;
+  /** Mark the editor DOM for global primary-composer selectors. Queue editors opt out. */
+  composerInput?: boolean;
   placeholder?: string;
   enterInsertsLine?: boolean;
   keyboardHelp?: string;
@@ -298,6 +300,7 @@ export function ConversationPrompt({
   disabled,
   readOnly,
   editingDisabled,
+  composerInput = true,
   placeholder,
   enterInsertsLine = true,
   keyboardHelp,
@@ -476,9 +479,10 @@ export function ConversationPrompt({
       attributes: {
         role: "textbox",
         "aria-multiline": "true",
-        "data-composer-input": "true",
+        ...(composerInput ? { "data-composer-input": "true" } : {}),
         "data-markdown-value": value,
         "data-placeholder": placeholder ?? "",
+        ...(ariaLabel ? { "aria-label": ariaLabel } : {}),
       },
       handleDOMEvents: {
         focus: () => {
@@ -605,7 +609,8 @@ export function ConversationPrompt({
       }
     }
     const dom = editor.view.dom as HTMLElement;
-    dom.setAttribute("data-composer-input", "true");
+    if (composerInput) dom.setAttribute("data-composer-input", "true");
+    else dom.removeAttribute("data-composer-input");
     dom.setAttribute("data-markdown-value", value);
     dom.setAttribute("data-placeholder", placeholder ?? "");
     dom.setAttribute("aria-disabled", canEdit ? "false" : "true");
@@ -632,6 +637,7 @@ export function ConversationPrompt({
   }, [
     editor,
     canEdit,
+    composerInput,
     value,
     placeholder,
     ariaLabel,

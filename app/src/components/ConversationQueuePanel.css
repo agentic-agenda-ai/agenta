@@ -109,6 +109,61 @@
   background: color-mix(in srgb, var(--t3-primary) 7%, var(--t3-background));
 }
 
+.conversation-queue-edit {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.conversation-queue-edit-input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  padding: 6px 10px;
+  border: 1px solid var(--t3-contrast-border);
+  border-radius: 6px;
+  background: var(--t3-background);
+  color: var(--t3-contrast-foreground);
+}
+
+.conversation-queue-edit-input:focus-within {
+  border-color: var(--t3-contrast-ring);
+}
+
+.conversation-queue-edit .conversation-prompt {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.conversation-queue-edit .conversation-prompt .ProseMirror {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 38px;
+  max-height: min(120px, 28vh);
+  padding: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  font-size: 14px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.conversation-queue-edit .conversation-prompt .ProseMirror :is(p, li, blockquote, code, pre) {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.conversation-queue-edit .conversation-prompt .ProseMirror :is(code, pre) {
+  white-space: pre-wrap;
+}
+
 .conversation-queue-edit-attachments {
   display: flex;
   flex-wrap: wrap;

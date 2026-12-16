@@ -10,7 +10,7 @@ import {
   PlayIcon,
   XIcon,
 } from "lucide-react";
-import { type ClipboardEvent, type DragEvent, type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
+import { type DragEvent, type ReactNode, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import {
   formatAttachmentBytes,
   isPreviewableImageFile,
@@ -25,6 +25,7 @@ import { attachmentPreviewType, canPreviewAttachment, decodeTranscriptAttachment
 import type { ConversationQueue, QueuedAttachment, QueuedConversationMessage, Session } from "../protocol";
 import { useApp } from "../state";
 import { ComposerBanner } from "./chat/ComposerBanner";
+import { ConversationPrompt, type ConversationPromptHandle } from "./ConversationPrompt";
 import { Button } from "./t3-ui/button";
 import { ModalBackdrop } from "./ui";
 import "./ConversationFeatures.css";
@@ -342,7 +343,7 @@ export function ConversationQueuePanel({
   const [saving, setSaving] = useState(false);
   const [sendError, setSendError] = useState<string>();
   const queueRoot = useRef<HTMLDivElement>(null);
-  const editInput = useRef<HTMLTextAreaElement>(null);
+  const editInput = useRef<ConversationPromptHandle>(null);
   const editFileInput = useRef<HTMLInputElement>(null);
   const requestInFlight = useRef(false);
   const busy = ["starting", "running", "waiting_approval"].includes(session.status);
@@ -371,7 +372,14 @@ export function ConversationQueuePanel({
   }, [online, request, session.runtime]);
 
   const saveEdit = useCallback(async (draft: EditingQueueItem) => {
-    if (!online || requestInFlight.current || !isQueueEditingDirty(draft) || !hasQueueEditingContent(draft)) return;
+    if (
+      !online ||
+      requestInFlight.current ||
+      queue.sendingId === draft.id ||
+      !queue.messages.some(({ id }) => id === draft.id) ||
+      !isQueueEditingDirty(draft) ||
+      !hasQueueEditingContent(draft)
+    ) return;
     const attachmentsChanged =
       draft.addedFiles.length > 0 || draft.keptAttachments.length !== draft.originalAttachmentCount;
     if (!attachmentsChanged) {
@@ -402,7 +410,7 @@ export function ConversationQueuePanel({
       requestInFlight.current = false;
       setSaving(false);
     }
-  }, [apply, online, request]);
+  }, [apply, online, queue.messages, queue.sendingId, request]);
 
   const sendNow = useCallback((entry: QueuedConversationMessage) => {
     if (!canSendNow || queue.sendingId || isOptimistic(entry)) return;
@@ -430,6 +438,12 @@ export function ConversationQueuePanel({
       addedFiles: [],
     });
   }, [editing, toast]);
+
+  const editingId = editing?.id;
+  useLayoutEffect(() => {
+    if (!editingId) return;
+    editInput.current?.focus();
+  }, [editingId]);
 
   const addEditFiles = useCallback((files: File[]) => {
     if (!files.length) return;
@@ -578,7 +592,7 @@ export function ConversationQueuePanel({
                       if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
                       setDraggingFiles(false);
                     }}
-                    onDrop={(event: DragEvent<HTMLDivElement>) => {
+                    onDropCapture={(event: DragEvent<HTMLDivElement>) => {
                       if (!event.dataTransfer?.files?.length) return;
                       event.preventDefault();
                       event.stopPropagation();
@@ -599,52 +613,64 @@ export function ConversationQueuePanel({
                         editInput.current?.focus();
                       }}
                     />
-                    <textarea
-                      ref={editInput}
-                      className="textarea w-full resize-none rounded-md border border-input bg-background px-2.5 py-1.5 text-sm text-foreground outline-none focus:border-ring"
-                      aria-label={t("编辑排队消息")}
-                      autoFocus
-                      rows={3}
-                      value={editing.text}
-                      disabled={saving || sending}
-                      onChange={(event) => setEditing({ ...editing, text: event.target.value })}
-                      onPaste={(event: ClipboardEvent<HTMLTextAreaElement>) => {
-                        if (saving || sending) return;
-                        const files: File[] = [];
-                        for (const item of Array.from(event.clipboardData?.items ?? [])) {
-                          if (item.kind === "file") {
-                            const file = item.getAsFile();
-                            if (file) files.push(file);
+                    <div className="conversation-queue-edit-input">
+                      <ConversationPrompt
+                        ref={editInput}
+                        value={editing.text}
+                        composerInput={false}
+                        disabled={saving || sending}
+                        previewOpen={false}
+                        enterInsertsLine
+                        keyboardHelp=""
+                        aria-label={t("编辑排队消息")}
+                        onValueChange={(value) =>
+                          setEditing((current) => (current ? { ...current, text: value } : current))
+                        }
+                        onPaste={(event) => {
+                          if (saving || sending) return;
+                          const files: File[] = [];
+                          for (const item of Array.from(event.clipboardData?.items ?? [])) {
+                            if (item.kind === "file") {
+                              const file = item.getAsFile();
+                              if (file) files.push(file);
+                            }
                           }
-                        }
-                        if (!files.length && event.clipboardData?.files?.length) {
-                          files.push(...Array.from(event.clipboardData.files));
-                        }
-                        if (files.length) {
-                          event.preventDefault();
-                          addEditFiles(files);
-                        }
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.nativeEvent.isComposing || event.keyCode === 229 || saving) return;
-                        if (event.key === "Escape") {
-                          event.preventDefault();
-                          event.stopPropagation();
-                          setEditing(undefined);
-                          setEditError("");
-                        } else if (
-                          event.key === "Enter" &&
-                          (event.metaKey || event.ctrlKey) &&
-                          !sending &&
-                          dirty &&
-                          hasContent
-                        ) {
-                          event.preventDefault();
-                          event.stopPropagation();
-                          void saveEdit(editing);
-                        }
-                      }}
-                    />
+                          if (!files.length && event.clipboardData?.files?.length) {
+                            files.push(...Array.from(event.clipboardData.files));
+                          }
+                          if (files.length) {
+                            event.preventDefault();
+                            addEditFiles(files);
+                          }
+                        }}
+                        onKeyDown={(event) => {
+                          if (
+                            event.nativeEvent?.isComposing ||
+                            event.isComposing ||
+                            event.keyCode === 229 ||
+                            saving ||
+                            sending
+                          ) return;
+                          if (event.key === "Escape") {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            setEditing(undefined);
+                            setEditError("");
+                          } else if (
+                            event.key === "Enter" &&
+                            (event.metaKey || event.ctrlKey) &&
+                            !event.altKey &&
+                            !event.shiftKey &&
+                            dirty &&
+                            hasContent
+                          ) {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            void saveEdit(editing);
+                          }
+                        }}
+                      />
+                    </div>
                     {editing.keptAttachments.length || editing.addedFiles.length ? (
                       <ul className="conversation-queue-edit-attachments" aria-label={t("附件")}>
                         {editing.keptAttachments.map((attachment) => (

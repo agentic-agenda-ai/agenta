@@ -86,7 +86,7 @@ const renderer = `
     root.render(<div className="conversation-workspace t3-chat-scope">
       <ConversationQueuePanel session={{ id: "queue-session", runtime: "fake", status: "waiting_input" }}
         queue={queue} request={request} online={online} stopping={false} recoverEdit={() => false} />
-      <div contentEditable data-composer-input="" />
+      <div contentEditable data-composer-input="true" aria-label="发送消息" />
     </div>);
   }
 `;
@@ -126,6 +126,42 @@ async function run() {
       button.focus();
       button.click();
     }, selector, label);
+    const queueEditor = '[aria-label="编辑排队消息"]';
+    const waitForCondition = async (fn, ...args) => {
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        if (await page(fn, ...args)) return;
+        await new Promise((done) => setTimeout(done, 20));
+      }
+      assert.fail("Timed out waiting for queue condition");
+    };
+    const waitForEditorValue = (text, selector = queueEditor) => waitForCondition(
+      (selector, text) => document.querySelector(selector)?.getAttribute("data-markdown-value") === text,
+      selector,
+      text,
+    );
+    const replaceEditorText = async (text, selector = queueEditor) => {
+      await page(async (selector, text) => {
+        const input = document.querySelector(selector);
+        input.focus();
+        const range = document.createRange();
+        range.selectNodeContents(input);
+        const selection = getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        document.dispatchEvent(new Event("selectionchange"));
+        await new Promise((done) => setTimeout(done, 10));
+        if (input.getAttribute("data-markdown-value")) {
+          input.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true, cancelable: true }));
+          if (!text && input.getAttribute("data-markdown-value")) {
+            document.execCommand("delete", false);
+          }
+        }
+        if (text) {
+          document.execCommand("insertText", false, text);
+        }
+      }, selector, text);
+      await waitForEditorValue(text, selector);
+    };
     const toggle = "li:first-child .conversation-queue-summary button[aria-expanded]";
     const copy = "li:first-child .conversation-queue-summary button[aria-label]";
     const first = { id: "a", text: "  Start\n\t" + "line".repeat(70) + "\nEnd  ", attachmentNames: ["file".repeat(50) + ".txt", "图.png"] };
@@ -156,29 +192,49 @@ async function run() {
       getSelection().collapse(input, 0);
       input.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", altKey: true, bubbles: true, cancelable: true }));
     });
-    assert.equal(await page(() => document.activeElement.value), last.text);
+    await waitForCondition((selector) => document.activeElement?.matches(selector), queueEditor);
+    assert.equal(await page((selector) => document.querySelector(selector)?.getAttribute("data-markdown-value"), queueEditor), last.text);
+    assert.deepEqual(await page((selector) => ({
+      editable: document.querySelector(selector)?.isContentEditable === true,
+      composerMarkers: document.querySelectorAll("[data-composer-input]").length,
+      queueComposerMarkers: document.querySelectorAll(".conversation-queue-edit [data-composer-input]").length,
+    }), queueEditor), { editable: true, composerMarkers: 1, queueComposerMarkers: 0 });
     const draft = "Keep this unsaved edit of B";
-    await page((value) => {
-      const input = document.activeElement;
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(input, value);
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    }, draft);
+    await replaceEditorText(draft);
     const tryEditFirst = () => click("li:first-child .conversation-feature-actions button", "编辑");
     await tryEditFirst();
-    assert.equal(await page(() => document.activeElement.value), draft);
+    await waitForCondition((selector) => document.activeElement?.matches(selector), queueEditor);
+    assert.equal(await page((selector) => document.activeElement.getAttribute("data-markdown-value"), queueEditor), draft);
     assert.deepEqual(await page(() => window.fixture.toasts.at(-1)), ["请先保存或取消当前编辑。", "info"]);
     assert.deepEqual(await page(() => window.fixture.calls), []);
     await page(() => { window.fixture.rejectEdit = true; });
     await click(".conversation-queue-edit button", "保存");
     await tryEditFirst();
-    assert.equal(await page(() => document.activeElement.value), draft);
+    await waitForCondition((selector) => document.activeElement?.matches(selector), queueEditor);
+    assert.equal(await page((selector) => document.activeElement.getAttribute("data-markdown-value"), queueEditor), draft);
     await page(() => { window.fixture.rejectEdit = false; });
     await click(".conversation-queue-edit button", "保存");
     const edit = { method: "session.queueEdit", params: { id: last.id, text: draft } };
     assert.deepEqual(await page(() => window.fixture.calls), [edit, edit]);
+    await waitForCondition((selector) => !document.querySelector(selector), queueEditor);
     await tryEditFirst();
-    assert.equal(await page(() => document.activeElement.value), first.text);
+    await waitForCondition((selector) => document.activeElement?.matches(selector), queueEditor);
+    await waitForEditorValue(first.text);
     await click(".conversation-queue-edit button", "取消");
+    await waitForCondition((selector) => !document.querySelector(selector), queueEditor);
+
+    // Escape still cancels a dirty queue edit without saving.
+    await tryEditFirst();
+    await waitForCondition((selector) => document.activeElement?.matches(selector), queueEditor);
+    await replaceEditorText("Discard with Escape");
+    const callsBeforeEscape = await page(() => window.fixture.calls.length);
+    await page((selector) => {
+      document.querySelector(selector).dispatchEvent(new KeyboardEvent("keydown", {
+        key: "Escape", bubbles: true, cancelable: true,
+      }));
+    }, queueEditor);
+    await waitForCondition((selector) => !document.querySelector(selector), queueEditor);
+    assert.equal(await page(() => window.fixture.calls.length), callsBeforeEscape);
 
     await page((names) => window.fixture.render([{ id: "files", text: "", attachmentNames: names }], false), first.attachmentNames);
     await click(toggle);
@@ -204,13 +260,6 @@ async function run() {
       window.fixture.rpcCalls.length = 0;
     });
     await page((entry) => window.fixture.render([entry], true), rich);
-    const waitForCondition = async (fn, ...args) => {
-      for (let attempt = 0; attempt < 100; attempt += 1) {
-        if (await page(fn, ...args)) return;
-        await new Promise((done) => setTimeout(done, 20));
-      }
-      assert.fail("Timed out waiting for queue preview condition");
-    };
     await waitForCondition(() => {
       const img = document.querySelector(".conversation-queue-thumb img");
       return Boolean(img && img.complete && img.naturalWidth > 0);
@@ -244,6 +293,7 @@ async function run() {
     await click(toggle);
 
     await click("li:first-child .conversation-feature-actions button", "编辑");
+    await waitForEditorValue("Check attached image");
     assert.equal(await page(() => document.querySelectorAll(".conversation-queue-edit-card").length), 2);
     await click('.conversation-queue-edit button[aria-label="移除 notes.txt"]');
     assert.equal(await page(() => document.querySelectorAll(".conversation-queue-edit-card").length), 1);
@@ -264,6 +314,7 @@ async function run() {
     await click(".conversation-queue-edit button", "保存");
     const editCalls = await page(() => window.fixture.calls.filter((call) => call.method === "session.queueEdit"));
     assert.equal(editCalls.length, 1);
+    assert.equal(editCalls[0].params.text, "Check attached image");
     assert.deepEqual(editCalls[0].params.keepAttachmentIndices, [1]);
     assert.equal(editCalls[0].params.addAttachments?.length, 1);
     assert.equal(editCalls[0].params.addAttachments?.[0]?.name, "added.png");
@@ -274,7 +325,109 @@ async function run() {
       const thumbs = [...document.querySelectorAll(".conversation-queue-thumb img")];
       return thumbs.length === 2 && thumbs.every((img) => img.complete && img.naturalWidth > 0);
     });
-    console.log("PASS queue preview, image thumbnails, lightbox, attachment editing, and retry");
+
+    // Markdown queued messages render formatted while editing and still save as Markdown.
+    const markdownEntry = {
+      id: "markdown",
+      text: "1. **粗体**\n2. 有序列表与 `行内代码` 说明",
+      attachmentNames: [],
+    };
+    const editedMarkdown = "1. **粗体**\n2. 有序列表与 `行内代码` 说明（已修改）";
+    await page(() => { window.fixture.calls.length = 0; });
+    await page((entry) => window.fixture.render([entry], true), markdownEntry);
+    await waitForCondition(() => Boolean(document.querySelector(".conversation-queue-row")));
+    await click("li:first-child .conversation-feature-actions button", "编辑");
+    await waitForEditorValue(markdownEntry.text);
+    const renderedMarkdown = await page((selector) => {
+      const editor = document.querySelector(selector);
+      const root = editor?.closest(".conversation-queue-edit");
+      const ol = root?.querySelector("ol");
+      const strong = root?.querySelector("strong");
+      const code = root?.querySelector("code");
+      const items = ol ? [...ol.children].filter((node) => node.tagName === "LI") : [];
+      return {
+        editable: editor?.isContentEditable === true,
+        markdown: editor?.getAttribute("data-markdown-value"),
+        composerMarkers: document.querySelectorAll("[data-composer-input]").length,
+        queueComposerMarkers: document.querySelectorAll(".conversation-queue-edit [data-composer-input]").length,
+        orderedItems: items.length,
+        listStyle: ol ? getComputedStyle(ol).listStyleType : null,
+        listPadding: ol ? parseFloat(getComputedStyle(ol).paddingLeft) : 0,
+        strongText: strong?.textContent ?? null,
+        strongWeight: strong ? getComputedStyle(strong).fontWeight : null,
+        codeText: code?.textContent ?? null,
+        codeFont: code ? getComputedStyle(code).fontFamily : "",
+        rawText: root?.textContent ?? "",
+        items: items.map((item) => item.textContent.trim()),
+      };
+    }, queueEditor);
+    assert.equal(renderedMarkdown.editable, true);
+    assert.equal(renderedMarkdown.markdown, markdownEntry.text);
+    assert.equal(renderedMarkdown.composerMarkers, 1);
+    assert.equal(renderedMarkdown.queueComposerMarkers, 0);
+    assert.equal(renderedMarkdown.orderedItems, 2);
+    assert.equal(renderedMarkdown.listStyle, "decimal");
+    assert.ok(renderedMarkdown.listPadding > 0, "ordered list keeps visible indentation");
+    assert.equal(renderedMarkdown.strongText, "粗体");
+    assert.ok(renderedMarkdown.strongWeight === "bold" || Number(renderedMarkdown.strongWeight) >= 600,
+      "bold text renders with a bold font weight");
+    assert.equal(renderedMarkdown.codeText, "行内代码");
+    assert.match(renderedMarkdown.codeFont, /mono|Menlo|Consolas/i);
+    assert.equal(renderedMarkdown.rawText.includes("**"), false);
+    assert.equal(renderedMarkdown.rawText.includes("`"), false);
+    assert.deepEqual(renderedMarkdown.items, ["粗体", "有序列表与 行内代码 说明"]);
+
+    await page(async (selector, suffix) => {
+      const root = document.querySelector(selector)?.closest(".conversation-queue-edit");
+      const items = root?.querySelectorAll("ol > li");
+      const lastItem = items?.[items.length - 1];
+      if (!lastItem) throw new Error("Missing ordered list item");
+      const walker = document.createTreeWalker(lastItem, NodeFilter.SHOW_TEXT);
+      let lastText = null;
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) lastText = node;
+      if (!lastText) throw new Error("Missing trailing text node");
+      const range = document.createRange();
+      range.setStart(lastText, lastText.nodeValue.length);
+      range.collapse(true);
+      const selection = getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      document.dispatchEvent(new Event("selectionchange"));
+      await new Promise((done) => setTimeout(done, 10));
+      document.execCommand("insertText", false, suffix);
+    }, queueEditor, "（已修改）");
+    await waitForEditorValue(editedMarkdown);
+    assert.deepEqual(await page((selector) => {
+      const root = document.querySelector(selector)?.closest(".conversation-queue-edit");
+      return {
+        strong: root?.querySelector("strong")?.textContent ?? null,
+        code: root?.querySelector("code")?.textContent ?? null,
+        items: [...(root?.querySelectorAll("ol > li") ?? [])].map((item) => item.textContent.trim()),
+      };
+    }, queueEditor), {
+      strong: "粗体",
+      code: "行内代码",
+      items: ["粗体", "有序列表与 行内代码 说明（已修改）"],
+    });
+    await click(".conversation-queue-edit button", "保存");
+    await waitForCondition((selector) => !document.querySelector(selector), queueEditor);
+    assert.deepEqual(await page(() => window.fixture.calls), [
+      { method: "session.queueEdit", params: { id: markdownEntry.id, text: editedMarkdown } },
+    ]);
+    await waitForCondition((text) => document.querySelector(".conversation-queue-preview")?.textContent === text,
+      editedMarkdown);
+    await click("li:first-child .conversation-feature-actions button", "编辑");
+    await waitForEditorValue(editedMarkdown);
+    assert.deepEqual(await page((selector) => {
+      const root = document.querySelector(selector)?.closest(".conversation-queue-edit");
+      return {
+        strong: root?.querySelector("strong")?.textContent ?? null,
+        code: root?.querySelector("code")?.textContent ?? null,
+        items: root?.querySelectorAll("ol > li").length ?? 0,
+      };
+    }, queueEditor), { strong: "粗体", code: "行内代码", items: 2 });
+    await click(".conversation-queue-edit button", "取消");
+    console.log("PASS queue preview, image thumbnails, lightbox, attachment editing, markdown editing, and retry");
   } finally {
     win.destroy();
   }
