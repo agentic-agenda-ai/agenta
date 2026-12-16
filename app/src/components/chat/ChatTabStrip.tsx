@@ -2,7 +2,7 @@ import {
   CircleCheckIcon,
   CircleXIcon,
   ClockIcon,
-  FileTextIcon,
+  FolderOpenIcon,
   GitCompareArrowsIcon,
   MessageSquareIcon,
   PencilIcon,
@@ -28,6 +28,7 @@ import { cn } from "../../lib/cn";
 import { syncElementAnimations } from "../../lib/visibleAnimation";
 import { sessionTurnOutcome, turnOutcomeLabel } from "../../lib/todoLifecycle";
 import type { Session, SessionTurnOutcome } from "../../protocol";
+import { ArtifactFileIcon } from "../ArtifactFileIcon";
 import "../conversation-navigation.css";
 
 type SessionNavigationIndicator = {
@@ -381,8 +382,10 @@ export function ChatTabStrip({
                       <span className="conversation-tab-unread-dot" aria-hidden="true" />
                     ) : VisibleOutcomeIcon ? (
                       <VisibleOutcomeIcon className="conversation-tab-icon conversation-turn-outcome-icon" aria-hidden="true" />
-                    ) : tab.kind === "artifact" || tab.kind === "artifacts" ? (
-                      <FileTextIcon className="conversation-tab-icon" aria-hidden="true" />
+                    ) : tab.kind === "artifact" ? (
+                      <ArtifactFileIcon artifact={tab.artifact} className="conversation-tab-icon" size={13} />
+                    ) : tab.kind === "artifacts" ? (
+                      <FolderOpenIcon className="conversation-tab-icon" aria-hidden="true" />
                     ) : tab.kind === "changes" ? (
                       <GitCompareArrowsIcon className="conversation-tab-icon" aria-hidden="true" />
                     ) : (

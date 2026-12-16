@@ -1,7 +1,9 @@
 import { useId, useRef, useState } from "react";
+import { FolderIcon, FolderOpenIcon } from "lucide-react";
 import { t } from "../lib/i18n";
 import type { Session } from "../protocol";
 import { artifactKey, useConversationWorkspace } from "./ConversationArtifacts";
+import { ArtifactFileIcon } from "./ArtifactFileIcon";
 import { ConversationFilesDialog } from "./ConversationFiles";
 import "./conversation-overview.css";
 
@@ -36,7 +38,11 @@ export function ConversationOverview({ session, onOpenChanges, actions }: {
         popoverTarget={id} aria-haspopup="dialog" aria-controls={id} aria-expanded={open}
         data-execution={showExecution ? "" : undefined}
         aria-label={t("会话工具")} data-tooltip={t("会话工具")}>
-        <span className="side-icon" data-icon="tasks" aria-hidden="true" />
+        {open ? (
+          <FolderOpenIcon size={14} strokeWidth={1.7} aria-hidden="true" />
+        ) : (
+          <FolderIcon size={14} strokeWidth={1.7} aria-hidden="true" />
+        )}
         <span className="conversation-overview-label" aria-hidden="true">{t("会话工具")}</span>
       </button>
       <div ref={panel} id={id} className="choice-popover conversation-overview"
@@ -55,7 +61,7 @@ export function ConversationOverview({ session, onOpenChanges, actions }: {
               panel.current?.hidePopover();
               setFilesOpen(true);
             }}>
-              <span className="side-icon" data-icon="folder" aria-hidden="true" />
+              <FolderOpenIcon size={14} strokeWidth={1.7} aria-hidden="true" />
               {t("文件")}
             </button>
           ) : null}
@@ -83,7 +89,7 @@ export function ConversationOverview({ session, onOpenChanges, actions }: {
                         openArtifact(artifact);
                         panel.current?.hidePopover();
                       }}>
-                      <span className="side-icon" data-icon="tasks" aria-hidden="true" />
+                      <ArtifactFileIcon artifact={artifact} className="conversation-nav-icon" size={14} />
                       <span className="conversation-file-name">{artifact.title}</span>
                     </button>
                   </li>

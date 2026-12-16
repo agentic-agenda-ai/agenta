@@ -628,11 +628,21 @@ async function run() {
     assert.deepEqual(await calls("session.resolveFile"), [
       { sessionId: "standalone", path: "report.md" }, { sessionId: "standalone", path: "report.md:2:3" },
     ]);
+    const navigatorIconName = (name) => until((pane, name) =>
+      document.querySelector(`${pane} .conversation-navigator-trigger`)?.getAttribute("data-icon-name") === name,
+      pane, name);
+    await navigatorIconName("folder");
     await click(`${pane} .conversation-navigator-trigger`);
     await shows(overview, chatTitle);
+    await navigatorIconName("folder-open");
+    await until((pane) => Boolean(document.querySelector(
+      `${pane} .conversation-navigator:popover-open .conversation-nav-artifact-row button[title="report.md"] svg[data-artifact-icon="document"]`)), pane);
+    assert.equal(await page((pane) => Boolean(document.querySelector(
+      `${pane} .conversation-navigator .side-icon[data-icon="tasks"]`)), pane), false);
     await click(`${overview} button`, "Fixture report");
     await shows(`${tabs}[role="tab"][aria-selected="true"]`, "Fixture report");
     await shows(`${pane} .conversation-artifact-reader`, "Fixture report preview");
+    await navigatorIconName("folder");
     await click(`${pane} .conversation-navigator-trigger`);
     await copyArtifactPath(`${overview} .conversation-nav-artifact-row button[data-action="copy-path"][aria-label="复制路径"]`);
     await click(`${pane} .conversation-navigator-trigger`);
@@ -651,6 +661,13 @@ async function run() {
     await click(`${pane} .conversation-navigator-trigger`);
     await click(`${overview} button`, "查看全部产物");
     await shows(`${pane} .conversation-artifact-index`, "Fixture report");
+    assert.equal(await page((pane) => {
+      const row = [...document.querySelectorAll(`${pane} .conversation-artifact-index li`)]
+        .find((entry) => entry.textContent.includes("Fixture report"));
+      return Boolean(row?.querySelector('svg[data-artifact-icon="document"]'));
+    }, pane), true);
+    assert.equal(await page((pane) => Boolean(document.querySelector(
+      `${pane} .conversation-artifact-index .side-icon[data-icon="tasks"]`)), pane), false);
     await copyArtifactPath(`${pane} .conversation-artifact-index button[aria-label="复制路径"]`);
     assert.equal((await calls("session.artifactLocation")).length, 4);
     await click(`${pane} .conversation-artifact-index li button`, "Fixture report");

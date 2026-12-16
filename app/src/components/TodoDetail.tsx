@@ -2,7 +2,7 @@ import {
   Archive, ArchiveRestore, ArrowLeft, CalendarClock, CalendarDays, Check, ChevronDown, CircleAlert,
   CircleCheck, CircleDashed, CirclePlay, ClipboardCheck, ClipboardList, Clock3, Copy, Ellipsis,
   FileText, Flag, GitCompare, History, Layers, Link2, ListChecks, MessageCircle, MessageCircleQuestion, Network,
-  NotebookText, Play, RotateCcw, ShieldCheck, Square, SquarePen, Trash2, X,
+  NotebookText, Pencil, Play, RotateCcw, ShieldCheck, Square, Trash2, X,
 } from "lucide-react";
 import { projectName, todoProject } from "../lib/personalProjects";
 import { useAddWorkspace } from "../lib/useAddWorkspace";
@@ -1205,7 +1205,7 @@ export function TodoDetail({
                 {editPrimary ? (
                   <button type="button" className="todo-detail-edit primary-button"
                     ref={editButton} aria-label={t("编辑")} data-tooltip={t("编辑 Todo")} onClick={() => setEditing(true)}>
-                    <SquarePen size={15} strokeWidth={1.7} aria-hidden="true" /><span>{t("编辑")}</span>
+                    <Pencil size={14} strokeWidth={1.7} aria-hidden="true" /><span>{t("编辑")}</span>
                   </button>
                 ) : null}
                 {startFromOverview ? (
@@ -1229,7 +1229,7 @@ export function TodoDetail({
                     {!editPrimary ? (
                       <button type="button" className="todo-detail-edit header-icon-tool"
                         ref={editButton} aria-label={t("编辑")} data-tooltip={t("编辑 Todo")} onClick={() => setEditing(true)}>
-                        <SquarePen size={16} strokeWidth={1.7} aria-hidden="true" />
+                        <Pencil size={16} strokeWidth={1.6} aria-hidden="true" />
                       </button>
                     ) : null}
                   </div>

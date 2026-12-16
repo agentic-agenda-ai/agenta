@@ -587,6 +587,11 @@
   opacity: 0.72;
 }
 
+.conversation-nav-icon {
+  flex: none;
+  color: var(--t3-contrast-muted-foreground);
+}
+
 .conversation-turn-outcome-icon {
   width: 12px;
   height: 12px;

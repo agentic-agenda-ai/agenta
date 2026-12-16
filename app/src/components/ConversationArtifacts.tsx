@@ -25,9 +25,11 @@ import {
   Code2Icon,
   CopyIcon,
   ExternalLinkIcon,
-  FilesIcon,
+  FolderIcon,
   FolderOpenIcon,
   FolderPlusIcon,
+  GitCompareArrowsIcon,
+  MessageSquareIcon,
   PencilIcon,
   RotateCcwIcon,
   SearchIcon,
@@ -51,6 +53,7 @@ import {
 import { relativeTime, runtimeLabel } from "../lib/format";
 import { syncElementAnimations } from "../lib/visibleAnimation";
 import { t } from "../lib/i18n";
+import { ArtifactFileIcon } from "./ArtifactFileIcon";
 import type {
   ConversationArtifact,
   ConversationArtifactPreview,
@@ -66,6 +69,9 @@ import { Markdown } from "./Markdown";
 import { ConversationFilesDialog } from "./ConversationFiles";
 import { visibleConversationEvents } from "./useConversationActions";
 import "./conversation-artifacts.css";
+
+// Kept on the workspace API; ChatTabStrip imports the module directly to avoid a cycle.
+export { ArtifactFileIcon };
 
 export function artifactKey({ source, path }: ConversationArtifact) {
   return `${source}:${path}`;
@@ -752,7 +758,14 @@ function TabbedConversationWorkspace({
     }
     const OutcomeIcon = indicator?.outcomeIcon;
     if (OutcomeIcon) return <OutcomeIcon className="conversation-turn-outcome-icon" aria-hidden="true" />;
-    return <span className="side-icon" data-icon="conversation" aria-hidden="true" />;
+    return (
+      <MessageSquareIcon
+        className="conversation-nav-icon"
+        size={14}
+        strokeWidth={1.65}
+        aria-hidden="true"
+      />
+    );
   };
 
   const controls = hasNavigator ? (
@@ -767,7 +780,7 @@ function TabbedConversationWorkspace({
           data-tooltip-detail={shortcuts.find ? shortcutLabel(shortcuts.find) : undefined}
           onClick={openFind}
         >
-          <SearchIcon size={16} strokeWidth={1.7} aria-hidden="true" />
+          <SearchIcon size={16} strokeWidth={1.6} aria-hidden="true" />
         </button>
       ) : null}
       <button
@@ -777,10 +790,15 @@ function TabbedConversationWorkspace({
         aria-haspopup="dialog"
         aria-expanded={overviewOpen}
         aria-label={t("会话概览")}
+        data-icon-name={overviewOpen ? "folder-open" : "folder"}
         data-tooltip={singleSessionMode ? t("产物") : t("会话与产物")}
         data-tooltip-detail={artifacts.length > 0 ? t("{0} 个产物", artifacts.length) : undefined}
       >
-        <FilesIcon size={16} strokeWidth={1.7} aria-hidden="true" />
+        {overviewOpen ? (
+          <FolderOpenIcon size={16} strokeWidth={1.6} aria-hidden="true" />
+        ) : (
+          <FolderIcon size={16} strokeWidth={1.6} aria-hidden="true" />
+        )}
       </button>
       <div
         ref={overview}
@@ -996,7 +1014,12 @@ function TabbedConversationWorkspace({
                       sessionManagement.onOpenArchived?.(entry);
                     }}
                   >
-                    <span className="side-icon" data-icon="conversation" aria-hidden="true" />
+                    <MessageSquareIcon
+                      className="conversation-nav-icon"
+                      size={14}
+                      strokeWidth={1.65}
+                      aria-hidden="true"
+                    />
                     <span className="conversation-nav-session-info">
                       <span className="conversation-nav-session-title">
                         {entry.title || t("未命名会话")}
@@ -1075,7 +1098,11 @@ function TabbedConversationWorkspace({
                     selectFromOverview({ kind: "artifact", sessionId: owner.id, artifact })
                   }
                 >
-                  <span className="side-icon" data-icon="tasks" aria-hidden="true" />
+                  <ArtifactFileIcon
+                    artifact={artifact}
+                    className="conversation-nav-icon"
+                    size={15}
+                  />
                   <span>{artifact.title}</span>
                 </button>
                 <button
@@ -1094,7 +1121,12 @@ function TabbedConversationWorkspace({
               type="button"
               onClick={() => selectFromOverview({ kind: "artifacts", sessionId: owner.id })}
             >
-              <span className="side-icon" data-icon="folder" aria-hidden="true" />
+              <FolderOpenIcon
+                className="conversation-nav-icon"
+                size={15}
+                strokeWidth={1.65}
+                aria-hidden="true"
+              />
               <span>{t("查看全部产物")}</span>
             </button>
           </section>
@@ -1105,7 +1137,12 @@ function TabbedConversationWorkspace({
               type="button"
               onClick={() => selectFromOverview({ kind: "changes", sessionId: owner.id })}
             >
-              <span className="side-icon" data-icon="routing" aria-hidden="true" />
+              <GitCompareArrowsIcon
+                className="conversation-nav-icon"
+                size={15}
+                strokeWidth={1.65}
+                aria-hidden="true"
+              />
               <span>{t("变更")}</span>
             </button>
           </section>
@@ -1492,7 +1529,7 @@ function ConversationArtifactIndex({
           {artifacts.map((artifact) => (
             <li key={artifactKey(artifact)}>
               <button type="button" onClick={() => onOpen(artifact)}>
-                <span className="side-icon" data-icon="tasks" aria-hidden="true" />
+                <ArtifactFileIcon artifact={artifact} className="conversation-nav-icon" size={16} />
                 <span>
                   <strong>{artifact.title}</strong>
                   <small>{artifact.path}</small>
