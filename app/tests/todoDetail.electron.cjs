@@ -653,11 +653,19 @@ function installFixture() {
           emit({ type: "bootstrap", bootstrap: snapshot });
           return reply({ ok: true });
         }
-        case "session.artifacts": return reply([]);
+        case "session.artifacts":
+          return reply(params.sessionId === "many-member-15" ? [{
+            source: "workspace", format: "markdown", path: "reports/member-15.md",
+            title: "Member 15 report", updatedAt: "2026-12-04T09:00:00Z",
+          }] : []);
         case "session.resolveFile":
           if (params.sessionId !== origin.id || params.path !== "reports/acceptance.md") return fail("文件不可用");
           return reply({ source: "workspace", format: "markdown", path: params.path, title: "acceptance.md", updatedAt: at });
         case "session.artifactPreview":
+          if (params.sessionId === "many-member-15" && params.source === "workspace" &&
+              params.path === "reports/member-15.md") {
+            return reply({ content: "# Member 15 report\n\nOpened from the middle assignment.", truncated: false });
+          }
           if (params.sessionId !== origin.id || params.source !== "workspace" || params.path !== "reports/acceptance.md") {
             return fail("无法预览产物");
           }
@@ -3003,6 +3011,119 @@ async function run() {
     await shows(".todo-conversation-status", "Agent 正在运行…");
     assert.equal(await page(() => window.todoDetailFixture.calls.filter((call) => call.method === "session.resume").length),
       resumeBefore + 1);
+
+    // Many accepted assignments stay out of the horizontal strip, live under a collapsed
+    // navigator section, and keep session/artifact round-trips on the exact owner.
+    await page(() => {
+      const { pushEvent } = window.todoDetailFixture;
+      const at = "2026-12-04T08:00:00Z";
+      const todo = {
+        id: "many-assignments", title: "Many assignments fixture", status: "in_progress",
+        description: "Thirty accepted member assignments", doneWhen: "All members accepted",
+        priority: "medium", quadrant: "not_urgent_important", progress: 0, temporaryWorkspace: true,
+        tags: [], workspaceIds: [], plan: [], pullRequests: [], prerequisiteIds: [],
+        projectId: "personal", groupId: "delegation-team", assigneeAgentId: "default-agent",
+        createdAt: at, updatedAt: at,
+      };
+      const lead = {
+        id: "many-lead", todoId: todo.id, groupId: todo.groupId, agentId: "default-agent",
+        title: "Lead coordination", status: "waiting_input", runtime: "fake", model: "fake-smart",
+        effort: "medium", createdAt: at, updatedAt: at, unread: false, eventCount: 1,
+        defaultApprovalReviewer: "user", worktreePath: "/fixture/many-assignments-worktree",
+      };
+      pushEvent({ type: "todoUpserted", todo });
+      pushEvent({ type: "sessionUpserted", session: lead });
+      for (let index = 1; index <= 30; index += 1) {
+        const number = String(index).padStart(2, "0");
+        pushEvent({ type: "sessionUpserted", session: {
+          id: `many-member-${number}`, todoId: todo.id, groupId: todo.groupId, agentId: "member-agent",
+          title: `Member ${number}`, status: "waiting_input", runtime: "fake", model: "fake-smart",
+          effort: "medium", createdAt: `2026-12-04T08:${number}:00Z`, updatedAt: at,
+          unread: false, eventCount: 1, defaultApprovalReviewer: "user",
+          ...(number === "15" ? { worktreePath: "/fixture/many-member-15-worktree" } : {}),
+          assignment: {
+            sourceAgentId: "default-agent", sourceSessionId: "many-lead",
+            title: `Assignment ${number}`, prompt: `Complete assignment ${number}`,
+            progress: null, acceptedAt: "2026-12-04T09:00:00Z", note: "Verified",
+          },
+        } });
+      }
+    });
+    await click(".side-item", "全部 Todo");
+    await click(".todo-row", "Many assignments fixture");
+    await shows(".detail-pane h1", "Many assignments fixture");
+    await shows(".todo-detail-nav [aria-pressed=true]", "对话");
+    await until(() => {
+      const tabs = [...document.querySelectorAll(".conversation-navigator-tabs .conversation-reader-tab")];
+      return tabs.length === 1 && tabs[0].getAttribute("data-session-id") === "many-lead";
+    });
+    const openNavigator = async () => {
+      if (!(await page(() => Boolean(document.querySelector(".conversation-navigator:popover-open"))))) {
+        await click('.todo-heading-actions .conversation-navigator-trigger[aria-label="会话概览"]');
+      }
+      await until(() => Boolean(document.querySelector(".conversation-navigator:popover-open")));
+    };
+    const waitAssignmentsCollapsed = () => until(() => {
+      const toggle = document.querySelector(".conversation-navigator:popover-open .conversation-nav-assignments-toggle");
+      return Boolean(toggle?.getClientRects().length && (toggle.textContent.trim() || toggle.getAttribute("aria-label")) &&
+        toggle.getAttribute("aria-expanded") === "false");
+    });
+    const expandAssignments = async () => {
+      await click(".conversation-navigator:popover-open .conversation-nav-assignments-toggle");
+      await until(() => {
+        const toggle = document.querySelector(".conversation-navigator:popover-open .conversation-nav-assignments-toggle");
+        const rows = [...document.querySelectorAll(
+          '.conversation-navigator:popover-open [data-session-id^="many-member-"]',
+        )].filter((row) => row.getClientRects().length);
+        return toggle?.getAttribute("aria-expanded") === "true" && rows.length === 30;
+      });
+    };
+    const openMiddleAssignment = () => until(() => {
+      const row = document.querySelector(
+        '.conversation-navigator:popover-open [data-session-id="many-member-15"]',
+      );
+      const target = row?.querySelector(".conversation-nav-session-main, button") ?? row;
+      if (!target || target.matches(":disabled") || !target.getClientRects().length) return false;
+      target.click();
+      return true;
+    });
+
+    await openNavigator();
+    await waitAssignmentsCollapsed();
+    await expandAssignments();
+    await openMiddleAssignment();
+    await shows(".session-conversation", "Member 15");
+    await shows(".team-back", "组长");
+    await click(".team-back", "组长");
+    await until(() => !document.querySelector(".team-back"));
+    await shows(".session-conversation", "Lead coordination");
+    await openNavigator();
+    await waitAssignmentsCollapsed();
+    await expandAssignments();
+    await openMiddleAssignment();
+    await shows(".session-conversation", "Member 15");
+    await shows(".team-back", "组长");
+    await openNavigator();
+    await until(() => [...document.querySelectorAll(
+      ".conversation-navigator:popover-open .conversation-nav-artifact-main",
+    )].some((button) => button.getClientRects().length && button.textContent.includes("Member 15 report")));
+    await click(".conversation-navigator:popover-open .conversation-nav-artifact-main", "Member 15 report");
+    await until(() => {
+      const preview = document.querySelector(".conversation-artifact-preview");
+      return Boolean(preview?.getClientRects().length && preview.innerText.includes("Member 15 report"));
+    });
+    assert.equal(await page(() => window.todoDetailFixture.calls.some((call) =>
+      call.method === "session.artifactPreview" && call.params?.sessionId === "many-member-15" &&
+      call.params?.path === "reports/member-15.md")), true,
+      "Artifact preview should load from the selected member session");
+    await until(() => Boolean(document.querySelector(".conversation-return-to-chat")?.getClientRects().length));
+    await click(".conversation-return-to-chat");
+    await until(() => {
+      const conversation = document.querySelector(".session-conversation");
+      return Boolean(conversation?.getClientRects().length && conversation.innerText.includes("Member 15") &&
+        !conversation.innerText.includes("Lead coordination"));
+    });
+    await shows(".team-back", "组长");
 
     assert.deepEqual(errors, []);
     console.log("PASS: TASK-001–017, multi-session side-by-side drafts, chief review evidence, and existing Todo flows");

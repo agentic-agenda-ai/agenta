@@ -170,6 +170,102 @@ describe("conversation tabs", () => {
     assert.deepEqual(empty.tabs, [{ kind: "draft", draftId: "draft-1", title: undefined }]);
   });
 
+  it("collapses hidden member session tabs while keeping drafts and utility tabs", () => {
+    const lead = { kind: "session", sessionId: "lead" };
+    const member = { kind: "session", sessionId: "member" };
+    const artifact = { kind: "artifact", sessionId: "member", artifact: { source: "workspace", path: "report.md" } };
+    const changes = { kind: "changes", sessionId: "member" };
+    const draft = { kind: "draft", draftId: "draft-1" };
+    const state = { tabs: [lead, member, artifact, changes, draft], activeKey: conversationTabKey(lead) };
+
+    const synced = syncSessionTabs(state, ["lead", "member"], {
+      collapsedSessionIds: new Set(["member"]),
+    });
+    assert.deepEqual(synced.tabs, [lead, artifact, changes, draft]);
+    assert.equal(synced.activeKey, conversationTabKey(lead));
+
+    const again = syncSessionTabs(synced, ["lead", "member", "member-2"], {
+      collapsedSessionIds: new Set(["member", "member-2"]),
+    });
+    assert.deepEqual(again.tabs, [lead, artifact, changes, draft], "Collapsed sessions are not re-added");
+  });
+
+  it("keeps a single lead tab for many collapsed assignments", () => {
+    const lead = { kind: "session", sessionId: "lead" };
+    const members = Array.from({ length: 30 }, (_, index) => `member-${index + 1}`);
+    const synced = syncSessionTabs(
+      { tabs: [lead], activeKey: conversationTabKey(lead) },
+      ["lead", ...members],
+      { collapsedSessionIds: new Set(members) },
+    );
+    assert.deepEqual(synced.tabs, [lead]);
+    assert.equal(synced.activeKey, conversationTabKey(lead));
+  });
+
+  it("keeps a manually opened member tab only while it is outside the collapsed set", () => {
+    const lead = { kind: "session", sessionId: "lead" };
+    const member = { kind: "session", sessionId: "member" };
+    const state = { tabs: [lead, member], activeKey: conversationTabKey(member) };
+
+    const collapsed = syncSessionTabs(state, ["lead", "member"], {
+      collapsedSessionIds: new Set(["member"]),
+    });
+    assert.deepEqual(collapsed.tabs, [lead]);
+    assert.equal(collapsed.activeKey, conversationTabKey(lead), "Active tab falls back to a visible session");
+
+    const reopened = openConversationTab(collapsed, member);
+    assert.deepEqual(syncSessionTabs(reopened, ["lead", "member"]).tabs, [lead, member]);
+    const recollapsed = syncSessionTabs(reopened, ["lead", "member"], {
+      collapsedSessionIds: new Set(["member"]),
+    });
+    assert.deepEqual(recollapsed.tabs, [lead]);
+    assert.equal(recollapsed.activeKey, conversationTabKey(lead));
+  });
+
+  it("falls back to a surviving utility tab instead of an active collapsed session", () => {
+    const lead = { kind: "session", sessionId: "lead" };
+    const member = { kind: "session", sessionId: "member" };
+    const artifact = { kind: "artifact", sessionId: "member", artifact: { source: "workspace", path: "a.ts" } };
+    const state = { tabs: [lead, member, artifact], activeKey: conversationTabKey(member) };
+
+    const synced = syncSessionTabs(state, ["lead", "member"], {
+      collapsedSessionIds: new Set(["member"]),
+    });
+    assert.deepEqual(synced.tabs, [lead, artifact]);
+    assert.equal(synced.activeKey, conversationTabKey(artifact));
+  });
+
+  it("keeps explicit close behavior separate from collapsed member tabs", () => {
+    const lead = { kind: "session", sessionId: "lead" };
+    const member = { kind: "session", sessionId: "member" };
+    const artifact = { kind: "artifact", sessionId: "member", artifact: { source: "workspace", path: "a.ts" } };
+    const state = { tabs: [lead, member, artifact], activeKey: conversationTabKey(lead) };
+
+    const collapsed = syncSessionTabs(state, ["lead", "member"], {
+      collapsedSessionIds: new Set(["member"]),
+    });
+    assert.deepEqual(collapsed.tabs, [lead, artifact]);
+
+    const closed = syncSessionTabs(collapsed, ["lead", "member"], {
+      closedSessionIds: new Set(["member"]),
+    });
+    assert.deepEqual(closed.tabs, [lead], "Explicit close still removes the session and its utility tabs");
+    assert.equal(closed.activeKey, conversationTabKey(lead));
+  });
+
+  it("keeps a closed visible session as fallback when the rest are collapsed", () => {
+    const lead = { kind: "session", sessionId: "lead" };
+    for (const closed of [["lead"], ["lead", "child"]]) {
+      const synced = syncSessionTabs({ tabs: [] }, ["lead", "child"], {
+        closedSessionIds: new Set(closed),
+        collapsedSessionIds: new Set(["child"]),
+        ensureOneDraft: true,
+      });
+      assert.deepEqual(synced.tabs, [lead], `closed=${closed.join(",")}`);
+      assert.equal(synced.activeKey, conversationTabKey(lead));
+    }
+  });
+
   it("persists the closed session set per todo and tolerates bad storage", () => {
     const values = new Map();
     const storage = {

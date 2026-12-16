@@ -93,7 +93,7 @@ import { TodoBackgroundRuns } from "./TodoBackgroundRuns";
 import { TodoMemory } from "./TodoMemory";
 import { TodoApprovals, todoActionCardId } from "./TodoApprovals";
 import { TodoTeam } from "./TodoTeam";
-import { delegationOrigin } from "../lib/teamTasks";
+import { assignmentOrigin, delegationOrigin } from "../lib/teamTasks";
 import { TodoDelegations } from "./TodoDelegations";
 import { TodoPullRequests, todoPullRequestUrl } from "./TodoPullRequests";
 import { externalConversationUrl } from "../lib/conversation-links";
@@ -456,6 +456,21 @@ export function TodoDetail({
     : (tab === "sessions" ? activeTabSession ?? activeSession : activeSession);
   const displayedSession = evidenceSession ?? historySession ?? currentConversation ?? (archived ? sortedAllSessions[0] : undefined);
   const displayedSessionId = displayedSession?.id;
+  // Normal assignments stay in the team entry unless they need attention or are being viewed.
+  const collapsedSessionIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const session of sessions) {
+      if (session.id === displayedSessionId || !assignmentOrigin(session, sessions)) continue;
+      if (session.pendingApproval || session.status === "waiting_approval" || attentionSessionIds.has(session.id)) continue;
+      if (draftKeys.has(conversationDraftKey("session", session.id))) continue;
+      if (!session.assignment?.acceptedAt) {
+        const outcome = sessionTurnOutcome(session);
+        if (outcome === "failed" || outcome === "interrupted" || session.unread) continue;
+      }
+      ids.add(session.id);
+    }
+    return ids;
+  }, [attentionSessionIds, displayedSessionId, draftKeys, sessions]);
   const sessionPendingQuestions = useMemo(
     () =>
       displayedSession
@@ -654,7 +669,7 @@ export function TodoDetail({
     if (archived) {
       sessionTabs.syncSessions(
         sortedAllSessions.map((entry) => entry.id),
-        { ensureOneDraft: false, closedSessionIds },
+        { ensureOneDraft: false, closedSessionIds, collapsedSessionIds },
       );
       return;
     }
@@ -665,6 +680,7 @@ export function TodoDetail({
         initialDraftId: "draft-1",
         initialDraftTitle: t("新会话"),
         closedSessionIds,
+        collapsedSessionIds,
         ...(draftIndexReady ? { draftIds: todoDraftIds } : {}),
       },
     );
@@ -672,6 +688,7 @@ export function TodoDetail({
     activeDraftId,
     archived,
     closedSessionIds,
+    collapsedSessionIds,
     draftIndexReady,
     evidenceSession,
     historySession,

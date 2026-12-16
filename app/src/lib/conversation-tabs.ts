@@ -149,21 +149,24 @@ export function syncSessionTabs(
     initialDraftId?: string;
     initialDraftTitle?: string;
     closedSessionIds?: ReadonlySet<string>;
+    collapsedSessionIds?: ReadonlySet<string>;
     draftIds?: readonly string[];
   },
 ): ConversationTabsState {
   const validSessionIds = new Set(sessionIds);
   const closed = options?.closedSessionIds;
+  const collapsed = options?.collapsedSessionIds;
   const closedSessions = [...validSessionIds].filter((id) => closed?.has(id));
-  const openSessions = [...validSessionIds].filter((id) => !closed?.has(id));
+  const visibleClosedSessions = closedSessions.filter((id) => !collapsed?.has(id));
+  const openSessions = [...validSessionIds].filter((id) => !closed?.has(id) && !collapsed?.has(id));
   const contentDraftIds = options?.draftIds ? [...new Set(options.draftIds)] : undefined;
   const contentDraftIdSet = contentDraftIds ? new Set(contentDraftIds) : undefined;
   const activeTab = state.tabs.find((tab) => conversationTabKey(tab) === state.activeKey);
   const activeDraftId = activeTab?.kind === "draft" ? activeTab.draftId : undefined;
   const hasDraft = state.tabs.some((tab) => tab.kind === "draft") || Boolean(contentDraftIds?.length);
   // A closed session stays collapsed unless hiding it would empty the strip.
-  const keepClosedId = closedSessions.length > 0 && openSessions.length === 0 && !hasDraft
-    ? closedSessions[closedSessions.length - 1]
+  const keepClosedId = visibleClosedSessions.length > 0 && openSessions.length === 0 && !hasDraft
+    ? visibleClosedSessions[visibleClosedSessions.length - 1]
     : undefined;
   const hiddenSessionIds = new Set(closedSessions.filter((id) => id !== keepClosedId));
   const seenDraftIds = new Set<string>();
@@ -175,13 +178,15 @@ export function syncSessionTabs(
       // Keep content-bearing drafts and the active draft; empty inactive drafts do not accumulate.
       return contentDraftIdSet.has(tab.draftId) || tab.draftId === activeDraftId;
     }
-    return validSessionIds.has(tab.sessionId) && !hiddenSessionIds.has(tab.sessionId);
+    if (!validSessionIds.has(tab.sessionId) || hiddenSessionIds.has(tab.sessionId)) return false;
+    // Collapsed members only hide their session tab; open artifact/change tabs stay.
+    return tab.kind !== "session" || !collapsed?.has(tab.sessionId);
   });
   const presentSessionTabs = new Set(
     kept.filter((tab): tab is SessionTab => tab.kind === "session").map((tab) => tab.sessionId),
   );
   const missingSessions: ConversationTab[] = [...validSessionIds]
-    .filter((id) => !hiddenSessionIds.has(id) && !presentSessionTabs.has(id))
+    .filter((id) => !hiddenSessionIds.has(id) && !collapsed?.has(id) && !presentSessionTabs.has(id))
     .map((sessionId) => ({ kind: "session", sessionId }));
 
   // Keep session tabs positioned before trailing draft/utility tabs when appended freshly,

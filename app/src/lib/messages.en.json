@@ -2118,6 +2118,7 @@
   "当前 Todo 未分配小组（单 Agent 执行），启动会话时仅加载本 Todo 与 Agent 个人记忆。": "This Todo has no group assigned (single-Agent mode); only Todo and Agent personal memories are loaded on start.",
   "重命名": "Rename",
   "暂无进行中的会话": "No active sessions",
+  "当前来源": "Current source",
   "已归档会话操作": "Archived session actions",
   "已重命名会话": "Session renamed",
   "会话已恢复": "Session restored",

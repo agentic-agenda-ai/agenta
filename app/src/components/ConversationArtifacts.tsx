@@ -19,6 +19,7 @@ import {
 import {
   AppWindowIcon,
   ArchiveIcon,
+  ArrowLeftIcon,
   CheckIcon,
   ChevronDownIcon,
   ClockIcon,
@@ -41,6 +42,7 @@ import { cn } from "../lib/cn";
 import { interfaceLanguage, usePreferences } from "../lib/preferences";
 import { matchesShortcut, shortcutAria, shortcutLabel } from "../lib/shortcuts";
 import { workspaceArtifactReferences } from "../lib/conversation-artifacts";
+import { assignmentOrigin } from "../lib/teamTasks";
 import {
   closeConversationTab,
   conversationTabKey,
@@ -76,6 +78,32 @@ export { ArtifactFileIcon };
 
 export function artifactKey({ source, path }: ConversationArtifact) {
   return `${source}:${path}`;
+}
+
+function assignmentSignals(
+  assignments: readonly Session[],
+  sessionFollowups?: ReadonlyMap<string, string>,
+  attentionSessionIds?: ReadonlySet<string>,
+) {
+  const counts = { running: 0, question: 0, approval: 0, attention: 0 };
+  for (const entry of assignments) {
+    const indicator = sessionNavigationIndicator(
+      entry,
+      sessionFollowups?.get(entry.id),
+      attentionSessionIds?.has(entry.id),
+    );
+    if (!indicator) continue;
+    if (indicator.state === "running") counts.running += 1;
+    else if (indicator.state === "waiting_question") counts.question += 1;
+    else if (indicator.state === "waiting_approval") counts.approval += 1;
+    else if (indicator.state === "failed" || indicator.state === "interrupted") counts.attention += 1;
+  }
+  return [
+    counts.running ? { state: "running", label: t("{0} 项执行中", counts.running) } : undefined,
+    counts.question ? { state: "waiting_question", label: t("{0} 项待回答", counts.question) } : undefined,
+    counts.approval ? { state: "waiting_approval", label: t("{0} 项待审批", counts.approval) } : undefined,
+    counts.attention ? { state: "failed", label: t("{0} 项需处理", counts.attention) } : undefined,
+  ].filter((signal): signal is { state: string; label: string } => Boolean(signal));
 }
 
 type ArtifactIndex = {
@@ -309,6 +337,7 @@ export function useConversationTabs(initialSessionId?: string) {
         initialDraftTitle?: string;
         closedSessionIds?: ReadonlySet<string>;
         draftIds?: readonly string[];
+        collapsedSessionIds?: ReadonlySet<string>;
       },
     ) => {
       for (const draftId of options?.draftIds ?? []) knownDraftIds.current.add(draftId);
@@ -623,6 +652,7 @@ function TabbedConversationWorkspace({
   children,
 }: WorkspaceProps & { navigation: WorkspaceNavigation }) {
   const {
+    todoId,
     sessions,
     sessionFollowups,
     tabs,
@@ -652,8 +682,11 @@ function TabbedConversationWorkspace({
   const [tabMenu, setTabMenu] = useState<SessionTabMenuAnchor | null>(null);
   const [renamingTabSessionId, setRenamingTabSessionId] = useState<string | null>(null);
   const [popoverRenamingId, setPopoverRenamingId] = useState<string | null>(null);
+  const [expandedAssignmentGroups, setExpandedAssignmentGroups] = useState<ReadonlySet<string>>(() => new Set());
   const popoverRenameCommittedRef = useRef(false);
   const popoverRenameInputRef = useRef<HTMLInputElement>(null);
+  const previousOriginRef = useRef<string | undefined>(undefined);
+  const scrolledMemberRef = useRef<string | undefined>(undefined);
 
   useEffect(() => {
     if (!popoverRenamingId) return;
@@ -670,6 +703,49 @@ function TabbedConversationWorkspace({
   const owner =
     sessions.find((entry) => entry.id === activeSessionId) ??
     (active?.kind === "draft" ? undefined : session);
+  const groupAssignments = Boolean(todoId && sessionManagement);
+  const assignmentGroups = useMemo(() => {
+    if (!groupAssignments) return sessions.map((entry) => ({ session: entry, assignments: [] as Session[] }));
+    const childrenByParent = new Map<string, Session[]>();
+    const childIds = new Set<string>();
+    for (const entry of sessions) {
+      const parent = assignmentOrigin(entry, sessions);
+      if (!parent || parent.id === entry.id) continue;
+      childIds.add(entry.id);
+      const existing = childrenByParent.get(parent.id);
+      if (existing) existing.push(entry);
+      else childrenByParent.set(parent.id, [entry]);
+    }
+    return sessions
+      .filter((entry) => !childIds.has(entry.id))
+      .map((entry) => ({ session: entry, assignments: childrenByParent.get(entry.id) ?? [] }));
+  }, [groupAssignments, sessions]);
+  const activeOriginId = useMemo(() => {
+    if (!groupAssignments || !owner?.assignment) return undefined;
+    return assignmentOrigin(owner, sessions)?.id;
+  }, [groupAssignments, owner, sessions]);
+
+  useLayoutEffect(() => {
+    if (previousOriginRef.current === activeOriginId) return;
+    previousOriginRef.current = activeOriginId;
+    setExpandedAssignmentGroups(activeOriginId ? new Set([activeOriginId]) : new Set());
+  }, [activeOriginId]);
+
+  useEffect(() => {
+    if (!overviewOpen) {
+      scrolledMemberRef.current = undefined;
+      return;
+    }
+    if (!owner?.assignment || !activeOriginId || !expandedAssignmentGroups.has(activeOriginId)) {
+      scrolledMemberRef.current = undefined;
+      return;
+    }
+    if (scrolledMemberRef.current === owner.id) return;
+    const row = overview.current?.querySelector<HTMLElement>(`[data-session-id="${CSS.escape(owner.id)}"]`);
+    if (!row) return;
+    scrolledMemberRef.current = owner.id;
+    row.scrollIntoView({ block: "nearest" });
+  }, [activeOriginId, expandedAssignmentGroups, overviewOpen, owner?.assignment, owner?.id]);
 
   const { artifacts, status, retry } = useConversationArtifacts(
     owner,
@@ -680,10 +756,22 @@ function TabbedConversationWorkspace({
   const closeTab = useCallback(
     (key: string) => {
       const tab = tabs.tabs.find((entry) => conversationTabKey(entry) === key);
+      const activeKey = tabs.activeKey ?? (tabs.tabs[0] ? conversationTabKey(tabs.tabs[0]) : undefined);
+      const wasActive = activeKey === key;
       tabs.close(key);
+      if (tab && wasActive && todoId && tab.kind !== "session" && tab.kind !== "draft") {
+        const sourceId = tab.sessionId;
+        const sourcePresent = sessions.some((entry) => entry.id === sourceId) ||
+          tabs.tabs.some((entry) => entry.kind === "session" && entry.sessionId === sourceId);
+        if (sourcePresent) {
+          const sourceTab: ConversationTab = { kind: "session", sessionId: sourceId };
+          openTab(sourceTab);
+          onOpenTab?.(sourceTab);
+        }
+      }
       if (tab) onCloseTab?.(tab);
     },
-    [onCloseTab, tabs.close, tabs.tabs],
+    [onCloseTab, onOpenTab, openTab, sessions, tabs.activeKey, tabs.close, tabs.tabs, todoId],
   );
   const selectTab = useCallback(
     (tab: ConversationTab) => {
@@ -692,6 +780,18 @@ function TabbedConversationWorkspace({
     },
     [onOpenTab, openTab],
   );
+  const returnToChat = reading && activeSessionId && todoId ? (
+    <button
+      type="button"
+      className="conversation-return-to-chat"
+      aria-label={t("返回对话")}
+      title={t("返回对话")}
+      onClick={() => selectTab({ kind: "session", sessionId: activeSessionId })}
+    >
+      <ArrowLeftIcon size={14} strokeWidth={1.7} aria-hidden="true" />
+      <span>{t("返回对话")}</span>
+    </button>
+  ) : null;
 
   const showMessages = useCallback(() => {
     const targetId = ownerId ?? session?.id;
@@ -707,14 +807,22 @@ function TabbedConversationWorkspace({
 
   useLayoutEffect(() => {
     const bar = strip.current;
-    const selected = bar?.querySelector(".conversation-reader-tab[data-active]");
-    if (!bar || !selected) return;
+    if (!bar) return;
     const scroller = bar.querySelector<HTMLElement>(".conversation-tablist") ?? bar;
-    const viewport = scroller.getBoundingClientRect();
-    const item = selected.getBoundingClientRect();
-    if (item.left < viewport.left) scroller.scrollLeft += item.left - viewport.left;
-    else if (item.right > viewport.right) scroller.scrollLeft += item.right - viewport.right;
-  }, [tabs.activeKey]);
+    const scrollSelected = () => {
+      const selected = scroller.querySelector<HTMLElement>(".conversation-reader-tab[data-active]");
+      if (!selected) return;
+      const viewport = scroller.getBoundingClientRect();
+      const item = selected.getBoundingClientRect();
+      if (item.left < viewport.left) scroller.scrollLeft += item.left - viewport.left;
+      else if (item.right > viewport.right) scroller.scrollLeft += item.right - viewport.right;
+    };
+    scrollSelected();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(scrollSelected);
+    observer.observe(scroller);
+    return () => observer.disconnect();
+  }, [showTabStrip, tabs.activeKey, tabs.tabs.length]);
 
   function selectFromOverview(tab: ConversationTab) {
     selectTab(tab);
@@ -795,6 +903,177 @@ function TabbedConversationWorkspace({
     );
   };
 
+  const renderSessionRow = (
+    entry: Session,
+    options?: { indented?: boolean; activeOrigin?: boolean },
+  ) => {
+    const indicator = sessionNavigationIndicator(
+      entry,
+      sessionFollowups?.get(entry.id),
+      sessionManagement?.attentionSessionIds?.has(entry.id),
+    );
+    const label = entry.title || t("未命名会话");
+    const title = indicator ? `${label} · ${indicator.label}` : label;
+    const management = sessionManagement;
+    if (!management) {
+      return (
+        <button
+          type="button"
+          key={entry.id}
+          title={title}
+          aria-label={indicator ? title : undefined}
+          aria-current={entry.id === owner?.id ? "true" : undefined}
+          data-session-state={indicator?.state}
+          onClick={() => selectFromOverview({ kind: "session", sessionId: entry.id })}
+        >
+          {renderStatusIcon(indicator)}
+          <span>{label}</span>
+        </button>
+      );
+    }
+    const editingRow = popoverRenamingId === entry.id;
+    const agentLabel = management.agentName?.(entry) ?? runtimeLabel[entry.runtime];
+    const metaText = [agentLabel, indicator?.label ?? relativeTime(entry.updatedAt)]
+      .filter(Boolean)
+      .join(" · ");
+    return (
+      <div
+        key={entry.id}
+        className={cn("conversation-nav-session-row", options?.indented && "is-assignment")}
+        data-session-id={entry.id}
+        data-active={entry.id === owner?.id ? "" : undefined}
+        data-session-state={indicator?.state}
+        data-assignment={options?.indented ? "" : undefined}
+        data-active-origin={options?.activeOrigin ? "" : undefined}
+      >
+        {editingRow ? (
+          <div className="conversation-nav-rename-wrap">
+            <input
+              ref={popoverRenameInputRef}
+              autoFocus
+              dir="auto"
+              aria-label={t("重命名会话")}
+              className="conversation-nav-rename-input"
+              defaultValue={entry.title}
+              maxLength={120}
+              onBlur={(event) => {
+                if (popoverRenameCommittedRef.current) return;
+                commitPopoverRename(entry, event.currentTarget.value);
+              }}
+              onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  popoverRenameCommittedRef.current = true;
+                  commitPopoverRename(entry, event.currentTarget.value);
+                } else if (event.key === "Escape") {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  popoverRenameCommittedRef.current = true;
+                  setPopoverRenamingId(null);
+                }
+              }}
+            />
+          </div>
+        ) : (
+          <>
+            <button
+              type="button"
+              className="conversation-nav-session-main"
+              title={title}
+              aria-current={entry.id === owner?.id ? "true" : undefined}
+              onClick={() => selectFromOverview({ kind: "session", sessionId: entry.id })}
+            >
+              {renderStatusIcon(indicator)}
+              <span className="conversation-nav-session-info">
+                <span className="conversation-nav-session-title">{label}</span>
+                <span className="conversation-nav-session-meta">{metaText}</span>
+              </span>
+            </button>
+            <div
+              className="conversation-nav-session-actions"
+              role="group"
+              aria-label={t("会话操作")}
+            >
+              {management.onRename && management.canRename?.(entry) ? (
+                <button
+                  type="button"
+                  className="conversation-nav-action-btn"
+                  data-action="rename"
+                  aria-label={t("重命名会话")}
+                  title={t("重命名会话")}
+                  onClick={() => startPopoverRename(entry)}
+                >
+                  <PencilIcon className="size-3.5" aria-hidden="true" />
+                </button>
+              ) : null}
+              {management.onCopyId ? (
+                <button
+                  type="button"
+                  className="conversation-nav-action-btn"
+                  data-action="copy-id"
+                  aria-label={t("复制会话 ID")}
+                  title={t("复制会话 ID")}
+                  onClick={() => management.onCopyId?.(entry)}
+                >
+                  <CopyIcon className="size-3.5" aria-hidden="true" />
+                </button>
+              ) : null}
+              {management.onPromote && management.canPromote?.(entry) ? (
+                <button
+                  type="button"
+                  className="conversation-nav-action-btn"
+                  data-action="project"
+                  aria-label={t("转为项目…")}
+                  title={t("转为项目…")}
+                  onClick={() => {
+                    overview.current?.hidePopover();
+                    management.onPromote?.(entry);
+                  }}
+                >
+                  <FolderPlusIcon className="size-3.5" aria-hidden="true" />
+                </button>
+              ) : null}
+              {management.onArchive ? (
+                <button
+                  type="button"
+                  className="conversation-nav-action-btn"
+                  data-action="archive"
+                  aria-label={t("归档会话")}
+                  title={t("归档会话")}
+                  disabled={!management.canArchive?.(entry)}
+                  onClick={() => {
+                    overview.current?.hidePopover();
+                    void management.onArchive?.(entry);
+                  }}
+                >
+                  <ArchiveIcon className="size-3.5" aria-hidden="true" />
+                </button>
+              ) : null}
+              {management.onDelete ? (
+                <button
+                  type="button"
+                  className="conversation-nav-action-btn is-destructive"
+                  data-action="delete"
+                  aria-label={t("删除会话")}
+                  title={t("删除会话")}
+                  disabled={!management.canDelete?.(entry)}
+                  onClick={() => {
+                    overview.current?.hidePopover();
+                    void management.onDelete?.(entry);
+                  }}
+                >
+                  <Trash2Icon className="size-3.5" aria-hidden="true" />
+                </button>
+              ) : null}
+            </div>
+          </>
+        )}
+      </div>
+    );
+  };
+
   const controls = hasNavigator ? (
     <div className="conversation-header-tools">
       {owner ? (
@@ -833,180 +1112,87 @@ function TabbedConversationWorkspace({
         onToggle={(event) => {
           const next = event.newState === "open";
           setOverviewOpen(next);
-          if (!next) setPopoverRenamingId(null);
+          if (next) {
+            if (activeOriginId) {
+              setExpandedAssignmentGroups((previous) =>
+                previous.has(activeOriginId) ? previous : new Set(previous).add(activeOriginId),
+              );
+            }
+          } else {
+            setPopoverRenamingId(null);
+          }
         }}
       >
         <section>
           <h3>
             {t("会话")}
-            {sessions.length > 1 || (sessionManagement && sessions.length > 0) ? (
-              <span>{sessions.length}</span>
+            {assignmentGroups.length > 1 || (sessionManagement && assignmentGroups.length > 0) ? (
+              <span>{assignmentGroups.length}</span>
             ) : null}
           </h3>
           {sessions.length === 0 ? (
             <p className="conversation-nav-empty">{t("暂无进行中的会话")}</p>
           ) : null}
-          {sessions.map((entry) => {
-            const indicator = sessionNavigationIndicator(
-              entry,
-              sessionFollowups?.get(entry.id),
-              sessionManagement?.attentionSessionIds?.has(entry.id),
-            );
-            const label = entry.title || t("未命名会话");
-            const title = indicator ? `${label} · ${indicator.label}` : label;
-            if (!sessionManagement) {
-              return (
-                <button
-                  type="button"
-                  key={entry.id}
-                  title={title}
-                  aria-label={indicator ? title : undefined}
-                  aria-current={entry.id === owner?.id ? "true" : undefined}
-                  data-session-state={indicator?.state}
-                  onClick={() => selectFromOverview({ kind: "session", sessionId: entry.id })}
-                >
-                  {renderStatusIcon(indicator)}
-                  <span>{label}</span>
-                </button>
-              );
+          {assignmentGroups.map((group, groupIndex) => {
+            const isActiveOrigin = Boolean(activeOriginId && activeOriginId === group.session.id);
+            if (!group.assignments.length) {
+              return renderSessionRow(group.session, { activeOrigin: isActiveOrigin });
             }
-            const editingRow = popoverRenamingId === entry.id;
-            const agentLabel = sessionManagement.agentName?.(entry) ?? runtimeLabel[entry.runtime];
-            const metaText = [agentLabel, indicator?.label ?? relativeTime(entry.updatedAt)]
-              .filter(Boolean)
-              .join(" · ");
+            const expanded = expandedAssignmentGroups.has(group.session.id);
+            const childrenId = `${overviewId}-assignments-${groupIndex}`;
+            const signals = assignmentSignals(
+              group.assignments,
+              sessionFollowups,
+              sessionManagement?.attentionSessionIds,
+            );
             return (
               <div
-                key={entry.id}
-                className="conversation-nav-session-row"
-                data-session-id={entry.id}
-                data-active={entry.id === owner?.id ? "" : undefined}
-                data-session-state={indicator?.state}
+                key={group.session.id}
+                className="conversation-nav-assignment-group"
+                data-parent-session-id={group.session.id}
+                data-active-origin={isActiveOrigin ? "" : undefined}
               >
-                {editingRow ? (
-                  <div className="conversation-nav-rename-wrap">
-                    <input
-                      ref={popoverRenameInputRef}
-                      autoFocus
-                      dir="auto"
-                      aria-label={t("重命名会话")}
-                      className="conversation-nav-rename-input"
-                      defaultValue={entry.title}
-                      maxLength={120}
-                      onBlur={(event) => {
-                        if (popoverRenameCommittedRef.current) return;
-                        commitPopoverRename(entry, event.currentTarget.value);
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-                        if (event.key === "Enter") {
-                          event.preventDefault();
-                          event.stopPropagation();
-                          popoverRenameCommittedRef.current = true;
-                          commitPopoverRename(entry, event.currentTarget.value);
-                        } else if (event.key === "Escape") {
-                          event.preventDefault();
-                          event.stopPropagation();
-                          popoverRenameCommittedRef.current = true;
-                          setPopoverRenamingId(null);
-                        }
-                      }}
-                    />
+                {renderSessionRow(group.session, { activeOrigin: isActiveOrigin })}
+                <button
+                  type="button"
+                  className="conversation-nav-assignments-toggle"
+                  aria-expanded={expanded}
+                  aria-controls={expanded ? childrenId : undefined}
+                  onClick={() => setExpandedAssignmentGroups((previous) => {
+                    const next = new Set(previous);
+                    if (next.has(group.session.id)) next.delete(group.session.id);
+                    else next.add(group.session.id);
+                    return next;
+                  })}
+                >
+                  <ChevronDownIcon
+                    className={cn("conversation-nav-assignments-chevron", expanded && "is-expanded")}
+                    size={13}
+                    aria-hidden="true"
+                  />
+                  <span>{t("{0} 份分工", group.assignments.length)}</span>
+                  {isActiveOrigin ? (
+                    <span className="conversation-nav-origin-tag">{t("当前来源")}</span>
+                  ) : null}
+                  {!expanded && signals.length ? (
+                    <span className="conversation-nav-assignment-signals">
+                      {signals.map((signal) => (
+                        <span
+                          key={signal.state}
+                          className="conversation-nav-assignment-signal"
+                          data-state={signal.state}
+                        >
+                          {signal.label}
+                        </span>
+                      ))}
+                    </span>
+                  ) : null}
+                </button>
+                {expanded ? (
+                  <div id={childrenId} className="conversation-nav-assignments">
+                    {group.assignments.map((child) => renderSessionRow(child, { indented: true }))}
                   </div>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      className="conversation-nav-session-main"
-                      title={title}
-                      aria-current={entry.id === owner?.id ? "true" : undefined}
-                      onClick={() => selectFromOverview({ kind: "session", sessionId: entry.id })}
-                    >
-                      {renderStatusIcon(indicator)}
-                      <span className="conversation-nav-session-info">
-                        <span className="conversation-nav-session-title">{label}</span>
-                        <span className="conversation-nav-session-meta">{metaText}</span>
-                      </span>
-                    </button>
-                    <div
-                      className="conversation-nav-session-actions"
-                      role="group"
-                      aria-label={t("会话操作")}
-                    >
-                      {sessionManagement.onRename && sessionManagement.canRename?.(entry) ? (
-                        <button
-                          type="button"
-                          className="conversation-nav-action-btn"
-                          data-action="rename"
-                          aria-label={t("重命名会话")}
-                          title={t("重命名会话")}
-                          onClick={() => startPopoverRename(entry)}
-                        >
-                          <PencilIcon className="size-3.5" aria-hidden="true" />
-                        </button>
-                      ) : null}
-                      {sessionManagement.onCopyId ? (
-                        <button
-                          type="button"
-                          className="conversation-nav-action-btn"
-                          data-action="copy-id"
-                          aria-label={t("复制会话 ID")}
-                          title={t("复制会话 ID")}
-                          onClick={() => sessionManagement.onCopyId?.(entry)}
-                        >
-                          <CopyIcon className="size-3.5" aria-hidden="true" />
-                        </button>
-                      ) : null}
-                      {sessionManagement.onPromote && sessionManagement.canPromote?.(entry) ? (
-                        <button
-                          type="button"
-                          className="conversation-nav-action-btn"
-                          data-action="project"
-                          aria-label={t("转为项目…")}
-                          title={t("转为项目…")}
-                          onClick={() => {
-                            overview.current?.hidePopover();
-                            sessionManagement.onPromote?.(entry);
-                          }}
-                        >
-                          <FolderPlusIcon className="size-3.5" aria-hidden="true" />
-                        </button>
-                      ) : null}
-                      {sessionManagement.onArchive ? (
-                        <button
-                          type="button"
-                          className="conversation-nav-action-btn"
-                          data-action="archive"
-                          aria-label={t("归档会话")}
-                          title={t("归档会话")}
-                          disabled={!sessionManagement.canArchive?.(entry)}
-                          onClick={() => {
-                            overview.current?.hidePopover();
-                            void sessionManagement.onArchive?.(entry);
-                          }}
-                        >
-                          <ArchiveIcon className="size-3.5" aria-hidden="true" />
-                        </button>
-                      ) : null}
-                      {sessionManagement.onDelete ? (
-                        <button
-                          type="button"
-                          className="conversation-nav-action-btn is-destructive"
-                          data-action="delete"
-                          aria-label={t("删除会话")}
-                          title={t("删除会话")}
-                          disabled={!sessionManagement.canDelete?.(entry)}
-                          onClick={() => {
-                            overview.current?.hidePopover();
-                            void sessionManagement.onDelete?.(entry);
-                          }}
-                        >
-                          <Trash2Icon className="size-3.5" aria-hidden="true" />
-                        </button>
-                      ) : null}
-                    </div>
-                  </>
-                )}
+                ) : null}
               </div>
             );
           })}
@@ -1177,6 +1363,24 @@ function TabbedConversationWorkspace({
   const inlineHeadingControls = typeof heading === "function";
   const renderedHeading = inlineHeadingControls ? heading(controls) : heading;
   const renderControlsInHeadingColumn = !inlineHeadingControls && showOverviewInHeading;
+  const defaultRightSlot = inlineHeadingControls || showOverviewInHeading
+    ? tabStripRight
+    : controls || tabStripRight
+      ? (
+          <>
+            {controls}
+            {tabStripRight}
+          </>
+        )
+      : undefined;
+  const rightSlot = returnToChat
+    ? (
+        <>
+          {returnToChat}
+          {defaultRightSlot}
+        </>
+      )
+    : defaultRightSlot;
 
   return (
     <div
@@ -1241,18 +1445,7 @@ function TabbedConversationWorkspace({
             canCloseTab={canCloseTab}
             onNewDraft={onNewDraft}
             newDraftLabel={newDraftLabel}
-            rightSlot={
-              inlineHeadingControls || showOverviewInHeading
-                ? tabStripRight
-                : controls || tabStripRight
-                  ? (
-                      <>
-                        {controls}
-                        {tabStripRight}
-                      </>
-                    )
-                  : undefined
-            }
+            rightSlot={rightSlot}
           />
         ) : null}
         {children}

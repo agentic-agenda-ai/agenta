@@ -81,7 +81,7 @@
   background: color-mix(in srgb, var(--t3-contrast-foreground, var(--text)) 8%, transparent);
 }
 
-.todo-team.is-inline .team-back { color: var(--t3-contrast-accent, var(--accent)); }
+.todo-team.is-inline .team-back { color: var(--accent); }
 .todo-team.is-inline .team-add { margin-left: 0; }
 .todo-team.is-inline .team-counts.is-compact {
   display: inline-flex;
