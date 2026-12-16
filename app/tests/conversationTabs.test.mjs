@@ -1,11 +1,14 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  closedSessionTabsKey,
   closeConversationTab,
   conversationTabKey,
   openConversationTab,
   promoteDraftTab,
+  readClosedSessionTabs,
   syncSessionTabs,
+  writeClosedSessionTabs,
 } from "../src/lib/conversation-tabs.ts";
 
 describe("conversation tabs", () => {
@@ -118,5 +121,81 @@ describe("conversation tabs", () => {
       { kind: "session", sessionId: "s1" },
     ]);
     assert.equal(syncSessionTabs(state, ["s2", "s1", "s2"]), state);
+  });
+
+  it("hides closed sessions but keeps the strip on the next open tab", () => {
+    const state = {
+      tabs: [
+        { kind: "session", sessionId: "s1" },
+        { kind: "session", sessionId: "s2" },
+        { kind: "session", sessionId: "s3" },
+      ],
+      activeKey: conversationTabKey({ kind: "session", sessionId: "s2" }),
+    };
+    const synced = syncSessionTabs(state, ["s1", "s2", "s3"], {
+      closedSessionIds: new Set(["s2"]),
+    });
+    assert.deepEqual(synced.tabs, [
+      { kind: "session", sessionId: "s1" },
+      { kind: "session", sessionId: "s3" },
+    ]);
+    assert.equal(synced.activeKey, conversationTabKey({ kind: "session", sessionId: "s3" }));
+  });
+
+  it("does not re-add a closed session that arrives from a later snapshot", () => {
+    const state = syncSessionTabs({ tabs: [] }, ["s1"], { closedSessionIds: new Set(["s1"]) });
+    // All sessions are closed and no draft exists, so the last one stays as a fallback.
+    assert.deepEqual(state.tabs, [{ kind: "session", sessionId: "s1" }]);
+
+    const withDraft = openConversationTab(state, { kind: "draft", draftId: "draft-1" });
+    const synced = syncSessionTabs(withDraft, ["s1", "s2"], { closedSessionIds: new Set(["s1", "s2"]) });
+    assert.deepEqual(synced.tabs, [{ kind: "draft", draftId: "draft-1" }]);
+    assert.equal(synced.activeKey, conversationTabKey({ kind: "draft", draftId: "draft-1" }));
+  });
+
+  it("falls back to one draft when every session is closed and a draft is ensured", () => {
+    const synced = syncSessionTabs(
+      { tabs: [], activeKey: undefined },
+      ["s1"],
+      { ensureOneDraft: true, initialDraftId: "draft-1", closedSessionIds: new Set(["s1"]) },
+    );
+    // The closed session is the only tab and the strip never empties, so it wins over the draft.
+    assert.deepEqual(synced.tabs, [{ kind: "session", sessionId: "s1" }]);
+
+    const empty = syncSessionTabs(
+      { tabs: [], activeKey: undefined },
+      [],
+      { ensureOneDraft: true, initialDraftId: "draft-1" },
+    );
+    assert.deepEqual(empty.tabs, [{ kind: "draft", draftId: "draft-1", title: undefined }]);
+  });
+
+  it("persists the closed session set per todo and tolerates bad storage", () => {
+    const values = new Map();
+    const storage = {
+      getItem: (key) => values.get(key) ?? null,
+      setItem: (key, value) => { values.set(key, value); },
+      removeItem: (key) => { values.delete(key); },
+    };
+    writeClosedSessionTabs("todo-1", new Set(["s1", "s2"]), storage);
+    assert.deepEqual([...readClosedSessionTabs("todo-1", storage)], ["s1", "s2"]);
+    assert.equal(values.get(closedSessionTabsKey("todo-1")), JSON.stringify(["s1", "s2"]));
+
+    writeClosedSessionTabs("todo-1", new Set(), storage);
+    assert.equal(values.has(closedSessionTabsKey("todo-1")), false);
+    assert.deepEqual([...readClosedSessionTabs("todo-1", storage)], []);
+
+    values.set(closedSessionTabsKey("todo-1"), "{not json");
+    assert.deepEqual([...readClosedSessionTabs("todo-1", storage)], []);
+    values.set(closedSessionTabsKey("todo-1"), JSON.stringify(["s1", 7, null]));
+    assert.deepEqual([...readClosedSessionTabs("todo-1", storage)], ["s1"]);
+
+    const broken = {
+      getItem: () => { throw new Error("denied"); },
+      setItem: () => { throw new Error("denied"); },
+      removeItem: () => { throw new Error("denied"); },
+    };
+    assert.deepEqual([...readClosedSessionTabs("todo-1", broken)], []);
+    writeClosedSessionTabs("todo-1", new Set(["s1"]), broken);
   });
 });

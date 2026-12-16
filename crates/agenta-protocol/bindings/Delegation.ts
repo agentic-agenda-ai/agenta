@@ -32,4 +32,14 @@ branch?: string | null,
 /**
  * The worktree or working directory the member's session runs in.
  */
-worktreePath?: string | null, steerStatus?: DelegationSteerStatus, assignment?: MemberAssignment | null, };
+worktreePath?: string | null, steerStatus?: DelegationSteerStatus, assignment?: MemberAssignment | null, 
+/**
+ * Assignments this member conversation already carried before the lead
+ * reused it, oldest first.
+ */
+assignmentHistory?: Array<MemberAssignment>, 
+/**
+ * True when delegation.create dispatched into an existing idle conversation
+ * instead of opening a new session.
+ */
+reusedSession?: boolean | null, };

@@ -61,6 +61,25 @@ async fn assign(state: &AppState, lead: &Session, agent: &str, title: &str) -> V
     .unwrap()
 }
 
+async fn assign_with(
+    state: &AppState,
+    lead: &Session,
+    agent: &str,
+    title: &str,
+    extra: Value,
+) -> Result<Value, RpcError> {
+    let mut params = json!({
+        "sessionId": lead.id, "agent": agent, "title": title,
+        "prompt": "对比基线，说明调查结果。",
+    });
+    if let Value::Object(fields) = extra {
+        for (key, value) in fields {
+            params[key] = value;
+        }
+    }
+    dispatch(state, "delegation.create", Some(params)).await
+}
+
 async fn context(state: &AppState, session_id: &str) -> Value {
     dispatch(
         state,
@@ -924,6 +943,273 @@ async fn same_member_assignments_keep_separate_progress_queues_and_acceptance() 
         1
     );
     assert_eq!(accept(&state, &leader, b).await.unwrap_err().code, -32009);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn idle_accepted_member_session_is_reused_with_history() {
+    let (state, events) = fixture_with_events().await;
+    let (group, lead) = team(&state, "Lead", vec![]).await;
+    let worker = member(&state, &group, "Worker").await;
+    let (todo, leader) = lead_session(&state, &group, &lead).await;
+    let mut updates = state.broadcast_tx.subscribe();
+    let first = assign(&state, &leader, &worker.id, "Check logs").await;
+    let id = first["sessionId"].as_str().unwrap().to_owned();
+    assert_eq!(first["reusedSession"], false);
+    assert!(first.get("assignmentHistory").is_none());
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    wait_for_input(&mut updates, &id).await;
+    let accepted = accept(&state, &leader, &id).await.unwrap();
+    assert!(accepted["assignment"]["acceptedAt"].is_string());
+
+    // Same member, same workspace, idle and accepted: continue that conversation.
+    let second = assign(&state, &leader, &worker.id, "Check inputs").await;
+    assert_eq!(second["sessionId"], id);
+    assert_eq!(second["reusedSession"], true);
+    assert_eq!(second["assignment"]["title"], "Check inputs");
+    assert!(second["assignment"]["acceptedAt"].is_null());
+    assert_eq!(second["assignment"]["prompt"], "对比基线，说明调查结果。");
+    let history = second["assignmentHistory"].as_array().unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0]["title"], "Check logs");
+    assert!(history[0]["acceptedAt"].is_string());
+    assert_eq!(second["todo"]["id"], todo.id);
+    assert_eq!(
+        agenta_core::delegation::assignments(&state.store, &todo)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let reused = state.store.get_session(&id).await.unwrap().unwrap();
+    assert_eq!(reused.title, "Check inputs");
+    assert!(reused.last_turn_outcome.is_none());
+    assert!(!reused.unread);
+    assert_eq!(reused.assignment.as_ref().unwrap().title, "Check inputs");
+    assert_eq!(reused.assignment_history.len(), 1);
+    assert_eq!(reused.assignment_history[0].title, "Check logs");
+
+    // The new handoff reaches the same conversation as its next prompt.
+    wait_for_input(&mut updates, &id).await;
+    let checked = dispatch(
+        &state,
+        "delegation.list",
+        Some(json!({"sessionId": leader.id, "todoId": id})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(checked.as_array().unwrap().len(), 1);
+    assert_eq!(checked[0]["assignmentHistory"].as_array().unwrap().len(), 1);
+    assert!(checked[0]["lastMessage"]
+        .as_str()
+        .unwrap()
+        .contains("新分工：Check inputs"));
+
+    let accepted_again = accept(&state, &leader, &id).await.unwrap();
+    assert!(accepted_again["assignment"]["acceptedAt"].is_string());
+    assert_eq!(
+        accepted_again["assignmentHistory"].as_array().unwrap().len(),
+        1
+    );
+    let third = assign(&state, &leader, &worker.id, "Check latency").await;
+    assert_eq!(third["sessionId"], id);
+    let history = third["assignmentHistory"].as_array().unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[1]["title"], "Check inputs");
+    assert!(history[1]["acceptedAt"].is_string());
+    consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn completed_accepted_member_session_is_reused_instead_of_opening_a_new_one() {
+    let (state, events) = fixture_with_events().await;
+    let (group, lead) = team(&state, "Lead", vec![]).await;
+    let worker = member(&state, &group, "Worker").await;
+    let (_todo, leader) = lead_session(&state, &group, &lead).await;
+    let mut updates = state.broadcast_tx.subscribe();
+    let first = assign(&state, &leader, &worker.id, "Check logs").await;
+    let id = first["sessionId"].as_str().unwrap().to_owned();
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    wait_for_input(&mut updates, &id).await;
+    accept(&state, &leader, &id).await.unwrap();
+
+    // A finished turn is idle, and the runtime can resume it for the next round.
+    let mut finished = state.store.get_session(&id).await.unwrap().unwrap();
+    finished.status = SessionStatus::Completed;
+    state.store.save_session(&finished).await.unwrap();
+
+    let second = assign(&state, &leader, &worker.id, "Check inputs").await;
+    assert_eq!(second["sessionId"], id);
+    assert_eq!(second["reusedSession"], true);
+    assert_eq!(second["assignmentHistory"].as_array().unwrap().len(), 1);
+    wait_for_input(&mut updates, &id).await;
+    consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn fresh_session_opens_a_new_member_conversation() {
+    let (state, events) = fixture_with_events().await;
+    let (group, lead) = team(&state, "Lead", vec![]).await;
+    let worker = member(&state, &group, "Worker").await;
+    let (_todo, leader) = lead_session(&state, &group, &lead).await;
+    let mut updates = state.broadcast_tx.subscribe();
+    let first = assign(&state, &leader, &worker.id, "Check logs").await;
+    let id = first["sessionId"].as_str().unwrap().to_owned();
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    wait_for_input(&mut updates, &id).await;
+    accept(&state, &leader, &id).await.unwrap();
+
+    // fresh_session wins even when an idle accepted conversation is available.
+    let fresh = assign_with(
+        &state,
+        &leader,
+        &worker.id,
+        "Check inputs",
+        json!({"freshSession": true, "targetSessionId": id}),
+    )
+    .await
+    .unwrap();
+    let other = fresh["sessionId"].as_str().unwrap();
+    assert_ne!(other, id);
+    assert_eq!(fresh["reusedSession"], false);
+    assert!(fresh.get("assignmentHistory").is_none());
+    let untouched = state.store.get_session(&id).await.unwrap().unwrap();
+    assert_eq!(untouched.assignment.as_ref().unwrap().title, "Check logs");
+    assert!(untouched.assignment_history.is_empty());
+    consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn unaccepted_member_work_keeps_parallel_tasks_in_their_own_session() {
+    let state = fixture().await;
+    let (group, lead) = team(&state, "Lead", vec![]).await;
+    let worker = member(&state, &group, "Worker").await;
+    let (_todo, leader) = lead_session(&state, &group, &lead).await;
+    let first = assign(&state, &leader, &worker.id, "Check logs").await;
+    let a = first["sessionId"].as_str().unwrap().to_owned();
+    let second = assign(&state, &leader, &worker.id, "Check inputs").await;
+    let b = second["sessionId"].as_str().unwrap().to_owned();
+    assert_ne!(a, b);
+    assert_eq!(second["reusedSession"], false);
+    let running = state.store.get_session(&a).await.unwrap().unwrap();
+    assert_eq!(running.assignment.as_ref().unwrap().title, "Check logs");
+    assert!(running.assignment_history.is_empty());
+
+    // An explicit target still needs an accepted, idle handoff.
+    let blocked = assign_with(
+        &state,
+        &leader,
+        &worker.id,
+        "Check latency",
+        json!({"targetSessionId": a}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(blocked.code, -32009);
+    assert!(blocked.message.contains("未采纳"));
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn explicit_reuse_requires_the_members_own_handoff_session() {
+    let state = fixture().await;
+    let (group, lead) = team(&state, "Lead", vec![]).await;
+    let worker = member(&state, &group, "Worker").await;
+    let other = member(&state, &group, "Other").await;
+    let (todo, leader) = lead_session(&state, &group, &lead).await;
+    let theirs = assign(&state, &leader, &other.id, "Check logs").await;
+    let foreign = theirs["sessionId"].as_str().unwrap();
+    let error = assign_with(
+        &state,
+        &leader,
+        &worker.id,
+        "Check inputs",
+        json!({"targetSessionId": foreign}),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.message.contains("其他成员"));
+    let unknown = launch(
+        &state,
+        json!({"todoId": todo.id, "agentId": worker.id, "initialPrompt": "Plan"}),
+    )
+    .await
+    .unwrap();
+    let error = assign_with(
+        &state,
+        &leader,
+        &worker.id,
+        "Check inputs",
+        json!({"targetSessionId": unknown.id}),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.message.contains("不是这个 Todo 的成员分工"));
+    assert!(state
+        .store
+        .get_session(foreign)
+        .await
+        .unwrap()
+        .unwrap()
+        .assignment_history
+        .is_empty());
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn explicit_reuse_rejects_a_handoff_from_another_workspace() {
+    let state = fixture().await;
+    let first = workspace(&state, "first").await;
+    let (repo, _) = init_test_git_workspace(&state, "repo-reuse").await;
+    let allowed = vec![first.id.clone(), repo.id.clone()];
+    let (group, lead) = team(&state, "Lead", allowed).await;
+    let worker = member(&state, &group, "Worker").await;
+    let todo = service::create_todo(
+        &state.store,
+        CreateTodoParams {
+            title: "检查仓库".into(),
+            group_id: Some(group.id.clone()),
+            assignee_agent_id: Some(lead.agent_id.clone()),
+            workspace_ids: Some(vec![first.id.clone(), repo.id.clone()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let leader = launch(
+        &state,
+        json!({"todoId": todo.id, "agentId": lead.agent_id, "workspaceId": first.id}),
+    )
+    .await
+    .unwrap();
+    let assigned = assign_with(
+        &state,
+        &leader,
+        &worker.id,
+        "Check logs",
+        json!({"workspaceId": first.id}),
+    )
+    .await
+    .unwrap();
+    let id = assigned["sessionId"].as_str().unwrap();
+    let error = assign_with(
+        &state,
+        &leader,
+        &worker.id,
+        "Check inputs",
+        json!({"workspaceId": repo.id, "targetSessionId": id}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, -32009);
+    assert!(error.message.contains("工作区"));
+    assert_eq!(
+        state.store.sessions_for_todo(&todo.id).await.unwrap().len(),
+        2
+    );
     cleanup(state).await;
 }
 
@@ -1829,6 +2115,7 @@ async fn startup_reconciliation_heals_historical_ungrouped_lead_session_without_
         updated_at: now,
         last_event_at: None,
         last_turn_at: None,
+        assignment_history: Vec::new(),
         default_approval_reviewer: ApprovalReviewer::User,
         last_turn_outcome: None,
         codex_account_id: None,

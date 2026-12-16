@@ -377,7 +377,7 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
-  padding: 6px var(--conversation-header-gutter) 8px;
+  padding: 4px var(--conversation-header-gutter) 6px;
   background: var(--t3-background);
   border-bottom: 1px solid var(--t3-contrast-border);
 }
@@ -552,6 +552,7 @@
   display: flex;
   align-items: center;
   flex: none;
+  position: relative;
   border: 1px solid var(--t3-contrast-border);
   border-radius: 8px;
   background: var(--t3-secondary);
@@ -585,6 +586,56 @@
   flex: none;
   margin-inline-end: 5px;
   opacity: 0.72;
+}
+
+/* One fixed slot keeps the status glyph and the hover close button from shifting the label. */
+.conversation-tab-leading {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex: none;
+  margin-inline-end: 3px;
+  transition: opacity 100ms ease;
+}
+
+.conversation-tab-leading :is(.conversation-tab-icon, .conversation-tab-spinner,
+  .conversation-tab-attention-dot, .conversation-tab-unread-dot) {
+  margin: 0;
+}
+
+.conversation-reader-tab .conversation-tab-close {
+  position: absolute;
+  inset-block-start: 50%;
+  inset-inline-start: 8px;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 5px;
+  opacity: 0;
+  pointer-events: none;
+  color: var(--t3-contrast-muted-foreground);
+  transform: translateY(-50%);
+  transition: opacity 100ms ease, background-color 100ms ease, color 100ms ease;
+}
+
+.conversation-reader-tab[data-closable]:hover .conversation-tab-close,
+.conversation-reader-tab[data-closable]:has(.conversation-tab-close:focus-visible) .conversation-tab-close {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.conversation-reader-tab[data-closable]:hover .conversation-tab-leading,
+.conversation-reader-tab[data-closable]:has(.conversation-tab-close:focus-visible) .conversation-tab-leading {
+  opacity: 0;
+}
+
+.conversation-reader-tab .conversation-tab-close:hover {
+  background: color-mix(in srgb, var(--t3-contrast-foreground) 10%, transparent);
+  color: var(--t3-contrast-foreground);
 }
 
 .conversation-nav-icon {
@@ -632,7 +683,9 @@
 
 .conversation-new-draft-tab {
   flex: none;
+  width: 26px;
   height: 26px;
+  padding: 0;
 }
 
 .conversation-reader-page:not([hidden]) {

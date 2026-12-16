@@ -50,7 +50,12 @@ import {
 import { reviewTeamProgress, todoStepInfo } from "../lib/todoPresentation";
 import { TodoStageIcon, TodoStepIcon, TodoTurnResult } from "./TodoList";
 import { useAutoMarkSessionRead, useAutoMarkTodoCompletionRead } from "../lib/notifications";
-import { conversationTabKey } from "../lib/conversation-tabs";
+import {
+  conversationTabKey,
+  readClosedSessionTabs,
+  writeClosedSessionTabs,
+  type ConversationTab,
+} from "../lib/conversation-tabs";
 import { latestRestartRecoveryPhase } from "../lib/conversationRecovery";
 import { ConversationArtifactWorkspace, useConversationTabs } from "./ConversationArtifacts";
 import { PendingQuestionBanner } from "./ConversationInteraction";
@@ -344,6 +349,9 @@ export function TodoDetail({
   const evidenceSession = evidence && bootstrap?.sessions.find((session) => session.id === evidence.sessionId);
   const initialTabSessionId = archived ? sortedAllSessions[0]?.id : (selectedSessionId ?? activeSessionId);
   const sessionTabs = useConversationTabs(initialTabSessionId);
+  const [closedSessionIds, setClosedSessionIds] = useState<ReadonlySet<string>>(
+    () => readClosedSessionTabs(todo.id),
+  );
   const activeTab = sessionTabs.active;
   const activeDraftId = !archived && activeTab?.kind === "draft" ? activeTab.draftId : undefined;
   const activeTabSession = activeTab && activeTab.kind !== "draft"
@@ -516,7 +524,7 @@ export function TodoDetail({
     if (archived) {
       sessionTabs.syncSessions(
         sortedAllSessions.map((entry) => entry.id),
-        { ensureOneDraft: false },
+        { ensureOneDraft: false, closedSessionIds },
       );
       return;
     }
@@ -526,10 +534,12 @@ export function TodoDetail({
         ensureOneDraft: !startBlock,
         initialDraftId: "draft-1",
         initialDraftTitle: t("新会话"),
+        closedSessionIds,
       },
     );
   }, [
     archived,
+    closedSessionIds,
     evidenceSession,
     historySession,
     sessionTabs.syncSessions,
@@ -537,6 +547,40 @@ export function TodoDetail({
     sortedAllSessions,
     startBlock,
   ]);
+
+  useEffect(() => {
+    writeClosedSessionTabs(todo.id, closedSessionIds);
+  }, [closedSessionIds, todo.id]);
+
+  const reopenSessionIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const session of currentSessions) {
+      if (session.status === "archived") continue;
+      if (session.pendingApproval || session.status === "starting" || session.status === "running" ||
+          session.unread || attentionSessionIds.has(session.id)) ids.add(session.id);
+    }
+    return ids;
+  }, [attentionSessionIds, currentSessions]);
+
+  useEffect(() => {
+    if (!reopenSessionIds.size) return;
+    setClosedSessionIds((previous) => {
+      let changed = false;
+      const next = new Set(previous);
+      for (const id of reopenSessionIds) if (next.delete(id)) changed = true;
+      return changed ? next : previous;
+    });
+  }, [reopenSessionIds]);
+
+  useEffect(() => {
+    if (!selectedSessionId) return;
+    setClosedSessionIds((previous) => {
+      if (!previous.has(selectedSessionId)) return previous;
+      const next = new Set(previous);
+      next.delete(selectedSessionId);
+      return next;
+    });
+  }, [selectedSessionId]);
 
   useEffect(() => {
     if (tab === "sessions" && !readOnly && activeSessionId && !selectedSessionId && !activeDraftId && !sending && !creating) {
@@ -575,7 +619,10 @@ export function TodoDetail({
       return;
     }
     setTab(requestedTab ?? openingTab(todo, nextStep, selectedSessionId, sortedActiveSessions.length > 0, unreadSessions.length > 0));
-    if (selectedSessionId) sessionTabs.open({ kind: "session", sessionId: selectedSessionId });
+    if (selectedSessionId) {
+      reopenSessionTab(selectedSessionId);
+      sessionTabs.open({ kind: "session", sessionId: selectedSessionId });
+    }
   });
   useEffect(() => {
     resetForSelection();
@@ -616,6 +663,7 @@ export function TodoDetail({
   function showCurrentConversation(sessionId?: string, focus = false) {
     if (sessionId) {
       setSelectedSessionId(sessionId);
+      reopenSessionTab(sessionId);
       sessionTabs.open({ kind: "session", sessionId });
     } else {
       if (selectedSessionId === historySession?.id) setSelectedSessionId(activeSessionId ?? null);
@@ -633,8 +681,18 @@ export function TodoDetail({
     if (focus) requestAnimationFrame(() => composeRef.current?.focus());
   }
 
+  function reopenSessionTab(sessionId: string) {
+    setClosedSessionIds((previous) => {
+      if (!previous.has(sessionId)) return previous;
+      const next = new Set(previous);
+      next.delete(sessionId);
+      return next;
+    });
+  }
+
   function openEvidence(session: Session, from: EvidenceLocation["tab"], focusId: string) {
     focusBackButtonRef.current = Boolean(document.activeElement?.matches(":focus-visible"));
+    reopenSessionTab(session.id);
     setEvidence({ sessionId: session.id, tab: from, focusId });
     setTab("sessions");
   }
@@ -1165,6 +1223,15 @@ export function TodoDetail({
       }
     : undefined;
 
+  // Layer 3 of the header: the compact team controls share the session tab strip.
+  const inlineTeam = !readOnly && displayedSession && group ? (
+    <TodoTeam key={`${displayedSession.id}-inline`} todo={todo} sessions={currentSessions} current={displayedSession}
+      actions={todoRequests} followups={sessionFollowups} assignmentEvents={eventsBySession}
+      onOpen={showCurrentConversation}
+      onAction={(id) => { setTab("overview"); focusEvidence(todoActionCardId(id)); }}
+      onReference={actions.addReference} compact />
+  ) : null;
+
   return (
     <ConversationArtifactWorkspace
       session={tab === "sessions" ? displayedSession : undefined}
@@ -1177,11 +1244,27 @@ export function TodoDetail({
               tabs: sessionTabs,
               changes: tabChangesPanel,
               onNewDraft: !archived && !startBlock && !readOnly ? handleNewDraft : undefined,
-              canCloseTab: (entry) =>
-                entry.kind !== "session" && (entry.kind !== "draft" || sessionTabs.tabs.length > 1),
+              canCloseTab: () => sessionTabs.tabs.length > 1,
               onOpenTab: (entry) => {
-                if (entry.kind === "session") setSelectedSessionId(entry.sessionId);
+                if (entry.kind !== "session") return;
+                reopenSessionTab(entry.sessionId);
+                setSelectedSessionId(entry.sessionId);
               },
+              onCloseTab: (entry) => {
+                if (entry.kind === "session") {
+                  setClosedSessionIds((previous) => new Set(previous).add(entry.sessionId));
+                  if (entry.sessionId === selectedSessionId) {
+                    // Closing the active tab must move selection with the strip, otherwise the
+                    // stale selectedSessionId reopens the closed session on the next sync.
+                    const closedKey = conversationTabKey(entry);
+                    const closedIdx = sessionTabs.tabs.findIndex((tab) => conversationTabKey(tab) === closedKey);
+                    const remaining = sessionTabs.tabs.filter((_, index) => index !== closedIdx);
+                    const adjacent = closedIdx < 0 ? undefined : remaining[closedIdx] ?? remaining[closedIdx - 1];
+                    setSelectedSessionId(adjacent?.kind === "session" ? adjacent.sessionId : null);
+                  }
+                }
+              },
+              tabStripRight: inlineTeam,
               sessionManagement,
             }
           : undefined
@@ -1190,54 +1273,8 @@ export function TodoDetail({
         <div className="todo-detail-heading-stack">
           <div className="detail-header todo-detail-header">
         <div className="todo-heading-row">
+          <div className="todo-heading-lead">
           <h1 className="todo-heading" title={title}>{title}</h1>
-          <div className="todo-heading-actions">
-            {archived ? (
-              <>
-                <button type="button" className="primary-button" disabled={!online || detailBusy}
-                  aria-describedby="todo-restore-hint" onClick={() => void updateStatus("ready")}>
-                  <ArchiveRestore size={15} aria-hidden="true" />{t(updating ? "处理中…" : "恢复 Todo")}
-                </button>
-                {workspaceControls}
-              </>
-            ) : (
-              <>
-                {editPrimary ? (
-                  <button type="button" className="todo-detail-edit primary-button"
-                    ref={editButton} aria-label={t("编辑")} data-tooltip={t("编辑 Todo")} onClick={() => setEditing(true)}>
-                    <Pencil size={14} strokeWidth={1.7} aria-hidden="true" /><span>{t("编辑")}</span>
-                  </button>
-                ) : null}
-                {startFromOverview ? (
-                  <button type="button" className="primary-button" disabled={detailBusy || !!startHint}
-                    aria-describedby={startHint ? "todo-start-hint" : undefined}
-                    onClick={() => void startTodo()}>
-                    <Play size={14} aria-hidden="true" />{t(creating ? "处理中…" : "开始处理")}
-                  </button>
-                ) : continueFromOverview || showStageLink ? (
-                  <button type="button" className={closed || tab === "overview" ? "primary-button" : "ghost-button todo-stage-link"}
-                    title={approvalTarget?.pendingApproval ? `${targetRequester} · ${approvalTarget.pendingApproval.title}` : stepInfo?.hint}
-                    onClick={continueFromOverview ? () => showCurrentConversation(activeSession.id, true)
-                      : approvalTarget ? () => showCurrentConversation(approvalTarget.id) : openNextStep}>
-                    <StageLinkIcon size={15} aria-hidden="true" />{t(stageLinkLabel)}
-                    {targetRequester ? <span className="max-w-[min(14rem,40cqi)] truncate">· {targetRequester}</span> : null}
-                  </button>
-                ) : null}
-                {workspaceControls || !editPrimary ? (
-                  <div className="todo-heading-icon-tools">
-                    {workspaceControls}
-                    {!editPrimary ? (
-                      <button type="button" className="todo-detail-edit header-icon-tool"
-                        ref={editButton} aria-label={t("编辑")} data-tooltip={t("编辑 Todo")} onClick={() => setEditing(true)}>
-                        <Pencil size={16} strokeWidth={1.6} aria-hidden="true" />
-                      </button>
-                    ) : null}
-                  </div>
-                ) : null}
-              </>
-            )}
-          </div>
-        </div>
         <div className="detail-meta todo-detail-meta">
           {/* "需要我 + 待验收" or "进行中 + 执行中" say the same thing twice; the step chip is the more specific one. */}
           {hideDetailStage ? null : (
@@ -1303,6 +1340,54 @@ export function TodoDetail({
             </span>
           ) : null}
           {closed && todo.completedAt ? <span className="todo-detail-fact">{t("完成时间")} {dateTime(todo.completedAt)}</span> : null}
+          </div>
+          </div>
+          <div className="todo-heading-actions">
+            {archived ? (
+              <>
+                <button type="button" className="primary-button" disabled={!online || detailBusy}
+                  aria-describedby="todo-restore-hint" onClick={() => void updateStatus("ready")}>
+                  <ArchiveRestore size={15} aria-hidden="true" />{t(updating ? "处理中…" : "恢复 Todo")}
+                </button>
+                {workspaceControls}
+              </>
+            ) : (
+              <>
+                {editPrimary ? (
+                  <button type="button" className="todo-detail-edit primary-button"
+                    ref={editButton} aria-label={t("编辑")} data-tooltip={t("编辑 Todo")} onClick={() => setEditing(true)}>
+                    <Pencil size={14} strokeWidth={1.7} aria-hidden="true" /><span>{t("编辑")}</span>
+                  </button>
+                ) : null}
+                {startFromOverview ? (
+                  <button type="button" className="primary-button" disabled={detailBusy || !!startHint}
+                    aria-describedby={startHint ? "todo-start-hint" : undefined}
+                    onClick={() => void startTodo()}>
+                    <Play size={14} aria-hidden="true" />{t(creating ? "处理中…" : "开始处理")}
+                  </button>
+                ) : continueFromOverview || showStageLink ? (
+                  <button type="button" className={closed || tab === "overview" ? "primary-button" : "ghost-button todo-stage-link"}
+                    title={approvalTarget?.pendingApproval ? `${targetRequester} · ${approvalTarget.pendingApproval.title}` : stepInfo?.hint}
+                    onClick={continueFromOverview ? () => showCurrentConversation(activeSession.id, true)
+                      : approvalTarget ? () => showCurrentConversation(approvalTarget.id) : openNextStep}>
+                    <StageLinkIcon size={15} aria-hidden="true" />{t(stageLinkLabel)}
+                    {targetRequester ? <span className="max-w-[min(14rem,40cqi)] truncate">· {targetRequester}</span> : null}
+                  </button>
+                ) : null}
+                {workspaceControls || !editPrimary ? (
+                  <div className="todo-heading-icon-tools">
+                    {workspaceControls}
+                    {!editPrimary ? (
+                      <button type="button" className="todo-detail-edit header-icon-tool"
+                        ref={editButton} aria-label={t("编辑")} data-tooltip={t("编辑 Todo")} onClick={() => setEditing(true)}>
+                        <Pencil size={16} strokeWidth={1.6} aria-hidden="true" />
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+              </>
+            )}
+          </div>
         </div>
         {delegationParent && onOpenTodo ? (
           <button type="button" className="ghost-button todo-parent-link todo-quiet" onClick={() => onOpenTodo(delegationParent, delegationOrigin(todo, delegationParent, bootstrap?.sessions ?? [])?.id)}>

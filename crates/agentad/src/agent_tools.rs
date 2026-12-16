@@ -1220,6 +1220,15 @@ pub(crate) async fn delegate(
     state: &AppState,
     params: DelegateParams,
 ) -> Result<Delegation, RpcError> {
+    // This body holds every candidate session, so keep its frame on the heap.
+    // The RPC dispatcher is a single large future shared by every method.
+    Box::pin(delegate_inner(state, params)).await
+}
+
+async fn delegate_inner(
+    state: &AppState,
+    params: DelegateParams,
+) -> Result<Delegation, RpcError> {
     let scope = handoff_scope(state, &params.session_id).await?;
     let parent = require_todo(&scope)?.clone();
     let group = require_lead(state, &scope).await?;
@@ -1288,6 +1297,29 @@ pub(crate) async fn delegate(
         accepted_at: None,
         note: None,
     };
+    if params.fresh_session != Some(true) {
+        if let Some(target) = params.target_session_id.as_deref() {
+            let candidate = assignments
+                .iter()
+                .find(|session| session.id == target)
+                .ok_or_else(|| {
+                    conflict(format!("会话 {target} 不是这个 Todo 的成员分工，无法复用"))
+                })?;
+            ensure_reusable(state, &parent, candidate, &member, workspace_id.as_deref()).await?;
+            return reuse_member_session(state, &parent, candidate, work, title, prompt).await;
+        }
+        if let Some(candidate) = pick_reusable(
+            state,
+            &parent,
+            &assignments,
+            &member,
+            workspace_id.as_deref(),
+        )
+        .await?
+        {
+            return reuse_member_session(state, &parent, &candidate, work, title, prompt).await;
+        }
+    }
     let session = crate::rpc::create_scoped_session_locked(
         state,
         agenta_protocol::CreateSessionParams {
@@ -1306,6 +1338,8 @@ pub(crate) async fn delegate(
     .await?;
     Ok(Delegation {
         assignment: session.assignment,
+        assignment_history: session.assignment_history,
+        reused_session: Some(false),
         agent_name: member.name,
         session_id: Some(session.id),
         session_status: Some(session.status),
@@ -1319,6 +1353,184 @@ pub(crate) async fn delegate(
         worktree_path: session.worktree_path,
         todo: parent,
     })
+}
+
+/// Reuse targets are accepted assignments, which the normal handoff check
+/// rejects on purpose. Validate the same scope with acceptance cleared, since
+/// the caller installs a new, unaccepted assignment on this conversation.
+async fn ensure_reusable(
+    state: &AppState,
+    parent: &Todo,
+    candidate: &Session,
+    member: &Agent,
+    workspace_id: Option<&str>,
+) -> Result<(), RpcError> {
+    if candidate.agent_id != member.id {
+        return Err(conflict("这个会话属于其他成员，不能用于本次分工"));
+    }
+    if candidate.workspace_id.as_deref() != workspace_id {
+        return Err(conflict("这个会话的工作区与本次分工不一致，无法复用"));
+    }
+    if candidate.status == SessionStatus::Archived {
+        return Err(conflict("这个会话已经归档，不能复用，请用 fresh_session 开新会话"));
+    }
+    if !candidate
+        .assignment
+        .as_ref()
+        .is_some_and(|work| work.accepted_at.is_some())
+    {
+        return Err(conflict(
+            "这个会话还有未采纳的分工，请先采纳，或用 fresh_session 开新会话",
+        ));
+    }
+    let mut probe = candidate.clone();
+    if let Some(work) = probe.assignment.as_mut() {
+        work.accepted_at = None;
+    }
+    // Completed is an idle end-of-turn state that the runtime can resume, so
+    // reuse allows it. Only the scope checks from the handoff path apply.
+    if let Some(reason) = service::session_scope_block(&state.store, &probe, parent)
+        .await
+        .map_err(internal)?
+    {
+        return Err(conflict(reason));
+    }
+    ensure_delegation_settled(state, &parent.id, candidate, false).await
+}
+
+/// Idle conversations only. A member with an unaccepted assignment keeps
+/// working in its own session, so parallel work still gets an isolated one.
+async fn pick_reusable(
+    state: &AppState,
+    parent: &Todo,
+    assignments: &[Session],
+    member: &Agent,
+    workspace_id: Option<&str>,
+) -> Result<Option<Session>, RpcError> {
+    let mut candidates: Vec<&Session> = assignments
+        .iter()
+        .filter(|session| {
+            session.agent_id == member.id
+                && session.workspace_id.as_deref() == workspace_id
+                && session
+                    .assignment
+                    .as_ref()
+                    .is_some_and(|work| work.accepted_at.is_some())
+                && matches!(
+                    session.status,
+                    SessionStatus::WaitingInput | SessionStatus::Completed
+                )
+                && session.pending_approval.is_none()
+                && session.turn_id.is_none()
+        })
+        .collect();
+    candidates.sort_by(|a, b| reuse_key(b).cmp(&reuse_key(a)));
+    for candidate in candidates {
+        let queue = crate::conversation_queue::list(state, &candidate.id).await?;
+        if queue.paused || queue.sending_id.is_some() || !queue.messages.is_empty() {
+            continue;
+        }
+        if ensure_reusable(state, parent, candidate, member, workspace_id)
+            .await
+            .is_ok()
+        {
+            return Ok(Some(candidate.clone()));
+        }
+    }
+    Ok(None)
+}
+
+fn reuse_key(session: &Session) -> (DateTime<Utc>, DateTime<Utc>, &str) {
+    (
+        session.last_turn_at.unwrap_or(session.updated_at),
+        session.updated_at,
+        session.id.as_str(),
+    )
+}
+
+/// Keep the conversation's runtime identity and transcript, and record the
+/// handoff in history so earlier accepted rounds stay visible to the lead.
+async fn reuse_member_session(
+    state: &AppState,
+    parent: &Todo,
+    candidate: &Session,
+    work: agenta_protocol::MemberAssignment,
+    title: String,
+    prompt: &str,
+) -> Result<Delegation, RpcError> {
+    // delegation.create is dispatched under session_updates, so this reload
+    // cannot interleave with another session write.
+    let mut session = state
+        .store
+        .get_session(&candidate.id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| conflict("成员会话已不存在"))?;
+    if !session
+        .assignment
+        .as_ref()
+        .is_some_and(|work| work.accepted_at.is_some())
+    {
+        return Err(conflict("这个会话的分工刚被修改，请重新确认后再复用"));
+    }
+    let backup = session.clone();
+    if let Some(previous) = session.assignment.take() {
+        session.assignment_history.push(*previous);
+    }
+    session.assignment = Some(Box::new(work));
+    session.title = title.clone();
+    session.last_turn_outcome = None;
+    session.unread = false;
+    // A completed conversation is reopened for this handoff, so it returns to
+    // the idle state that accepts the new prompt.
+    if session.status == SessionStatus::Completed {
+        session.status = SessionStatus::WaitingInput;
+    }
+    session.updated_at = Utc::now();
+    state.store.save_session(&session).await.map_err(internal)?;
+    state.broadcast(ServerEvent::SessionUpserted {
+        session: session.clone(),
+    });
+    let delivered = crate::conversation_queue::enqueue(
+        state,
+        SendMessageParams {
+            session_id: session.id.clone(),
+            text: format!("--- 新分工：{title} ---\n\n{prompt}"),
+            attachments: None,
+        },
+    )
+    .await;
+    if let Err(error) = delivered {
+        // Restore only what the handoff changed, so runtime state written by
+        // the failed delivery attempt survives.
+        let mut restored = state
+            .store
+            .get_session(&candidate.id)
+            .await
+            .map_err(internal)?
+            .unwrap_or_else(|| backup.clone());
+        restored.assignment = backup.assignment.clone();
+        restored.assignment_history = backup.assignment_history.clone();
+        restored.title = backup.title.clone();
+        restored.last_turn_outcome = backup.last_turn_outcome;
+        restored.unread = backup.unread;
+        restored.status = backup.status;
+        restored.updated_at = backup.updated_at;
+        state.store.save_session(&restored).await.map_err(internal)?;
+        state.broadcast(ServerEvent::SessionUpserted { session: restored });
+        return Err(error);
+    }
+    let saved = state
+        .store
+        .get_session(&candidate.id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| conflict("成员会话已不存在"))?;
+    let mut summary = agenta_core::delegation::assignment_summary(&state.store, parent, &saved)
+        .await
+        .map_err(internal)?;
+    summary.reused_session = Some(true);
+    Ok(summary)
 }
 
 pub(crate) async fn check_delegations(

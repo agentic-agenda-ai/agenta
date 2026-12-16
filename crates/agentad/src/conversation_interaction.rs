@@ -389,6 +389,7 @@ mod tests {
             sidebar: None,
             codex_account_id: None,
             assignment: None,
+            assignment_history: Vec::new(),
             default_approval_reviewer: Default::default(),
         };
         state.store.save_session(&session).await.unwrap();

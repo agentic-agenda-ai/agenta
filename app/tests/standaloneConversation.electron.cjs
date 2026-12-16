@@ -302,6 +302,20 @@ async function run() {
     const row = (title) => `.list-pane .todo-row:has(.todo-title[title="${title}"])`;
     const chatTitle = "Independent fixture chat";
     const chatRow = row(chatTitle);
+    const chatWrap = `.list-pane .conversation-row-wrap:has(.todo-title[title="${chatTitle}"])`;
+    let hoverCdp;
+    const hoverRow = async (selector) => {
+      if (!hoverCdp) {
+        win.webContents.debugger.attach("1.3");
+        hoverCdp = win.webContents.debugger;
+      }
+      const point = await page((selector) => {
+        const { x, y, width, height } = document.querySelector(selector).getBoundingClientRect();
+        return { x: Math.round(x + width / 2), y: Math.round(y + height / 2) };
+      }, selector);
+      await hoverCdp.sendCommand("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
+      await until((selector) => document.querySelector(selector)?.matches(":hover"), selector);
+    };
     const menu = '.conversation-row-menu:popover-open [role="menuitem"]';
     const menuItem = (action) => `${menu}[data-item="${action}"]`;
     const menuKey = (key) => page((key) => document.activeElement.dispatchEvent(
@@ -390,6 +404,31 @@ async function run() {
     await fill(`${dialog} input`, chatTitle);
     await click(`${dialog} button[type="submit"]`, "保存");
     await shows(chatRow, chatTitle);
+
+    // Hover actions replace the context menu for the common row operations.
+    await hoverRow(chatRow);
+    await until((wrap) => getComputedStyle(document.querySelector(`${wrap} .conversation-row-actions`)).opacity === "1", chatWrap);
+    assert.equal(await page((wrap) => getComputedStyle(document.querySelector(`${wrap} .todo-meta-end > .todo-item-due`)).visibility, chatWrap), "hidden",
+      "Hover hides the trailing time so the actions do not overlap it");
+    assert.deepEqual(await page((wrap) => [...document.querySelectorAll(`${wrap} .conversation-row-action`)].map((button) => button.dataset.action), chatWrap),
+      ["pin", "archive", "more"]);
+    await click(`${chatWrap} .conversation-row-action[data-action="pin"]`);
+    await shows(`${chatRow}[data-conversation-bucket="pinned"]`, chatTitle);
+    assert.deepEqual((await calls("session.updateSidebar")).at(-1), {
+      sessionId: "standalone", action: { type: "pin" },
+    });
+    await hoverRow(`${chatRow}[data-conversation-bucket="pinned"]`);
+    await click(`${chatWrap} .conversation-row-action[data-action="unpin"]`);
+    await shows(`${chatRow}[data-conversation-bucket="active"]`, chatTitle);
+    assert.deepEqual((await calls("session.updateSidebar")).at(-1), {
+      sessionId: "standalone", action: { type: "unpin" },
+    });
+    await hoverRow(chatRow);
+    await click(`${chatWrap} .conversation-row-action[data-action="more"]`);
+    await until((menu) => Boolean(document.querySelector(menu)), menu);
+    await menuKey("Escape");
+    await until((menu) => !document.querySelector(menu), menu);
+    console.log("Hover quick actions pin, unpin, and open the more menu");
 
     await openMenu(chatRow, true);
     await click(menuItem("pin"));
@@ -631,10 +670,12 @@ async function run() {
     const navigatorIconName = (name) => until((pane, name) =>
       document.querySelector(`${pane} .conversation-navigator-trigger`)?.getAttribute("data-icon-name") === name,
       pane, name);
-    await navigatorIconName("folder");
+    await navigatorIconName("paperclip");
+    assert.equal(await page((pane) => Boolean(document.querySelector(
+      `${pane} .conversation-navigator-trigger svg.lucide-paperclip`)), pane), true);
     await click(`${pane} .conversation-navigator-trigger`);
     await shows(overview, chatTitle);
-    await navigatorIconName("folder-open");
+    await navigatorIconName("paperclip");
     await until((pane) => Boolean(document.querySelector(
       `${pane} .conversation-navigator:popover-open .conversation-nav-artifact-row button[title="report.md"] svg[data-artifact-icon="document"]`)), pane);
     assert.equal(await page((pane) => Boolean(document.querySelector(
@@ -642,7 +683,7 @@ async function run() {
     await click(`${overview} button`, "Fixture report");
     await shows(`${tabs}[role="tab"][aria-selected="true"]`, "Fixture report");
     await shows(`${pane} .conversation-artifact-reader`, "Fixture report preview");
-    await navigatorIconName("folder");
+    await navigatorIconName("paperclip");
     await click(`${pane} .conversation-navigator-trigger`);
     await copyArtifactPath(`${overview} .conversation-nav-artifact-row button[data-action="copy-path"][aria-label="复制路径"]`);
     await click(`${pane} .conversation-navigator-trigger`);
@@ -777,7 +818,10 @@ async function run() {
 
     await openMenu(chatRow, true);
     assert.deepEqual(await menuLabels(), conversationMenuLabels);
-    await click(menu, "归档会话");
+    await menuKey("Escape");
+    await until((menu) => !document.querySelector(menu), menu);
+    await hoverRow(chatRow);
+    await click(`${chatWrap} .conversation-row-action[data-action="archive"]`);
     await absent(chatRow);
     assert.deepEqual(await calls("session.archive"), [{ sessionId: "standalone", stopActive: false }]);
     await chooseListMode("archived");
@@ -793,11 +837,17 @@ async function run() {
     await showsListMode("archived", "已归档会话");
     await openMenu(chatRow, true);
     assert.deepEqual(await menuLabels(), ["恢复会话", "复制", "复制会话", "删除会话…"]);
-    await click(menu, "恢复会话");
+    await menuKey("Escape");
+    await until((menu) => !document.querySelector(menu), menu);
+    await hoverRow(chatRow);
+    assert.deepEqual(await page((wrap) => [...document.querySelectorAll(`${wrap} .conversation-row-action`)].map((button) => button.dataset.action), chatWrap),
+      ["restore", "delete"], "Archived rows expose restore and delete");
+    await click(`${chatWrap} .conversation-row-action[data-action="restore"]`);
     await showsListMode("standalone", "最近对话");
     await shows(`${chatRow}[aria-current="true"]`, chatTitle);
     await until((field) => document.querySelector(field)?.getAttribute("aria-disabled") !== "true", field);
     assert.deepEqual(await calls("session.restore"), [{ sessionId: "standalone" }]);
+    hoverCdp.detach();
 
     const copyTitle = `${chatTitle}（副本）`;
     const copyRow = row(copyTitle);

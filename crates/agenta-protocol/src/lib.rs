@@ -1188,6 +1188,11 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub assignment: Option<Box<MemberAssignment>>,
+    /// Earlier assignments this member conversation carried before it was
+    /// reused for a new one. Kept on the session so a lead can see what the
+    /// same native conversation already worked on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assignment_history: Vec<MemberAssignment>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1962,6 +1967,15 @@ pub struct Delegation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub assignment: Option<Box<MemberAssignment>>,
+    /// Assignments this member conversation already carried before the lead
+    /// reused it, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assignment_history: Vec<MemberAssignment>,
+    /// True when delegation.create dispatched into an existing idle conversation
+    /// instead of opening a new session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub reused_session: Option<bool>,
 }
 
 /// Where an outbound message is going. The destination decides which
@@ -2070,6 +2084,14 @@ pub struct DelegateParams {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub notify_lead: Option<bool>,
+    /// Force a new member session even when an idle accepted one is reusable.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub fresh_session: Option<bool>,
+    /// Reuse this exact member session. Ignored when fresh_session is true.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub target_session_id: Option<Id>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

@@ -45,6 +45,9 @@
   margin-inline-start: auto;
 }
 
+/* A slot whose content renders null should not leave its divider behind. */
+.conversation-tab-strip-right:empty { display: none; }
+
 .conversation-tab-strip-right.has-leading-divider {
   padding-inline-start: 8px;
   border-inline-start: 1px solid color-mix(in srgb, var(--t3-contrast-border) 75%, transparent);

@@ -4,4 +4,12 @@ export type DelegateParams = { sessionId: string,
 /**
  * Member name or id. The lead may only delegate inside its own group.
  */
-agent: string, title: string, prompt: string, workspaceId?: string | null, notifyLead?: boolean | null, };
+agent: string, title: string, prompt: string, workspaceId?: string | null, notifyLead?: boolean | null, 
+/**
+ * Force a new member session even when an idle accepted one is reusable.
+ */
+freshSession?: boolean | null, 
+/**
+ * Reuse this exact member session. Ignored when fresh_session is true.
+ */
+targetSessionId?: string | null, };

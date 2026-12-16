@@ -183,6 +183,10 @@ async fn describe(
     });
     Ok(Delegation {
         assignment: session.and_then(|s| s.assignment.clone()),
+        assignment_history: session
+            .map(|s| s.assignment_history.clone())
+            .unwrap_or_default(),
+        reused_session: None,
         agent_name,
         session_id: session.map(|s| s.id.clone()),
         session_status: session.map(|s| s.status),
@@ -408,6 +412,7 @@ mod tests {
             sidebar: None,
             codex_account_id: None,
             assignment: None,
+            assignment_history: Vec::new(),
             default_approval_reviewer: Default::default(),
         };
         store.save_session(&session).await.unwrap();
@@ -598,6 +603,7 @@ mod tests {
                 note: None,
                 notify_lead: None,
             })),
+            assignment_history: Vec::new(),
             default_approval_reviewer: Default::default(),
         };
         store.save_session(&session).await.unwrap();

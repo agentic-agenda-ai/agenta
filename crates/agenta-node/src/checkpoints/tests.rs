@@ -235,6 +235,7 @@ async fn file_rewind_prepares_a_new_worktree_from_the_exact_start() -> Result<()
         sidebar: None,
         codex_account_id: None,
         assignment: None,
+        assignment_history: Vec::new(),
         default_approval_reviewer: Default::default(),
         status: SessionStatus::WaitingInput,
         title: "Review".into(),

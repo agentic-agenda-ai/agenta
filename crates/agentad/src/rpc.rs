@@ -3007,6 +3007,7 @@ pub(crate) async fn create_scoped_session_locked(
         sidebar: None,
         codex_account_id: agent.codex_account_id.clone(),
         assignment: assignment.map(Box::new),
+        assignment_history: Vec::new(),
         default_approval_reviewer: agent.approval_reviewer,
     };
     let has_custom_initial_prompt = params
@@ -3402,7 +3403,7 @@ pub(crate) async fn pending_group_context_notes(
     ];
     if is_lead && session.todo_id.is_some() && state.mcp_bin.is_some() {
         sections.push(
-            "- 你是组长。用 delegate 在同一个 Todo 下为成员开独立会话，明确分工范围和验证要求。并行修改时划分文件边界。保留返回的 assignment_id（成员会话 ID），用它调用 check_delegations、steer_delegation 或 accept_delegation。\n\
+            "- 你是组长。用 delegate 在同一个 Todo 下为成员派发分工，明确分工范围和验证要求。默认复用该成员同一工作区里空闲且已采纳的会话，旧分工记入会话历史；并行修改或上下文无关的任务传 fresh_session=true 新开会话，需要指定具体会话时传 reuse_session_id。并行修改时划分文件边界。保留返回的 assignment_id（成员会话 ID），用它调用 check_delegations、steer_delegation 或 accept_delegation。\n\
              - 用 check_delegations 查看进度和结论，也可省略 ID 查看全部分工。需修改时用 steer_delegation 补充说明。\n\
              - 核实成员结果后用 accept_delegation 采纳分工。汇总并验证整体结果后，单独用 request_approval(todoComplete) 提交主 Todo 验收。"
                 .to_string(),

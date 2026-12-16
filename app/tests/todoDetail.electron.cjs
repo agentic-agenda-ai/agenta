@@ -225,6 +225,17 @@ function installFixture() {
               { label: "Trace", description: "Use the trace sample" }, { label: "Summary", description: "Use the summary" },
             ] }] } }]);
       };
+      fixture.seedAssignmentHistory = () => {
+        const target = snapshot.sessions.find((entry) => entry.id === "shared-review");
+        if (!target) return false;
+        target.assignmentHistory = [{
+          sourceSessionId: leadSession.id, sourceAgentId: leadSession.agentId,
+          title: "上一轮核对", prompt: "核对上一轮样本", progress: null,
+          acceptedAt: "2026-12-04T07:30:00Z", note: "上一轮检查通过",
+        }];
+        emit({ type: "sessionUpserted", session: { ...target, assignmentHistory: target.assignmentHistory } });
+        return true;
+      };
       fixture.pushEvent = (event) => {
         if (event.type === "sessionEvent") {
           const list = extraEvents.get(event.event.sessionId) ?? [];
@@ -1314,9 +1325,13 @@ async function run() {
       method === "todo.update" && params.id === "lead" && params.clearAssignee === true));
     await click(".team-trigger", "分派给成员");
     await shows(".team-form", "Review member");
+    assert.equal(await page(() => document.querySelector(".team-form .team-fresh-session input[type=checkbox]")?.checked), false,
+      "Fresh-session reuse is off by default");
     await setField(".team-form input", "核对回归测试结果");
     await setField(".team-form textarea", "核对样本，并说明未通过的用例");
     await click(".team-form button", "分派并启动");
+    assert.equal(await page(() => window.todoDetailFixture.calls.find(({ method }) => method === "delegation.create")?.params.freshSession), undefined,
+      "Unchecked freshSession is omitted from delegation.create");
     await shows(".team-entry[aria-pressed=true]", "已回复");
     await shows(".team-lead", "Antigravity · gemini-4-neon");
     await shows(".team-entry[aria-pressed=true] .team-runtime", "DSH · DeepSeek-V4.1-Flash");
@@ -1349,11 +1364,17 @@ async function run() {
     await click(".team-trigger", "1 份分工");
     await click(".team-toolbar button", "打开会话");
     await shows(".conversation-reader-tab[data-active]", "核对回归测试结果");
-    await click(".team-back", "回到组长会话");
+    await click(".team-back", "组长");
     await click(".team-trigger");
     await click(".team-accept");
     await shows(".team-entry", "已采纳");
     assert.equal(await page(() => Boolean(document.querySelector(".team-accept"))), false);
+    assert.equal(await page(() => window.todoDetailFixture.seedAssignmentHistory()), true);
+    await shows(".team-task-head .team-history summary", "历史分工（1 轮已采纳）");
+    await click(".team-history summary");
+    await shows(".team-history", "上一轮核对");
+    await shows(".team-history", "上一轮检查通过");
+    assert.equal(await page(() => document.querySelector(".team-history time")?.dateTime), "2026-12-04T07:30:00Z");
     await page(() => {
       const { pushEvent } = window.todoDetailFixture;
       const todoId = "lead";
@@ -1417,7 +1438,7 @@ async function run() {
     await until((selector) => !document.querySelector(selector), nativeQuestion);
     assert.deepEqual(await page(() => window.todoDetailFixture.calls.find(({ method }) => method === "session.answerQuestion")?.params),
       { sessionId: "shared-sibling", requestId: "member-question", answers: { sample: ["Trace"] } });
-    await click(".team-back", "回到组长会话");
+    await click(".team-back", "组长");
     await tab("协作关系");
     await shows(siblingLink, "运行中");
     await tab("对话");
@@ -1445,7 +1466,46 @@ async function run() {
     await shows(selectedAssignment, "核对回归测试结果");
     await shows(selectedAssignment, "100%");
     await click(".team-dialog .close");
-    await shows(".team-trigger", "已采纳");
+    await until(() => document.querySelector(".team-trigger")?.getAttribute("data-tooltip")?.includes("已采纳"));
+
+    // Three header layers: title + meta, tabs, and the session strip carrying the team controls.
+    const headerLayers = await page(() => {
+      const lead = document.querySelector(".todo-heading-lead");
+      const heading = lead?.querySelector("h1.todo-heading");
+      const meta = lead?.querySelector(".todo-detail-meta");
+      const actions = document.querySelector(".todo-heading-row > .todo-heading-actions");
+      const inline = document.querySelector(".conversation-tab-strip-right .todo-team.is-inline .team-trigger");
+      const leadStyle = lead ? getComputedStyle(lead) : undefined;
+      const h = heading?.getBoundingClientRect();
+      const a = actions?.getBoundingClientRect();
+      return {
+        lead: Boolean(lead && heading && meta),
+        display: leadStyle?.display,
+        wrap: leadStyle?.flexWrap,
+        align: leadStyle?.alignItems,
+        gap: leadStyle?.gap,
+        actionsAligned: Boolean(h && a && Math.abs((h.top + h.bottom) / 2 - (a.top + a.bottom) / 2) <= 4),
+        headingMid: h ? (h.top + h.bottom) / 2 : null,
+        actionsMid: a ? (a.top + a.bottom) / 2 : null,
+        inline: Boolean(inline && inline.textContent.includes("份分工")),
+        inlineTooltip: inline?.getAttribute("data-tooltip") ?? "",
+        plain: Boolean(document.querySelector(".todo-session-body > .todo-team:not(.is-inline)")),
+        headingSize: heading ? parseFloat(getComputedStyle(heading).fontSize) : 0,
+      };
+    });
+    assert.equal(headerLayers.lead, true, "Title and meta share the heading lead");
+    assert.equal(headerLayers.display, "flex");
+    assert.equal(headerLayers.wrap, "wrap");
+    assert.equal(headerLayers.align, "center");
+    assert.equal(headerLayers.gap, "4px 10px");
+    assert.equal(headerLayers.actionsAligned, true,
+      `Header actions center on the title (heading=${headerLayers.headingMid}, actions=${headerLayers.actionsMid})`);
+    assert.equal(headerLayers.inline, true, "Team controls live in the session tab strip");
+    assert.ok(headerLayers.inlineTooltip.includes("已采纳"), "Compact team keeps its summary in the tooltip");
+    assert.equal(headerLayers.plain, false, "No separate team row remains under the tabs");
+    assert.ok(headerLayers.headingSize > 15.8 && headerLayers.headingSize < 16.5,
+      `Heading size should be about 1.24rem, got ${headerLayers.headingSize}`);
+
     await tab("协作关系");
     await shows(".collaboration-assignment-links", "核对回归测试结果");
     await shows(siblingLink, "42% · 正在检查独立样本");
@@ -1557,6 +1617,38 @@ async function run() {
         Boolean(promoted) &&
         !promoted.querySelector(".conversation-tab-draft-badge");
     });
+
+    // Closing the active session tab moves selection to its neighbor and only collapses it.
+    const closedKey = "agenta:closed-session-tabs:v1:running";
+    const archivedCount = () => page(() => window.todoDetailFixture.calls
+      .filter(({ method }) => method === "session.archive").length);
+    const archivedBefore = await archivedCount();
+    await click(`${sessionTabsSelector} button`, "Older session");
+    await until(() => Boolean(document.querySelector('.conversation-reader-tab[data-session-id="older-running"][data-active]')));
+    const expectedNeighborId = await page(() => {
+      const ids = [...document.querySelectorAll(".conversation-reader-tab")]
+        .map((el) => el.getAttribute("data-session-id"));
+      const closedIdx = ids.indexOf("older-running");
+      const remaining = ids.filter((_, index) => index !== closedIdx);
+      return remaining[closedIdx] ?? remaining[closedIdx - 1] ?? null;
+    });
+    await click('.conversation-reader-tab[data-session-id="older-running"] .conversation-tab-close');
+    await until(() => !document.querySelector('.conversation-reader-tab[data-session-id="older-running"]'));
+    await until((key) => JSON.parse(localStorage.getItem(key) ?? "[]").includes("older-running"), closedKey);
+    assert.equal(await archivedCount(), archivedBefore, "Closing a tab does not archive the session");
+    const neighborId = await page(() => document.querySelector(".conversation-reader-tab[data-active]")?.getAttribute("data-session-id"));
+    assert.equal(neighborId, expectedNeighborId,
+      `Closing the active tab selects its strip neighbor (expected=${expectedNeighborId}, got=${neighborId})`);
+    assert.notEqual(neighborId, "older-running", "Closing the active tab must not keep it selected");
+    await tab("概览");
+    await tab("对话");
+    await until(() => !document.querySelector('.conversation-reader-tab[data-session-id="older-running"]'));
+    await until((key) => JSON.parse(localStorage.getItem(key) ?? "[]").includes("older-running"), closedKey);
+    await click('.todo-heading-actions .conversation-navigator-trigger[aria-label="会话概览"]');
+    await until(() => Boolean(document.querySelector('.conversation-navigator:popover-open [data-session-id="older-running"]')));
+    await click('.conversation-navigator:popover-open [data-session-id="older-running"] .conversation-nav-session-main');
+    await until(() => Boolean(document.querySelector('.conversation-reader-tab[data-session-id="older-running"]')));
+    await until((key) => !JSON.parse(localStorage.getItem(key) ?? "[]").includes("older-running"), closedKey);
 
     // Unified Todo multi-session UX: live running spinner on both active and inactive running tabs,
     // deduplicated header step while viewing the conversation,
@@ -2388,8 +2480,8 @@ async function run() {
     });
     window.setContentSize(1200, 780);
     await tab("对话");
-    if (await page(() => [...document.querySelectorAll("button")].some((el) => el.textContent.includes("回到组长会话")))) {
-      await click("button", "回到组长会话");
+    if (await page(() => Boolean(document.querySelector(".team-back")))) {
+      await click(".team-back", "组长");
     }
     await page((routine) => window.todoDetailFixture.pushEvent({ type: "routineUpserted", routine }), followupRoutine());
     await shows(".composer-followup-banner", "等待定时跟进");
@@ -2427,6 +2519,19 @@ async function run() {
       .some((el) => el.textContent.includes("Verify RDMA warmup counters"))), false);
     await click("details.transcript-milestone > summary", "定时跟进已触发");
     await shows("details.transcript-milestone[open]", "Verify RDMA warmup counters");
+
+    // The opt-in fresh session flag reaches delegation.create only when checked.
+    await click(".side-item", "全部 Todo");
+    await click(".todo-row", "Delegation fixture");
+    await tab("对话");
+    await click(".team-trigger", "份分工");
+    await click(".team-create", "分派给成员");
+    await page(() => document.querySelector(".team-form .team-fresh-session input[type=checkbox]").click());
+    await setField(".team-form input", "独立会话校验");
+    await setField(".team-form textarea", "验证 freshSession 参数");
+    await click(".team-form button", "分派并启动");
+    await until(() => window.todoDetailFixture.calls.some(({ method, params }) =>
+      method === "delegation.create" && params.title === "独立会话校验" && params.freshSession === true));
 
     assert.deepEqual(errors, []);
     console.log("PASS: TASK-001–017, multi-session side-by-side drafts, chief review evidence, and existing Todo flows");

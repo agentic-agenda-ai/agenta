@@ -57,6 +57,45 @@
 }
 .todo-team .team-counts[data-alert="true"] { color: var(--orange); }
 .todo-team button:hover, .team-dialog :is(.team-create, .team-entry):hover { background: var(--panel-2); }
+
+/* Inline copy rides the session tab strip as its third header layer. */
+.todo-team.is-inline {
+  height: 26px;
+  margin: 0;
+  padding-bottom: 0;
+  gap: 2px;
+  max-width: 100%;
+  overflow: hidden;
+  border-bottom: 0;
+  color: var(--t3-contrast-muted-foreground, var(--muted));
+}
+
+.todo-team.is-inline button {
+  height: 24px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  gap: 4px;
+}
+
+.todo-team.is-inline button:hover {
+  background: color-mix(in srgb, var(--t3-contrast-foreground, var(--text)) 8%, transparent);
+}
+
+.todo-team.is-inline .team-back { color: var(--t3-contrast-accent, var(--accent)); }
+.todo-team.is-inline .team-add { margin-left: 0; }
+.todo-team.is-inline .team-counts.is-compact {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--t3-warning, var(--orange)) 16%, transparent);
+  color: var(--t3-warning, var(--orange));
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
 .todo-team svg, .team-dialog svg { flex: none; }
 .todo-team .team-counts, .team-dialog :is(.team-entry > *, .modal-head > span, .team-task-head > *, .team-form-foot > span) {
   min-width: 0;
@@ -184,8 +223,46 @@
   padding: 9px;
 }
 .team-form textarea { line-height: 1.6; resize: vertical; min-height: 95px; }
+.team-form .team-fresh-session {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.team-form .team-fresh-session input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin: 2px 0 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  flex: none;
+  accent-color: var(--accent);
+}
+.team-form .team-fresh-session > span { min-width: 0; }
 .team-form-foot { justify-content: space-between; margin-top: auto; }
 .team-form-foot > span { max-width: 55%; }
+.team-task-head .team-history { overflow: visible; }
+.team-history ol {
+  display: grid;
+  gap: 6px;
+  max-height: 9em;
+  margin: 6px 0 0;
+  padding-inline-start: 18px;
+  overflow-y: auto;
+}
+.team-history li { line-height: 1.5; }
+.team-history li > strong { font-weight: 550; overflow-wrap: anywhere; }
+.team-history li > time {
+  margin-inline-start: 6px;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.team-history li > p { margin: 2px 0 0; max-height: none; color: var(--muted); }
 @container (max-width: 650px) {
   .team-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .team-layout aside { display: flex; align-items: start; gap: 4px; border: 0; border-bottom: 1px solid var(--border); }

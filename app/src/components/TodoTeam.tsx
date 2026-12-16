@@ -22,6 +22,7 @@ type Props = {
   onOpen: (id: string, focus?: boolean) => void;
   onAction: (id: string) => void;
   onReference: (ref: ConversationContextRef) => void;
+  compact?: boolean;
 };
 
 const labels: Record<WorkState, string> = {
@@ -29,7 +30,7 @@ const labels: Record<WorkState, string> = {
   interrupted: "已中断", replied: "已回复", idle: "等待输入", adopted: "已采纳",
 };
 
-export function TodoTeam({ todo, sessions, current, actions, followups, assignmentEvents, onOpen, onAction, onReference }: Props) {
+export function TodoTeam({ todo, sessions, current, actions, followups, assignmentEvents, onOpen, onAction, onReference, compact = false }: Props) {
   const { bootstrap, connection, loadEvents, eventsBySession, rpc, refresh, toast } = useApp();
   const group = bootstrap?.groups.find((g) => g.id === todo.groupId);
   const agents = bootstrap?.agents ?? [];
@@ -58,6 +59,7 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
   const [guidance, setGuidance] = useState<Record<string, string>>({});
   const [title, setTitle] = useState("");
   const [prompt, setPrompt] = useState("");
+  const [freshSession, setFreshSession] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [loadError, setLoadError] = useState<string>();
@@ -92,10 +94,15 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
     return () => { disposed = true; };
   }, [loadEvents, previewId, online, attempt]);
 
+  const inline = Boolean(tasks.length || canAssign);
+  const bannerOnly = pinnedNonLead && !canAssign;
+  // The compact copy lives in the session tab strip; the plain copy only keeps the pinned banner.
+  if (compact ? !inline || bannerOnly : !bannerOnly) return null;
   if (!tasks.length && !canAssign && !pinnedNonLead) return null;
   const questions = tasks.filter((task) => task.state === "question").length;
   const permissions = tasks.filter((task) => task.state === "approval").length;
   const blocked = tasks.filter((task) => task.state === "failed" || task.state === "interrupted").length;
+  const attentionCount = questions + permissions + blocked;
   const running = tasks.filter((task) => task.state === "running").length;
   const accepted = tasks.filter((task) => task.state === "adopted").length;
   const scheduled = tasks.filter((task) => task.followupAt).length;
@@ -110,6 +117,7 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
   const open = (mode: "list" | "new") => {
     setSelection(current.assignment ? current.id : tasks[0]?.session.id);
     setPanel(mode);
+    if (mode === "new") setFreshSession(false);
     setError("");
   };
   const jump = () => {
@@ -154,11 +162,15 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
     setError("");
     try {
       const result = await rpc<Delegation>("delegation." + mode, mode === "create"
-        ? { sessionId: current.id, agent: selectedMember.agentId, title: title.trim(), prompt: prompt.trim() }
+        ? {
+            sessionId: current.id, agent: selectedMember.agentId, title: title.trim(), prompt: prompt.trim(),
+            ...(freshSession ? { freshSession: true } : {}),
+          }
         : { sessionId: current.id, assignmentId: active.session.id }, { quiet: true });
       if (mode === "create") {
         setTitle("");
         setPrompt("");
+        setFreshSession(false);
       }
       setSelection(result.sessionId ?? undefined);
       setPanel("list");
@@ -198,23 +210,31 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
   const contributor = active && agent(active.session.agentId);
   const decision = active?.state === "approval" || active?.state === "question";
   const ready = active?.state === "replied" && active.session.lastTurnOutcome === "completed" && !active.followupAt;
+  const assignmentHistory = active?.session.assignmentHistory ?? [];
   return (
-    <div className="todo-team">
+    <div className={compact ? "todo-team is-inline" : "todo-team"}>
       {current.assignment && leader ? <button className="team-back" type="button" onClick={() => onOpen(leader.id)}>
-        <ArrowLeft size={14} />{t("回到组长会话")}
+        <ArrowLeft size={14} />{compact ? t("组长") : t("回到组长会话")}
       </button> : null}
-      {tasks.length || canAssign ? (
+      {inline ? (
         <button type="button" ref={trigger} className="team-trigger" aria-haspopup="dialog"
+          data-tooltip={compact ? summary || t("查看分工") : undefined}
           onClick={() => open(tasks.length ? "list" : "new")}>
           {tasks.length ? <>
-            <UsersRound size={15} />
+            <UsersRound size={compact ? 14 : 15} />
             <strong>{t("{0} 份分工", tasks.length)}</strong>
-            <span className="team-counts" data-alert={questions + permissions + blocked > 0} title={summary}>{summary}</span>
-            <ChevronRight size={13} />
-          </> : <><UserRoundPlus size={15} />{t("分派给成员")}</>}
+            {compact ? (
+              attentionCount > 0
+                ? <span className="team-counts is-compact" data-alert="true">{attentionCount}</span>
+                : null
+            ) : (
+              <span className="team-counts" data-alert={attentionCount > 0} title={summary}>{summary}</span>
+            )}
+            {compact ? null : <ChevronRight size={13} />}
+          </> : <><UserRoundPlus size={compact ? 14 : 15} />{t("分派给成员")}</>}
         </button>
       ) : null}
-      {pinnedNonLead && !canAssign ? (
+      {pinnedNonLead && !canAssign && !compact ? (
         <>
           <span className="team-pinned-notice" title={pinnedNoticeText}>
             <UsersRound size={14} aria-hidden="true" />
@@ -230,9 +250,12 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
           </button>
         </>
       ) : null}
-      {tasks.length && canAssign ? <button type="button" className="team-add" onClick={() => open("new")}>
-        <Plus size={14} />{t("分派")}
-      </button> : null}
+      {tasks.length && canAssign ? (compact
+        ? <button type="button" className="team-add" aria-label={t("分派")} data-tooltip={t("分派给成员")}
+            onClick={() => open("new")}><Plus size={14} /></button>
+        : <button type="button" className="team-add" onClick={() => open("new")}>
+            <Plus size={14} />{t("分派")}
+          </button>) : null}
       {panel ? (
         <ModalBackdrop onClose={close} returnFocus={trigger} initialFocus={panel === "new" ? ".team-form select" : ".team-entry[aria-pressed=true]"}>
           <ResizableDialog className="modal team-dialog" width={920} role="dialog" aria-modal="true" aria-label={t("小组协作")}>
@@ -304,6 +327,11 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
                       required maxLength={200} placeholder={t("例如，核对回归测试结果")} /></label>
                     <label>{t("执行说明")}<textarea rows={6} value={prompt} onChange={(e) => setPrompt(e.target.value)}
                       required maxLength={8000} disabled={busy} placeholder={t("说明范围、预期结果和需要反馈的证据")} /></label>
+                    <label className="team-fresh-session">
+                      <input type="checkbox" checked={freshSession} disabled={busy}
+                        onChange={(e) => setFreshSession(e.target.checked)} />
+                      <span>{t("新开独立会话（默认复用该成员空闲已采纳会话）")}</span>
+                    </label>
                     <div className="team-form-foot">
                       <span>{bootstrap?.workspaces.find((w) => w.id === current.workspaceId)?.name ?? t("临时目录")}</span>
                       <button className="primary-button" disabled={!online || busy || !title.trim() || !prompt.trim()}>
@@ -320,6 +348,20 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
                       <details key={active.session.id} className="team-receipt">
                         <summary>{active.work.note ? t("采纳说明") : t("成员进展")}</summary>
                         <p>{active.work.note ?? active.work.progress?.summary}</p>
+                      </details>
+                    ) : null}
+                    {assignmentHistory.length ? (
+                      <details key={`${active.session.id}-history`} className="team-receipt team-history">
+                        <summary>{t("历史分工（{0} 轮已采纳）", assignmentHistory.length)}</summary>
+                        <ol>
+                          {assignmentHistory.map((assignment, index) => (
+                            <li key={`${assignment.sourceSessionId}-${index}`}>
+                              <strong>{assignment.title}</strong>
+                              {assignment.acceptedAt ? <time dateTime={assignment.acceptedAt}>{dateTime(assignment.acceptedAt)}</time> : null}
+                              {assignment.note ? <p>{assignment.note}</p> : null}
+                            </li>
+                          ))}
+                        </ol>
                       </details>
                     ) : null}
                   </div>

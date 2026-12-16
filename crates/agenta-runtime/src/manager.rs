@@ -1129,7 +1129,7 @@ pub fn agent_tools_hint(is_lead: bool, runtime: RuntimeKind) -> String {
     );
     if is_lead {
         hint.push_str(
-            "\n- 你是组长。用 delegate 在同一个 Todo 下为成员开独立会话，明确分工范围和验证要求。并行修改时划分文件边界。\
+            "\n- 你是组长。用 delegate 在同一个 Todo 下为成员派发分工，明确分工范围和验证要求。默认复用该成员同一工作区里空闲且已采纳的会话，旧分工记入会话历史，成员能接着之前的上下文做；并行修改或上下文无关的任务传 fresh_session=true 新开会话并划分文件边界，需要指定具体会话时传 reuse_session_id。\
              保留返回的 assignment_id（成员会话 ID），用它调用 check_delegations、steer_delegation 或 accept_delegation。旧委派沿用子任务的 todo_id。\n\
              - 用 check_delegations 查看进度和结论，也可省略 ID 查看全部分工。需修改时用 steer_delegation 补充说明。排队或发送中都未确认送达，队列暂停时请提示用户检查，避免重复提交。\n\
              - 默认情况下，成员回复且小组空闲后 Agenta 会在本会话通知你。等待交付时可先结束本轮，无需轮询或另设定时提醒。收到通知后先检查全部分工。\n\

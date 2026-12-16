@@ -1,5 +1,5 @@
 import { useId, useRef, useState } from "react";
-import { FolderIcon, FolderOpenIcon } from "lucide-react";
+import { FolderOpenIcon, PaperclipIcon } from "lucide-react";
 import { t } from "../lib/i18n";
 import type { Session } from "../protocol";
 import { artifactKey, useConversationWorkspace } from "./ConversationArtifacts";
@@ -38,11 +38,7 @@ export function ConversationOverview({ session, onOpenChanges, actions }: {
         popoverTarget={id} aria-haspopup="dialog" aria-controls={id} aria-expanded={open}
         data-execution={showExecution ? "" : undefined}
         aria-label={t("会话工具")} data-tooltip={t("会话工具")}>
-        {open ? (
-          <FolderOpenIcon size={14} strokeWidth={1.7} aria-hidden="true" />
-        ) : (
-          <FolderIcon size={14} strokeWidth={1.7} aria-hidden="true" />
-        )}
+        <PaperclipIcon size={14} strokeWidth={1.7} aria-hidden="true" />
         <span className="conversation-overview-label" aria-hidden="true">{t("会话工具")}</span>
       </button>
       <div ref={panel} id={id} className="choice-popover conversation-overview"

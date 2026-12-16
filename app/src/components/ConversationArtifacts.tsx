@@ -25,11 +25,11 @@ import {
   Code2Icon,
   CopyIcon,
   ExternalLinkIcon,
-  FolderIcon,
   FolderOpenIcon,
   FolderPlusIcon,
   GitCompareArrowsIcon,
   MessageSquareIcon,
+  PaperclipIcon,
   PencilIcon,
   RotateCcwIcon,
   SearchIcon,
@@ -297,7 +297,12 @@ export function useConversationTabs(initialSessionId?: string) {
   const syncSessions = useCallback(
     (
       sessionIds: string[],
-      options?: { ensureOneDraft?: boolean; initialDraftId?: string; initialDraftTitle?: string },
+      options?: {
+        ensureOneDraft?: boolean;
+        initialDraftId?: string;
+        initialDraftTitle?: string;
+        closedSessionIds?: ReadonlySet<string>;
+      },
     ) => {
       setSaved((previous) => syncSessionTabs(previous ?? initial, sessionIds, options));
     },
@@ -373,6 +378,7 @@ export type WorkspaceNavigation = {
   headingTrailing?: ReactNode;
   tabStripRight?: ReactNode;
   onOpenTab?: (tab: ConversationTab) => void;
+  onCloseTab?: (tab: ConversationTab) => void;
   sessionManagement?: ConversationSessionManagement;
 };
 
@@ -616,6 +622,7 @@ function TabbedConversationWorkspace({
     headingTrailing,
     tabStripRight,
     onOpenTab,
+    onCloseTab,
     sessionManagement,
   } = navigation;
   const singleSessionMode = !sessionManagement && sessions.length <= 1 && !onNewDraft;
@@ -658,6 +665,14 @@ function TabbedConversationWorkspace({
   );
   const ownerId = owner?.id;
   const openTab = tabs.open;
+  const closeTab = useCallback(
+    (key: string) => {
+      const tab = tabs.tabs.find((entry) => conversationTabKey(entry) === key);
+      tabs.close(key);
+      if (tab) onCloseTab?.(tab);
+    },
+    [onCloseTab, tabs.close, tabs.tabs],
+  );
   const selectTab = useCallback(
     (tab: ConversationTab) => {
       openTab(tab);
@@ -790,15 +805,11 @@ function TabbedConversationWorkspace({
         aria-haspopup="dialog"
         aria-expanded={overviewOpen}
         aria-label={t("会话概览")}
-        data-icon-name={overviewOpen ? "folder-open" : "folder"}
+        data-icon-name="paperclip"
         data-tooltip={singleSessionMode ? t("产物") : t("会话与产物")}
         data-tooltip-detail={artifacts.length > 0 ? t("{0} 个产物", artifacts.length) : undefined}
       >
-        {overviewOpen ? (
-          <FolderOpenIcon size={16} strokeWidth={1.6} aria-hidden="true" />
-        ) : (
-          <FolderIcon size={16} strokeWidth={1.6} aria-hidden="true" />
-        )}
+        <PaperclipIcon size={16} strokeWidth={1.6} aria-hidden="true" />
       </button>
       <div
         ref={overview}
@@ -1214,7 +1225,7 @@ function TabbedConversationWorkspace({
             onRenameSession={sessionManagement?.onRename}
             onSessionContextMenu={sessionManagement ? handleSessionTabContextMenu : undefined}
             onSelect={selectTab}
-            onClose={tabs.close}
+            onClose={closeTab}
             canCloseTab={canCloseTab}
             onNewDraft={onNewDraft}
             newDraftLabel={newDraftLabel}

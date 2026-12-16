@@ -272,6 +272,7 @@ export function ChatTabStrip({
                 data-tab-kind={tab.kind}
                 data-session-id={tabSession?.id}
                 data-session-state={sessionState}
+                data-closable={closable && !renaming ? "" : undefined}
                 onFocus={() => setFocusedKey(key)}
                 onMouseDown={closable && !renaming ? (event) => {
                   if (event.button === 1) event.preventDefault();
@@ -372,25 +373,27 @@ export function ChatTabStrip({
                       }
                     }}
                   >
-                    {visibleTabState === "running" ? (
-                      <span ref={syncElementAnimations} className="running-spinner conversation-tab-spinner" aria-hidden="true" />
-                    ) : visibleTabState === "waiting_approval" || visibleTabState === "waiting_question" ? (
-                      <span className="conversation-tab-attention-dot" aria-hidden="true" />
-                    ) : visibleTabState === "waiting_followup" ? (
-                      <ClockIcon className="conversation-tab-icon followup-clock" aria-hidden="true" />
-                    ) : visibleTabState === "unread" ? (
-                      <span className="conversation-tab-unread-dot" aria-hidden="true" />
-                    ) : VisibleOutcomeIcon ? (
-                      <VisibleOutcomeIcon className="conversation-tab-icon conversation-turn-outcome-icon" aria-hidden="true" />
-                    ) : tab.kind === "artifact" ? (
-                      <ArtifactFileIcon artifact={tab.artifact} className="conversation-tab-icon" size={13} />
-                    ) : tab.kind === "artifacts" ? (
-                      <FolderOpenIcon className="conversation-tab-icon" aria-hidden="true" />
-                    ) : tab.kind === "changes" ? (
-                      <GitCompareArrowsIcon className="conversation-tab-icon" aria-hidden="true" />
-                    ) : (
-                      <MessageSquareIcon className="conversation-tab-icon" aria-hidden="true" />
-                    )}
+                    <span className="conversation-tab-leading" aria-hidden="true">
+                      {visibleTabState === "running" ? (
+                        <span ref={syncElementAnimations} className="running-spinner conversation-tab-spinner" />
+                      ) : visibleTabState === "waiting_approval" || visibleTabState === "waiting_question" ? (
+                        <span className="conversation-tab-attention-dot" />
+                      ) : visibleTabState === "waiting_followup" ? (
+                        <ClockIcon className="conversation-tab-icon followup-clock" />
+                      ) : visibleTabState === "unread" ? (
+                        <span className="conversation-tab-unread-dot" />
+                      ) : VisibleOutcomeIcon ? (
+                        <VisibleOutcomeIcon className="conversation-tab-icon conversation-turn-outcome-icon" />
+                      ) : tab.kind === "artifact" ? (
+                        <ArtifactFileIcon artifact={tab.artifact} className="conversation-tab-icon" size={13} />
+                      ) : tab.kind === "artifacts" ? (
+                        <FolderOpenIcon className="conversation-tab-icon" />
+                      ) : tab.kind === "changes" ? (
+                        <GitCompareArrowsIcon className="conversation-tab-icon" />
+                      ) : (
+                        <MessageSquareIcon className="conversation-tab-icon" />
+                      )}
+                    </span>
                     <span className="conversation-tab-label">{label}</span>
                     {hasDraft ? (
                       <span className="conversation-tab-draft-badge" title={t("有未发送的草稿")} aria-label={t("草稿")}>
@@ -419,13 +422,15 @@ export function ChatTabStrip({
         <button
           type="button"
           className={cn(
-            "todo-new-session conversation-new-draft-tab inline-flex shrink-0 items-center gap-1 rounded-md border border-dashed border-border px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:border-foreground/25 hover:bg-accent hover:text-foreground",
+            "todo-new-session conversation-new-draft-tab inline-flex shrink-0 items-center justify-center rounded-md border border-dashed border-border text-xs font-medium text-muted-foreground transition-colors hover:border-foreground/25 hover:bg-accent hover:text-foreground",
           )}
           onClick={onNewDraft}
           title={newDraftLabel ?? t("新会话")}
+          aria-label={newDraftLabel ?? t("新会话")}
+          data-tooltip={newDraftLabel ?? t("新会话")}
         >
           <PlusIcon className="size-3.5" aria-hidden="true" />
-          <span>{newDraftLabel ?? t("新会话")}</span>
+          <span className="sr-only">{newDraftLabel ?? t("新会话")}</span>
         </button>
       ) : null}
       {rightSlot ? (

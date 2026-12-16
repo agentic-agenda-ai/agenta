@@ -369,11 +369,24 @@ impl Bridge {
         if let Some(workspace) = args.get("workspace_id").and_then(Value::as_str) {
             params["workspaceId"] = json!(workspace);
         }
+        if let Some(fresh) = args.get("fresh_session").and_then(Value::as_bool) {
+            params["freshSession"] = json!(fresh);
+        }
+        if let Some(target) = args
+            .get("reuse_session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            params["targetSessionId"] = json!(target);
+        }
         let delegation = self.rpc("delegation.create", params)?;
-        Ok(format!(
-            "已为 {agent} 创建分工。用 check_delegations 查看进展，核实结果后用 accept_delegation 采纳。\n{}",
-            describe(&delegation)
-        ))
+        let lead = if delegation["reusedSession"].as_bool() == Some(true) {
+            format!("已复用 {agent} 原有会话派发新分工，消息里带「新分工」标题，旧分工记入会话历史。用 check_delegations 查看进展，核实结果后用 accept_delegation 采纳。")
+        } else {
+            format!("已为 {agent} 创建分工。用 check_delegations 查看进展，核实结果后用 accept_delegation 采纳。")
+        };
+        Ok(format!("{lead}\n{}", describe(&delegation)))
     }
 
     // Only the bridge supplies the caller's sessionId, never the tool arguments.
@@ -605,6 +618,12 @@ fn describe(delegation: &Value) -> String {
         };
         let report = &assignment["progress"];
         let mut text = format!("- [{status}] {title} · {agent}");
+        if let Some(history) = delegation["assignmentHistory"]
+            .as_array()
+            .filter(|history| !history.is_empty())
+        {
+            text.push_str(&format!("（含此前 {} 轮已采纳）", history.len()));
+        }
         if let Some(id) = session {
             text.push_str(&format!(
                 " · assignment_id={id}\n  会话：{session_status}{execution}"
@@ -905,7 +924,7 @@ fn tools() -> Value {
         },
         {
             "name": "delegate",
-            "description": "组长在同一个 Todo 下为组内成员创建独立分工会话。返回的 assignment_id 是成员会话 ID，用于后续检查、指导和采纳。同时最多保留 6 项未结束的分工。成员不能继续分派。",
+            "description": "组长在同一个 Todo 下为组内成员派发分工。默认复用该成员在同一工作区里空闲且已采纳的会话，旧分工记入会话历史；并行修改或上下文无关的任务传 fresh_session=true 新开会话。返回的 assignment_id 是成员会话 ID，用于后续检查、指导和采纳。同时最多保留 6 项未结束的分工。成员不能继续分派。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -913,7 +932,9 @@ fn tools() -> Value {
                     "title": {"type": "string", "description": "一句话概括这项分工"},
                     "prompt": {"type": "string", "description": "说明分工目标、边界、验证方法和应交给组长的结论"},
                     "notify_lead": {"type": "boolean", "default": true, "description": "成员回复后由 Agenta 在组长原会话自动跟进。已另行安排跟进时可关闭。"},
-                    "workspace_id": {"type": "string", "description": "可选，指定当前 Todo 中小组获准使用的工作区，默认沿用组长会话的工作区"}
+                    "workspace_id": {"type": "string", "description": "可选，指定当前 Todo 中小组获准使用的工作区，默认沿用组长会话的工作区"},
+                    "fresh_session": {"type": "boolean", "default": false, "description": "为 true 时总是新建成员会话。并行修改或与旧分工无关的任务请开启。"},
+                    "reuse_session_id": {"type": "string", "description": "可选，指定要复用的成员会话（assignment_id）。默认自动选该成员同一工作区里最近空闲且已采纳的会话。"}
                 },
                 "required": ["agent", "title", "prompt"]
             }
@@ -1292,6 +1313,67 @@ mod tests {
         assert!(legacy.contains("已验收「Legacy」。"));
         assert!(!legacy.contains("记忆"));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn delegate_forwards_reuse_flags_and_reports_a_reused_conversation() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bridge = Bridge {
+            session_id: "lead".into(),
+            token: "test".into(),
+            addr: listener.local_addr().unwrap(),
+        };
+        let server = std::thread::spawn(move || {
+            let request = reply_once(
+                &listener,
+                json!({
+                    "todo": {"id": "shared", "title": "Release"},
+                    "sessionId": "worker", "agentName": "QA",
+                    "assignment": {"title": "Verify"},
+                    "assignmentHistory": [{"title": "First", "acceptedAt": "2026-01-01T00:00:00Z"}],
+                    "reusedSession": true
+                }),
+            );
+            assert_eq!(request["method"], "delegation.create");
+            assert_eq!(request["params"]["sessionId"], "lead");
+            assert_eq!(request["params"]["freshSession"], true);
+            assert_eq!(request["params"]["targetSessionId"], "worker");
+        });
+        let (response, _) = bridge
+            .call_tool(json!({
+                "name": "delegate",
+                "arguments": {
+                    "agent": "QA", "title": "Verify", "prompt": "Test",
+                    "fresh_session": true, "reuse_session_id": "worker"
+                }
+            }))
+            .ok()
+            .unwrap();
+        let text = response["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("已复用 QA 原有会话派发新分工"));
+        assert!(text.contains("含此前 1 轮已采纳"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn describe_reports_how_many_assignments_a_conversation_already_ran() {
+        let described = describe(&json!({
+            "agentName": "QA",
+            "sessionId": "worker",
+            "sessionStatus": "waiting_input",
+            "assignment": {"title": "Verify"},
+            "assignmentHistory": [{"title": "First"}, {"title": "Second"}],
+            "todo": {"id": "shared", "title": "Release"}
+        }));
+        assert!(described.contains("[未采纳] Verify · QA（含此前 2 轮已采纳）"));
+        assert!(described.contains("assignment_id=worker"));
+        let plain = describe(&json!({
+            "agentName": "QA",
+            "sessionId": "worker",
+            "assignment": {"title": "Verify"},
+            "todo": {"id": "shared", "title": "Release"}
+        }));
+        assert!(!plain.contains("含此前"));
     }
 
     #[test]

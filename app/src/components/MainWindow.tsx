@@ -1,6 +1,9 @@
 import { t } from "../lib/i18n";
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { ChevronLeft, CircleAlert, Clock3, MessageSquare, Pencil, Pin, Plus, Search, ShieldCheck } from "lucide-react";
+import {
+  Archive, ChevronLeft, CircleAlert, Clock3, Ellipsis, MessageSquare, Pencil, Pin, PinOff, Plus, RotateCcw,
+  Search, ShieldCheck, Trash2,
+} from "lucide-react";
 import {
   BOARD_DETAIL_DEFAULT_WIDTH,
   BOARD_DETAIL_MAX_WIDTH,
@@ -272,7 +275,8 @@ type ConversationBucket = keyof typeof conversationSections;
 
 function ConversationList({
   sessions, messages = [], selectedSessionId, selectedMessage, linkSeq, workspaces, draftSessionIds,
-  sessionFollowups, onSelect, onSessionMenu, heading, emptyTitle, groupPinned = false,
+  sessionFollowups, onSelect, onSessionMenu, onSessionAction, sessionActionsDisabled = false,
+  heading, emptyTitle, groupPinned = false,
 }: {
   sessions: Session[];
   messages?: ConversationMessageMatch[];
@@ -284,6 +288,8 @@ function ConversationList({
   sessionFollowups?: ReadonlyMap<string, ActiveSessionFollowup>;
   onSelect: (session: Session, seq?: number) => void;
   onSessionMenu?: (anchor: SessionMenuAnchor) => void;
+  onSessionAction?: (session: Session, action: SessionRowAction, origin: HTMLButtonElement) => void;
+  sessionActionsDisabled?: boolean;
   heading?: string;
   emptyTitle?: string;
   groupPinned?: boolean;
@@ -332,54 +338,96 @@ function ConversationList({
     const workspace = workspaces && (session.workspaceId
       ? workspaces.find((entry) => entry.id === session.workspaceId)?.name
       : t("临时工作区"));
+    const pinned = Boolean(session.sidebar?.pinned);
     return (
-      <button
-        type="button"
-        className={`todo-row todo-item conversation-item${selected ? " selected" : ""}${isRowRunning ? " is-running" : ""}${isRowUnread ? " is-unread" : ""}`}
-        key={session.id}
-        data-closed={closed ? "" : undefined}
-        data-conversation-nav
-        data-conversation-bucket={bucket}
-        data-conversation-session={session.id}
-        aria-current={selected || undefined}
-        aria-haspopup={hasMenu ? "menu" : undefined}
-        aria-keyshortcuts={hasMenu ? "Shift+F10 ContextMenu" : undefined}
-        onContextMenu={hasMenu ? (event) => {
-          event.preventDefault();
-          focusedRow.current = event.currentTarget;
-          onSessionMenu?.({ sessionId: session.id, origin: event.currentTarget, left: event.clientX, top: event.clientY });
-        } : undefined}
-        onKeyDown={hasMenu ? (event) => {
-          if (event.key !== "ContextMenu" && !(event.key === "F10" && event.shiftKey)) return;
-          event.preventDefault();
-          focusedRow.current = event.currentTarget;
-          const { left, bottom } = event.currentTarget.getBoundingClientRect();
-          onSessionMenu?.({ sessionId: session.id, origin: event.currentTarget, left, top: bottom });
-        } : undefined}
-        onFocus={(event) => { focusedRow.current = event.currentTarget; }}
-        onClick={() => onSelect(session, linkSeq)}
-      >
-        <span className="todo-item-heading">
-          <span className="todo-title" title={title}>{title}</span>
-          {renderConversationStatus(status)}
-        </span>
-        <span className="todo-item-subline">
-          <span className="todo-meta">
-            {workspace ? <span className="todo-item-owner" title={workspace}>{workspace}</span> : null}
-            {session.todoId ? <span className="todo-item-team">{workspace ? "· Todo" : "Todo"}</span> : null}
-            <span className="todo-meta-end">
-              {draftSessionIds?.has(session.id) ? (
-                <span className="todo-draft-badge" title={t("有未发送的草稿")} aria-label={t("有未发送的草稿")}>
-                  <Pencil size={12} strokeWidth={1.9} aria-hidden="true" />
-                </span>
-              ) : null}
-              <time className="todo-item-due" dateTime={displayTime} title={dateTime(displayTime)}>
-                {relativeTime(displayTime)}
-              </time>
+      <div className="conversation-row-wrap" key={session.id} data-closed={closed ? "" : undefined}>
+        <button
+          type="button"
+          className={`todo-row todo-item conversation-item${selected ? " selected" : ""}${isRowRunning ? " is-running" : ""}${isRowUnread ? " is-unread" : ""}`}
+          data-closed={closed ? "" : undefined}
+          data-conversation-nav
+          data-conversation-bucket={bucket}
+          data-conversation-session={session.id}
+          aria-current={selected || undefined}
+          aria-haspopup={hasMenu ? "menu" : undefined}
+          aria-keyshortcuts={hasMenu ? "Shift+F10 ContextMenu" : undefined}
+          onContextMenu={hasMenu ? (event) => {
+            event.preventDefault();
+            focusedRow.current = event.currentTarget;
+            onSessionMenu?.({ sessionId: session.id, origin: event.currentTarget, left: event.clientX, top: event.clientY });
+          } : undefined}
+          onKeyDown={hasMenu ? (event) => {
+            if (event.key !== "ContextMenu" && !(event.key === "F10" && event.shiftKey)) return;
+            event.preventDefault();
+            focusedRow.current = event.currentTarget;
+            const { left, bottom } = event.currentTarget.getBoundingClientRect();
+            onSessionMenu?.({ sessionId: session.id, origin: event.currentTarget, left, top: bottom });
+          } : undefined}
+          onFocus={(event) => { focusedRow.current = event.currentTarget; }}
+          onClick={() => onSelect(session, linkSeq)}
+        >
+          <span className="todo-item-heading">
+            <span className="todo-title" title={title}>{title}</span>
+            {renderConversationStatus(status)}
+          </span>
+          <span className="todo-item-subline">
+            <span className="todo-meta">
+              {workspace ? <span className="todo-item-owner" title={workspace}>{workspace}</span> : null}
+              {session.todoId ? <span className="todo-item-team">{workspace ? "· Todo" : "Todo"}</span> : null}
+              <span className="todo-meta-end">
+                {draftSessionIds?.has(session.id) ? (
+                  <span className="todo-draft-badge" title={t("有未发送的草稿")} aria-label={t("有未发送的草稿")}>
+                    <Pencil size={12} strokeWidth={1.9} aria-hidden="true" />
+                  </span>
+                ) : null}
+                <time className="todo-item-due" dateTime={displayTime} title={dateTime(displayTime)}>
+                  {relativeTime(displayTime)}
+                </time>
+              </span>
             </span>
           </span>
-        </span>
-      </button>
+        </button>
+        {hasMenu && onSessionAction ? (
+          <div className="conversation-row-actions" role="group" aria-label={t("会话操作")}>
+            {closed ? (
+              <>
+                <button type="button" className="conversation-row-action" data-action="restore"
+                  aria-label={t("恢复")} data-tooltip={t("恢复会话")} disabled={sessionActionsDisabled}
+                  onClick={(event) => onSessionAction(session, "restore", event.currentTarget)}>
+                  <RotateCcw size={13} aria-hidden="true" />
+                </button>
+                <button type="button" className="conversation-row-action is-destructive" data-action="delete"
+                  aria-label={t("删除")} data-tooltip={t("删除会话")} disabled={sessionActionsDisabled}
+                  onClick={(event) => onSessionAction(session, "delete", event.currentTarget)}>
+                  <Trash2 size={13} aria-hidden="true" />
+                </button>
+              </>
+            ) : (
+              <>
+                <button type="button" className="conversation-row-action" data-action={pinned ? "unpin" : "pin"}
+                  aria-label={t(pinned ? "取消置顶" : "置顶")} data-tooltip={t(pinned ? "取消置顶" : "置顶")}
+                  aria-pressed={pinned} disabled={sessionActionsDisabled}
+                  onClick={(event) => onSessionAction(session, pinned ? "unpin" : "pin", event.currentTarget)}>
+                  {pinned ? <PinOff size={13} aria-hidden="true" /> : <Pin size={13} aria-hidden="true" />}
+                </button>
+                <button type="button" className="conversation-row-action" data-action="archive"
+                  aria-label={t("归档")} data-tooltip={t("归档会话")} disabled={sessionActionsDisabled}
+                  onClick={(event) => onSessionAction(session, "archive", event.currentTarget)}>
+                  <Archive size={13} aria-hidden="true" />
+                </button>
+                <button type="button" className="conversation-row-action" data-action="more"
+                  aria-label={t("更多操作")} data-tooltip={t("更多操作")} disabled={sessionActionsDisabled}
+                  onClick={(event) => {
+                    const { right, bottom } = event.currentTarget.getBoundingClientRect();
+                    onSessionMenu?.({ sessionId: session.id, origin: event.currentTarget, left: right, top: bottom });
+                  }}>
+                  <Ellipsis size={13} aria-hidden="true" />
+                </button>
+              </>
+            )}
+          </div>
+        ) : null}
+      </div>
     );
   }
 
@@ -1928,6 +1976,8 @@ export function MainWindow() {
                     sessionFollowups={conversationFollowups}
                     onSelect={selectConversation}
                     onSessionMenu={setSessionMenu}
+                    onSessionAction={(session, action, origin) => selectSessionAction(session, action, origin)}
+                    sessionActionsDisabled={connection !== "online" || sessionActionBusy}
                     groupPinned={organizeConversations && !conversationQueryText}
                     emptyTitle={conversationQueryText ? undefined :
                       t(runningView ? "没有运行中的会话" : archivedConversationView ? "没有已归档的会话" : "还没有对话")}

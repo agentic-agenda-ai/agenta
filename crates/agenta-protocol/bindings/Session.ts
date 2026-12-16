@@ -30,4 +30,10 @@ lastTurnAt?: string | null,
  * Copied from the Agent when the session starts. A later per-session
  * override lives in the store, not here.
  */
-defaultApprovalReviewer: ApprovalReviewer, lastTurnOutcome?: SessionTurnOutcome | null, codexAccountId?: string | null, assignment?: MemberAssignment | null, };
+defaultApprovalReviewer: ApprovalReviewer, lastTurnOutcome?: SessionTurnOutcome | null, codexAccountId?: string | null, assignment?: MemberAssignment | null, 
+/**
+ * Earlier assignments this member conversation carried before it was
+ * reused for a new one. Kept on the session so a lead can see what the
+ * same native conversation already worked on.
+ */
+assignmentHistory?: Array<MemberAssignment>, };

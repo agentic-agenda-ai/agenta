@@ -302,6 +302,76 @@
 .todo-meta-end > .todo-item-due { margin-inline-start: 0; }
 .todo-item .todo-progress-line { max-width: 100%; }
 
+/* Standalone conversation rows wrap the button so hover actions can sit beside it. */
+.conversation-row-wrap {
+  position: relative;
+  min-width: 0;
+}
+
+/* The wrapper replaces the button as the list child, so keep the row rhythm. */
+.todo-rows > .conversation-row-wrap { margin-top: 0; }
+
+.todo-rows .conversation-row-wrap:not(:last-child):not(:has(> .todo-item:is(.selected, :hover))):not(:has(+ .conversation-row-wrap > .todo-item:is(.selected, :hover))) > .todo-row.todo-item:not(.selected):not(:hover)::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: -2px;
+  height: 1px;
+  background: color-mix(in srgb, var(--border) 68%, transparent);
+  pointer-events: none;
+}
+
+.conversation-row-wrap:hover > .todo-row.todo-item:not(.selected) {
+  background: var(--row-hover);
+}
+
+.conversation-row-actions {
+  position: absolute;
+  inset-block-end: 3px;
+  inset-inline-end: 8px;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 1px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--panel) 72%, transparent);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 100ms ease;
+}
+
+.conversation-row-wrap:is(:hover, :focus-within) .conversation-row-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.conversation-row-wrap:is(:hover, :focus-within) .todo-meta-end > .todo-item-due {
+  visibility: hidden;
+}
+
+.conversation-row-action {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.conversation-row-action:hover:not(:disabled) {
+  background: var(--row-hover);
+  color: var(--text);
+}
+
+.conversation-row-action.is-destructive:hover:not(:disabled) { color: var(--red); }
+.conversation-row-action:disabled { opacity: 0.4; cursor: default; }
+
 .agenda-stage-cards { grid-template-columns: minmax(0, 1fr); }
 .agenda-stage-cards .board-card {
   border: 1px solid var(--hairline);

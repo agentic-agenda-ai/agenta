@@ -9,6 +9,47 @@ export type ConversationTab =
 
 export type ConversationTabsState = { tabs: ConversationTab[]; activeKey?: string };
 
+export const closedSessionTabsStoragePrefix = "agenta:closed-session-tabs:v1:";
+
+export function closedSessionTabsKey(todoId: string): string {
+  return `${closedSessionTabsStoragePrefix}${todoId}`;
+}
+
+function tabStorage(): Pick<Storage, "getItem" | "setItem" | "removeItem"> | undefined {
+  try {
+    return typeof localStorage === "undefined" ? undefined : localStorage;
+  } catch {
+    return undefined;
+  }
+}
+
+export function readClosedSessionTabs(
+  todoId: string,
+  storage: Pick<Storage, "getItem"> | undefined = tabStorage(),
+): Set<string> {
+  if (!storage) return new Set();
+  try {
+    const parsed: unknown = JSON.parse(storage.getItem(closedSessionTabsKey(todoId)) ?? "[]");
+    return new Set(Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === "string") : []);
+  } catch {
+    return new Set();
+  }
+}
+
+export function writeClosedSessionTabs(
+  todoId: string,
+  sessionIds: ReadonlySet<string>,
+  storage: Pick<Storage, "setItem" | "removeItem"> | undefined = tabStorage(),
+): void {
+  if (!storage) return;
+  try {
+    if (!sessionIds.size) storage.removeItem(closedSessionTabsKey(todoId));
+    else storage.setItem(closedSessionTabsKey(todoId), JSON.stringify([...sessionIds]));
+  } catch {
+    // A full or disabled localStorage must not break tab navigation.
+  }
+}
+
 export function conversationTabKey(tab: ConversationTab): string {
   if (tab.kind === "artifact") {
     return JSON.stringify([tab.kind, tab.sessionId, tab.artifact.source, tab.artifact.path]);
@@ -45,15 +86,31 @@ export function closeConversationTab(state: ConversationTabsState, key: string):
 export function syncSessionTabs(
   state: ConversationTabsState,
   sessionIds: string[],
-  options?: { ensureOneDraft?: boolean; initialDraftId?: string; initialDraftTitle?: string },
+  options?: {
+    ensureOneDraft?: boolean;
+    initialDraftId?: string;
+    initialDraftTitle?: string;
+    closedSessionIds?: ReadonlySet<string>;
+  },
 ): ConversationTabsState {
   const validSessionIds = new Set(sessionIds);
-  const kept = state.tabs.filter((tab) => tab.kind === "draft" || validSessionIds.has(tab.sessionId));
+  const closed = options?.closedSessionIds;
+  const closedSessions = [...validSessionIds].filter((id) => closed?.has(id));
+  const openSessions = [...validSessionIds].filter((id) => !closed?.has(id));
+  const hasDraft = state.tabs.some((tab) => tab.kind === "draft");
+  // A closed session stays collapsed unless hiding it would empty the strip.
+  const keepClosedId = closedSessions.length > 0 && openSessions.length === 0 && !hasDraft
+    ? closedSessions[closedSessions.length - 1]
+    : undefined;
+  const hiddenSessionIds = new Set(closedSessions.filter((id) => id !== keepClosedId));
+  const kept = state.tabs.filter((tab) =>
+    tab.kind === "draft" || (validSessionIds.has(tab.sessionId) && !hiddenSessionIds.has(tab.sessionId)),
+  );
   const presentSessionTabs = new Set(
     kept.filter((tab): tab is SessionTab => tab.kind === "session").map((tab) => tab.sessionId),
   );
   const missingSessions: ConversationTab[] = [...validSessionIds]
-    .filter((id) => !presentSessionTabs.has(id))
+    .filter((id) => !hiddenSessionIds.has(id) && !presentSessionTabs.has(id))
     .map((sessionId) => ({ kind: "session", sessionId }));
 
   // Keep session tabs positioned before trailing draft/utility tabs when appended freshly,
