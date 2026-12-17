@@ -101,6 +101,10 @@ function installFixture() {
         Object.assign(session, patch, { eventCount: seq, updatedAt: new Date().toISOString() });
         this.onmessage?.({ data: JSON.stringify({ type: "sessionUpserted", session }) });
       };
+      fixture.updateSession = (change) => {
+        Object.assign(session, change, { updatedAt: new Date().toISOString() });
+        this.onmessage?.({ data: JSON.stringify({ type: "sessionUpserted", session }) });
+      };
       queueMicrotask(() => { this.readyState = 1; this.onopen?.(); });
     }
 
@@ -113,7 +117,9 @@ function installFixture() {
       fixture.calls.push({ method, params });
       if (
         method === "delivery.enqueue" &&
-        (params.target === "search-approval" || (params.kind === "turn_completed" && params.target === session.id))
+        (params.target === "search-approval" ||
+          (params.kind === "approval" && params.target === session.id) ||
+          (params.kind === "turn_completed" && params.target === session.id))
       ) {
         return reply(null);
       }
@@ -133,6 +139,10 @@ function installFixture() {
         }
         case "session.queue": return reply({ messages: [], paused: false, sendingId: null, error: null });
         case "session.runtimeActive": return reply(false);
+        case "runtime.conversationCatalog": return reply({ status: "unavailable" });
+        case "session.approve":
+          Object.assign(session, { status: "waiting_input", pendingApproval: null, turnId: null, updatedAt: new Date().toISOString() });
+          return reply({ ok: true });
         case "session.search":
           search.pending.push({ query: params.query, reply });
           return;
@@ -645,6 +655,47 @@ async function run() {
     await shows(`${worked}[open] [data-target]`, "I will check");
     await shows(`${thought} > summary`, "思考过程");
     console.log("Live and completed timing, approval receipts, deep links, and quiet message actions passed");
+
+    // Shared approval geometry and dedup are covered in conversation.electron.cjs;
+    // keep the independent session check short.
+    const scriptBase = ["python3 - <<'PY'", ...Array.from({ length: 58 }, (_, i) => `print("fixture approval step ${i + 1}")`), "print('APPROVAL-SCRIPT-END')", "PY"].join("\n");
+    const standaloneScript = `${scriptBase}\n#${"x".repeat(2484 - scriptBase.length - 2)}`;
+    await page((script) => window.fixture.updateSession({
+      runtime: "dsh", model: "dsh-fast", status: "waiting_approval", turnId: "standalone-approval",
+      pendingApproval: {
+        id: "standalone-approval", sessionId: "standalone", kind: "command", title: `需要批准：${script}`,
+        detail: "Fixture permission", command: script, cwd: "/fixture",
+        options: [{ id: "allow", label: "Allow", tone: "primary" }, { id: "deny", label: "Deny", tone: "danger" }],
+        createdAt: "2026-12-04T08:00:00Z",
+      },
+    }), standaloneScript);
+    await shows(`${pane} .approval-card`, "APPROVAL-SCRIPT-END");
+    await until(() => window.fixture.calls.some((call) => call.method === "delivery.enqueue" && call.params.kind === "approval"));
+    assert.deepEqual(await page(() => window.fixture.calls
+      .filter((call) => call.method === "delivery.enqueue" && call.params.kind === "approval")
+      .map((call) => [call.params.target, call.params.payload?.approvalId, call.params.idempotencyKey])),
+      [["standalone", "standalone-approval", "approval:standalone-approval"]]);
+    const standaloneApproval = await page((pane) => {
+      const card = document.querySelector(`${pane} .approval-card`);
+      const detail = card.querySelector(".todo-approval-detail");
+      detail.scrollTop = detail.scrollHeight;
+      const button = card.querySelector(".approval-actions button");
+      const r = button.getBoundingClientRect();
+      return {
+        text: detail.innerText,
+        atBottom: detail.scrollHeight > detail.clientHeight && detail.scrollTop + detail.clientHeight >= detail.scrollHeight - 1,
+        hit: button.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)),
+      };
+    }, pane);
+    assert.equal(standaloneApproval.atBottom, true, "expected standalone approval detail to scroll to bottom");
+    assert.ok(standaloneApproval.text.includes("python3 - <<'PY'") && standaloneApproval.text.split("APPROVAL-SCRIPT-END").length - 1 === 1);
+    assert.equal(standaloneApproval.hit, true, "expected standalone approval button clickable at its center");
+    await click(`${pane} .approval-actions button`, "允许");
+    await until(() => window.fixture.calls.some((call) => call.method === "session.approve"));
+    assert.deepEqual((await calls("session.approve")).at(-1), { sessionId: "standalone", approvalId: "standalone-approval", decision: "allow" });
+    await page(() => window.fixture.updateSession({ runtime: "fake", model: "fake-smart", status: "waiting_input", turnId: null, pendingApproval: null }));
+    await absent(`${pane} .approval-card`);
+    console.log("Standalone approval scroll, button hit, and option id pass-through passed");
 
     const draft = "Keep the independent draft through both views";
     await fill(field, draft);

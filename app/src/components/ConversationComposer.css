@@ -68,20 +68,84 @@
 }
 
 /* Override unlayered styles.css .compose.todo-composer and the shared approval card. */
+/* Runtime approval card: long titles, sources, details and forms scroll together; actions stay reachable. */
 .approval-card.chat-content-lane {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  min-height: 0;
+  max-height: min(44%, 340px);
   margin: 0 auto 8px;
   padding: 10px 12px 10px 13px;
   border: 0;
   border-left: 2px solid color-mix(in srgb, var(--t3-warning, var(--text-warning)) 42%, transparent);
   border-radius: 12px;
   background: transparent;
+  overflow: hidden;
+}
+
+.approval-card.chat-content-lane > [data-composer-banner-row="true"] {
+  flex: 0 1 auto;
+  min-height: 0;
+  grid-template-rows: minmax(0, 1fr);
+  overflow: hidden;
+}
+
+.approval-card.chat-content-lane [data-slot="composer-banner-content"] {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  align-self: stretch;
+  gap: 8px;
+  min-height: 0;
+  max-height: 100%;
+  overflow: hidden;
+}
+
+.approval-card.chat-content-lane .todo-approval-detail {
+  display: grid;
+  flex: 1 1 auto;
+  grid-template-columns: minmax(0, 1fr);
+  grid-auto-rows: max-content;
+  align-content: start;
+  gap: 6px;
+  min-width: 0;
+  min-height: 0;
+  max-height: none;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  font-size: 12px;
+}
+
+.approval-card.chat-content-lane .todo-approval-detail > * {
+  min-width: 0;
+}
+
+.approval-card.chat-content-lane .todo-approval-detail p {
+  overflow-wrap: anywhere;
+}
+
+.approval-card.chat-content-lane .todo-approval-detail > code {
+  margin-top: 0;
+  max-height: none;
+  overflow: visible;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
 
 .approval-card .approval-title {
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
   color: var(--t3-contrast-foreground, var(--text));
   font-size: 13px;
   font-weight: 600;
   line-height: 1.35;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .approval-card .approval-kicker {
@@ -90,11 +154,14 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .approval-card .approval-source {
   display: inline-flex;
+  flex: 0 1 auto;
   align-items: center;
+  min-width: 0;
   max-width: 100%;
   padding: 1px 6px;
   border-radius: 999px;
@@ -103,19 +170,64 @@
   font-size: 10.5px;
   font-weight: 500;
   line-height: 1.5;
+  white-space: normal;
   overflow-wrap: anywhere;
 }
 
 .approval-card .approval-requester {
   min-width: 0;
+  max-width: 100%;
   color: var(--t3-contrast-muted-foreground, var(--muted));
   font-size: 11px;
   line-height: 1.4;
+  white-space: normal;
   overflow-wrap: anywhere;
 }
 
-.approval-card .todo-approval-detail {
-  font-size: 12px;
+.approval-card.chat-content-lane [data-slot="composer-banner-content"] > [role="alert"] {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.approval-card.chat-content-lane .approval-actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: 0;
+  margin-top: 0;
+  margin-block-start: 0;
+  max-height: min(112px, 32vh);
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.approval-card.chat-content-lane .approval-actions > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.approval-card.chat-content-lane .approval-actions > :is([role="status"], [role="alert"]) {
+  overflow-wrap: anywhere;
+}
+
+.approval-card.chat-content-lane .approval-actions button {
+  height: auto;
+  min-height: 2rem;
+  max-width: 100%;
+  line-height: 1.25;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+@media (min-width: 640px) {
+  .approval-card.chat-content-lane .approval-actions button {
+    min-height: 1.75rem;
+  }
 }
 
 .t3-chat-scope .composer-shell .compose.todo-composer {

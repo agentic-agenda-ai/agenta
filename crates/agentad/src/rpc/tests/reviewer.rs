@@ -1054,6 +1054,80 @@ async fn composer_permission_events_cannot_grant_or_drop_launch_mode() {
 }
 
 #[tokio::test]
+async fn composer_reported_safe_mode_replaces_saved_legacy_full_access() {
+    let state = fixture().await;
+    let (_, membership) = team(&state, "AG", vec![]).await;
+    let mut session = launch(
+        &state,
+        json!({"agentId": membership.agent_id, "temporaryWorkspace": true}),
+    )
+    .await
+    .unwrap();
+    state.runtime_manager.stop(&session.id).await.unwrap();
+    session.runtime = RuntimeKind::Antigravity;
+    session.native_session_id = Some("native-ag".into());
+    session.status = SessionStatus::Interrupted;
+    session.acp_options = Some(vec![
+        AcpOptionSelection {
+            config_id: "mode".into(),
+            value: "full-access".into(),
+        },
+        AcpOptionSelection {
+            config_id: "thought_level".into(),
+            value: "high".into(),
+        },
+    ]);
+    state.store.save_session(&session).await.unwrap();
+
+    // The provider's composer report persists the safe mode before any fallback notice.
+    let mut composer = SessionEvent::new(&session.id, 0, SessionEventKind::Status);
+    composer.data = Some(json!({"composer": {
+        "permissionMode": "default",
+        "permissionModeConfigId": "mode",
+        "options": [{
+            "id": "mode", "category": "mode", "currentValue": "default",
+            "choices": [
+                {"value": "default"}, {"value": "accept-edits"},
+                {"value": "auto"}, {"value": "plan"},
+            ],
+        }],
+    }}));
+    crate::events::record_locked(&state, &mut composer, true)
+        .await
+        .unwrap();
+    let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
+    let selections = saved.acp_options.as_ref().unwrap();
+    assert!(selections
+        .iter()
+        .any(|selection| selection.config_id == "mode" && selection.value == "default"));
+    assert!(selections
+        .iter()
+        .any(|selection| selection.config_id == "thought_level" && selection.value == "high"));
+    assert!(selections
+        .iter()
+        .all(|selection| selection.value != "full-access"));
+
+    // A legacy fallback notice is informational; composer state owns persistence.
+    let before = saved.acp_options.clone();
+    let mut notice = SessionEvent::new(&session.id, 0, SessionEventKind::Notice);
+    notice.data = Some(json!({"acpPermissionFallback": {
+        "requestedMode": "full-access",
+        "effectiveMode": "default",
+        "reason": "unavailable",
+        "runtime": "antigravity",
+        "configId": "mode",
+        "saved": true,
+        "confirmed": true,
+    }}));
+    crate::events::record_locked(&state, &mut notice, false)
+        .await
+        .unwrap();
+    let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(saved.acp_options, before);
+    cleanup(state).await;
+}
+
+#[tokio::test]
 async fn catalog_cache_key_tracks_group_permission_intersection() {
     let state = fixture().await;
     let (mut group, membership) = team(&state, "Cache", vec![]).await;

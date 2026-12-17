@@ -57,6 +57,10 @@ function sanitizedAuthorizationUrl(raw: string | null | undefined) {
   }
 }
 
+function comparableApprovalText(value: string) {
+  return value.replace(/\r\n?/g, "\n").trim();
+}
+
 function buildFormContent(
   fields: readonly ElicitationField[],
   values: FormValues,
@@ -215,15 +219,37 @@ export function ApprovalBanner({
     // otherwise a plain "请求确认" title would lose its verb.
     if (withoutServer !== cleanTitle) cleanTitle = withoutServer.replace(/^请求/, "").trim();
   }
-  const displayTitle = !cleanTitle || cleanTitle === actionLabel || cleanTitle === sourceLabel
-    ? "" : cleanTitle;
-  const title = displayTitle || headingFallback || requester || t("审批");
   const detail = pending.detail?.trim() ?? "";
+  const rawCommand = pending.command ?? "";
+  const normalizedCommand = comparableApprovalText(rawCommand);
+  const normalizedCleanTitle = comparableApprovalText(cleanTitle);
+  // ACP may put the whole command in `title` as "需要批准：<command>".
+  // Only an exact cleanTitle/command match removes the duplicate title. A
+  // title-only command approval may move its long title into the code area.
+  const commandMatchesTitle = Boolean(normalizedCommand) && normalizedCommand === normalizedCleanTitle;
+  const titleOnlyCommand = !normalizedCommand && kind === "command" &&
+    (cleanTitle.includes("\n") || cleanTitle.length >= 200);
+  const commandText = normalizedCommand ? rawCommand : titleOnlyCommand ? cleanTitle : "";
+  const shownCommand = comparableApprovalText(commandText);
+  const displayTitle = (
+    commandMatchesTitle ||
+    titleOnlyCommand ||
+    !cleanTitle ||
+    cleanTitle === actionLabel ||
+    cleanTitle === sourceLabel
+  ) ? "" : cleanTitle;
+  const headingText = displayTitle || headingFallback;
+  const title = headingText || requester || t("审批");
+  const normalizedDetail = comparableApprovalText(detail);
+  const titleVariants = [pendingTitle, headingText].map(comparableApprovalText).filter(Boolean);
+  const detailRepeatsTitle = Boolean(normalizedDetail) && titleVariants.includes(normalizedDetail);
+  const showCommand = Boolean(shownCommand);
   const unsupportedReason = elicitation?.unsupportedReason?.trim() ?? "";
   const showReason = elicitation?.mode === "unsupported" && Boolean(unsupportedReason);
   const showDetail = elicitation?.mode === "unsupported"
     ? !showReason && Boolean(detail)
     : Boolean(detail);
+  const showDetailText = showDetail && !detailRepeatsTitle && !(showCommand && normalizedDetail === shownCommand);
   const rawUrl = elicitation?.url?.trim() ?? "";
   const safeUrl = elicitation?.mode === "url" ? sanitizedAuthorizationUrl(rawUrl) : null;
   const pendingOptions = pending.options ?? [];
@@ -339,25 +365,26 @@ export function ApprovalBanner({
       className="approval-card chat-content-lane"
       role="region"
       aria-label={[requester, title].filter(Boolean).join(" · ")}
+      data-approval-id={pending.id}
     >
       <ComposerBanner.Row layout="approval" className="flex-[0_1_auto] min-h-0 overflow-hidden">
         <ComposerBanner.Icon>
           <AlertTriangleIcon className="size-3.5 text-warning" aria-hidden="true" />
         </ComposerBanner.Icon>
-        <ComposerBanner.Content className="flex-col items-start gap-1 self-stretch min-h-0 max-h-full overflow-hidden">
-          {displayTitle ? (
-            <div className="approval-kicker">
-              <span className="approval-source" data-approval-source={sourceLabel}>{sourceLabel}</span>
-              {requester ? <span className="approval-requester">{requester}</span> : null}
-            </div>
-          ) : null}
-          <h3 className="approval-title m-0 shrink-0" data-approval-source={displayTitle ? undefined : sourceLabel}>
-            {displayTitle || headingFallback}
-          </h3>
-          {!displayTitle && requester ? <span className="approval-requester">{requester}</span> : null}
-          <div className="todo-approval-detail w-full min-h-0 flex-[0_1_auto] overflow-y-auto overscroll-contain text-xs text-muted-foreground space-y-1.5">
-            {showReason ? <p className="m-0 leading-relaxed">{unsupportedReason}</p> : null}
-            {showDetail ? <p className="m-0 whitespace-pre-wrap break-words leading-relaxed" data-approval-detail="">{detail}</p> : null}
+        <ComposerBanner.Content className="flex-col items-stretch gap-2 self-stretch min-h-0 max-h-full overflow-hidden">
+          <div className="todo-approval-detail w-full min-h-0 overflow-y-auto overscroll-contain text-xs text-muted-foreground">
+            {displayTitle ? (
+              <div className="approval-kicker">
+                <span className="approval-source" data-approval-source={sourceLabel}>{sourceLabel}</span>
+                {requester ? <span className="approval-requester">{requester}</span> : null}
+              </div>
+            ) : null}
+            <h3 className="approval-title m-0" data-approval-source={displayTitle ? undefined : sourceLabel}>
+              {headingText}
+            </h3>
+            {!displayTitle && requester ? <span className="approval-requester">{requester}</span> : null}
+            {showReason ? <p className="m-0 whitespace-pre-wrap break-words leading-relaxed">{unsupportedReason}</p> : null}
+            {showDetailText ? <p className="m-0 whitespace-pre-wrap break-words leading-relaxed" data-approval-detail="">{detail}</p> : null}
             {elicitation?.mode === "url" ? (
               <div className="grid gap-1.5">
                 {safeUrl ? (
@@ -383,16 +410,16 @@ export function ApprovalBanner({
             {hasForm ? <div className="approval-elicitation-fields grid gap-2 pt-0.5">
               {formFields.map(renderField)}
             </div> : null}
-            {pending.command ? (
-              <code className="block max-w-full overflow-x-auto whitespace-pre-wrap break-all rounded-md border border-border bg-code px-2.5 py-1.5 font-mono text-xs text-foreground">
-                {pending.command}
+            {showCommand ? (
+              <code className="block max-w-full whitespace-pre-wrap break-words rounded-md border border-border bg-code px-2.5 py-1.5 font-mono text-xs text-foreground">
+                {commandText}
               </code>
             ) : null}
           </div>
           {validationError ? (
-            <p className="m-0 shrink-0 text-xs text-error-foreground" role="alert">{validationError}</p>
+            <p className="m-0 shrink-0 whitespace-pre-wrap break-words text-xs text-error-foreground" role="alert">{validationError}</p>
           ) : null}
-          <div className="approval-actions mt-1 flex shrink-0 flex-wrap items-center gap-2">
+          <div className="approval-actions flex shrink-0 flex-wrap items-center gap-2">
             {options.map((option) => (
               <Button
                 key={option.id}

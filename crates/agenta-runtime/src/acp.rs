@@ -1743,6 +1743,8 @@ struct AcpClient {
     history_context: Option<String>,
     pending_permissions: VecDeque<PendingApproval>,
     native_full_access: bool,
+    // Startup can revisit the same saved mode or Agent default; emit one notice per fallback.
+    emitted_permission_fallbacks: HashSet<(String, Option<String>, String)>,
     started_tools: HashSet<String>,
     tool_meta: HashMap<String, Value>,
     assistant_text: String,
@@ -2811,6 +2813,13 @@ impl AcpClient {
                     _ => ApprovalKind::Other,
                 };
                 let command = tool_command(&tool).map(str::to_owned);
+                let approval_title = if kind == ApprovalKind::Command
+                    && command.as_deref() == Some(title)
+                {
+                    "执行命令"
+                } else {
+                    title
+                };
                 let options = params
                     .get("options")
                     .and_then(Value::as_array)
@@ -2852,7 +2861,7 @@ impl AcpClient {
                     let (label, detail) = agenta_tools::approval(name, args);
                     (format!("允许{label}？"), format!("{} · {detail}", ctx.agent.name))
                 } else {
-                    (format!("需要批准：{title}"), format!("{} 请求执行操作。", ctx.agent.name))
+                    (format!("需要批准：{approval_title}"), format!("{} 请求执行操作。", ctx.agent.name))
                 };
                 let request = ApprovalRequest {
                     id: approval_id.clone(),
@@ -3946,15 +3955,49 @@ async fn fallback_to_supervised_mode(
     Ok(())
 }
 
+struct PermissionFallback<'a> {
+    requested: &'a str,
+    effective: Option<&'a str>,
+    reason: &'a str,
+    detail: &'a str,
+    saved: bool,
+    config_id: Option<&'a str>,
+    confirmed: bool,
+}
+
+fn confirmed_permission_mode(client: &AcpClient, effective: Option<&str>) -> bool {
+    // The provider's selector is the confirmed state; last_reported_mode can be stale.
+    effective.is_some()
+        && client
+            .composer
+            .mode()
+            .and_then(|option| option["currentValue"].as_str())
+            == effective
+}
+
 fn emit_permission_fallback_notice(
+    client: &mut AcpClient,
     tx: &RuntimeEvents,
     ctx: &RuntimeContext,
-    requested: &str,
-    effective: Option<&str>,
-    reason: &str,
-    detail: &str,
-    saved: bool,
+    fallback: PermissionFallback<'_>,
 ) {
+    let PermissionFallback {
+        requested,
+        effective,
+        reason,
+        detail,
+        saved,
+        config_id,
+        confirmed,
+    } = fallback;
+    let key = (
+        requested.to_owned(),
+        effective.map(str::to_owned),
+        reason.to_owned(),
+    );
+    if !client.emitted_permission_fallbacks.insert(key) {
+        return;
+    }
     let runtime_name = match ctx.agent.runtime {
         RuntimeKind::Antigravity => "Antigravity",
         RuntimeKind::Dsh => "DeepSeek Harness",
@@ -3971,15 +4014,32 @@ fn emit_permission_fallback_notice(
         Some(mode) => format!("当前模式为 {mode}"),
         None => "运行时未报告当前模式".to_string(),
     };
-    let fallback = json!({
-        "requestedMode": requested,
-        "effectiveMode": effective,
-        "reason": reason,
-    });
+    let legacy_antigravity_full_access = ctx.agent.runtime == RuntimeKind::Antigravity
+        && saved
+        && requested == "full-access"
+        && reason == "unavailable"
+        && confirmed
+        && matches!(effective, Some("default" | "plan"));
+    let text = if legacy_antigravity_full_access {
+        format!(
+            "Antigravity 当前 ACP 未提供已保存的旧版完全访问模式 full-access，{state}。若需要原生完全访问，请在支持该能力的版本中新建会话并显式选择完全访问；本会话不会自动提权。"
+        )
+    } else {
+        format!("{runtime_name} 无法应用{source} {requested}（{detail}），{state}。")
+    };
+    let mut fallback = Map::new();
+    fallback.insert("requestedMode".into(), json!(requested));
+    fallback.insert("effectiveMode".into(), json!(effective));
+    fallback.insert("reason".into(), json!(reason));
+    fallback.insert("runtime".into(), json!(ctx.agent.runtime.as_str()));
+    fallback.insert("saved".into(), json!(saved));
+    fallback.insert("confirmed".into(), json!(confirmed));
+    if let Some(config_id) = config_id.map(str::trim).filter(|id| !id.is_empty()) {
+        fallback.insert("configId".into(), json!(config_id));
+    }
+    let fallback = Value::Object(fallback);
     let mut event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Notice);
-    event.text = Some(format!(
-        "{runtime_name} 无法应用{source} {requested}（{detail}），{state}。"
-    ));
+    event.text = Some(text);
     let mut data = Map::new();
     data.insert("acpPermissionFallback".into(), fallback.clone());
     if ctx.agent.runtime == RuntimeKind::Antigravity {
@@ -4014,14 +4074,20 @@ async fn configure_saved_mode(
         fallback_to_supervised_mode(client, msg_rx, tx, ctx).await?;
         client.drain_updates(msg_rx, tx, ctx).await?;
         let effective = client.effective_permission_mode();
+        let confirmed = confirmed_permission_mode(client, effective.as_deref());
         emit_permission_fallback_notice(
+            client,
             tx,
             ctx,
-            &selection.value,
-            effective.as_deref(),
-            reason,
-            detail,
-            true,
+            PermissionFallback {
+                requested: &selection.value,
+                effective: effective.as_deref(),
+                reason,
+                detail,
+                saved: true,
+                config_id: Some(&selection.config_id),
+                confirmed,
+            },
         );
         return Ok(());
     }
@@ -4043,14 +4109,20 @@ async fn configure_saved_mode(
         fallback_to_supervised_mode(client, msg_rx, tx, ctx).await?;
         client.drain_updates(msg_rx, tx, ctx).await?;
         let effective = client.effective_permission_mode();
+        let confirmed = confirmed_permission_mode(client, effective.as_deref());
         emit_permission_fallback_notice(
+            client,
             tx,
             ctx,
-            &selection.value,
-            effective.as_deref(),
-            reason,
-            detail,
-            true,
+            PermissionFallback {
+                requested: &selection.value,
+                effective: effective.as_deref(),
+                reason,
+                detail,
+                saved: true,
+                config_id: Some(&selection.config_id),
+                confirmed,
+            },
         );
         return Ok(());
     }
@@ -4176,14 +4248,14 @@ async fn configure_initial_antigravity_mode(
         .and_then(|option| option["id"].as_str())
         .map(str::to_owned);
     if allowed && available {
-        if let Some(config_id) = config_id {
+        if let Some(config_id) = config_id.as_deref() {
             match client
-                .configure_option(msg_rx, &config_id, wanted, tx, ctx)
+                .configure_option(msg_rx, config_id, wanted, tx, ctx)
                 .await
             {
                 Ok(_) => {
                     client.drain_updates(msg_rx, tx, ctx).await?;
-                    if client.option_selected(&config_id, wanted) {
+                    if client.option_selected(config_id, wanted) {
                         return Ok(());
                     }
                 }
@@ -4208,14 +4280,20 @@ async fn configure_initial_antigravity_mode(
     } else {
         ("restricted", "受 Agent 或小组权限限制")
     };
+    let confirmed = confirmed_permission_mode(client, effective.as_deref());
     emit_permission_fallback_notice(
+        client,
         tx,
         ctx,
-        wanted,
-        effective.as_deref(),
-        reason,
-        detail,
-        false,
+        PermissionFallback {
+            requested: wanted,
+            effective: effective.as_deref(),
+            reason,
+            detail,
+            saved: false,
+            config_id: config_id.as_deref(),
+            confirmed,
+        },
     );
     Ok(())
 }
@@ -4250,7 +4328,18 @@ async fn configure_initial_dsh_mode(
                 ("restricted", "受 Agent 或小组权限限制")
             };
             emit_permission_fallback_notice(
-                tx, ctx, wanted, None, reason, detail, false,
+                client,
+                tx,
+                ctx,
+                PermissionFallback {
+                    requested: wanted,
+                    effective: None,
+                    reason,
+                    detail,
+                    saved: false,
+                    config_id: None,
+                    confirmed: false,
+                },
             );
         }
         return Ok(());
@@ -4266,14 +4355,14 @@ async fn configure_initial_dsh_mode(
         .and_then(|option| option["id"].as_str())
         .map(str::to_owned);
     if allowed && available {
-        if let Some(config_id) = config_id {
+        if let Some(config_id) = config_id.as_deref() {
             match client
-                .configure_option(msg_rx, &config_id, wanted, tx, ctx)
+                .configure_option(msg_rx, config_id, wanted, tx, ctx)
                 .await
             {
                 Ok(_) => {
                     client.drain_updates(msg_rx, tx, ctx).await?;
-                    if client.option_selected(&config_id, wanted) {
+                    if client.option_selected(config_id, wanted) {
                         return Ok(());
                     }
                 }
@@ -4298,14 +4387,20 @@ async fn configure_initial_dsh_mode(
     } else {
         ("restricted", "受 Agent 或小组权限限制")
     };
+    let confirmed = confirmed_permission_mode(client, effective.as_deref());
     emit_permission_fallback_notice(
+        client,
         tx,
         ctx,
-        wanted,
-        effective.as_deref(),
-        reason,
-        detail,
-        false,
+        PermissionFallback {
+            requested: wanted,
+            effective: effective.as_deref(),
+            reason,
+            detail,
+            saved: false,
+            config_id: config_id.as_deref(),
+            confirmed,
+        },
     );
     Ok(())
 }
@@ -4674,6 +4769,7 @@ pub async fn run(
         },
         pending_permissions: VecDeque::new(),
         native_full_access,
+        emitted_permission_fallbacks: HashSet::new(),
         started_tools: HashSet::new(),
         tool_meta: HashMap::new(),
         assistant_text: String::new(),

@@ -1032,10 +1032,6 @@ async function run() {
       } });
       window.fixture.fail["session.approve"] = 1;
     }, longCommand);
-    await until(() => {
-      const detail = document.querySelector(".approval-card .todo-approval-detail");
-      return Boolean(detail && detail.scrollHeight > detail.clientHeight);
-    });
     await shows(".approval-card [data-approval-source]", "Codex · 执行命令");
     assert.equal(await page(() => document.querySelector(".approval-card h3")?.textContent?.includes("需要批准")), false);
     const approvalGeometry = await page(() => {
@@ -1043,20 +1039,28 @@ async function run() {
         const r = el?.getBoundingClientRect();
         return r ? { top: r.top, bottom: r.bottom, height: r.height } : null;
       };
+      const detail = document.querySelector(".approval-card .todo-approval-detail");
+      detail.scrollTop = detail.scrollHeight;
       return {
         card: box(document.querySelector(".approval-card")),
         composer: box(document.querySelector(".composer-shell")),
-        buttons: [...document.querySelectorAll(".approval-actions button")].map((button) => ({
-          label: button.textContent?.trim(),
-          rect: box(button),
-        })),
+        atBottom: detail.scrollHeight > detail.clientHeight && detail.scrollTop + detail.clientHeight >= detail.scrollHeight - 1,
+        text: detail.innerText,
+        buttons: [...document.querySelectorAll(".approval-actions button")].map((button) => {
+          const r = button.getBoundingClientRect();
+          const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          return { label: button.textContent?.trim(), rect: box(button), hit: Boolean(hit && (hit === button || button.contains(hit))) };
+        }),
       };
     });
+    assert.ok(approvalGeometry.atBottom && approvalGeometry.text.includes("echo line-1-padding-command-text") &&
+      approvalGeometry.text.includes("echo line-40-padding-command-text"), "expected full Codex command text scrolled to bottom");
     assert.ok(approvalGeometry.buttons.length >= 2);
     for (const button of approvalGeometry.buttons) {
       assert.ok(button.rect.height > 0, `expected visible approval button ${button.label}`);
       assert.ok(button.rect.bottom <= approvalGeometry.card.bottom + 1, `expected ${button.label} inside approval card`);
       assert.ok(button.rect.bottom <= approvalGeometry.composer.top + 1, `expected ${button.label} above composer`);
+      assert.equal(button.hit, true, `expected ${button.label} clickable at its center`);
     }
     await click(".approval-actions button", "Approve fixture");
     await shows(".approval-actions [role=alert]", "无法提交审批决定");
@@ -1067,6 +1071,46 @@ async function run() {
     log("CONV-16");
 
     await page(() => window.fixture.update({ status: "waiting_input", pendingApproval: null, turnId: null }));
+    // Antigravity/ACP can send the 2484-character script in both title and command (dedup), or only in the title.
+    const scriptBase = ["python3 - <<'PY'", ...Array.from({ length: 58 }, (_, i) => `print("fixture approval step ${i + 1}")`), "print('APPROVAL-SCRIPT-END')", "PY"].join("\n");
+    const longScript = `${scriptBase}\n#${"x".repeat(2484 - scriptBase.length - 2)}`;
+    assert.equal(longScript.length, 2484);
+    for (const [category, command, optionId, optionLabel] of [
+      ["dedup", longScript, "allow", "允许"], ["long-title", null, "deny", "拒绝"],
+    ]) {
+      await page((script, command, options, category) => window.fixture.update({
+        runtime: "antigravity", model: "gemini-4-neon", status: "waiting_approval", turnId: `antigravity-${category}`,
+        pendingApproval: {
+          id: `antigravity-${category}`, sessionId: "project", kind: "command", title: `需要批准：${script}`,
+          detail: `Fixture permission ${category}`, command, cwd: "/fixture", options, createdAt: "2026-12-04T08:00:00Z",
+        },
+      }), longScript, command, [{ id: "allow", label: "Allow", tone: "primary" }, { id: "deny", label: "Deny", tone: "danger" }], category);
+      await shows(".approval-card", `Fixture permission ${category}`);
+      const approval = await page(() => {
+        const card = document.querySelector(".approval-card");
+        const detail = card.querySelector(".todo-approval-detail");
+        detail.scrollTop = detail.scrollHeight;
+        const cardRect = card.getBoundingClientRect();
+        const composerTop = document.querySelector(".composer-shell").getBoundingClientRect().top;
+        return {
+          text: detail.innerText,
+          atBottom: detail.scrollHeight > detail.clientHeight && detail.scrollTop + detail.clientHeight >= detail.scrollHeight - 1,
+          buttons: [...card.querySelectorAll(".approval-actions button")].map((button) => {
+            const r = button.getBoundingClientRect();
+            const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+            return r.width > 0 && r.height > 0 && r.top >= cardRect.top - 1 && r.bottom <= Math.min(cardRect.bottom, composerTop) + 1 &&
+              Boolean(hit && (hit === button || button.contains(hit)));
+          }),
+        };
+      });
+      assert.ok(approval.atBottom && approval.text.includes("python3 - <<'PY'") && approval.text.split("APPROVAL-SCRIPT-END").length === 2, `expected full ${category} script scrolled to bottom`);
+      assert.ok(approval.buttons.length === 2 && approval.buttons.every(Boolean), `expected clickable ${category} approval buttons`);
+      await click(".approval-actions button", optionLabel);
+      await until((approvalId) => window.fixture.calls.some((call) => call.method === "session.approve" && call.params.approvalId === approvalId), `antigravity-${category}`);
+      assert.deepEqual(await lastCall("session.approve"), { sessionId: "project", approvalId: `antigravity-${category}`, decision: optionId });
+    }
+    await page(() => window.fixture.update({ runtime: "codex", model: "fixture-model", status: "waiting_input", turnId: null, pendingApproval: null }));
+    log("CONV-APPROVAL-DEDUP-LONG-TITLE");
     await fill(field, "Test instant stop button");
     await until(() => {
       const btn = document.querySelector(".composer-send-actions .send-button");

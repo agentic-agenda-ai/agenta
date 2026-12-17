@@ -124,8 +124,9 @@ for line in sys.stdin:
             update({'sessionUpdate': 'agent_message_chunk',
                     'content': {'type': 'text', 'text': fixture['reply_before_tool']}})
         update({'sessionUpdate': 'tool_call', 'toolCallId': tool_id,
-                'title': 'Run command', 'kind': 'execute', 'status': 'pending',
-                'rawInput': {'CommandLine': 'printf ok', 'WorkingDirectory': '/tmp/project'}})
+                'title': fixture.get('tool_title', 'Run command'), 'kind': 'execute', 'status': 'pending',
+                'rawInput': {'CommandLine': fixture.get('command', 'printf ok'),
+                             'WorkingDirectory': '/tmp/project'}})
         permission_options = (
             [{'optionId': 'always', 'kind': 'allow_always', 'name': 'Allow always'}]
             if fixture.get('always_only') else
@@ -655,13 +656,84 @@ async fn restored_native_full_access_applies_before_prompt_and_preserves_sparse_
 
 #[tokio::test]
 async fn saved_full_access_falls_back_when_provider_does_not_offer_it() -> Result<()> {
+    for (fixture, expected_mode, expected_state) in [
+        (
+            json!({
+                "mode": "accept-edits",
+                "modes": ["default", "accept-edits", "auto", "plan"],
+                "expected_config": [["mode", "default"]],
+            }),
+            "default",
+            "已使用受监督模式（default）",
+        ),
+        (
+            json!({
+                "mode": "plan",
+                "modes": ["plan"],
+                "expected_config": [],
+            }),
+            "plan",
+            "当前模式为 plan",
+        ),
+    ] {
+        let mut ctx = composer_context(std::env::temp_dir());
+        ctx.agent.permissions.can_network = true;
+        ctx.initial_prompt = Some("Run the command".into());
+        ctx.acp_options = vec![AcpOptionSelection {
+            config_id: "mode".into(),
+            value: "full-access".into(),
+        }];
+        let events = first_prompt_events(ctx, fixture).await?;
+        assert_eq!(composer_mode(&events), Some(("mode", expected_mode)));
+        let notices: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event.kind == SessionEventKind::Notice
+                    && event
+                        .data
+                        .as_ref()
+                        .and_then(|data| data.get("acpPermissionFallback"))
+                        .is_some()
+            })
+            .collect();
+        assert_eq!(notices.len(), 1, "{expected_mode}");
+        let fallback = fallback(&events).expect("saved mode fallback");
+        assert_eq!(fallback["requestedMode"], "full-access");
+        assert_eq!(fallback["effectiveMode"], expected_mode);
+        assert_eq!(fallback["reason"], "unavailable");
+        assert_eq!(fallback["runtime"], "antigravity");
+        assert_eq!(fallback["configId"], "mode");
+        assert_eq!(fallback["saved"], true);
+        assert_eq!(fallback["confirmed"], true);
+        let text = notices[0].text.as_deref().unwrap();
+        assert!(text.contains(expected_state), "{text}");
+        assert!(text.contains("旧版完全访问模式"), "{text}");
+        assert!(text.contains("新建会话"), "{text}");
+        assert!(text.contains("显式选择"), "{text}");
+        assert!(text.contains("不会自动提权"), "{text}");
+        assert!(events
+            .iter()
+            .any(|event| event.kind == SessionEventKind::ApprovalRequested));
+        assert_eq!(automatic_approvals(&events), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_saved_full_access_fallbacks_only_notify_once() -> Result<()> {
     let mut ctx = composer_context(std::env::temp_dir());
     ctx.agent.permissions.can_network = true;
     ctx.initial_prompt = Some("Run the command".into());
-    ctx.acp_options = vec![AcpOptionSelection {
-        config_id: "mode".into(),
-        value: "full-access".into(),
-    }];
+    ctx.acp_options = vec![
+        AcpOptionSelection {
+            config_id: "mode".into(),
+            value: "full-access".into(),
+        },
+        AcpOptionSelection {
+            config_id: "mode".into(),
+            value: "full-access".into(),
+        },
+    ];
     let events = first_prompt_events(
         ctx,
         json!({
@@ -672,14 +744,130 @@ async fn saved_full_access_falls_back_when_provider_does_not_offer_it() -> Resul
     )
     .await?;
     assert_eq!(composer_mode(&events), Some(("mode", "default")));
-    let fallback = fallback(&events).expect("saved mode fallback");
+    let notices = events
+        .iter()
+        .filter(|event| {
+            event.kind == SessionEventKind::Notice
+                && event
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("acpPermissionFallback"))
+                    .is_some()
+        })
+        .count();
+    assert_eq!(notices, 1);
+    assert_eq!(automatic_approvals(&events), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_offered_full_access_is_not_treated_as_legacy() -> Result<()> {
+    let mut ctx = composer_context(std::env::temp_dir());
+    ctx.agent.permissions.can_network = false;
+    ctx.initial_prompt = Some("Run the command".into());
+    ctx.acp_options = vec![AcpOptionSelection {
+        config_id: "mode".into(),
+        value: "full-access".into(),
+    }];
+    let events = first_prompt_events(
+        ctx,
+        json!({
+            "mode": "accept-edits",
+            "modes": ["default", "accept-edits", "auto", "plan", "full-access"],
+            "expected_config": [["mode", "default"]],
+        }),
+    )
+    .await?;
+    assert_eq!(composer_mode(&events), Some(("mode", "default")));
+    let fallback = fallback(&events).expect("restricted fallback");
     assert_eq!(fallback["requestedMode"], "full-access");
     assert_eq!(fallback["effectiveMode"], "default");
-    assert_eq!(fallback["reason"], "unavailable");
-    assert!(events
+    assert_eq!(fallback["reason"], "restricted");
+    assert_eq!(fallback["runtime"], "antigravity");
+    assert_eq!(fallback["configId"], "mode");
+    assert_eq!(fallback["saved"], true);
+    assert_eq!(fallback["confirmed"], true);
+    let notice = events
         .iter()
-        .any(|event| event.kind == SessionEventKind::ApprovalRequested));
+        .find(|event| event.kind == SessionEventKind::Notice)
+        .unwrap();
+    let text = notice.text.as_deref().unwrap();
+    assert!(!text.contains("旧版完全访问模式"), "{text}");
+    assert!(!text.contains("新建会话"), "{text}");
     assert_eq!(automatic_approvals(&events), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn persisted_safe_mode_loads_without_repeating_the_fallback_notice() -> Result<()> {
+    for (mode, modes) in [
+        ("default", json!(["default", "accept-edits", "auto", "plan"])),
+        ("plan", json!(["plan"])),
+    ] {
+        let mut ctx = composer_context(std::env::temp_dir());
+        ctx.agent.permissions.can_network = true;
+        ctx.initial_prompt = Some("Run the command".into());
+        ctx.acp_options = vec![AcpOptionSelection {
+            config_id: "mode".into(),
+            value: mode.into(),
+        }];
+        let events = first_prompt_events(
+            ctx,
+            json!({
+                "mode": mode,
+                "modes": modes,
+                "expected_config": [["mode", mode]],
+            }),
+        )
+        .await?;
+        assert_eq!(composer_mode(&events), Some(("mode", mode)));
+        assert!(fallback(&events).is_none());
+        assert_eq!(automatic_approvals(&events), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn command_approval_title_is_shortened_only_when_it_duplicates_the_command() -> Result<()> {
+    for (command, tool_title, expected_title) in [
+        ("printf ok", "printf ok", "需要批准：执行命令"),
+        ("printf ok", "Run command", "需要批准：Run command"),
+        ("echo 'a b' && pwd", "echo 'a b' && pwd", "需要批准：执行命令"),
+    ] {
+        let mut ctx = composer_context(std::env::temp_dir());
+        ctx.initial_prompt = Some("Run the command".into());
+        let events = first_prompt_events(
+            ctx,
+            json!({
+                "command": command,
+                "tool_title": tool_title,
+                "modes": ["default", "accept-edits"],
+            }),
+        )
+        .await?;
+        let approval = events
+            .iter()
+            .find(|event| event.kind == SessionEventKind::ApprovalRequested)
+            .expect("command approval");
+        assert_eq!(approval.title.as_deref(), Some(expected_title));
+        let data = approval.data.as_ref().unwrap();
+        assert_eq!(data["title"], expected_title);
+        assert_eq!(data["kind"], "command");
+        assert_eq!(data["command"], command);
+        let options: Vec<_> = data["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|option| {
+                (
+                    option["id"].as_str().unwrap(),
+                    option["label"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(options, [("yes", "Allow"), ("no", "Reject")]);
+        assert_eq!(automatic_approvals(&events), 0);
+    }
     Ok(())
 }
 
