@@ -3,7 +3,8 @@
 //! The runtime launches one bridge per session and injects the session id, so
 //! a tool call can never address another Agent's Todo. The bridge keeps no
 //! durable state. Its requests go to `agentad`, which owns the clock, the policy and the
-//! credentials for external writes.
+//! credentials for external writes. Member sessions hide leader-only delegation
+//! tools from `tools/list` and reject direct calls to them.
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -16,11 +17,20 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
 // The daemon's longest in-turn wait is 120 seconds. Leave time for the HTTP reply.
 const QUESTION_READ_TIMEOUT: Duration = Duration::from_secs(125);
+// Only "1" marks a member session; the runtime injects this value.
+const SESSION_MEMBER_ENV: &str = "AGENTA_SESSION_MEMBER";
+const LEADER_TOOLS: [&str; 4] = [
+    "delegate",
+    "check_delegations",
+    "steer_delegation",
+    "accept_delegation",
+];
 
 struct Bridge {
     session_id: String,
     token: String,
     addr: SocketAddr,
+    member: bool,
 }
 
 struct QuestionReceipt {
@@ -54,10 +64,12 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let member = std::env::var(SESSION_MEMBER_ENV).is_ok_and(|value| value.trim() == "1");
     let bridge = Bridge {
         session_id,
         token,
         addr: SocketAddr::from(([127, 0, 0, 1], port)),
+        member,
     };
     let stdin = io::stdin();
     let mut stdout = io::stdout().lock();
@@ -135,7 +147,7 @@ impl Bridge {
                 "serverInfo": {"name": "agenta", "version": env!("CARGO_PKG_VERSION")},
             }),
             "ping" => json!({}),
-            "tools/list" => json!({"tools": tools()}),
+            "tools/list" => json!({"tools": scoped_tools(self.member)}),
             "tools/call" => return self.call_tool(params),
             other => {
                 return Err(RpcFailure::Protocol(
@@ -152,6 +164,11 @@ impl Bridge {
             .get("name")
             .and_then(Value::as_str)
             .ok_or_else(|| RpcFailure::Protocol(-32602, "missing tool name".into()))?;
+        if is_leader_tool(name) && self.member {
+            return Err(RpcFailure::Daemon(
+                "仅组长会话可使用分工管理工具。".into(),
+            ));
+        }
         let args = params
             .get("arguments")
             .cloned()
@@ -842,6 +859,10 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
+fn is_leader_tool(name: &str) -> bool {
+    LEADER_TOOLS.contains(&name)
+}
+
 fn tools() -> Value {
     let assignment_id = json!({
         "type": "string", "minLength": 1,
@@ -1004,6 +1025,16 @@ fn tools() -> Value {
     ])
 }
 
+fn scoped_tools(member: bool) -> Value {
+    let mut tools = tools();
+    if member {
+        if let Some(items) = tools.as_array_mut() {
+            items.retain(|tool| !is_leader_tool(tool["name"].as_str().unwrap_or_default()));
+        }
+    }
+    tools
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1060,6 +1091,7 @@ mod tests {
             session_id: "leader".into(),
             token: "test".into(),
             addr: "127.0.0.1:0".parse().unwrap(),
+            member: false,
         };
         let schemas = tools();
         for name in ["check_delegations", "steer_delegation", "accept_delegation"] {
@@ -1208,6 +1240,81 @@ mod tests {
     }
 
     #[test]
+    fn member_tool_list_hides_only_leader_tools() {
+        let member: std::collections::BTreeSet<_> = scoped_tools(true)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(member.len(), 8);
+        for name in LEADER_TOOLS {
+            assert!(!member.contains(name), "member saw leader tool {name}");
+        }
+        for name in [
+            "get_todo_context",
+            "ask_user",
+            "schedule_followup",
+            "cancel_followup",
+            "recall",
+            "request_approval",
+            "link_pull_request",
+            "create_todo",
+        ] {
+            assert!(member.contains(name), "member lost shared tool {name}");
+        }
+        assert_eq!(scoped_tools(false).as_array().unwrap().len(), 12);
+    }
+
+    #[test]
+    fn member_session_rejects_leader_calls() {
+        let bridge = Bridge {
+            session_id: "member".into(),
+            token: "test".into(),
+            addr: "127.0.0.1:0".parse().unwrap(),
+            member: true,
+        };
+        let (listed, _) = bridge.handle("tools/list", json!({})).ok().unwrap();
+        assert_eq!(listed["tools"].as_array().unwrap().len(), 8);
+        for name in LEADER_TOOLS {
+            let error = match bridge.call_tool(json!({"name": name, "arguments": {}})) {
+                Err(error) => error,
+                Ok(_) => panic!("{name} was not intercepted"),
+            };
+            assert!(
+                matches!(&error, RpcFailure::Daemon(message) if message.contains("仅组长会话")),
+                "{name} was not intercepted: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn member_session_can_still_call_shared_tools() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bridge = Bridge {
+            session_id: "member".into(),
+            token: "test".into(),
+            addr: listener.local_addr().unwrap(),
+            member: true,
+        };
+        let server = std::thread::spawn(move || {
+            let request = reply_once(&listener, json!({"title": "Shared goal"}));
+            assert_eq!(request["method"], "session.getTodoContext");
+            assert_eq!(request["params"]["sessionId"], "member");
+        });
+        let (response, _) = bridge
+            .call_tool(json!({"name": "get_todo_context", "arguments": {}}))
+            .ok()
+            .unwrap();
+        assert_eq!(response["isError"], json!(false));
+        assert!(response["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Shared goal"));
+        server.join().unwrap();
+    }
+
+    #[test]
     fn content_length_bodies_are_read() {
         let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
         let mut cursor = io::Cursor::new(raw.to_vec());
@@ -1265,6 +1372,7 @@ mod tests {
             session_id: "lead".into(),
             token: "test".into(),
             addr: listener.local_addr().unwrap(),
+            member: false,
         };
         let server = std::thread::spawn(move || {
             let work = json!({
@@ -1322,6 +1430,7 @@ mod tests {
             session_id: "lead".into(),
             token: "test".into(),
             addr: listener.local_addr().unwrap(),
+            member: false,
         };
         let server = std::thread::spawn(move || {
             let request = reply_once(
@@ -1383,6 +1492,7 @@ mod tests {
             session_id: "bound-session".into(),
             token: "test".into(),
             addr: listener.local_addr().unwrap(),
+            member: false,
         };
         for name in ["get_todo_context", "ask_user"] {
             for key in ["todo_id", "todoId", "session_id", "sessionId"] {

@@ -126,7 +126,9 @@ async fn idle_reclaim_and_concurrent_manual_and_scheduled_cold_send() {
     let after = saved(&state, id).await;
     assert_eq!(after.worktree_path, before.worktree_path);
     assert_eq!(after.todo_id, before.todo_id);
-    assert_eq!(after.event_count as usize, history.len());
+    // Compacted deltas leave sequence gaps. The high-water mark is stable.
+    assert_eq!(after.event_count, history.last().unwrap().seq);
+    assert!(history.windows(2).all(|pair| pair[0].seq < pair[1].seq));
     cleanup(state).await;
 }
 

@@ -75,12 +75,13 @@ class Daemon:
 class Bridge:
     """The stdio MCP server exactly as a runtime would launch it."""
 
-    def __init__(self, daemon, session_id):
+    def __init__(self, daemon, session_id, *, member=False):
         self.process = subprocess.Popen(
             [MCP_BIN],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
             env={**os.environ, "AGENTA_HOME": str(daemon.home),
-                 "AGENTA_SESSION_ID": session_id, "AGENTA_PORT": str(daemon.port)},
+                 "AGENTA_SESSION_ID": session_id, "AGENTA_PORT": str(daemon.port),
+                 "AGENTA_SESSION_MEMBER": "1" if member else "0"},
         )
         self.next_id = 1
 
@@ -341,13 +342,16 @@ def shared_assignment_scenario(daemon, bridge, todo_id, lead_id):
                             action={"kind": "todoComplete"})
     assert assignment_id in blocked, blocked
 
-    worker = Bridge(daemon, assignment_id)
+    worker = Bridge(daemon, assignment_id, member=True)
     try:
+        visible = {tool["name"] for tool in worker.call("tools/list")["tools"]}
+        assert {"get_todo_context", "ask_user", "schedule_followup"} <= visible
+        assert not visible.intersection({"delegate", "check_delegations", "steer_delegation", "accept_delegation"})
         checked = bridge.tool("check_delegations", assignment_id=assignment_id)
         assert f"assignment_id={assignment_id}" in checked and title in checked, checked
         assert instruction in checked, checked
         refused = worker.refused("delegate", agent="Tools", title="再往下派", prompt="不允许递归分工")
-        assert "委派授权" in refused or "只有组长" in refused, refused
+        assert "组长" in refused, refused
         worker.refused("accept_delegation", assignment_id=assignment_id)
         worker.refused("request_approval", title="完成主任务", detail="成员不能代组长提交",
                        action={"kind": "todoComplete"})

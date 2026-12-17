@@ -12,10 +12,11 @@ const PROXY_KEYS: [&str; 3] = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"];
 const SCOPED_PROXY_SUFFIXES: [&str; 4] = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"];
 const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
 const ALLOWED_RUNTIMES: [&str; 3] = ["antigravity", "codex", "dsh"];
-const RESERVED_ENV_KEYS: [&str; 8] = [
+const RESERVED_ENV_KEYS: [&str; 9] = [
     BINARY_OVERRIDE,
     "AGENTA_HOME",
     "AGENTA_SESSION_ID",
+    "AGENTA_SESSION_MEMBER",
     "AGENTA_PORT",
     "AGENTA_AUTH_TOKEN",
     "DSH_HOME",
@@ -469,6 +470,7 @@ mod tests {
             ("antigravity", "1BAD", "val"),
             ("codex", "CODEX_HOME", "/tmp/evil"),
             ("dsh", "DSH_HOME", "/tmp/evil"),
+            ("codex", "AGENTA_SESSION_MEMBER", "1"),
             ("antigravity", "GOOD_KEY", "line1\nline2"),
         ] {
             let mut bad = BTreeMap::new();

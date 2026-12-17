@@ -5349,6 +5349,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mcp_servers_passes_member_marker_for_both_acp_runtimes() {
+        for runtime in [RuntimeKind::Dsh, RuntimeKind::Antigravity] {
+            let mut ctx = composer_context(std::env::temp_dir());
+            ctx.agent.runtime = runtime;
+            for member in [true, false] {
+                ctx.mcp = Some(crate::manager::McpBridge {
+                    member,
+                    command: PathBuf::from("/tmp/agenta-mcp"),
+                    port: 4719,
+                });
+                let servers = mcp_servers(&ctx);
+                let env = servers[0]["env"].as_array().unwrap();
+                let role = env
+                    .iter()
+                    .find(|item| item["name"].as_str() == Some("AGENTA_SESSION_MEMBER"));
+                if member {
+                    assert_eq!(role.and_then(|item| item["value"].as_str()), Some("1"));
+                } else {
+                    assert!(role.is_none());
+                }
+                assert!(env.iter().any(|item| {
+                    item["name"].as_str() == Some("AGENTA_SESSION_ID")
+                        && item["value"].as_str() == Some("agenta-session")
+                }));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn public_thought_blocks_keep_live_order_and_skip_native_history() -> Result<()> {
         use SessionEventKind::*;

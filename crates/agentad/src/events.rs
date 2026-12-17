@@ -454,6 +454,16 @@ pub(crate) async fn record_locked(
                 tracing::warn!(%error, session_id = session.id, "failed to sync parent todo");
             }
         }
+        // The next turn and history readers must see a stable snapshot as
+        // soon as we announce completion. Never compact an incomplete turn.
+        if current_turn && event.kind == SessionEventKind::TurnCompleted
+            && event.status.as_deref().and_then(SessionTurnOutcome::from_turn_status)
+                == Some(SessionTurnOutcome::Completed)
+        {
+            if let Err(error) = state.store.compact_turn(&event.session_id, event.seq).await {
+                tracing::warn!(%error, session_id = event.session_id, "could not compact turn deltas");
+            }
+        }
         state.broadcast(ServerEvent::SessionEvent {
             event: event.clone(),
         });
@@ -463,18 +473,6 @@ pub(crate) async fn record_locked(
         state.broadcast(ServerEvent::SessionUpserted {
             session: session.clone(),
         });
-        if current_turn && event.kind == SessionEventKind::TurnCompleted
-            && matches!(event.status.as_deref(), Some("completed" | "end_turn"))
-        {
-            let store = state.store.clone();
-            let id = event.session_id.clone();
-            let end = event.seq;
-            tokio::spawn(async move {
-                if let Err(error) = store.compact_turn(&id, end).await {
-                    tracing::warn!(%error, session_id = id, "could not compact turn deltas");
-                }
-            });
-        }
         if current {
             if let Err(error) =
                 crate::conversation_queue::after_event(state, &session, event, current_turn).await

@@ -2828,8 +2828,10 @@ fn mcp_config(mcp: &crate::McpBridge, ctx: &RuntimeContext) -> String {
         .join(", ");
     let command = serde_json::to_string(&mcp.command.to_string_lossy())
         .unwrap_or_else(|_| "\"\"".to_string());
-    // List only the session-scoped tools. Leave approval to Codex's own
-    // configured policy instead of forcing an Agenta-specific override.
+    // List only the session-scoped tools; member sessions also omit the
+    // leader-only delegation tools. Leave approval to Codex's own configured
+    // policy instead of forcing an Agenta-specific override.
+    let member = mcp.member;
     let tools = [
         "get_todo_context",
         "ask_user",
@@ -2845,6 +2847,13 @@ fn mcp_config(mcp: &crate::McpBridge, ctx: &RuntimeContext) -> String {
         "create_todo",
     ]
     .into_iter()
+    .filter(|tool| {
+        !member
+            || !matches!(
+                *tool,
+                "delegate" | "check_delegations" | "steer_delegation" | "accept_delegation"
+            )
+    })
     .map(|tool| format!("{tool} = {{}}"))
     .collect::<Vec<_>>()
     .join(", ");
@@ -3789,6 +3798,7 @@ mod composer_tests {
     fn agenta_mcp_config_registers_the_exact_session_scoped_tools() {
         let ctx = context(Path::new("/tmp/agenta-mcp-registration"));
         let bridge = crate::McpBridge {
+            member: false,
             command: PathBuf::from("/tmp/agenta-mcp"),
             port: 4719,
         };
@@ -3834,6 +3844,58 @@ mod composer_tests {
                 .into_iter()
                 .collect::<std::collections::BTreeSet<_>>(),
         );
+    }
+
+    #[test]
+    fn member_mcp_config_hides_leader_tools() {
+        let ctx = context(Path::new("/tmp/agenta-mcp-member"));
+        for member in [true, false] {
+            let bridge = crate::McpBridge {
+                member,
+                command: PathBuf::from("/tmp/agenta-mcp"),
+                port: 4719,
+            };
+            let config = mcp_config(&bridge, &ctx);
+            if member {
+                assert!(
+                    config.contains(r#"AGENTA_SESSION_MEMBER = "1""#),
+                    "{config}"
+                );
+            } else {
+                assert!(!config.contains("AGENTA_SESSION_MEMBER"), "{config}");
+            }
+            let registrations = config
+                .split_once(", tools = { ")
+                .unwrap()
+                .1
+                .strip_suffix(" } }")
+                .unwrap();
+            let registered: std::collections::BTreeSet<_> = registrations
+                .split(", ")
+                .map(|entry| entry.strip_suffix(" = {}").unwrap())
+                .collect();
+            assert_eq!(registered.len(), if member { 8 } else { 12 });
+            for tool in [
+                "delegate",
+                "check_delegations",
+                "steer_delegation",
+                "accept_delegation",
+            ] {
+                assert_eq!(registered.contains(tool), !member, "{tool} in {config}");
+            }
+            for tool in [
+                "get_todo_context",
+                "ask_user",
+                "schedule_followup",
+                "cancel_followup",
+                "recall",
+                "request_approval",
+                "link_pull_request",
+                "create_todo",
+            ] {
+                assert!(registered.contains(tool), "{tool} missing from {config}");
+            }
+        }
     }
 
     fn image(cwd: &Path) -> RuntimeAttachment {

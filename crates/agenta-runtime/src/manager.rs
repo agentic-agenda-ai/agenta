@@ -115,6 +115,7 @@ pub struct RuntimeContext {
 
 #[derive(Debug, Clone)]
 pub struct McpBridge {
+    pub member: bool,
     pub command: PathBuf,
     pub port: u16,
 }
@@ -122,14 +123,18 @@ pub struct McpBridge {
 impl McpBridge {
     /// The daemon injects the session identity; the Agent never supplies it.
     pub fn env(&self, ctx: &RuntimeContext) -> Vec<(String, String)> {
-        vec![
+        let mut env = vec![
             (
                 "AGENTA_HOME".to_string(),
                 ctx.agenta_home.to_string_lossy().into_owned(),
             ),
             ("AGENTA_SESSION_ID".to_string(), ctx.session_id.clone()),
             ("AGENTA_PORT".to_string(), self.port.to_string()),
-        ]
+        ];
+        if self.member {
+            env.push(("AGENTA_SESSION_MEMBER".to_string(), "1".to_string()));
+        }
+        env
     }
 }
 
@@ -488,6 +493,8 @@ pub struct RuntimeManager {
     /// user's real DSH/Antigravity installation.
     #[cfg(test)]
     acp_launch: Option<acp::AcpLaunch>,
+    #[cfg(test)]
+    setup_timeout_override: Option<Duration>,
 }
 
 impl RuntimeManager {
@@ -499,6 +506,8 @@ impl RuntimeManager {
             codex_home_root,
             #[cfg(test)]
             acp_launch: None,
+            #[cfg(test)]
+            setup_timeout_override: None,
         }
     }
 
@@ -506,6 +515,25 @@ impl RuntimeManager {
     fn with_acp_launch(mut self, launch: acp::AcpLaunch) -> Self {
         self.acp_launch = Some(launch);
         self
+    }
+
+    #[cfg(test)]
+    fn with_setup_timeout(mut self, timeout: Duration) -> Self {
+        self.setup_timeout_override = Some(timeout);
+        self
+    }
+
+    fn setup_timeout_for(
+        &self,
+        runtime: RuntimeKind,
+        require_resume: bool,
+        restart_only: bool,
+    ) -> Duration {
+        #[cfg(test)]
+        if let Some(timeout) = self.setup_timeout_override {
+            return timeout;
+        }
+        setup_timeout(runtime, require_resume, restart_only)
     }
 
     pub fn codex_home_root(&self) -> &PathBuf {
@@ -628,9 +656,11 @@ impl RuntimeManager {
         }
 
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
-        let wait_ready = require_resume
-            || (!ctx.send_initial_prompt
-                && ctx.agent.runtime != agenta_protocol::RuntimeKind::Fake);
+        // Start RPCs return before native setup completes. Waiting for the
+        // ready handshake in the spawned task bounds a hung new-session setup
+        // without blocking the caller. Fake has no setup handshake to guard.
+        let wait_ready = require_resume || ctx.agent.runtime != agenta_protocol::RuntimeKind::Fake;
+        let setup_timeout = self.setup_timeout_for(ctx.agent.runtime, require_resume, restart_only);
         let events = if let Some(stager) = switch_stager {
             RuntimeEvents::for_permission_switch(stager)
         } else if restart_only {
@@ -648,6 +678,7 @@ impl RuntimeManager {
         #[cfg(test)]
         let test_acp_launch = self.acp_launch.clone();
         let join = tokio::spawn(async move {
+            let new_session_start = ctx.send_initial_prompt && !require_resume;
             // Every runtime uses the same transcript for the user's first message.
             let prompt = ctx.initial_prompt.as_deref().unwrap_or_default();
             if ctx.send_initial_prompt
@@ -688,19 +719,34 @@ impl RuntimeManager {
                     }
                 }
             };
-            tokio::pin!(run);
+            let mut run = Box::pin(run);
             let result = if wait_ready {
                 // Bound native setup even if the initiating RPC disconnects.
                 tokio::select! {
                     result = &mut run => result,
-                    ready = tokio::time::timeout(setup_timeout(ctx.agent.runtime, require_resume, restart_only), event_tx.wait_for_resume()) => {
+                    ready = tokio::time::timeout(setup_timeout, event_tx.wait_for_resume()) => {
                         match ready {
                             Ok(Ok(())) => run.await,
-                            Ok(Err(error)) => Err(error),
-                            Err(_) => Err(anyhow!(
-                                "{}，消息尚未发送",
-                                if require_resume { "恢复原会话超时" } else { "启动会话超时" }
-                            )),
+                            Ok(Err(error)) => {
+                                drop(run);
+                                Err(error)
+                            }
+                            Err(_) => {
+                                // Setup may have completed at the timeout
+                                // boundary. Never kill a ready runtime.
+                                if event_tx.is_ready() {
+                                    run.await
+                                } else {
+                                    // Drop the runtime future before publishing
+                                    // the failure so its child process is killed
+                                    // first.
+                                    drop(run);
+                                    Err(anyhow!(
+                                        "{}，消息尚未发送",
+                                        if require_resume { "恢复原会话超时" } else { "启动会话超时" }
+                                    ))
+                                }
+                            }
                         }
                     }
                 }
@@ -721,13 +767,16 @@ impl RuntimeManager {
                     // The daemon records the failed restart phase without opening input.
                     return;
                 }
+                // A new session has no prior context to reopen. Its setup
+                // failures, including timeouts, are terminal failures.
+                let before_send = failed_before_ready && !new_session_start;
                 let mut event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Error);
                 event.text = Some(if auth_required {
                     "Antigravity 需要登录。".into()
                 } else {
                     format!("运行时出错：{detail}")
                 });
-                if failed_before_ready {
+                if before_send {
                     event.data = Some(serde_json::json!({
                         "phase": "before_send",
                         "reason": if auth_required { "authentication_required" } else { "runtime_error" },
@@ -736,17 +785,14 @@ impl RuntimeManager {
                     event.data = Some(serde_json::json!({"reason": "authentication_required"}));
                 }
                 event_tx.send(event);
-                if !failed_before_ready {
-                    let mut status =
-                        SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Status);
-                    status.status = Some("failed".to_string());
-                    event_tx.send(status);
+                let mut status = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Status);
+                let status_name = if before_send {
+                    "waiting_input"
                 } else {
-                    let mut status =
-                        SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Status);
-                    status.status = Some("waiting_input".to_string());
-                    event_tx.send(status);
-                }
+                    "failed"
+                };
+                status.status = Some(status_name.to_owned());
+                event_tx.send(status);
             }
         });
 
@@ -1863,6 +1909,88 @@ done
         }
     }
 
+    fn hanging_startup_launch(pid_file: &Path, release_file: &Path) -> acp::AcpLaunch {
+        acp::AcpLaunch {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                r#"
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            if [ ! -f "$RELEASE_FILE" ]; then
+                printf '%s' "$$" > "$PID_FILE"
+                exec sleep 10
+            fi
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native-1"}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 1 ;;
+    esac
+done
+"#
+                .into(),
+            ],
+            env: vec![
+                ("PID_FILE".into(), pid_file.to_string_lossy().into_owned()),
+                (
+                    "RELEASE_FILE".into(),
+                    release_file.to_string_lossy().into_owned(),
+                ),
+            ],
+            label: "ACP hanging startup fixture".into(),
+        }
+    }
+
+    fn delayed_turn_launch(delay: &str) -> acp::AcpLaunch {
+        acp::AcpLaunch {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                r#"
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native-1"}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*)
+            sleep "$PROMPT_DELAY"
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 1 ;;
+    esac
+done
+"#
+                .into(),
+            ],
+            env: vec![("PROMPT_DELAY".into(), delay.into())],
+            label: "ACP delayed turn fixture".into(),
+        }
+    }
+
+    async fn process_alive(pid: u32) -> bool {
+        let probe = format!("kill -0 {pid} 2>/dev/null");
+        tokio::process::Command::new("/bin/sh")
+            .args(["-c", probe.as_str()])
+            .status()
+            .await
+            .is_ok_and(|status| status.success())
+    }
+
     #[tokio::test]
     async fn acp_stdout_eof_emits_exactly_one_terminal_failure() {
         for (mode, prompt) in [("new", None), ("prompt", Some("hello"))] {
@@ -2217,6 +2345,187 @@ done
             setup_timeout(RuntimeKind::Codex, true, true),
             Duration::from_secs(20)
         );
+    }
+
+    #[tokio::test]
+    async fn new_session_startup_timeout_fails_reaps_and_allows_restart() {
+        let unique = uuid::Uuid::new_v4();
+        let dir = std::env::temp_dir().join(format!("agenta-startup-timeout-{unique}"));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let pid_file = dir.join("runtime.pid");
+        let release_file = dir.join("release");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let manager = RuntimeManager::new(tx, std::env::temp_dir())
+            .with_acp_launch(hanging_startup_launch(&pid_file, &release_file))
+            .with_setup_timeout(Duration::from_millis(800));
+        let id = format!("startup-timeout-{unique}");
+
+        // The start RPC must return before native setup finishes or times out.
+        tokio::time::timeout(
+            Duration::from_millis(250),
+            manager.start(acp_context(&id, Some("initial task"))),
+        )
+        .await
+        .expect("start RPC must not wait for native setup")
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while tokio::fs::metadata(&pid_file).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("fixture should record its pid");
+        let pid: u32 = tokio::fs::read_to_string(&pid_file)
+            .await
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(manager.is_running(&id).await);
+        assert!(!manager.is_ready(&id).await);
+
+        let mut error_text = None;
+        let mut failed = false;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(delivery) = rx.recv().await {
+                let event = delivery.event.clone();
+                delivery.applied();
+                match (event.kind, event.status.as_deref()) {
+                    (SessionEventKind::Error, _) => error_text = event.text.clone(),
+                    (SessionEventKind::Status, Some("failed")) => {
+                        failed = true;
+                        break;
+                    }
+                    (SessionEventKind::Status, Some("waiting_input")) if error_text.is_some() => {
+                        panic!("new session startup timeout must fail, not reopen input");
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("startup timeout should emit a terminal failure");
+        assert!(failed, "startup timeout must end in failed status");
+        let error_text = error_text.expect("startup timeout error event");
+        assert!(error_text.contains("启动会话超时"), "{error_text}");
+        assert!(error_text.contains("消息尚未发送"), "{error_text}");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while manager.is_running(&id).await || manager.is_ready(&id).await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed-out runtime handle must be reclaimed");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while process_alive(pid).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("timed-out runtime process should be killed and reaped");
+
+        tokio::fs::write(&release_file, b"go").await.unwrap();
+        manager
+            .start(acp_context(&id, Some("retry task")))
+            .await
+            .unwrap();
+        let mut saw_completed = false;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(delivery) = rx.recv().await {
+                let event = delivery.event.clone();
+                delivery.applied();
+                if event.kind == SessionEventKind::TurnCompleted {
+                    saw_completed = true;
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("retry should run after reclamation");
+        assert!(saw_completed);
+        manager.stop(&id).await.unwrap();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn new_session_long_turn_outlives_startup_timeout() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let manager = RuntimeManager::new(tx, std::env::temp_dir())
+            .with_acp_launch(delayed_turn_launch("1.2"))
+            .with_setup_timeout(Duration::from_millis(500));
+        let id = "new-session-long-turn";
+        let started_at = tokio::time::Instant::now();
+        manager
+            .start(acp_context(id, Some("long task")))
+            .await
+            .unwrap();
+
+        let mut saw_running = false;
+        let mut saw_completed = false;
+        let mut error = None;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(delivery) = rx.recv().await {
+                let event = delivery.event.clone();
+                delivery.applied();
+                if event.status.as_deref() == Some("running") {
+                    saw_running = true;
+                }
+                if event.kind == SessionEventKind::Error {
+                    error = event.text.clone();
+                }
+                if event.kind == SessionEventKind::TurnCompleted {
+                    saw_completed = true;
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("long turn should complete after startup guard disarms");
+        assert!(saw_running, "initial turn should have started");
+        assert!(saw_completed, "long turn should complete");
+        assert!(
+            error.is_none(),
+            "startup timeout must not fire after ready: {error:?}"
+        );
+        assert!(
+            started_at.elapsed() >= Duration::from_millis(1000),
+            "test turn must outlast the startup timeout"
+        );
+        assert!(manager.is_running(id).await);
+        assert!(manager.is_ready(id).await);
+        manager.stop(id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fake_new_session_is_not_guarded_by_native_setup_timeout() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let manager = RuntimeManager::new(tx, std::env::temp_dir())
+            .with_setup_timeout(Duration::from_millis(50));
+        let mut ctx = acp_context("fake-new-session", Some("hello"));
+        ctx.agent.runtime = RuntimeKind::Fake;
+        manager.start(ctx).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(delivery) = rx.recv().await {
+                let event = delivery.event.clone();
+                delivery.applied();
+                if event.kind == SessionEventKind::TurnCompleted {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("fake turn should complete");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        while let Ok(delivery) = rx.try_recv() {
+            delivery.applied();
+            assert_ne!(delivery.event.kind, SessionEventKind::Error);
+            assert_ne!(delivery.event.status.as_deref(), Some("failed"));
+        }
+        assert!(manager.is_running("fake-new-session").await);
+        manager.stop("fake-new-session").await.unwrap();
     }
 
     #[tokio::test]

@@ -307,8 +307,9 @@ impl AppState {
         let _ = self.broadcast_tx.send(event);
     }
 
-    pub fn mcp_bridge(&self) -> Option<agenta_runtime::McpBridge> {
+    pub fn mcp_bridge(&self, member: bool) -> Option<agenta_runtime::McpBridge> {
         self.mcp_bin.as_ref().map(|command| agenta_runtime::McpBridge {
+            member,
             command: command.clone(),
             port: self.port,
         })
