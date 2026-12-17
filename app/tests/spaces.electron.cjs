@@ -6,6 +6,7 @@ const { tmpdir } = require("node:os");
 const { join, resolve } = require("node:path");
 const { createInterface } = require("node:readline");
 const { app, BrowserWindow, ipcMain } = require("electron");
+const { fillMarkdown } = require("./markdownField.cjs");
 
 const root = resolve(__dirname, "../..");
 const profile = mkdtempSync(join(tmpdir(), "agenta-spaces-"));
@@ -96,12 +97,15 @@ const click = (window, selector, label = "") => find(window, selector, label, "c
 
 async function input(window, selector, value) {
   await find(window, selector, "", "input");
-  await page(window, (selector, value) => {
+  const isMarkdown = await page(window, (selector, value) => {
     const element = document.querySelector(selector);
+    if (element.hasAttribute("data-markdown-value")) return true;
     Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), "value").set.call(element, value);
     element.dispatchEvent(new Event("input", { bubbles: true }));
     element.dispatchEvent(new Event("change", { bubbles: true }));
+    return false;
   }, selector, value);
+  if (isMarkdown) await page(window, fillMarkdown, selector, value);
 }
 
 async function clipboardFixture(window) {
@@ -196,7 +200,7 @@ async function run() {
   async function ownerCreateTodo(title) {
     await ownerButton("新建 Todo");
     await input(owner, "input[name=title]", title);
-    await input(owner, "textarea[name=doneWhen]", "Run the check");
+    await input(owner, '[data-markdown-input][aria-label="完成标准"]', "Run the check");
     await ownerButton("创建 Todo");
     await find(owner, ".space-detail h2", title);
   }
@@ -286,7 +290,7 @@ async function run() {
   await find(owner, ".space-note[role=alert]", "Todo 已更新，当前草稿仍保留");
   assert.equal(await page(owner, () => document.querySelector(".space-detail input[name=title]").value), "Keep after conflict");
   await ownerButton("放弃草稿并刷新");
-  await find(owner, ".space-detail textarea[name=description]", "Changed remotely");
+  await find(owner, '.space-detail [data-markdown-input][aria-label="描述"]', "Changed remotely");
   checked("08");
   const other = await createSpace("Other");
   const otherSnapshot = await rpc("space.get", { spaceId: other.id });
@@ -461,14 +465,15 @@ async function run() {
   await find(owner, ".space-list-top button", "待验收 · 1");
   await ownerButton("待验收 · 1");
   await find(owner, ".space-detail", "First result");
-  await input(owner, ".space-detail textarea", "Add the receipt");
+  await input(owner, '.space-detail [data-markdown-input][aria-label="验收意见"]', "Add the receipt");
   await ownerButton("刷新");
-  assert.equal(await page(owner, () => document.querySelector(".space-detail textarea").value), "Add the receipt");
+  assert.equal(await page(owner, () => document.querySelector(
+    '.space-detail [data-markdown-input][aria-label="验收意见"]')?.getAttribute("data-markdown-value")), "Add the receipt");
   await ownerButton("要求修改");
   await click(guest, "#refresh");
   await find(guest, "#previous-feedback", "Add the receipt");
 
-  await input(owner, ".space-detail textarea", "Updated description");
+  await input(owner, '.space-detail [data-markdown-input][aria-label="描述"]', "Updated description");
   await ownerButton("提交验收");
   await find(owner, ".space-detail", "等待其他成员验收");
   await click(guest, "#refresh");
@@ -786,7 +791,7 @@ async function run() {
     const frozen = afterPolicyChange.todos.find((todo) => todo.id === published.id);
     assert.equal(frozen.status, "in_review");
     assert.equal(frozen.submittedReviewPolicy, "assignee");
-    await input(owner, ".space-detail fieldset:has(> h3) > label > textarea", "Verify again");
+    await input(owner, '.space-detail [data-markdown-input][aria-label="验收意见"]', "Verify again");
     await ownerButton("要求修改");
     await find(owner, ".space-detail", "Verify again");
     await changePolicy("assignee");
@@ -804,7 +809,7 @@ async function run() {
       await ownerButton("新建子 Todo");
       await find(owner, ".space-detail", "上级 Todo · Release work");
       await input(owner, ".space-detail input[name=title]", "Release child");
-      await input(owner, ".space-detail textarea[name=doneWhen]", "Check the child independently");
+      await input(owner, '[data-markdown-input][aria-label="完成标准"]', "Check the child independently");
       await ownerButton("创建 Todo");
       await find(owner, ".space-detail h2", "Release child");
       const snapshot = await rpc("space.get", { spaceId: other.id });
@@ -824,7 +829,12 @@ async function run() {
       assert.equal(await focused(".space-todo-heading h2"), true);
       assert.equal(await page(owner, () => document.querySelector(".space-list .todo-row[aria-current] strong").textContent), "Release work");
       checked("04");
-      await click(owner, ".space-todo-links button", "Release child");
+      await click(owner, ".space-detail-tabs button", "协作关系");
+      const childNode = `.collaboration-graph .collaboration-participant[data-node-id="todo:${child.id}"]`;
+      await find(owner, childNode);
+      await click(owner, childNode);
+      await find(owner, ".collaboration-inspector");
+      await click(owner, ".collaboration-inspector button.collaboration-task-title", "Release child");
       await find(owner, ".space-detail h2", "Release child");
     }
 

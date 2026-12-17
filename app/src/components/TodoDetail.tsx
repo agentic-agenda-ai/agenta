@@ -63,6 +63,8 @@ import { latestRestartRecoveryPhase } from "../lib/conversationRecovery";
 import { ConversationArtifactWorkspace, useConversationTabs } from "./ConversationArtifacts";
 import { PendingQuestionBanner } from "./ConversationInteraction";
 import { ConversationOverview } from "./ConversationOverview";
+import { Markdown } from "./Markdown";
+import { MarkdownField } from "./MarkdownField";
 import { sessionTurnActive } from "./StandaloneSessionActions";
 import { canStopConversation, ConversationApproval, ConversationComposer, ConversationIdentity, TodoConversation, type ComposerSendInput, type DraftConversationTarget } from "./TodoConversation";
 import { findPendingQuestion, isBlockingQuestion } from "./conversation-composer-state";
@@ -1906,14 +1908,18 @@ export function TodoDetail({
               {todo.doneWhen && !showingReview ? (
                 <section>
                   <h3><ListChecks size={15} aria-hidden="true" />{t("完成标准")}</h3>
-                  <div className="todo-field-content">{todo.doneWhen}</div>
+                  <div className="todo-field-content todo-field-markdown">
+                    <Markdown text={todo.doneWhen} />
+                  </div>
                 </section>
               ) : null}
               {/* An empty description is not worth a section; "编辑" is one click away. */}
               {todo.description ? (
                 <section>
                   <h3><FileText size={14} aria-hidden="true" />{t("描述")}</h3>
-                  <div className="todo-field-content">{todo.description}</div>
+                  <div className="todo-field-content todo-field-markdown">
+                    <Markdown text={todo.description} />
+                  </div>
                 </section>
               ) : null}
               {showFullTitle ? (
@@ -2683,12 +2689,13 @@ export function EditTodoModal({
         </div>
         <div>
           <label className="field-label" htmlFor="edit-todo-description">{t("描述")}</label>
-          <textarea
+          <MarkdownField
             id="edit-todo-description"
             className="textarea"
+            aria-label={t("描述")}
             value={description}
-            onChange={(event) => {
-              const nextDescription = event.target.value;
+            disabled={saving}
+            onChange={(nextDescription) => {
               setDescription(nextDescription);
               if (autoDoneWhen && title.trim()) {
                 const content = [title.trim(), nextDescription.trim()].filter(Boolean).join("\n\n");
@@ -2717,19 +2724,26 @@ export function EditTodoModal({
               ) : null
             ) : null}
           </div>
-          <textarea
+          <MarkdownField
             id="edit-todo-criteria"
             className="textarea"
+            aria-label={t("完成标准")}
             value={doneWhen}
-            onChange={(event) => {
-              setDoneWhen(event.target.value);
+            disabled={saving}
+            onChange={(nextDoneWhen) => {
+              setDoneWhen(nextDoneWhen);
               setAutoDoneWhen(false);
             }}
           />
           {criteriaConflict ? (
             <>
               <p className="todo-inline-error" role="alert">{t("完成标准已更新。请核对当前版本后再保存。")}</p>
-              <p className="todo-field-content">{t("当前完成标准")} · {todo.doneWhen.trim() || t("未填写完成标准")}</p>
+              <div className="todo-field-content todo-field-markdown">
+                <span className="todo-field-markdown-label">{t("当前完成标准")}</span>
+                {todo.doneWhen.trim()
+                  ? <Markdown text={todo.doneWhen} />
+                  : <span>{t("未填写完成标准")}</span>}
+              </div>
               <button type="button" className="ghost-button" onClick={() => setCriteriaBase(todo)}>
                 {t("核对后保留我的完成标准")}
               </button>

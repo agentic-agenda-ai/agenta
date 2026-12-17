@@ -3,6 +3,7 @@ import { t } from "../lib/i18n";
 import type { PublishTodoCopyParams, Todo, TodoCopy } from "../protocol";
 import { useApp } from "../state";
 import type { SharedCaptureTarget } from "../lib/quickCaptureDraft";
+import { MarkdownField } from "./MarkdownField";
 import { SharedProjectPicker } from "./SharedQuickCapture";
 import { Modal } from "./ui";
 
@@ -188,16 +189,16 @@ function PublishTodoCopyDialog({ todo, copies, retry, online, onPublish, onOpen,
             {t("包含正文")}
           </label>
           {(pending?.description || (!pending && includeDescription)) ? (
-            <textarea className="textarea" rows={3} aria-label={t("正文")} value={pending?.description ?? description}
-              readOnly={disabled} onChange={(event) => setDescription(event.target.value)} />
+            <MarkdownField className="textarea" rows={3} aria-label={t("正文")}
+              value={pending?.description ?? description} readOnly={disabled} onChange={setDescription} />
           ) : null}
           <label><input type="checkbox" checked={pending ? Boolean(pending.doneWhen) : includeDoneWhen}
             disabled={disabled} onChange={(event) => setIncludeDoneWhen(event.target.checked)} />
             {t("包含完成标准")}
           </label>
           {(pending?.doneWhen || (!pending && includeDoneWhen)) ? (
-            <textarea className="textarea" rows={2} aria-label={t("完成标准")} value={pending?.doneWhen ?? doneWhen}
-              readOnly={disabled} onChange={(event) => setDoneWhen(event.target.value)} />
+            <MarkdownField className="textarea" rows={2} aria-label={t("完成标准")}
+              value={pending?.doneWhen ?? doneWhen} readOnly={disabled} onChange={setDoneWhen} />
           ) : null}
           <label className="field-label" htmlFor="publish-copy-links">{t("可共享的证据链接（每行一条）")}</label>
           <textarea id="publish-copy-links" className="textarea" rows={2}

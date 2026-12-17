@@ -18,7 +18,9 @@ import { AgentFormModal } from "./AgentsView";
 import { AddAgentIcon, AddDirectoryIcon, AddGroupIcon, AgentBadge, ChatOnlyIcon, GroupBadge, UnsetIcon, WorkspaceBadge } from "./choiceIcons";
 import { CheckoutModeField } from "./CheckoutModeField";
 import { ChoiceSelect } from "./ChoiceControls";
+import type { ComposerKeyDownEvent, ConversationPromptHandle } from "./ConversationPrompt";
 import { GroupFormModal } from "./GroupsView";
+import { MarkdownField } from "./MarkdownField";
 import "./QuickCapture.css";
 
 export function QuickCapture({
@@ -75,7 +77,7 @@ export function QuickCapture({
   const criteriaId = useId();
   const optionsId = useId();
   const textarea = useRef<HTMLTextAreaElement | null>(null);
-  const criteriaInput = useRef<HTMLTextAreaElement | null>(null);
+  const criteriaInput = useRef<ConversationPromptHandle | null>(null);
   const dateInput = useRef<HTMLInputElement | null>(null);
   const plannedStartInput = useRef<HTMLInputElement | null>(null);
   const caretAfterCommand = useRef<number | null>(null);
@@ -520,8 +522,8 @@ export function QuickCapture({
     else close();
   }
 
-  function onInputKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
-    if (composing.current || captureIsComposing(event.nativeEvent)) return;
+  function onInputKeyDown(event: ComposerKeyDownEvent) {
+    if (composing.current || captureIsComposing(event.nativeEvent ?? event)) return;
     if (commandOptions.length && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
       if (event.key === "Enter" || event.key === "Tab") {
         event.preventDefault();
@@ -582,15 +584,19 @@ export function QuickCapture({
           </div>
         ) : null}
       </div>
-      <textarea
+      <MarkdownField
         id={criteriaId}
         ref={criteriaInput}
         className="textarea"
+        rows={2}
+        aria-label={t("完成标准")}
         readOnly={locked}
         value={draft.doneWhen ?? ""}
         aria-describedby={criteriaStatus ? `${criteriaId}-hint` : undefined}
-        onChange={(event) => store.edit({ doneWhen: event.currentTarget.value })}
+        onChange={(doneWhen) => store.edit({ doneWhen })}
         placeholder={suggestedCriteria || t("怎样算做完？")}
+        onCompositionStart={() => { composing.current = true; }}
+        onCompositionEnd={() => { composing.current = false; }}
       />
     </div>
   );
@@ -755,13 +761,14 @@ export function QuickCapture({
           {manualTodo ? (
             <div className="capture-initial-prompt">
               <label className="field-label" htmlFor={promptId}>{t("初始提示词（可选）")}</label>
-              <textarea
+              <MarkdownField
                 id={promptId}
                 className="textarea"
                 rows={2}
+                aria-label={t("初始提示词（可选）")}
                 value={initialPrompt}
                 readOnly={locked}
-                onChange={(event) => store.edit({ initialPrompt: event.currentTarget.value })}
+                onChange={(initialPrompt) => store.edit({ initialPrompt })}
                 onCompositionStart={() => { composing.current = true; }}
                 onCompositionEnd={() => { composing.current = false; }}
                 onKeyDown={(event) => {

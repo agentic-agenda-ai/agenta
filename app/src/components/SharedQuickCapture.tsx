@@ -8,6 +8,7 @@ import type { SpaceSnapshot } from "../protocol/SpaceSnapshot";
 import type { SpaceSummary } from "../protocol/SpaceSummary";
 import { useApp } from "../state";
 import { ChoiceSelect } from "./ChoiceControls";
+import { MarkdownField } from "./MarkdownField";
 
 type LoadResult<T> = T[] | "failed" | undefined;
 
@@ -182,10 +183,11 @@ export function SharedQuickCapture({
             onSelection={onSelection} onTarget={setTarget} />
           <div>
             <label className="field-label" htmlFor="capture-shared-criteria">{t("完成标准")}</label>
-            <textarea id="capture-shared-criteria" className="textarea" rows={2} value={doneWhen} readOnly={busy}
+            <MarkdownField id="capture-shared-criteria" className="textarea" rows={2}
+              aria-label={t("完成标准")} value={doneWhen} readOnly={busy}
               onCompositionStart={() => { composing.current = true; }}
               onCompositionEnd={() => { composing.current = false; }}
-              onChange={(event) => onDoneWhen(event.currentTarget.value)} />
+              onChange={onDoneWhen} />
           </div>
           {failure ? <p className="capture-error" role="alert">{failure}</p> : null}
         </div>

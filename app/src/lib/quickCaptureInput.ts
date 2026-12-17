@@ -136,6 +136,6 @@ export function capturePlannedStartAt(value: string): string | null {
     time.getHours() === Number(hour) && time.getMinutes() === Number(minute) ? time.toISOString() : null;
 }
 
-export function captureIsComposing(event: { isComposing: boolean; keyCode: number }): boolean {
+export function captureIsComposing(event: { isComposing?: boolean; keyCode?: number }): boolean {
   return event.isComposing || event.keyCode === 229;
 }

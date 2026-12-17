@@ -223,6 +223,23 @@
   padding: 9px;
 }
 .team-form textarea { line-height: 1.6; resize: vertical; min-height: 95px; }
+.team-form .team-field { display: grid; gap: 7px; }
+.team-form .team-field > label { display: block; }
+.team-form .markdown-field.textarea {
+  border-color: var(--border);
+  border-radius: 8px;
+  padding: 9px;
+  background: var(--panel);
+  font: inherit;
+  line-height: 1.6;
+  min-height: 95px;
+}
+.team-form .team-field-count {
+  justify-self: end;
+  color: var(--text-danger);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
 .team-form .team-fresh-session {
   display: flex;
   align-items: flex-start;

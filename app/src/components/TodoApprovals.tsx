@@ -13,6 +13,7 @@ import { compareTodoRequests, isChiefReviewActive } from "../lib/todoLifecycle";
 import { echoesTodoTitle } from "../lib/todoPresentation";
 import { ArtifactPreview, useOpenConversationFile } from "./ConversationArtifacts";
 import { Markdown } from "./Markdown";
+import { MarkdownField } from "./MarkdownField";
 import { QuestionAnswer } from "./QuestionAnswer";
 import { todoPullRequestUrl } from "./TodoPullRequests";
 import { Modal } from "./ui";
@@ -148,12 +149,20 @@ function ReviewDetails({ action, session, sessions, currentCriteria, onOpenLink,
         <dl className="todo-review-evidence">
           <div>
             <dt>{t("提交时的完成标准")}</dt>
-            <dd>{snapshot ? snapshot.doneWhen.trim() || t("未填写完成标准") : t("提交时未保存")}</dd>
+            <dd className="todo-review-criteria">
+              {snapshot ? (snapshot.doneWhen.trim()
+                ? <Markdown text={snapshot.doneWhen} />
+                : t("未填写完成标准")) : t("提交时未保存")}
+            </dd>
           </div>
           {currentCriteria !== undefined ? (
             <div>
               <dt>{t("当前完成标准")}</dt>
-              <dd>{currentCriteria.trim() || t("未填写完成标准")}</dd>
+              <dd className="todo-review-criteria">
+                {currentCriteria.trim()
+                  ? <Markdown text={currentCriteria} />
+                  : t("未填写完成标准")}
+              </dd>
             </div>
           ) : null}
           {checks.length > 0 ? (
@@ -271,10 +280,13 @@ function ReviewDecision({ id, disabled, criteriaBlock, acceptBlock, busy, ownerS
   const [returning, setReturning] = useState(false);
   const editFeedback = returning || draft.text.length > 0;
   const feedbackId = `feedback-${id}`;
+  const feedbackLength = Array.from(draft.text).length;
+  const feedbackOverLimit = feedbackLength > 4000;
   const approveBlock = criteriaBlock ?? acceptBlock;
   const approveBlockId = `review-block-${id}`;
 
   async function decide(decision: Decision) {
+    if (decision === "reject" && feedbackOverLimit) return;
     if (await onDecide(decision, decision === "reject" ? draft.text.trim() : undefined)) {
       clearDraft(draft);
     }
@@ -283,19 +295,32 @@ function ReviewDecision({ id, disabled, criteriaBlock, acceptBlock, busy, ownerS
   return editFeedback ? (
     <form className="todo-review-return" onSubmit={(event) => {
       event.preventDefault();
-      if (draft.text.trim() && !disabled) void decide("reject");
+      if (draft.text.trim() && !disabled && !feedbackOverLimit) void decide("reject");
     }}>
       <label className="field-label" htmlFor={feedbackId}>{t("需要补充或修正什么？")}</label>
-      <textarea id={feedbackId} className="textarea" autoFocus={returning}
-        rows={3} required maxLength={4000} value={draft.text} disabled={Boolean(busy)}
-        onChange={(event) => setDraft({ text: event.target.value })} />
+      <MarkdownField
+        id={feedbackId}
+        className="textarea"
+        rows={3}
+        aria-label={t("需要补充或修正什么？")}
+        aria-describedby={feedbackOverLimit ? `${feedbackId}-count` : undefined}
+        autoFocus={returning}
+        value={draft.text}
+        disabled={Boolean(busy)}
+        onChange={(value) => setDraft({ text: value })}
+      />
+      {feedbackOverLimit ? (
+        <span id={`${feedbackId}-count`} className="todo-field-count">
+          {t("{0}/{1} 字", feedbackLength, 4000)}
+        </span>
+      ) : null}
       {error ? <p className="todo-inline-error" role="alert">{error.message}</p> : null}
       <div className="approval-actions">
         <button type="button" className="ghost-button" disabled={Boolean(busy)} onClick={() => {
           setReturning(false);
           clearDraft(draft);
         }}>{t("取消")}</button>
-        <button type="submit" className="primary primary-button" disabled={!draft.text.trim() || disabled}>
+        <button type="submit" className="primary primary-button" disabled={!draft.text.trim() || disabled || feedbackOverLimit}>
           <RotateCcw size={14} aria-hidden="true" />{t(busy === "reject" ? "处理中…" : ownerSubmission ? "退回本次验收" : "退回给 Agent")}
         </button>
       </div>
@@ -453,7 +478,13 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
           : question ? <div className="question-markdown approval-question-detail" dir="auto"><Markdown text={action.detail} /></div>
             : <p className="approval-detail">{action.detail}</p>}
         {action.result ? (
-          <p className="todo-action-result">{question && action.status === "approved" ? action.result : t(action.result)}</p>
+          review ? (
+            <div className="todo-action-result todo-action-result-markdown">
+              <Markdown text={t(action.result)} />
+            </div>
+          ) : (
+            <p className="todo-action-result">{question && action.status === "approved" ? action.result : t(action.result)}</p>
+          )
         ) : null}
         {review ? <>
           <div className="todo-action-source">{sourceLink(action, session)}</div>

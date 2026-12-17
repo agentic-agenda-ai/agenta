@@ -7,6 +7,7 @@ import { t } from "../lib/i18n";
 import { projectName } from "../lib/personalProjects";
 import { cadenceLabel, routinePhase, routineScopeError, weeklyReviewRoutineTemplate, type RoutinePreset } from "../lib/schedule";
 import { matchesTodoFollowupTarget } from "../lib/todoLifecycle";
+import { Markdown } from "./Markdown";
 import { RoutineEditor } from "./RoutineEditor";
 import { SettingsDisclosure, SettingsPage, SettingsStatus } from "./SettingsPage";
 import { routineErrorText } from "./routineText";
@@ -159,7 +160,7 @@ function RoutineRow({ row, onEdit, onOpenTodo }: {
       </SettingsStatus>}>
       <dl className="settings-data">
         <dt>{t(routine.todoId ? "复查要求" : "执行内容")}</dt>
-        <dd className="routine-prompt">{routine.prompt}</dd>
+        <dd className="routine-prompt">{routine.prompt?.trim() ? <Markdown text={routine.prompt} /> : null}</dd>
         <dt>{t("首次执行时间")}</dt>
         <dd>{scheduleDate(routine.firstRunAt, routine.timezone)}</dd>
         {routine.lastRunAt ? <>

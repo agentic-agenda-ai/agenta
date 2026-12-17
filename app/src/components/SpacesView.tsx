@@ -19,6 +19,9 @@ import { dateTime, relativeTime, runtimeLabel } from "../lib/format";
 import { t } from "../lib/i18n";
 import { useApp } from "../state";
 import { ComposeIcon, EmptyState, Modal } from "./ui";
+import type { ConversationPromptHandle } from "./ConversationPrompt";
+import { Markdown } from "./Markdown";
+import { MarkdownField } from "./MarkdownField";
 import { SearchField } from "./SearchField";
 import { SpaceCollaboration, spaceRunStages as runStages, spaceTodoStages as stages } from "./SpaceCollaboration";
 import { ConnectSpaceAgentButton, SpaceLocalRun } from "./SpaceLocalAgent";
@@ -92,24 +95,45 @@ function NameForm({ label, action, onCreate, primary = false }: {
   );
 }
 
-function TodoFields({ todo }: { todo?: SpaceTodo }) {
+function TodoFields({ todo, description, doneWhen, disabled, onDescriptionChange, onDoneWhenChange, onDraft, doneWhenRef }: {
+  todo?: SpaceTodo;
+  description: string;
+  doneWhen: string;
+  disabled?: boolean;
+  onDescriptionChange: (value: string) => void;
+  onDoneWhenChange: (value: string) => void;
+  onDraft?: () => void;
+  doneWhenRef?: RefObject<ConversationPromptHandle | null>;
+}) {
+  const descriptionId = useId();
+  const doneWhenId = useId();
   return (
     <>
       <label>{t("标题")}<input name="title" defaultValue={todo?.title} required
         onInput={(event) => event.currentTarget.setCustomValidity("")} /></label>
-      <label>{t("描述")}<textarea name="description" defaultValue={todo?.description} rows={3} /></label>
-      <label>{t("完成标准")}<textarea name="doneWhen" defaultValue={todo?.doneWhen} rows={2} /></label>
+      <div className="space-field">
+        <label htmlFor={descriptionId}>{t("描述")}</label>
+        <MarkdownField id={descriptionId} className="textarea" rows={3} aria-label={t("描述")}
+          value={description} disabled={disabled}
+          onChange={(value) => { onDescriptionChange(value); onDraft?.(); }} />
+      </div>
+      <div className="space-field">
+        <label htmlFor={doneWhenId}>{t("完成标准")}</label>
+        <MarkdownField id={doneWhenId} ref={doneWhenRef} className="textarea" rows={2} aria-label={t("完成标准")}
+          value={doneWhen} disabled={disabled}
+          onChange={(value) => { onDoneWhenChange(value); onDraft?.(); }} />
+      </div>
     </>
   );
 }
 
-function todoFields(event: FormEvent<HTMLFormElement>) {
+function todoFields(event: FormEvent<HTMLFormElement>, description: string, doneWhen: string) {
   event.preventDefault();
   const fields = new FormData(event.currentTarget);
   return {
     title: String(fields.get("title") ?? "").trim(),
-    description: String(fields.get("description") ?? "").trim(),
-    doneWhen: String(fields.get("doneWhen") ?? "").trim(),
+    description: description.trim(),
+    doneWhen: doneWhen.trim(),
   };
 }
 
@@ -189,6 +213,8 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
   const [search, setSearch] = useState("");
   const [creating, setCreating] = useState(false);
   const [parentId, setParentId] = useState<string>();
+  const [creationDescription, setCreationDescription] = useState("");
+  const [creationDoneWhen, setCreationDoneWhen] = useState("");
   const [showHistory, setShowHistory] = useState(false);
   const [invitation, setInvitation] = useState<{ url: string; method: string; local: boolean }>();
   const [staleDraft, setStaleDraft] = useState(false);
@@ -311,6 +337,8 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
 
   function startCreating(parentId?: string) {
     if (creating || !discardCurrentDraft()) return;
+    setCreationDescription("");
+    setCreationDoneWhen("");
     setParentId(parentId);
     setCreating(true);
   }
@@ -659,7 +687,7 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
           <section ref={detailPanel} className="space-detail">
             {creating ? (
               <form ref={creationForm} className="space-fields" onChange={() => markDraft(true)} onSubmit={(event) => {
-                const fields = todoFields(event);
+                const fields = todoFields(event, creationDescription, creationDoneWhen);
                 if (validateTodoTitle(event) && (!parentId || creationParent)) {
                   mutate("space.todoCreate", { ...fields, projectId: activeProjectId, parentId });
                 }
@@ -667,7 +695,12 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
                 <h2>{t(parentId ? "新建子 Todo" : "新建 Todo")}</h2>
                 {creationParent ? <p className="settings-row-meta">{t("上级 Todo")} · {creationParent.title}</p> : null}
                 {archived ? <p role="status">{t("项目已归档。恢复项目后可继续创建 Todo。")}</p> : null}
-                <fieldset className="space-fields" disabled={locked || needsRefresh || archived}><TodoFields /></fieldset>
+                <fieldset className="space-fields" disabled={locked || needsRefresh || archived}>
+                  <TodoFields description={creationDescription} doneWhen={creationDoneWhen}
+                    disabled={locked || needsRefresh || archived}
+                    onDescriptionChange={setCreationDescription} onDoneWhenChange={setCreationDoneWhen}
+                    onDraft={() => markDraft(true)} />
+                </fieldset>
                 <div className="space-actions">
                   <button className="primary primary-button" disabled={locked || needsRefresh || archived || Boolean(parentId && !creationParent)}>{t("创建 Todo")}</button>
                   <button type="button" className="ghost-button" disabled={busy}
@@ -704,7 +737,7 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
                               space.members.find((member) => member.id === space.agents.find((agent) => agent.id === run.agentId)?.memberId)?.name,
                               dateTime(run.updatedAt),
                             ].filter(Boolean).join(" · ")} />
-                          {run.result ? <p className="space-text">{run.result}</p> : null}
+                          {run.result ? <div className="space-text space-markdown"><Markdown text={run.result} /></div> : null}
                           {run.id === latestRun.id ? (
                             <SpaceLocalRun key={run.id} spaceId={spaceId} runId={run.id}
                               disabled={locked || needsRefresh || staleDraft || archived}
@@ -880,6 +913,9 @@ function SpaceTodoDetail({ todo, space, project, latestRun, archived, running, d
   const formId = useId();
   const [feedback, setFeedback] = useState("");
   const [result, setResult] = useState("");
+  const [description, setDescription] = useState(todo.description ?? "");
+  const [doneWhen, setDoneWhen] = useState(todo.doneWhen ?? "");
+  const doneWhenRef = useRef<ConversationPromptHandle | null>(null);
   const [assigneeId, setAssigneeId] = useState(todo.assigneeId ?? "");
   const [criteriaMissing, setCriteriaMissing] = useState(false);
   const [groupId, setGroupId] = useState("");
@@ -974,14 +1010,13 @@ function SpaceTodoDetail({ todo, space, project, latestRun, archived, running, d
       {manual && (!archived && !running || hasDraft) ? (
         <fieldset disabled={disabled || archived || running}>
           <form id={formId} className="space-fields" onChange={onDraft} onSubmit={(event) => {
-            const form = event.currentTarget;
-            const fields = todoFields(event);
+            const fields = todoFields(event, description, doneWhen);
             const action = (event.nativeEvent as SubmitEvent).submitter?.getAttribute("value");
             const status = action === "in_progress" || action === "in_review" || (action === "done" && canFinish) ? action : undefined;
             if (!validateTodoTitle(event) || inactiveAssignee) return;
             if ((status === "in_review" || status === "done") && !fields.doneWhen) {
               setCriteriaMissing(true);
-              (form.elements.namedItem("doneWhen") as HTMLTextAreaElement).focus();
+              doneWhenRef.current?.focus();
               return;
             }
             setCriteriaMissing(false);
@@ -1005,17 +1040,27 @@ function SpaceTodoDetail({ todo, space, project, latestRun, archived, running, d
             {activeMembers.length === 1 && space.role === "owner" ? (
               <button type="button" className="ghost-button" onClick={() => onManage("members")}>{t("邀请成员")}</button>
             ) : null}
-            <TodoFields todo={todo} />
+            <TodoFields todo={todo} description={description} doneWhen={doneWhen}
+              disabled={disabled || archived || running}
+              onDescriptionChange={setDescription} onDoneWhenChange={setDoneWhen}
+              onDraft={onDraft} doneWhenRef={doneWhenRef} />
             {criteriaMissing ? <p className="todo-inline-error" role="alert">{t("请先填写完成标准")}</p> : null}
             {todo.status === "in_progress" ? (
-              <label>{t("执行结果")}<textarea value={result} onChange={(event) => setResult(event.target.value)} rows={2} /></label>
+              <div className="space-field">
+                <label htmlFor={`${formId}-result`}>{t("执行结果")}</label>
+                <MarkdownField id={`${formId}-result`} className="textarea" rows={2} aria-label={t("执行结果")}
+                  value={result} disabled={disabled || archived || running}
+                  onChange={(value) => { setResult(value); onDraft(); }} />
+              </div>
             ) : null}
           </form>
         </fieldset>
       ) : (
         <dl className="space-summary">
-          <dt>{t("描述")}</dt><dd>{todo.description}</dd>
-          <dt>{t("完成标准")}</dt><dd>{todo.doneWhen}</dd>
+          <dt>{t("描述")}</dt>
+          <dd className="space-markdown">{todo.description ? <Markdown text={todo.description} /> : null}</dd>
+          <dt>{t("完成标准")}</dt>
+          <dd className="space-markdown">{todo.doneWhen ? <Markdown text={todo.doneWhen} /> : null}</dd>
         </dl>
       )}
       {todo.result ? <SpaceNote label="执行结果" value={todo.result} /> : null}
@@ -1043,7 +1088,12 @@ function SpaceTodoDetail({ todo, space, project, latestRun, archived, running, d
       {todo.status === "in_review" && (canReview && !archived || hasDraft) ? (
         <fieldset className="space-fields" disabled={disabled || !canReview || archived}>
           <h3>{t("待验收")}</h3>
-          <label>{t("验收意见")}<textarea value={feedback} onChange={(event) => { setFeedback(event.target.value); onDraft(); }} rows={2} /></label>
+          <div className="space-field">
+            <label htmlFor={`${formId}-feedback`}>{t("验收意见")}</label>
+            <MarkdownField id={`${formId}-feedback`} className="textarea" rows={2} aria-label={t("验收意见")}
+              value={feedback} disabled={disabled || !canReview || archived}
+              onChange={(value) => { setFeedback(value); onDraft(); }} />
+          </div>
           <div className="space-actions">
             <button className="primary primary-button" onClick={() => review("approve")}>{t("验收并完成")}</button>
             <button className="ghost-button" disabled={!feedback.trim()} onClick={() => review("changes")}>{t("要求修改")}</button>
@@ -1098,7 +1148,7 @@ function SpaceTodoDetail({ todo, space, project, latestRun, archived, running, d
 }
 
 function SpaceNote({ label, value }: { label: string; value: string }) {
-  return <section><h3>{t(label)}</h3><p className="space-text">{value}</p></section>;
+  return <section><h3>{t(label)}</h3><div className="space-text space-markdown">{value ? <Markdown text={value} /> : null}</div></section>;
 }
 
 

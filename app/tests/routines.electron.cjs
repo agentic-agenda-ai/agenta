@@ -4,6 +4,7 @@ const { tmpdir } = require("node:os");
 const { join, resolve } = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
 const { app, BrowserWindow } = require("electron");
+const { fillMarkdown } = require("./markdownField.cjs");
 
 const profile = mkdtempSync(join(tmpdir(), "agenta-routines-"));
 app.setPath("userData", profile);
@@ -41,6 +42,16 @@ function installFixture() {
       todoId: null, groupId: null, agentId: null, projectId: null, workspaceId: "removed-workspace",
       enabled: true, nextRunAt: "2027-01-04T02:00:00Z", lastRunAt: null, lastTodoId: null, lastError: null,
     },
+    {
+      id: "followup-markdown", title: "Markdown 跟进", prompt: "复查 **构建结果**\n\n- 确认失败项",
+      firstRunAt: "2027-01-05T01:00:00Z", timezone: "Asia/Shanghai", cadence: "once",
+      todoId: "todo-followup", groupId: null, agentId: null, projectId: null, workspaceId: null,
+      enabled: false, nextRunAt: null, lastRunAt: null, lastTodoId: null, lastError: "执行失败",
+    },
+  ];
+  const todos = [
+    { id: "todo-followup", title: "跟进任务", description: "", doneWhen: "", status: "open", version: 1,
+      createdAt: at, updatedAt: at },
   ];
   const snapshot = {
     settings: {
@@ -48,7 +59,7 @@ function installFixture() {
       defaultAgentId: "assistant", defaultGroupId: "default-group",
     },
     agents, groups, workspaces, projects,
-    todos: [], memberships: [], sessions: [], inbox: [], routines, memories: [],
+    todos, memberships: [], sessions: [], inbox: [], routines, memories: [],
     pendingActions: [], runtimes: [], machines: [], sources: [],
     appVersion: "test", home: "/fixture",
   };
@@ -134,18 +145,24 @@ async function run() {
       if (!field) return null;
       const element = field.htmlFor ? document.getElementById(field.htmlFor) : null;
       if (!element) return null;
-      return { tag: element.tagName, value: element.value };
+      return {
+        tag: element.tagName,
+        value: element.hasAttribute("data-markdown-value") ? element.getAttribute("data-markdown-value") : element.value,
+      };
     }, label);
     const fill = async (label, value) => {
-      await page((label, value) => {
+      const selector = await page((label, value) => {
         const field = [...document.querySelectorAll(".routine-form .field-label")]
           .find((node) => node.textContent.trim() === label);
         const element = field?.htmlFor ? document.getElementById(field.htmlFor) : null;
         if (!element) throw new Error(`Missing field ${label}`);
+        if (element.hasAttribute("data-markdown-value")) return `[id="${element.id}"]`;
         const proto = element instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
         Object.getOwnPropertyDescriptor(proto, "value").set.call(element, value);
         element.dispatchEvent(new Event("input", { bubbles: true }));
+        return null;
       }, label, value);
+      if (selector) await page(fillMarkdown, selector, value);
     };
     const select = async (label, value) => {
       await page((label, value) => {
@@ -220,7 +237,8 @@ async function run() {
     assert.equal((await option("所属项目（可选）", "")).text, "默认（个人待办）");
     assert.equal((await option("所属项目（可选）", "personal-todos")).text, "个人待办");
     await fill("标题", "巡检构建");
-    await fill("执行内容", "检查今天的构建并汇报失败项");
+    const markdownPrompt = "检查 **今天的构建** 并汇报失败项";
+    await fill("执行内容", markdownPrompt);
     await select("所属项目（可选）", "work-project");
     assert.equal((await option("执行者（可选）", "")).text, "跟随项目默认（巡检员）");
     await select("执行者（可选）", "agent:runner");
@@ -234,7 +252,7 @@ async function run() {
     assert.equal(saves.length, 1);
     const saved = saves[0];
     assert.equal(saved.title, "巡检构建");
-    assert.equal(saved.prompt, "检查今天的构建并汇报失败项");
+    assert.equal(saved.prompt, markdownPrompt);
     assert.equal(saved.groupId, null);
     assert.equal(saved.agentId, "runner");
     assert.equal(saved.projectId, "work-project");
@@ -245,6 +263,31 @@ async function run() {
     assert.match(listText, /所属项目 工作项目/);
     assert.match(listText, /执行者 单个 Agent · 巡检员/);
     assert.match(listText, /执行目录 工作目录/);
+    await click(".settings-disclosure summary", "巡检构建");
+    await find(".routine-prompt strong", "今天的构建");
+    const renderedPrompt = await page(() => {
+      const row = [...document.querySelectorAll(".settings-disclosure")]
+        .find((node) => node.querySelector(".routine-row-copy strong")?.textContent === "巡检构建");
+      return row?.querySelector(".routine-prompt")?.textContent ?? "";
+    });
+    assert.match(renderedPrompt, /今天的构建/);
+    assert.equal(renderedPrompt.includes("**"), false, renderedPrompt);
+
+    // The read-only follow-up renders Markdown while copying keeps the original source.
+    await page(() => {
+      let copied = "";
+      Object.defineProperty(navigator, "clipboard", { value: {
+        async writeText(text) { copied = text; },
+        async readText() { return copied; },
+      } });
+    });
+    await click(".settings-disclosure summary", "Markdown 跟进");
+    await find(".routine-prompt strong", "构建结果");
+    const followupPrompt = await page(() => [...document.querySelectorAll(".routine-prompt")]
+      .find((node) => node.textContent.includes("构建结果"))?.textContent ?? "");
+    assert.equal(followupPrompt.includes("**"), false, followupPrompt);
+    await click(".settings-actions button", "复制复查要求");
+    assert.equal(await page(() => navigator.clipboard.readText()), "复查 **构建结果**\n\n- 确认失败项");
 
     // A group that cannot use the project directory is disabled and reported.
     await click(".routine-heading-actions .primary-button", "新建例行任务");

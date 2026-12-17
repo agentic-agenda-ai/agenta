@@ -3,6 +3,7 @@ const { mkdtempSync, rmSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join, resolve } = require("node:path");
 const { app, BrowserWindow } = require("electron");
+const { fillMarkdown } = require("./markdownField.cjs");
 
 const profile = mkdtempSync(join(tmpdir(), "agenta-personal-projects-"));
 app.setPath("userData", profile);
@@ -297,14 +298,27 @@ async function run() {
   const click = (selector, label) => find(selector, label, true);
   const input = async (selector, value) => {
     await find(selector);
-    await page((selector, value) => {
+    const markdown = await page((selector, value) => {
       const element = document.querySelector(selector);
+      if (element.hasAttribute("data-markdown-value")) return true;
       Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), "value").set.call(element, value);
       element.dispatchEvent(new Event("input", { bubbles: true }));
       element.dispatchEvent(new Event("change", { bubbles: true }));
+      return false;
     }, selector, value);
+    if (markdown) await page(fillMarkdown, selector, value);
   };
-  const field = (selector) => page((selector) => document.querySelector(selector)?.value, selector);
+  const insertText = (selector, value) => page((selector, value) => {
+    const element = document.querySelector(selector);
+    element.focus();
+    document.execCommand("insertText", false, value);
+  }, selector, value);
+  const field = (selector) => page((selector) => {
+    const element = document.querySelector(selector);
+    return element?.hasAttribute("data-markdown-value")
+      ? element.getAttribute("data-markdown-value")
+      : element?.value;
+  }, selector);
   const calls = (method) => page((method) => window.projectFixture.calls.filter((entry) => entry.method === method)
     .map((entry) => entry.params), method);
   const project = (label) => click(".side-item", label);
@@ -316,7 +330,8 @@ async function run() {
   const listText = () => page(() => [...document.querySelectorAll(".todo-row")].map((row) => row.innerText).join("\n"));
   const dialog = "[role=dialog]";
   const todoTitle = ".todo-create .capture-input textarea";
-  const todoPrompt = ".todo-create .capture-initial-prompt textarea";
+  const todoPrompt = ".todo-create .capture-initial-prompt [data-markdown-input]";
+  const captureCriteria = ".capture-criteria [data-markdown-input]";
   const todoSubmit = ".todo-create .capture-actions .primary-button";
   const key = (selector, init) => page((selector, init) => {
     document.querySelector(selector).dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }));
@@ -535,7 +550,7 @@ async function run() {
     await find(".capture-initial-prompt label", "初始提示词（可选）");
     await find(".capture-title-count", "0/80 字");
     assert.equal(await page(() => document.querySelector(".capture-options-fields").hidden), true);
-    assert.equal(await page(() => document.querySelector(".capture-criteria textarea").getClientRects().length), 0);
+    assert.equal(await page((selector) => document.querySelector(selector).getClientRects().length, captureCriteria), 0);
     await click(".capture-options-toggle", "更多选项");
     const captureFits = await page(() => {
       const content = document.querySelector(".capture-content");
@@ -614,10 +629,10 @@ async function run() {
     await find(".capture-criteria-hint", "将使用建议");
     await click(".capture-criteria-action", "留空");
     await find(".capture-criteria-hint", "已留空");
-    assert.equal(await page(() => document.querySelector(".capture-criteria textarea").placeholder), "怎样算做完？");
+    assert.equal(await page((selector) => document.querySelector(selector).getAttribute("data-placeholder"), captureCriteria), "怎样算做完？");
     await click(".capture-criteria-action", "使用建议");
     await find(".capture-criteria-hint", "将使用建议");
-    assert.match(await page(() => document.querySelector(".capture-criteria textarea").placeholder), /基线对比/);
+    assert.match(await page((selector) => document.querySelector(selector).getAttribute("data-placeholder"), captureCriteria), /基线对比/);
     await input(todoTitle, "");
     await key(".todo-create .close", { key: "Escape" });
     await modalClosed();
@@ -629,7 +644,7 @@ async function run() {
       Boolean(document.querySelector('#publish-copy-project option[value="archived"]'))), false);
     await input("#publish-copy-title", "共享版 SSH 回归");
     await click(`${dialog} label`, "包含完成标准");
-    await input(`${dialog} textarea[aria-label="完成标准"]`, "共享验收");
+    await input(`${dialog} [aria-label="完成标准"][data-markdown-input]`, "共享验收");
     await input("#publish-copy-links", "https://user:secret@example.test/review");
     await find("#publish-copy-link-error", "不能含登录凭证");
     assert.equal(await disabled(`${dialog} button[type=submit]`), true);
@@ -697,10 +712,17 @@ async function run() {
     const contextBottoms = await page(() => [".todo-create .capture-project strong", "#capture-workspace", "#capture-target"]
       .map((selector) => document.querySelector(selector).getBoundingClientRect().bottom));
     assert.ok(Math.max(...contextBottoms) - Math.min(...contextBottoms) <= 1, "Project, directory and owner share a row");
-    const extraPrompt = "另补背景\n保留这段文字。";
-    await input(todoPrompt, extraPrompt);
+    const markdownUrl = `https://example.test/issues/1234567890?query=${"status%3Aopen%26label%3A".repeat(6)}end`;
+    const extraPrompt = `${markdownUrl} **重点**`;
+    await input(todoPrompt, markdownUrl);
+    await insertText(todoPrompt, " **重点**");
+    await find(`${todoPrompt} strong`, "重点");
+    assert.equal(await field(todoPrompt), extraPrompt);
+    assert.equal(await page((selector) => document.querySelector(selector)?.querySelector("strong")?.textContent, todoPrompt), "重点");
+    assert.equal(await page((selector, url) => document.querySelector(selector)?.textContent.includes(url), todoPrompt, markdownUrl), true);
     assert.equal(await disabled(todoSubmit), true, "An initial prompt alone does not create a Todo");
     const pasted = `${"🧪".repeat(81)}\n第一段\n末行`;
+    await page((selector) => document.querySelector(selector).focus(), todoTitle);
     await window.webContents.insertText(pasted);
     await find(".capture-title-count", "81/80 字");
     await find(".capture-title-validation [role=alert]", "标题须为单行，最多 80 个字符");
@@ -708,7 +730,18 @@ async function run() {
     assert.equal(await disabled(todoSubmit), true);
     await input("#capture-target", "maintenance");
     await click(".capture-options-toggle", "更多选项");
-    await input(".capture-criteria textarea", "同时核对日志");
+    await find(captureCriteria);
+    await insertText(captureCriteria, "1. ");
+    await insertText(captureCriteria, "同时核对日志");
+    await find(`${captureCriteria} ol li`, "同时核对日志");
+    await key(captureCriteria, { key: "Enter" });
+    await insertText(captureCriteria, "检查退出码");
+    await find(`${captureCriteria} ol li`, "检查退出码");
+    assert.deepEqual(await page((selector) => {
+      const element = document.querySelector(selector);
+      return [element.querySelectorAll("ol").length, element.querySelectorAll("li").length];
+    }, captureCriteria), [1, 2]);
+    assert.equal(await field(captureCriteria), "1. 同时核对日志\n2. 检查退出码");
     await click(".todo-create .capture-footer button", "取消");
     await modalClosed();
 
@@ -716,6 +749,7 @@ async function run() {
     assert.equal(await field(todoTitle), pasted);
     assert.equal(await field(todoPrompt), extraPrompt);
     assert.equal(await field("#capture-target"), "maintenance");
+    assert.equal(await field(captureCriteria), "1. 同时核对日志\n2. 检查退出码");
     await find(".capture-options-summary", "同时核对日志");
     await click(".capture-title-validation button", "将全文移入初始提示词");
     assert.equal(await field(todoTitle), `${"🧪".repeat(79)}…`);
@@ -725,14 +759,17 @@ async function run() {
     await input(todoTitle, "核对完整的开工指令");
     await key(todoTitle, { key: "Enter", keyCode: 229 });
     await key(todoPrompt, { key: "Enter", metaKey: true, isComposing: true });
+    assert.equal(await field(todoPrompt), mergedPrompt, "IME Enter must not change the prompt");
     await key(todoPrompt, { key: "Enter" });
     assert.equal((await calls("todo.create")).length, created.length);
+    const submittedPrompt = `${mergedPrompt}\n`;
+    assert.equal(await field(todoPrompt), submittedPrompt);
     await click(".todo-create .capture-actions button", "创建并开始");
     await find(".todo-row", "核对完整的开工指令");
     const started = (await calls("todo.create")).at(-1);
     assert.equal(started.title, "核对完整的开工指令");
-    assert.equal(started.description, mergedPrompt);
-    assert.equal(started.doneWhen, "同时核对日志");
+    assert.equal(started.description, submittedPrompt);
+    assert.equal(started.doneWhen, "1. 同时核对日志\n2. 检查退出码");
     assert.equal(started.groupId, "maintenance");
     assert.deepEqual(started.workspaceIds, ["repo"]);
     const startedId = await page((requestId) => window.projectFixture.snapshot.todos
@@ -745,14 +782,18 @@ async function run() {
     await key(todoTitle, { key: "Tab" });
     assert.equal(await field(todoTitle), "/inbox ");
     await input(todoTitle, "/inbox 留待分拣");
-    await input(todoPrompt, "把详细内容一并保存。");
+    const inboxPrompt = `${markdownUrl} **分拣**`;
+    await input(todoPrompt, markdownUrl);
+    await insertText(todoPrompt, " **分拣**");
+    await find(`${todoPrompt} strong`, "分拣");
+    assert.equal(await field(todoPrompt), inboxPrompt);
     await key(todoTitle, { key: "Enter" });
     await modalClosed();
     const inboxRequests = await calls("inbox.capture");
     assert.equal(inboxRequests.length, 1);
     const [{ requestId, ...captured }] = inboxRequests;
     assert.ok(requestId);
-    assert.deepEqual(captured, { text: "留待分拣\n\n把详细内容一并保存。", workspaceId: null, kind: "manual" });
+    assert.deepEqual(captured, { text: `留待分拣\n\n${inboxPrompt}`, workspaceId: null, kind: "manual" });
 
     const captureWindow = new BrowserWindow({ show: false, width: 780, height: 370,
       webPreferences: { preload, contextIsolation: false, backgroundThrottling: false } });
@@ -851,11 +892,11 @@ async function run() {
       assert.equal(await page(() =>
         Boolean(document.querySelector('#capture-shared-project option[value="archived"]'))), false);
       await find(".capture-sharing-note", "客户端团队");
-      await input("#capture-shared-criteria", "收到消息");
+      await input("#capture-shared-criteria", "**收到消息**");
       await click(".capture-footer button[type=submit]", "保存到共享项目");
       await find(".capture-project", "个人待办");
       assert.deepEqual(await calls("space.todoCreate"), [
-        { spaceId: "team", projectId: "feishu", title: "共享快录任务", description: "共享快录任务", doneWhen: "收到消息" },
+        { spaceId: "team", projectId: "feishu", title: "共享快录任务", description: "共享快录任务", doneWhen: "**收到消息**" },
       ]);
       assert.deepEqual(await calls("todo.create"), []);
       assert.deepEqual(await calls("session.create"), []);

@@ -90,6 +90,10 @@ export type ConversationPromptProps = {
   editingDisabled?: boolean;
   /** Mark the editor DOM for global primary-composer selectors. Queue editors opt out. */
   composerInput?: boolean;
+  /** DOM id applied to the actual editable node. */
+  id?: string;
+  /** Shared form-field mode: Markdown headings, plain-text chrome, and Tab leaves the field. */
+  formMode?: boolean;
   placeholder?: string;
   enterInsertsLine?: boolean;
   keyboardHelp?: string;
@@ -140,37 +144,39 @@ const StarItalic = Mark.create({
   },
 });
 
-const PromptSettings = createContext({ canEdit: true, english: false });
+const PromptSettings = createContext({ canEdit: true, english: false, showCodeLanguagePicker: true });
 
 function PromptCodeBlock({ node, editor, getPos }: NodeViewProps) {
-  const { canEdit, english } = useContext(PromptSettings);
+  const { canEdit, english, showCodeLanguagePicker } = useContext(PromptSettings);
   const info = typeof node.attrs.language === "string" ? node.attrs.language : "";
   const language = composerCodeLanguage(info);
   const unknown = language && !composerCodeLanguages.some(([id]) => id === language);
 
   return (
-    <NodeViewWrapper className="conversation-prompt-code">
-      <div className="conversation-prompt-code-header" contentEditable={false}>
-        <select
-          aria-label={english ? "Code language" : "代码语言"}
-          value={language}
-          disabled={!canEdit}
-          onChange={(event) => {
-            const position = getPos();
-            if (!canEdit || typeof position !== "number") return;
-            const next = withCodeLanguage(info, event.currentTarget.value);
-            const { view, state } = editor;
-            const tr = state.tr.setNodeAttribute(position, "language", next);
-            tr.setSelection(TextSelection.create(tr.doc, position + 1 + node.content.size));
-            view.dispatch(tr.scrollIntoView());
-            view.focus();
-          }}
-        >
-          <option value="">{english ? "Plain text" : "纯文本"}</option>
-          {unknown ? <option value={language}>{language}</option> : null}
-          {composerCodeLanguages.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-        </select>
-      </div>
+    <NodeViewWrapper className={showCodeLanguagePicker ? "conversation-prompt-code" : "conversation-prompt-code is-plain"}>
+      {showCodeLanguagePicker ? (
+        <div className="conversation-prompt-code-header" contentEditable={false}>
+          <select
+            aria-label={english ? "Code language" : "代码语言"}
+            value={language}
+            disabled={!canEdit}
+            onChange={(event) => {
+              const position = getPos();
+              if (!canEdit || typeof position !== "number") return;
+              const next = withCodeLanguage(info, event.currentTarget.value);
+              const { view, state } = editor;
+              const tr = state.tr.setNodeAttribute(position, "language", next);
+              tr.setSelection(TextSelection.create(tr.doc, position + 1 + node.content.size));
+              view.dispatch(tr.scrollIntoView());
+              view.focus();
+            }}
+          >
+            <option value="">{english ? "Plain text" : "纯文本"}</option>
+            {unknown ? <option value={language}>{language}</option> : null}
+            {composerCodeLanguages.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+          </select>
+        </div>
+      ) : null}
       <pre><NodeViewContent<"code"> as="code" /></pre>
     </NodeViewWrapper>
   );
@@ -256,7 +262,7 @@ function pastedCodeLanguage(clipboard: DataTransfer | null): string | undefined 
   }
 }
 
-function pasteComposerText(view: EditorView, text: string, literal: boolean, clipboard: DataTransfer | null): boolean {
+function pasteComposerText(view: EditorView, text: string, literal: boolean, clipboard: DataTransfer | null, headings: boolean): boolean {
   const { state } = view;
   const { selection } = state;
   const { $from } = selection;
@@ -277,7 +283,7 @@ function pasteComposerText(view: EditorView, text: string, literal: boolean, cli
   const blocks = !literal && (!nested || afterContainer);
   const nodes = language && blocks
     ? [state.schema.nodes.codeBlock.create({ language }, state.schema.text(normalized))]
-    : markdownToDoc(normalized, blocks, !literal).content.map((node) => state.schema.nodeFromJSON(node));
+    : markdownToDoc(normalized, blocks, !literal, headings).content.map((node) => state.schema.nodeFromJSON(node));
   const fragment = Fragment.fromArray(nodes);
   if (afterContainer) {
     // At the end of a wrapper, pasted lines start a fresh block outside it.
@@ -301,6 +307,8 @@ export function ConversationPrompt({
   readOnly,
   editingDisabled,
   composerInput = true,
+  id,
+  formMode = false,
   placeholder,
   enterInsertsLine = true,
   keyboardHelp,
@@ -331,8 +339,10 @@ export function ConversationPrompt({
   const shortcutsDisabled = !canEdit || Boolean(editingDisabled);
   const canEditRef = useRef(canEdit);
   const shortcutsDisabledRef = useRef(shortcutsDisabled);
+  const formModeRef = useRef(formMode);
   canEditRef.current = canEdit;
   shortcutsDisabledRef.current = shortcutsDisabled;
+  formModeRef.current = formMode;
 
   const callbacksRef = useRef({
     enterInsertsLine,
@@ -360,8 +370,8 @@ export function ConversationPrompt({
   };
 
   const [uncontrolledPreviewOpen, setUncontrolledPreviewOpen] = useState(false);
-  const previewControlled = controlledPreviewOpen !== undefined || onPreviewOpenChange !== undefined;
-  const previewOpen = controlledPreviewOpen ?? uncontrolledPreviewOpen;
+  const previewControlled = formMode || controlledPreviewOpen !== undefined || onPreviewOpenChange !== undefined;
+  const previewOpen = formMode ? false : controlledPreviewOpen ?? uncontrolledPreviewOpen;
   const setPreviewOpen = (next: boolean) => {
     if (onPreviewOpenChange) onPreviewOpenChange(next);
     else setUncontrolledPreviewOpen(next);
@@ -379,7 +389,8 @@ export function ConversationPrompt({
         !editor.isActive("orderedList") &&
         !editor.isActive("bulletList") &&
         !editor.isActive("blockquote") &&
-        !editor.isActive("codeBlock")
+        !editor.isActive("codeBlock") &&
+        !(editor.schema.nodes.heading && editor.isActive("heading"))
       ) {
         return false;
       }
@@ -453,7 +464,7 @@ export function ConversationPrompt({
     return [
       PromptStarterKit.configure({
         codeBlock: { exitOnTripleEnter: false },
-        heading: false,
+        heading: formMode ? { levels: [1, 2, 3, 4, 5, 6] } : false,
         horizontalRule: false,
         link: false,
         underline: false,
@@ -466,7 +477,7 @@ export function ConversationPrompt({
       ComposerUndo,
       ComposerKeymap,
     ];
-  }, []);
+  }, [formMode]);
 
   const editor = useEditor({
     immediatelyRender: true,
@@ -474,12 +485,14 @@ export function ConversationPrompt({
     // Clipboard Markdown goes through one parser. Rich HTML still uses the schema's DOM parser.
     enablePasteRules: false,
     extensions,
-    content: markdownToDoc(value),
+    content: markdownToDoc(value, true, true, formMode),
     editorProps: {
       attributes: {
         role: "textbox",
         "aria-multiline": "true",
         ...(composerInput ? { "data-composer-input": "true" } : {}),
+        ...(id ? { id } : {}),
+        ...(formMode ? { "data-markdown-input": "", tabindex: disabled ? "-1" : "0" } : {}),
         "data-markdown-value": value,
         "data-placeholder": placeholder ?? "",
         ...(ariaLabel ? { "aria-label": ariaLabel } : {}),
@@ -507,6 +520,10 @@ export function ConversationPrompt({
             // Let the input method commit while bypassing composer and editor shortcuts.
             return true;
           }
+          if (event.key === "Tab" && formModeRef.current) {
+            leaveWithTab.current = false;
+            return true;
+          }
           if (leaveWithTab.current && event.key === "Tab") {
             leaveWithTab.current = false;
             return true;
@@ -527,7 +544,7 @@ export function ConversationPrompt({
               return true;
             }
           }
-          if (!text || !pasteComposerText(view, text, pasteInline, event.clipboardData)) return false;
+          if (!text || !pasteComposerText(view, text, pasteInline, event.clipboardData, formModeRef.current)) return false;
           event.preventDefault();
           return true;
         },
@@ -573,7 +590,8 @@ export function ConversationPrompt({
         !activeEditor.isActive("orderedList") &&
         !activeEditor.isActive("bulletList") &&
         !activeEditor.isActive("codeBlock") &&
-        !activeEditor.isActive("blockquote");
+        !activeEditor.isActive("blockquote") &&
+        !(activeEditor.schema.nodes.heading && activeEditor.isActive("heading"));
       dom.classList.toggle("is-empty", isEmpty);
       callbacksRef.current.onValueChange(markdown, mdCursor, dom,
         activeEditor.isActive("codeBlock") || activeEditor.isActive("code"));
@@ -603,7 +621,7 @@ export function ConversationPrompt({
       const currentMarkdown = docToMarkdown(editor.state.doc);
       if (value !== currentMarkdown) {
         lastEmittedRef.current = value;
-        editor.commands.setContent(markdownToDoc(value), { emitUpdate: false });
+        editor.commands.setContent(markdownToDoc(value, true, true, formMode), { emitUpdate: false });
       } else {
         lastEmittedRef.current = value;
       }
@@ -611,6 +629,10 @@ export function ConversationPrompt({
     const dom = editor.view.dom as HTMLElement;
     if (composerInput) dom.setAttribute("data-composer-input", "true");
     else dom.removeAttribute("data-composer-input");
+    if (id) dom.setAttribute("id", id);
+    else dom.removeAttribute("id");
+    if (formMode) dom.setAttribute("data-markdown-input", "");
+    else dom.removeAttribute("data-markdown-input");
     dom.setAttribute("data-markdown-value", value);
     dom.setAttribute("data-placeholder", placeholder ?? "");
     dom.setAttribute("aria-disabled", canEdit ? "false" : "true");
@@ -622,7 +644,7 @@ export function ConversationPrompt({
     else dom.removeAttribute("aria-controls");
     if (ariaActiveDescendant) dom.setAttribute("aria-activedescendant", ariaActiveDescendant);
     else dom.removeAttribute("aria-activedescendant");
-    const joinedDescribedBy = canEdit
+    const joinedDescribedBy = canEdit && !formMode
       ? [describedBy, shortcutsId].filter(Boolean).join(" ")
       : describedBy;
     if (joinedDescribedBy) dom.setAttribute("aria-describedby", joinedDescribedBy);
@@ -632,12 +654,15 @@ export function ConversationPrompt({
       !editor.isActive("orderedList") &&
       !editor.isActive("bulletList") &&
       !editor.isActive("codeBlock") &&
-      !editor.isActive("blockquote");
+      !editor.isActive("blockquote") &&
+      !(editor.schema.nodes.heading && editor.isActive("heading"));
     dom.classList.toggle("is-empty", isEmpty);
   }, [
     editor,
     canEdit,
     composerInput,
+    id,
+    formMode,
     value,
     placeholder,
     ariaLabel,
@@ -703,14 +728,16 @@ export function ConversationPrompt({
         event.stopPropagation();
         skillLinks?.open(skill, editor.view.dom);
       }}>
-      <PromptSettings.Provider value={{ canEdit: !shortcutsDisabled, english }}>
+      <PromptSettings.Provider value={{ canEdit: !shortcutsDisabled, english, showCodeLanguagePicker: !formMode }}>
         <EditorContent editor={editor} />
       </PromptSettings.Provider>
-      <span id={shortcutsId} className="conversation-prompt-shortcuts">
-        {keyboardHelp ?? (english
-          ? "Shift+Enter inserts a new line. Enter continues lists, quotes, and code. Tab indents and Shift+Tab outdents. Press Escape then Tab to move focus."
-          : "Shift+Enter 换行。列表、引用和代码中按 Enter 继续，Tab 缩进，Shift+Tab 减少缩进。先按 Esc 再按 Tab 可移动焦点。")}
-      </span>
+      {!formMode ? (
+        <span id={shortcutsId} className="conversation-prompt-shortcuts">
+          {keyboardHelp ?? (english
+            ? "Shift+Enter inserts a new line. Enter continues lists, quotes, and code. Tab indents and Shift+Tab outdents. Press Escape then Tab to move focus."
+            : "Shift+Enter 换行。列表、引用和代码中按 Enter 继续，Tab 缩进，Shift+Tab 减少缩进。先按 Esc 再按 Tab 可移动焦点。")}
+        </span>
+      ) : null}
       {value.trim() ? (
         <>
           {!previewControlled ? (

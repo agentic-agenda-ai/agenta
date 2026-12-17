@@ -4,6 +4,7 @@ const { tmpdir } = require("node:os");
 const { join, resolve } = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
 const { app, BrowserWindow } = require("electron");
+const { fillMarkdown } = require("./markdownField.cjs");
 
 const profile = mkdtempSync(join(tmpdir(), "agenta-todo-detail-test-"));
 app.setPath("userData", profile);
@@ -747,37 +748,20 @@ async function run() {
     const fieldHas = (selector, value) => until((selector, value) => {
       const el = document.querySelector(selector);
       if (!el) return false;
-      return (el.hasAttribute("data-composer-input") ? el.getAttribute("data-markdown-value") : el.value) === value;
+      return (el.hasAttribute("data-markdown-value") ? el.getAttribute("data-markdown-value") : el.value) === value;
     }, selector, value);
     const setField = async (selector, value) => {
-      const isComposer = await page(async (selector, value) => {
+      const isMarkdown = await page((selector) => Boolean(document.querySelector(selector)?.hasAttribute("data-markdown-value")), selector);
+      if (isMarkdown) {
+        await page(fillMarkdown, selector, value);
+        return;
+      }
+      await page((selector, value) => {
         const input = document.querySelector(selector);
         if (!input) throw new Error(`setField could not find ${selector}`);
-        if (input.hasAttribute("data-composer-input")) {
-          input.focus();
-          const range = document.createRange();
-          range.selectNodeContents(input);
-          const sel = window.getSelection();
-          sel.removeAllRanges();
-          sel.addRange(range);
-          document.dispatchEvent(new Event("selectionchange"));
-          await new Promise((r) => setTimeout(r, 10));
-          if (input.getAttribute("data-markdown-value")) {
-            input.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true, cancelable: true }));
-            if (!value && input.getAttribute("data-markdown-value")) {
-              document.execCommand("delete", false);
-            }
-          }
-          if (value) {
-            document.execCommand("insertText", false, value);
-          }
-          return true;
-        }
         Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value").set.call(input, value);
         input.dispatchEvent(new Event(input instanceof HTMLSelectElement ? "change" : "input", { bubbles: true }));
-        return false;
       }, selector, value);
-      if (isComposer) await fieldHas(selector, value);
     };
     const disabled = (selector, label) => until((selector, label) =>
       [...document.querySelectorAll(selector)].some((entry) =>
@@ -786,7 +770,7 @@ async function run() {
     const reviewDetails = ".todo-review-details";
     const reviewDisclosure = "验收详情与交付说明";
     const field = "#feedback-submission";
-    const feedback = "Include the check output.";
+    const feedback = "Include **the check output**.\n\n附上 `cargo test` 输出";
 
     await click(".todo-row", "Review fixture");
     await shows(".todo-detail-nav [aria-pressed=true]", "概览");
@@ -869,25 +853,21 @@ async function run() {
     await until(() => [...document.querySelectorAll(".todo-workflow-actions button")]
       .some((button) => button.textContent === "标记完成" && button.disabled));
     await click(`${action} button`, "退回修改");
-    await page((selector, feedback) => {
-      const input = document.querySelector(selector);
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(input, feedback);
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    }, field, feedback);
+    await page(fillMarkdown, field, feedback);
     assert.match(await buttonIcon(`${action} .todo-contribution button`, "查看分工"), /lucide-history/);
     await click(`${action} .todo-contribution button`, "查看分工");
     await shows(".todo-workflow-body", "Member evidence");
     await click(".todo-history-banner button", "返回审批与验收");
-    await until((selector, feedback) => document.querySelector(selector)?.value === feedback, field, feedback);
+    await fieldHas(field, feedback);
     assert.match(await buttonIcon(`${action} button`, "查看提交会话"), /lucide-history/);
     await click(`${action} button`, "查看提交会话");
     await shows(".todo-workflow-body", "Submitting conversation");
     await click(".todo-history-banner button", "返回审批与验收");
-    await until((selector, feedback) => document.querySelector(selector)?.value === feedback, field, feedback);
+    await fieldHas(field, feedback);
     await page(() => { window.todoDetailFixture.error = "Decision unavailable"; });
     await click(`${action} button`, "退回给 Agent");
     await shows(`${action} [role=alert]`, "Decision unavailable");
-    await until((selector, feedback) => document.querySelector(selector)?.value === feedback, field, feedback);
+    await fieldHas(field, feedback);
     await click(`${action} button`, "退回给 Agent");
     await until(() => {
       const history = document.querySelector("details.approval-history");
@@ -895,7 +875,17 @@ async function run() {
       if (!history.open) history.querySelector("summary").click();
       return history.open;
     });
-    await shows(action, feedback);
+    await shows(action, "Include the check output.");
+    assert.deepEqual(await page((action) => {
+      const root = document.querySelector(`${action} .todo-action-result-markdown`);
+      return root ? {
+        strong: [...root.querySelectorAll("strong")].map((node) => node.textContent),
+        code: [...root.querySelectorAll("code")].map((node) => node.textContent),
+      } : null;
+    }, action), { strong: ["the check output"], code: ["cargo test"] });
+    assert.equal(await page((action, feedback) => window.todoDetailFixture.calls.some((call) =>
+      call.method === "approval.resolve" && call.params.id === "submission" &&
+      call.params.decision === "reject" && call.params.feedback === feedback), action, feedback), true);
     await click(".todo-overview-tools button", "复制交接摘要");
     await until(() => window.todoDetailFixture.clipboard.includes("进行中")
       && !window.todoDetailFixture.clipboard.includes("待验收"));
@@ -947,8 +937,8 @@ async function run() {
     await until((key) => JSON.parse(localStorage.getItem(key) ?? "[]").includes("live-submit-session"), liveClosedKey);
     await tab("概览");
     await click(`${liveAction} button`, "退回修改");
-    const liveFeedback = "Keep the live feedback draft.";
-    await setField("#feedback-live-submission-e2e", liveFeedback);
+    const liveFeedback = "Keep **the live** feedback draft.\n\n- 不要丢失\n\n参考 `cargo test`";
+    await page(fillMarkdown, "#feedback-live-submission-e2e", liveFeedback);
     await click(`${liveAction} button`, "查看提交会话");
     await shows(".todo-detail-nav [aria-pressed=true]", "对话");
     await until(() => Boolean(document.querySelector('.conversation-reader-tab[data-session-id="live-submit-session"][data-active]')));
@@ -1030,9 +1020,9 @@ async function run() {
     await until(() => !document.querySelector(".modal") && document.activeElement?.matches(".todo-detail-edit"));
 
     await click(".todo-detail-edit", "编辑");
-    await setField("#edit-todo-description", "Keep this edited description");
+    await page(fillMarkdown, "#edit-todo-description", "Keep this edited description");
     // TASK-004: detect a criteria revision change even when the saved text is identical.
-    await setField("#edit-todo-criteria", "My criteria draft");
+    await page(fillMarkdown, "#edit-todo-criteria", "My criteria draft");
     await page(() => window.todoDetailFixture.updateCriteria());
     await shows(".modal [role=alert]", "完成标准已更新");
     await disabled(".modal-foot button", "保存");
@@ -1086,6 +1076,39 @@ async function run() {
     assert.equal(editAttempts[1].params.doneWhen, null);
     assert.equal(editAttempts[1].params.groupId, "ops");
     assert.equal(editAttempts[1].params.clearAssignee, true);
+
+    // Shared MarkdownField round-trips bold, lists, and inline code into the overview.
+    await click('.todo-detail-edit[aria-label="编辑"]', "");
+    const markdownDescription = "核对 **粗体描述**\n\n- 描述一\n- 描述二\n\n查看 `desc_code`";
+    const markdownCriteria = "满足 **粗体标准**\n\n- 标准一\n- 标准二\n\n运行 `cargo test`";
+    await page(fillMarkdown, "#edit-todo-description", markdownDescription);
+    await page(fillMarkdown, "#edit-todo-criteria", markdownCriteria);
+    await click(".modal-foot button", "保存");
+    await until(() => !document.querySelector(".modal"));
+    const markdownUpdate = await page(() => window.todoDetailFixture.calls
+      .filter((entry) => entry.method === "todo.update" && entry.params.id === "edit").at(-1));
+    assert.equal(markdownUpdate.params.description, markdownDescription);
+    assert.equal(markdownUpdate.params.doneWhen, markdownCriteria);
+    await shows(".todo-overview-content", "粗体描述");
+    await shows(".todo-overview-content", "粗体标准");
+    await shows(".todo-overview-content", "desc_code");
+    assert.deepEqual(await page(() => {
+      const section = (label) => [...document.querySelectorAll(".todo-overview-content section")]
+        .find((entry) => entry.querySelector("h3")?.textContent.includes(label));
+      const inspect = (label) => {
+        const root = section(label)?.querySelector(".todo-field-markdown > .md.chat-markdown");
+        return root && {
+          strong: [...root.querySelectorAll("strong")].map((node) => node.textContent),
+          items: [...root.querySelectorAll("ul li")].map((node) => node.textContent),
+          code: [...root.querySelectorAll("code")].map((node) => node.textContent),
+          raw: root.innerText.includes("**") || root.innerText.includes("`"),
+        };
+      };
+      return { description: inspect("描述"), doneWhen: inspect("完成标准") };
+    }), {
+      description: { strong: ["粗体描述"], items: ["描述一", "描述二"], code: ["desc_code"], raw: false },
+      doneWhen: { strong: ["粗体标准"], items: ["标准一", "标准二"], code: ["cargo test"], raw: false },
+    });
 
     // TASK-014: Option 1 compact Todo memory view collapses composer/empty scopes until opened,
     // supports WYSIWYG + Markdown source modes, Unicode-scalar bounds, scope migration, and settings left-tree/right-editor.
@@ -1212,7 +1235,7 @@ async function run() {
     await setField("#edit-todo-title", "b40 sma 排查");
     await fieldHas("#edit-todo-criteria", "完成「b40 sma 排查」，并给出可验证的结果。");
     await shows(".todo-edit-criteria-hint", "自动跟随标题");
-    await setField("#edit-todo-criteria", "人工确认结果");
+    await page(fillMarkdown, "#edit-todo-criteria", "人工确认结果");
     await shows(".todo-edit-criteria-action", "按标题同步");
     await setField("#edit-todo-title", "再改一次标题");
     await fieldHas("#edit-todo-criteria", "人工确认结果");
@@ -1470,8 +1493,10 @@ async function run() {
     assert.equal(await page(() => document.querySelector(".team-form .team-fresh-session input[type=checkbox]")?.checked), false,
       "Fresh-session reuse is off by default");
     await setField(".team-form input", "核对回归测试结果");
-    await setField(".team-form textarea", "核对样本，并说明未通过的用例");
+    const delegationPrompt = "核对 **样本**\n\n- 回归测试\n- 说明未通过的用例\n\n参考 `cargo test`";
+    await page(fillMarkdown, "#team-assignment-prompt", delegationPrompt);
     await click(".team-form button", "分派并启动");
+    assert.equal(await page(() => window.todoDetailFixture.calls.find(({ method }) => method === "delegation.create")?.params.prompt), delegationPrompt);
     assert.equal(await page(() => window.todoDetailFixture.calls.find(({ method }) => method === "delegation.create")?.params.freshSession), undefined,
       "Unchecked freshSession is omitted from delegation.create");
     await shows(".team-entry[aria-pressed=true]", "已回复");
@@ -2889,10 +2914,11 @@ async function run() {
     await click(".team-create", "分派给成员");
     await page(() => document.querySelector(".team-form .team-fresh-session input[type=checkbox]").click());
     await setField(".team-form input", "独立会话校验");
-    await setField(".team-form textarea", "验证 freshSession 参数");
+    await page(fillMarkdown, "#team-assignment-prompt", "验证 freshSession 参数");
     await click(".team-form button", "分派并启动");
     await until(() => window.todoDetailFixture.calls.some(({ method, params }) =>
-      method === "delegation.create" && params.title === "独立会话校验" && params.freshSession === true));
+      method === "delegation.create" && params.title === "独立会话校验" &&
+      params.prompt === "验证 freshSession 参数" && params.freshSession === true));
 
     // An unaccepted Antigravity member turn that ends in a real runtime error
     // must read as failed (never completed) and keep the native resume entry.

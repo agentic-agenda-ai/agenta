@@ -8,6 +8,7 @@ import type { ConversationContextRef } from "../lib/conversation-context";
 import type { Agent, Delegation, PendingAction, Session, SessionEvent, Todo } from "../protocol";
 import { useApp } from "../state";
 import { Avatar, ModalBackdrop, ResizableDialog } from "./ui";
+import { MarkdownField } from "./MarkdownField";
 import { SessionConversation } from "./SessionConversation";
 import { visibleConversationEvents } from "./useConversationActions";
 import "./TodoTeam.css";
@@ -80,6 +81,8 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
     }
   }, [events]);
   const selectedMember = members.find((m) => m.agentId === member) ?? members[0];
+  const promptLength = Array.from(prompt).length;
+  const promptOverLimit = promptLength > 8000;
   const hasActivity = tasks.some(({ lastActivityAt }) => lastActivityAt !== undefined);
   useEffect(() => {
     if (!panel || !hasActivity) return;
@@ -158,6 +161,7 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
   }
   async function submit(mode: "create" | "accept") {
     if (busy || !online || !isLead) return;
+    if (mode === "create" && (!title.trim() || !prompt.trim() || promptOverLimit)) return;
     setBusy(true);
     setError("");
     try {
@@ -325,8 +329,25 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
                     </label>
                     <label>{t("分工标题")}<input value={title} disabled={busy} onChange={(e) => setTitle(e.target.value)}
                       required maxLength={200} placeholder={t("例如，核对回归测试结果")} /></label>
-                    <label>{t("执行说明")}<textarea rows={6} value={prompt} onChange={(e) => setPrompt(e.target.value)}
-                      required maxLength={8000} disabled={busy} placeholder={t("说明范围、预期结果和需要反馈的证据")} /></label>
+                    <div className="team-field">
+                      <label htmlFor="team-assignment-prompt">{t("执行说明")}</label>
+                      <MarkdownField
+                        id="team-assignment-prompt"
+                        className="textarea"
+                        rows={6}
+                        aria-label={t("执行说明")}
+                        aria-describedby={promptOverLimit ? "team-assignment-prompt-count" : undefined}
+                        value={prompt}
+                        disabled={busy}
+                        placeholder={t("说明范围、预期结果和需要反馈的证据")}
+                        onChange={setPrompt}
+                      />
+                      {promptOverLimit ? (
+                        <span id="team-assignment-prompt-count" className="team-field-count">
+                          {t("{0}/{1} 字", promptLength, 8000)}
+                        </span>
+                      ) : null}
+                    </div>
                     <label className="team-fresh-session">
                       <input type="checkbox" checked={freshSession} disabled={busy}
                         onChange={(e) => setFreshSession(e.target.checked)} />
@@ -334,7 +355,7 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
                     </label>
                     <div className="team-form-foot">
                       <span>{bootstrap?.workspaces.find((w) => w.id === current.workspaceId)?.name ?? t("临时目录")}</span>
-                      <button className="primary-button" disabled={!online || busy || !title.trim() || !prompt.trim()}>
+                      <button className="primary-button" disabled={!online || busy || !title.trim() || !prompt.trim() || promptOverLimit}>
                         {busy ? t("分派中…") : t("分派并启动")}
                       </button>
                     </div>

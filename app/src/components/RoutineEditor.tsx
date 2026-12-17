@@ -9,6 +9,7 @@ import { summarizeTodoTitle } from "../lib/todos";
 import { useAddWorkspace } from "../lib/useAddWorkspace";
 import { AddDirectoryIcon, AgentBadge, GroupBadge, UnsetIcon, WorkspaceBadge } from "./choiceIcons";
 import { ChoiceSelect } from "./ChoiceControls";
+import { MarkdownField } from "./MarkdownField";
 import { ScheduleTimeField } from "./ScheduleTimeField";
 import { routineErrorText } from "./routineText";
 import { Modal } from "./ui";
@@ -184,9 +185,10 @@ export function RoutineEditor({ routine, todo, preset, reschedule = false, onClo
         </div>
         <div>
           <label className="field-label" htmlFor={`${formId}-prompt`}>{t(todoId ? "复查要求" : "执行内容")}</label>
-          <textarea id={`${formId}-prompt`} className="textarea" rows={4} required value={prompt} disabled={saving}
+          <MarkdownField id={`${formId}-prompt`} className="textarea" rows={4} aria-label={t(todoId ? "复查要求" : "执行内容")}
+            value={prompt} disabled={saving}
             placeholder={t(todoId ? "到时要复查什么？" : "每次需要 Agent 做什么？")}
-            onChange={(event) => setPrompt(event.currentTarget.value)} />
+            onChange={(value) => { setPrompt(value); setSaveError(null); }} />
         </div>
         <div className="routine-form-fields">
           <ScheduleTimeField label={t(todoId ? "跟进时间" : "首次执行时间")} value={first} onChange={setFirst}

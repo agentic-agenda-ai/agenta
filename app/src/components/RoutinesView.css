@@ -22,3 +22,20 @@
 .routine-row-note + .settings-actions {
   margin-top: 12px;
 }
+
+.settings-data .routine-prompt {
+  white-space: normal;
+}
+
+.routine-prompt > .md.chat-markdown {
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.routine-prompt > .md.chat-markdown > :first-child {
+  margin-block-start: 0;
+}
+
+.routine-prompt > .md.chat-markdown > :last-child {
+  margin-block-end: 0;
+}
