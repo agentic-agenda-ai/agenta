@@ -357,7 +357,7 @@ export function ApprovalBanner({
           {!displayTitle && requester ? <span className="approval-requester">{requester}</span> : null}
           <div className="todo-approval-detail w-full min-h-0 flex-[0_1_auto] overflow-y-auto overscroll-contain text-xs text-muted-foreground space-y-1.5">
             {showReason ? <p className="m-0 leading-relaxed">{unsupportedReason}</p> : null}
-            {showDetail ? <p className="m-0 leading-relaxed">{detail}</p> : null}
+            {showDetail ? <p className="m-0 whitespace-pre-wrap break-words leading-relaxed" data-approval-detail="">{detail}</p> : null}
             {elicitation?.mode === "url" ? (
               <div className="grid gap-1.5">
                 {safeUrl ? (

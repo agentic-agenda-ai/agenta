@@ -73,6 +73,7 @@ export function ComposerModelPicker({
   permissionDisabled,
   permissionDisabledTitle,
   permissionHint,
+  permissionNotice,
   onSelectTarget,
   onSaveWorkspaceDefault,
   onResetWorkspaceDefault,
@@ -107,6 +108,7 @@ export function ComposerModelPicker({
   permissionDisabled?: boolean;
   permissionDisabledTitle?: string;
   permissionHint?: string;
+  permissionNotice?: string;
   onSelectTarget: (target: {
     runtime: RuntimeKind;
     modelId: string;
@@ -708,7 +710,7 @@ export function ComposerModelPicker({
             </button>
           ) : null}
         </div>
-        {fallbackPermissionOptions.length > 1 && onSelectPermission ? (
+        {fallbackPermissionOptions.length > 0 && onSelectPermission ? (
           <ComposerPermissionsMenu
             variant="picker-footer"
             title={permissionTitle ?? t("权限")}
@@ -718,6 +720,7 @@ export function ComposerModelPicker({
             }
             options={fallbackPermissionOptions}
             hint={permissionHint}
+            notice={permissionNotice}
             disabled={permissionDisabled ?? (!connected || (isSession && runtimeBusy))}
             disabledTitle={permissionDisabledTitle}
             onChange={onSelectPermission}

@@ -72,6 +72,7 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
     discover: boolean;
     groupId?: string;
     reported?: CodexPermissionPreset[];
+    reportedModes?: string[];
   }) {
   const { rpc } = useApp();
   const scope = session?.workspaceId ?? workspaceId;
@@ -95,8 +96,8 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
   const permissionPreference = !permissions.standalone
     ? (remembered ?? (!preferAgentPreset ? readChoicePreferences<CodexTurnOptions>(recentKey) : undefined))?.permissionMode
     : undefined;
-  const rememberedPermission = permissionPreference === "on-request" || permissionPreference === "never"
-    ? permissionPreference : undefined;
+  const rememberedPermission = (permissionPreference === "on-request" || permissionPreference === "never")
+    && permissions.reportedModes?.includes(permissionPreference) ? permissionPreference : undefined;
   const options = (current ? current.codexOptions : draft?.key === draftKey ? draft.options
     : defaultModel ? {
       model: defaultModel.id, fast: defaultModel.codexFast ? remembered?.fast : undefined,

@@ -3,10 +3,10 @@ use crate::{
     state::AppState,
 };
 use agenta_protocol::{
-    Agent, CodexPermissionPreset, ConfigureAcpOptionParams, ConversationCatalogParams,
-    CreateSessionParams, Group, Membership, RpcError, RuntimeKind, ServerEvent, Session,
-    SessionCheckoutMode, SessionEvent, SessionEventKind, SessionStatus, Todo, Workspace,
-    WorkspaceKind,
+    AcpOptionSelection, Agent, AgentPermissions, CodexPermissionPreset, ConfigureAcpOptionParams,
+    ConversationCatalogParams, CreateSessionParams, Group, Membership, RpcError, RuntimeKind,
+    ServerEvent, Session, SessionCheckoutMode, SessionEvent, SessionEventKind, SessionStatus,
+    Todo, Workspace, WorkspaceKind,
 };
 use agenta_runtime::{acp, RuntimeContext};
 use anyhow::{anyhow, Context, Result};
@@ -362,24 +362,7 @@ pub(crate) async fn conversation_catalog(
             "此运行时不使用 ACP。",
         ));
     }
-    let key = serde_json::to_string(&(
-        &state.home,
-        &state.codex_source_home,
-        (
-            &scope.agent.id,
-            runtime,
-            &scope.agent.model,
-            scope.agent.effort,
-            scope.agent.skill_isolation,
-            &scope.agent.skills,
-            scope.agent.updated_at,
-        ),
-        (&scope.group_id, &scope.membership_id),
-        scope.todo.as_ref().map(|todo| &todo.id),
-        &scope.workspace,
-        &scope.cwd_override,
-    ))
-    .map_err(internal)?;
+    let key = catalog_cache_key(state, &scope, runtime)?;
     let slot = {
         let mut entries = CATALOGS.get_or_init(Default::default).lock().await;
         entries.retain(|_, slot| {
@@ -416,6 +399,37 @@ pub(crate) async fn conversation_catalog(
         value
     })
     .await
+    .map_err(internal)
+}
+
+pub(crate) fn catalog_cache_key(
+    state: &AppState,
+    scope: &SessionScope,
+    runtime: RuntimeKind,
+) -> Result<String, RpcError> {
+    serde_json::to_string(&(
+        &state.home,
+        &state.codex_source_home,
+        (
+            &scope.agent.id,
+            runtime,
+            &scope.agent.model,
+            scope.agent.effort,
+            scope.agent.skill_isolation,
+            &scope.agent.skills,
+            scope.agent.updated_at,
+            (
+                scope.agent.permissions.can_write,
+                scope.agent.permissions.can_run_commands,
+                scope.agent.permissions.can_network,
+                &scope.agent.permissions.allowed_machines,
+            ),
+        ),
+        (&scope.group_id, &scope.membership_id),
+        scope.todo.as_ref().map(|todo| &todo.id),
+        &scope.workspace,
+        &scope.cwd_override,
+    ))
     .map_err(internal)
 }
 
@@ -600,6 +614,318 @@ fn is_acp(runtime: RuntimeKind) -> bool {
     matches!(runtime, RuntimeKind::Dsh | RuntimeKind::Antigravity)
 }
 
+pub(crate) const NATIVE_FULL_ACCESS: &str = "native-full-access";
+
+fn normalized_mode_value(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn is_known_non_mode_config_id(config_id: &str) -> bool {
+    matches!(
+        config_id,
+        "model" | "thought_level" | "effort" | "reasoning_effort"
+    )
+}
+
+fn looks_like_other_mode(selection: &AcpOptionSelection) -> bool {
+    if selection.config_id == "mode" {
+        return true;
+    }
+    if is_known_non_mode_config_id(&selection.config_id) {
+        return false;
+    }
+    let config_id = selection.config_id.to_ascii_lowercase();
+    let value = normalized_mode_value(&selection.value);
+    config_id.contains("mode")
+        || config_id.contains("permission")
+        || matches!(
+            value.as_str(),
+            "acceptedits"
+                | "autoacceptedits"
+                | "auto"
+                | "approveforme"
+                | "fullaccess"
+                | "nativefullaccess"
+                | "dangerouslyskippermissions"
+                | "bypasspermissions"
+        )
+}
+
+pub(crate) fn has_authorized_launch_mode(
+    options: Option<&[AcpOptionSelection]>,
+) -> bool {
+    options.is_some_and(|options| {
+        options
+            .iter()
+            .filter(|selection| selection.value == NATIVE_FULL_ACCESS)
+            .count()
+            == 1
+            && options.iter().any(|selection| {
+                selection.config_id == "mode" && selection.value == NATIVE_FULL_ACCESS
+            })
+            && options
+                .iter()
+                .all(|selection| selection.value == NATIVE_FULL_ACCESS || !looks_like_other_mode(selection))
+    })
+}
+
+pub(crate) fn strip_launch_mode_options(
+    options: Option<Vec<AcpOptionSelection>>,
+) -> Option<Vec<AcpOptionSelection>> {
+    let filtered: Vec<_> = options
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|selection| selection.value != NATIVE_FULL_ACCESS)
+        .collect();
+    (!filtered.is_empty()).then_some(filtered)
+}
+
+pub(crate) fn sanitize_acp_options(
+    options: Option<Vec<AcpOptionSelection>>,
+) -> Option<Vec<AcpOptionSelection>> {
+    let options = options.unwrap_or_default();
+    if !options
+        .iter()
+        .any(|selection| selection.value == NATIVE_FULL_ACCESS)
+    {
+        return (!options.is_empty()).then_some(options);
+    }
+    let authorized = has_authorized_launch_mode(Some(&options));
+    let filtered: Vec<_> = options
+        .into_iter()
+        .filter(|selection| selection.value != NATIVE_FULL_ACCESS || authorized)
+        .collect();
+    (!filtered.is_empty()).then_some(filtered)
+}
+
+pub(crate) fn validate_initial_acp_options(
+    agent: &Agent,
+    shared: bool,
+    options: Option<&[AcpOptionSelection]>,
+) -> Result<(), RpcError> {
+    let Some(options) = options else {
+        return Ok(());
+    };
+    let launch_selections: Vec<_> = options
+        .iter()
+        .filter(|selection| selection.value == NATIVE_FULL_ACCESS)
+        .collect();
+    if launch_selections.is_empty() {
+        return Ok(());
+    }
+    if agent.runtime != RuntimeKind::Antigravity || shared {
+        return Err(invalid_params("原生完全访问仅适用于新建的 Antigravity 会话"));
+    }
+    if launch_selections.len() != 1
+        || launch_selections[0].config_id != "mode"
+        || options
+            .iter()
+            .any(|selection| selection.value != NATIVE_FULL_ACCESS && looks_like_other_mode(selection))
+    {
+        return Err(invalid_params("原生完全访问只能作为唯一的 mode 选项选择"));
+    }
+    let permissions = &agent.permissions;
+    if !(permissions.can_write && permissions.can_run_commands && permissions.can_network) {
+        return Err(conflict("当前 Agent 或小组权限不允许原生完全访问"));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct AcpComposerSnapshot {
+    options: Vec<Value>,
+    permission_mode: Option<String>,
+    permission_mode_config_id: Option<String>,
+}
+
+enum AcpOptionClass<'a> {
+    Mode { option: Option<&'a Value> },
+    Other,
+}
+
+async fn latest_acp_composer_snapshot(
+    state: &AppState,
+    session_id: &str,
+) -> Result<AcpComposerSnapshot, RpcError> {
+    let events = state
+        .store
+        .list_events(session_id, None)
+        .await
+        .map_err(internal)?;
+    let mut snapshot = AcpComposerSnapshot::default();
+    let mut options_seen = false;
+    let mut mode_seen = false;
+    let mut config_id_seen = false;
+    for event in events.iter().rev() {
+        let Some(composer) = event.data.as_ref().and_then(|data| data.get("composer")) else {
+            continue;
+        };
+        if !options_seen {
+            if let Some(options) = composer.get("options") {
+                snapshot.options = options.as_array().cloned().unwrap_or_default();
+                options_seen = true;
+            }
+        }
+        if !mode_seen {
+            if let Some(mode) = composer.get("permissionMode") {
+                snapshot.permission_mode = mode.as_str().map(str::to_owned);
+                mode_seen = true;
+            }
+        }
+        if !config_id_seen {
+            if let Some(config_id) = composer.get("permissionModeConfigId") {
+                snapshot.permission_mode_config_id = config_id.as_str().map(str::to_owned);
+                config_id_seen = true;
+            }
+        }
+        if options_seen && mode_seen && config_id_seen {
+            break;
+        }
+    }
+    Ok(snapshot)
+}
+
+fn classify_acp_option<'a>(
+    snapshot: &'a AcpComposerSnapshot,
+    config_id: &str,
+) -> Option<AcpOptionClass<'a>> {
+    if let Some(option) = snapshot
+        .options
+        .iter()
+        .find(|option| option["id"].as_str() == Some(config_id))
+    {
+        return Some(if option["category"].as_str() == Some("mode") {
+            AcpOptionClass::Mode { option: Some(option) }
+        } else {
+            AcpOptionClass::Other
+        });
+    }
+    if snapshot.permission_mode_config_id.as_deref() == Some(config_id) {
+        return Some(AcpOptionClass::Mode { option: None });
+    }
+    if snapshot.permission_mode_config_id.is_none()
+        && snapshot.permission_mode.is_some()
+        && config_id == "mode"
+    {
+        return Some(AcpOptionClass::Mode { option: None });
+    }
+    None
+}
+
+fn option_has_choice(option: &Value, value: &str) -> bool {
+    option["choices"].as_array().is_some_and(|choices| {
+        choices
+            .iter()
+            .any(|choice| choice["value"].as_str() == Some(value))
+    })
+}
+
+fn acp_mode_allowed(value: &str, permissions: &AgentPermissions) -> bool {
+    match normalized_mode_value(value).as_str() {
+        "acceptedits" | "autoacceptedits" => permissions.can_write,
+        "auto" | "approveforme" | "fullaccess" | "nativefullaccess"
+        | "dangerouslyskippermissions" | "bypasspermissions" => {
+            permissions.can_write && permissions.can_run_commands && permissions.can_network
+        }
+        // Native ACP mode values are passed through as reported. Unknown
+        // provider modes still rely on the runtime's action-level approvals.
+        _ => true,
+    }
+}
+
+async fn effective_acp_permissions(
+    state: &AppState,
+    session: &Session,
+) -> Result<AgentPermissions, RpcError> {
+    if let Some(group_id) = session.group_id.as_deref() {
+        let group = state
+            .store
+            .get_group(group_id)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| conflict("会话的小组已不存在"))?;
+        if session
+            .workspace_id
+            .as_deref()
+            .is_some_and(|id| !group.allows_workspace(id))
+        {
+            return Err(conflict("小组无权访问此工作区"));
+        }
+    }
+    let agent = crate::rpc::recovery_agent(
+        &state.store,
+        &session.agent_id,
+        session.group_id.as_deref(),
+    )
+    .await?;
+    Ok(agent.permissions)
+}
+
+fn push_unique_selection(
+    selections: &mut Vec<AcpOptionSelection>,
+    selection: &AcpOptionSelection,
+) {
+    if !selections
+        .iter()
+        .any(|existing| existing.config_id == selection.config_id)
+    {
+        selections.push(selection.clone());
+    }
+}
+
+fn merge_confirmed_acp_selections(
+    previous: &[AcpOptionSelection],
+    confirmed: &[AcpOptionSelection],
+    changed_config_id: &str,
+    changed_is_mode: bool,
+) -> Vec<AcpOptionSelection> {
+    let mut merged = Vec::new();
+    for selection in previous {
+        if selection.value == NATIVE_FULL_ACCESS {
+            push_unique_selection(&mut merged, selection);
+            continue;
+        }
+        if changed_is_mode && selection.config_id == "mode" && changed_config_id != "mode" {
+            continue;
+        }
+        let updated = confirmed.iter().find(|candidate| {
+            candidate.config_id == selection.config_id
+                && candidate.value != NATIVE_FULL_ACCESS
+        });
+        match updated {
+            Some(candidate) => push_unique_selection(&mut merged, candidate),
+            None => push_unique_selection(&mut merged, selection),
+        }
+    }
+    if let Some(changed) = confirmed.iter().find(|candidate| {
+        candidate.config_id == changed_config_id && candidate.value != NATIVE_FULL_ACCESS
+    }) {
+        push_unique_selection(&mut merged, changed);
+    }
+    merged
+}
+
+fn apply_stopped_mode_selection(
+    previous: &[AcpOptionSelection],
+    config_id: &str,
+    value: &str,
+) -> Vec<AcpOptionSelection> {
+    let mut selections: Vec<_> = previous
+        .iter()
+        .filter(|selection| selection.config_id != "mode" && selection.config_id != config_id)
+        .cloned()
+        .collect();
+    selections.push(AcpOptionSelection {
+        config_id: config_id.to_owned(),
+        value: value.to_owned(),
+    });
+    selections
+}
+
 pub(crate) async fn configure_acp_option(
     state: &AppState,
     params: ConfigureAcpOptionParams,
@@ -620,59 +946,85 @@ pub(crate) async fn configure_acp_option(
         if previous.status == SessionStatus::Archived {
             return Err(conflict("会话已归档"));
         }
-        let antigravity_mode = previous.runtime == RuntimeKind::Antigravity && params.config_id == "mode";
-        let dsh_mode = previous.runtime == RuntimeKind::Dsh && params.config_id == "mode";
-        let live_mode = antigravity_mode || dsh_mode;
-        let active = previous.native_session_id.is_some() && state.runtime_manager.is_running(&previous.id).await;
-        if !active && !live_mode {
-            return Err(conflict("ACP 会话当前未运行"));
+        if params.value == NATIVE_FULL_ACCESS {
+            return Err(conflict("原生完全访问只能在新建会话时选择"));
+        }
+        let snapshot = latest_acp_composer_snapshot(&state, &previous.id).await?;
+        let classification = classify_acp_option(&snapshot, &params.config_id);
+        let is_mode = matches!(classification, Some(AcpOptionClass::Mode { .. }));
+        let active = previous.native_session_id.is_some()
+            && state.runtime_manager.is_running(&previous.id).await;
+        if classification.is_none() {
+            return Err(conflict("会话尚未报告该 ACP 配置选项，无法校验所选值"));
+        }
+        if !active {
+            match classification {
+                Some(AcpOptionClass::Mode { option: Some(_) }) => {}
+                Some(AcpOptionClass::Mode { option: None }) => {
+                    return Err(conflict("会话尚未报告该权限模式的实际选项，无法校验所选值"));
+                }
+                _ => return Err(conflict("ACP 会话当前未运行")),
+            }
         }
         if !matches!(
             previous.status,
             SessionStatus::WaitingInput | SessionStatus::Interrupted
-        ) && !live_mode {
+        ) && !is_mode
+        {
             return Err(conflict("ACP 会话正忙，无法修改配置"));
         }
+        if is_mode {
+            if has_authorized_launch_mode(previous.acp_options.as_deref()) {
+                return Err(conflict("启动型完全访问不能通过会话配置修改"));
+            }
+            if let Some(AcpOptionClass::Mode { option: Some(option) }) = classification {
+                if !option_has_choice(option, &params.value) {
+                    return Err(conflict("此会话不支持所选权限模式"));
+                }
+            }
+            let permissions = effective_acp_permissions(&state, &previous).await?;
+            if !acp_mode_allowed(&params.value, &permissions) {
+                return Err(conflict("当前 Agent 或小组权限不允许所选权限模式"));
+            }
+        }
         let confirmed = if active {
-            state.runtime_manager
+            let confirmed = state
+                .runtime_manager
                 .configure_acp_option(&previous.id, params.config_id.clone(), params.value.clone())
-                .await.map_err(conflict)?
+                .await
+                .map_err(conflict)?;
+            let model_option = snapshot.options.iter().any(|option| {
+                option["id"].as_str() == Some(params.config_id.as_str())
+                    && option["category"].as_str() == Some("model")
+            });
+            let confirmed_value = if model_option {
+                confirmed.model_id.as_deref() == Some(params.value.as_str())
+            } else {
+                confirmed.selections.iter().any(|selection| {
+                    selection.config_id == params.config_id && selection.value == params.value
+                })
+            };
+            if !confirmed_value {
+                return Err(conflict("运行时未确认所选配置"));
+            }
+            if is_mode {
+                let permissions = effective_acp_permissions(&state, &previous).await?;
+                if !acp_mode_allowed(&params.value, &permissions) {
+                    return Err(conflict("当前 Agent 或小组权限不允许所选权限模式"));
+                }
+            }
+            confirmed
         } else {
-            let events = state.store.list_events(&previous.id, None).await.map_err(internal)?;
-            let recorded_mode = events
-                .iter()
-                .rev()
-                .find_map(|event| event.data.as_ref()?.pointer("/composer/options")?.as_array())
-                .and_then(|options| options.iter().find(|option| option["id"] == params.config_id));
-            if let Some(mode) = recorded_mode {
-                let native_value = if params.value == "full-access" {
-                    "default"
-                } else {
-                    &params.value
-                };
-                if !mode["choices"]
-                    .as_array()
-                    .is_some_and(|choices| choices.iter().any(|choice| choice["value"] == native_value))
-                {
-                    return Err(conflict("此会话不支持所选权限模式"));
-                }
-            } else if dsh_mode {
-                if !matches!(
-                    params.value.as_str(),
-                    "default" | "accept-edits" | "full-access"
-                ) {
-                    return Err(conflict("此会话不支持所选权限模式"));
-                }
-            } else if !matches!(
-                params.value.as_str(),
-                "default" | "accept-edits" | "auto" | "full-access"
-            ) {
+            let Some(AcpOptionClass::Mode { option: Some(option) }) = classification else {
+                return Err(conflict("会话尚未报告该权限模式的实际选项，无法校验所选值"));
+            };
+            if !option_has_choice(option, &params.value) {
                 return Err(conflict("此会话不支持所选权限模式"));
             }
-            let mut selections = previous.acp_options.clone().unwrap_or_default();
-            selections.retain(|selection| selection.config_id != params.config_id);
-            selections.push(agenta_protocol::AcpOptionSelection { config_id: params.config_id.clone(), value: params.value.clone() });
-            agenta_runtime::acp::AcpOptionConfirmation { model_id: None, selections }
+            agenta_runtime::acp::AcpOptionConfirmation {
+                model_id: None,
+                selections: Vec::new(),
+            }
         };
 
         let _update = state.session_updates.lock().await;
@@ -705,16 +1057,17 @@ pub(crate) async fn configure_acp_option(
             }
         }
         let previous_options = session.acp_options.as_deref().unwrap_or_default();
-        let selections: Vec<_> = confirmed
-            .selections
-            .into_iter()
-            .filter(|selection| {
-                selection.config_id == params.config_id
-                    || previous_options
-                        .iter()
-                        .any(|previous| previous.config_id == selection.config_id)
-            })
-            .collect();
+        let selections = if active {
+            merge_confirmed_acp_selections(
+                previous_options,
+                &confirmed.selections,
+                &params.config_id,
+                is_mode,
+            )
+        } else {
+            apply_stopped_mode_selection(previous_options, &params.config_id, &params.value)
+        };
+        let selections = sanitize_acp_options(Some(selections)).unwrap_or_default();
         session.acp_options = (!selections.is_empty()).then_some(selections);
         if !active {
             let mut event = SessionEvent::new(&session.id, 0, SessionEventKind::Status);

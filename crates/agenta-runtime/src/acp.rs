@@ -7,6 +7,7 @@
 //! only needs a launch descriptor and a capability probe.
 
 mod agenta_tools;
+mod permissions;
 
 use crate::elicitation;
 use crate::manager::{
@@ -16,9 +17,9 @@ use crate::manager::{
 use crate::RuntimeEvents;
 use crate::{acp_skills, skill_catalog};
 use agenta_protocol::{
-    AcpOptionSelection, AntigravityPermissionMode, ApprovalElicitation, ApprovalKind,
-    ApprovalOption, ApprovalRequest, DshPermissionMode, ElicitationMode, ModelInfo,
-    RuntimeAuthStatus, RuntimeKind, SessionEvent, SessionEventKind, SessionStatus,
+    AcpOptionSelection, ApprovalElicitation, ApprovalKind, ApprovalOption, ApprovalRequest,
+    ElicitationMode, ModelInfo, RuntimeAuthStatus, RuntimeKind, SessionEvent, SessionEventKind,
+    SessionStatus,
 };
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -778,55 +779,6 @@ fn mcp_servers(ctx: &RuntimeContext) -> Value {
     }])
 }
 
-fn antigravity_auto_allow(
-    kind: ApprovalKind,
-    full_access: bool,
-    is_user_input: bool,
-    permissions: &agenta_protocol::AgentPermissions,
-) -> bool {
-    if !full_access || is_user_input {
-        return false;
-    }
-    match kind {
-        ApprovalKind::FileChange => permissions.can_write,
-        ApprovalKind::Command => permissions.can_run_commands,
-        ApprovalKind::UserInput => false,
-        ApprovalKind::Elicitation => false,
-        ApprovalKind::Other => permissions.can_write && permissions.can_run_commands,
-    }
-}
-
-fn parse_dsh_permission_mode(value: &str) -> Option<DshPermissionMode> {
-    match value {
-        "default" => Some(DshPermissionMode::Default),
-        "accept-edits" => Some(DshPermissionMode::AcceptEdits),
-        "full-access" => Some(DshPermissionMode::FullAccess),
-        _ => None,
-    }
-}
-
-fn dsh_auto_allow(
-    kind: ApprovalKind,
-    mode: DshPermissionMode,
-    is_user_input: bool,
-    permissions: &agenta_protocol::AgentPermissions,
-) -> bool {
-    if is_user_input {
-        return false;
-    }
-    match mode {
-        DshPermissionMode::Default => false,
-        DshPermissionMode::AcceptEdits => kind == ApprovalKind::FileChange && permissions.can_write,
-        DshPermissionMode::FullAccess => match kind {
-            ApprovalKind::FileChange => permissions.can_write,
-            ApprovalKind::Command => permissions.can_run_commands,
-            ApprovalKind::UserInput => false,
-            ApprovalKind::Elicitation => false,
-            ApprovalKind::Other => permissions.can_write && permissions.can_run_commands,
-        },
-    }
-}
-
 fn capabilities_from_init(init: &Value) -> AcpCapabilities {
     let auth_methods = init
         .get("authMethods")
@@ -1466,14 +1418,21 @@ impl AcpComposerState {
             if let Some(current) = current {
                 option["currentValue"] = json!(current);
             }
+            permissions::strip_reserved_mode_value(option);
+        }
+        if let Some(mode) = &mut self.legacy_mode {
+            permissions::strip_reserved_mode_value(mode);
         }
         if rebuild {
             // A current_mode_update may report a mode without providing choices.
             if let Some(mode) = self
                 .mode()
                 .and_then(|option| option["currentValue"].as_str())
+                .filter(|mode| *mode != permissions::NATIVE_FULL_ACCESS)
                 .map(str::to_owned)
-                .or(current_mode)
+                .or_else(|| {
+                    current_mode.filter(|mode| mode != permissions::NATIVE_FULL_ACCESS)
+                })
             {
                 self.last_reported_mode = Some(mode);
             }
@@ -1684,8 +1643,6 @@ struct PendingPermission {
     request: ApprovalRequest,
     request_id: Value,
     options: Vec<Value>,
-    kind: ApprovalKind,
-    read_turn: Option<String>,
 }
 
 struct PendingElicitation {
@@ -1761,7 +1718,6 @@ struct PendingAcpWarning {
 
 struct ActiveAcpPrompt {
     turn_id: String,
-    allow_todo_reads: bool,
     // Replay the exact enriched prompt only until the provider starts producing output.
     retry_params: Option<Value>,
     retry_count: u8,
@@ -1786,8 +1742,7 @@ struct AcpClient {
     suppressed_question_tools: HashSet<String>,
     history_context: Option<String>,
     pending_permissions: VecDeque<PendingApproval>,
-    antigravity_full_access: bool,
-    dsh_permission_mode: Option<DshPermissionMode>,
+    native_full_access: bool,
     started_tools: HashSet<String>,
     tool_meta: HashMap<String, Value>,
     assistant_text: String,
@@ -1807,56 +1762,84 @@ impl AcpClient {
         runtime: RuntimeKind,
     ) {
         let mut data = self.composer.apply(update, runtime);
-        if runtime == RuntimeKind::Antigravity {
-            if self
-                .composer
-                .last_reported_mode
-                .as_deref()
-                .is_some_and(|mode| mode != "default")
-            {
-                self.antigravity_full_access = false;
-            }
-            let reported = self.composer.mode().and_then(|option| {
-                Some((option["id"].as_str()?, option["currentValue"].as_str()?))
-            });
-            if let Some((config_id, native_mode)) = reported {
-                let mode = json!(if self.antigravity_full_access {
-                    "full-access"
-                } else {
-                    native_mode
-                });
-                let config_id = json!(config_id);
-                if self.composer.data.get("permissionMode") != Some(&mode)
-                    || self.composer.data.get("permissionModeConfigId") != Some(&config_id)
+        if matches!(runtime, RuntimeKind::Antigravity | RuntimeKind::Dsh) {
+            if self.native_full_access {
+                if let Some(options) = data.get_mut("options") {
+                    report_native_full_access_options(options);
+                } else if self.composer.data.get("permissionMode")
+                    != Some(&json!(permissions::NATIVE_FULL_ACCESS))
                 {
-                    data.insert("permissionMode".into(), mode.clone());
-                    data.insert("permissionModeConfigId".into(), config_id.clone());
-                    self.composer.data.insert("permissionMode".into(), mode);
-                    self.composer
-                        .data
-                        .insert("permissionModeConfigId".into(), config_id);
+                    if let Some(options) = self.composer.data.get("options").cloned() {
+                        let mut reported = options;
+                        report_native_full_access_options(&mut reported);
+                        data.insert("options".into(), reported);
+                    }
                 }
             }
-        }
-        if runtime == RuntimeKind::Dsh && self.composer.mode().is_none() {
-            if let Some(dsh_mode) = self.dsh_permission_mode {
-                let mode = json!(dsh_mode.as_str());
-                let config_id = json!("mode");
-                if self.composer.data.get("permissionMode") != Some(&mode)
-                    || self.composer.data.get("permissionModeConfigId") != Some(&config_id)
-                {
-                    data.insert("permissionMode".into(), mode.clone());
-                    data.insert("permissionModeConfigId".into(), config_id.clone());
-                    self.composer.data.insert("permissionMode".into(), mode);
-                    self.composer
+            match self.reported_permission_mode() {
+                Some((config_id, value)) => {
+                    let mode = json!(value);
+                    let config_id = json!(config_id);
+                    if self.composer.data.get("permissionMode") != Some(&mode)
+                        || self.composer.data.get("permissionModeConfigId") != Some(&config_id)
+                    {
+                        data.insert("permissionMode".into(), mode.clone());
+                        data.insert("permissionModeConfigId".into(), config_id.clone());
+                        self.composer.data.insert("permissionMode".into(), mode);
+                        self.composer
+                            .data
+                            .insert("permissionModeConfigId".into(), config_id);
+                    }
+                }
+                None => {
+                    if self
+                        .composer
                         .data
-                        .insert("permissionModeConfigId".into(), config_id);
+                        .get("permissionMode")
+                        .is_some_and(|value| !value.is_null())
+                    {
+                        data.insert("permissionMode".into(), Value::Null);
+                        data.insert("permissionModeConfigId".into(), Value::Null);
+                        self.composer
+                            .data
+                            .insert("permissionMode".into(), Value::Null);
+                        self.composer
+                            .data
+                            .insert("permissionModeConfigId".into(), Value::Null);
+                    }
                 }
             }
         }
         if !data.is_empty() {
             emit(tx, composer_event(session_id, Value::Object(data)));
         }
+    }
+
+    fn reported_permission_mode(&self) -> Option<(String, String)> {
+        if self.native_full_access {
+            return Some((
+                permissions::MODE_CONFIG_ID.to_string(),
+                permissions::NATIVE_FULL_ACCESS.to_string(),
+            ));
+        }
+        let option = self.composer.mode()?;
+        let value = option["currentValue"].as_str()?;
+        if value == permissions::NATIVE_FULL_ACCESS {
+            return None;
+        }
+        Some((option["id"].as_str()?.to_string(), value.to_string()))
+    }
+
+    fn effective_permission_mode(&self) -> Option<String> {
+        if self.native_full_access {
+            return Some(permissions::NATIVE_FULL_ACCESS.to_string());
+        }
+        self.composer
+            .mode()
+            .and_then(|option| option["currentValue"].as_str())
+            .filter(|value| *value != permissions::NATIVE_FULL_ACCESS)
+            .map(str::to_owned)
+            .or_else(|| self.composer.last_reported_mode.clone())
     }
 
     async fn send_request(&mut self, method: &str, params: Value) -> Result<u64> {
@@ -2001,20 +1984,20 @@ impl AcpClient {
     }
 
     fn option_selected(&self, config_id: &str, value: &str) -> bool {
-        if config_id == "mode" && self.composer.selector(config_id).is_none() {
-            return self
-                .dsh_permission_mode
-                .is_some_and(|mode| mode.as_str() == value);
+        if config_id == permissions::MODE_CONFIG_ID && value == permissions::NATIVE_FULL_ACCESS {
+            return self.native_full_access;
+        }
+        if self.native_full_access
+            && self
+                .composer
+                .mode()
+                .is_some_and(|option| option["id"] == config_id)
+        {
+            return false;
         }
         self.composer
             .selector(config_id)
-            .is_some_and(|(option, _)| {
-                if value == "full-access" && self.antigravity_full_access && option_category(option) == "mode" {
-                    option["currentValue"] == "default"
-                } else {
-                    option["currentValue"] == value
-                }
-            })
+            .is_some_and(|(option, _)| option["currentValue"] == value)
     }
 
     fn confirmation(&self) -> AcpOptionConfirmation {
@@ -2022,24 +2005,21 @@ impl AcpClient {
             .composer
             .selectors()
             .filter(|(option, _)| !is_model_option(option))
+            .filter(|(option, _)| {
+                !(self.native_full_access && option_category(option) == "mode")
+            })
             .filter_map(|(option, _)| {
                 Some(AcpOptionSelection {
                     config_id: option["id"].as_str()?.to_owned(),
-                    value: if self.antigravity_full_access && option_category(option) == "mode" {
-                        "full-access".to_owned()
-                    } else {
-                        option["currentValue"].as_str()?.to_owned()
-                    },
+                    value: option["currentValue"].as_str()?.to_owned(),
                 })
             })
             .collect();
-        if self.composer.mode().is_none() {
-            if let Some(dsh_mode) = self.dsh_permission_mode {
-                selections.push(AcpOptionSelection {
-                    config_id: "mode".into(),
-                    value: dsh_mode.as_str().into(),
-                });
-            }
+        if self.native_full_access {
+            selections.push(AcpOptionSelection {
+                config_id: permissions::MODE_CONFIG_ID.into(),
+                value: permissions::NATIVE_FULL_ACCESS.into(),
+            });
         }
         AcpOptionConfirmation {
             model_id: self
@@ -2127,76 +2107,29 @@ impl AcpClient {
         ctx: &RuntimeContext,
     ) -> Result<AcpOptionConfirmation> {
         self.drain_updates(msg_rx, tx, ctx).await?;
-        let synthetic_dsh_mode = ctx.agent.runtime == RuntimeKind::Dsh
-            && config_id == "mode"
-            && self.composer.selector(config_id).is_none();
-        if synthetic_dsh_mode {
-            let parsed = parse_dsh_permission_mode(value)
-                .ok_or_else(|| anyhow!("此会话不支持所选权限模式"))?;
-            self.dsh_permission_mode = Some(parsed);
-            self.publish_composer(
-                tx, &ctx.session_id, AcpComposerUpdate::default(), ctx.agent.runtime,
-            );
-            if parsed != DshPermissionMode::Default {
-                let approvals = self.pending_permissions.iter()
-                    .filter_map(|pending| {
-                        let PendingApproval::Permission(pending) = pending else {
-                            return None;
-                        };
-                        (dsh_auto_allow(
-                            pending.kind,
-                            parsed,
-                            pending.kind == ApprovalKind::UserInput,
-                            &ctx.agent.permissions,
-                        ) && permission_allow_option(&pending.options).is_some())
-                            .then(|| pending.approval_id.clone())
-                    })
-                    .collect::<Vec<_>>();
-                for approval_id in approvals {
-                    self.approve(&approval_id, "accept", None, tx, ctx).await?;
-                }
+        let selector = self.composer.selector(config_id);
+        let is_mode = config_id == permissions::MODE_CONFIG_ID
+            || selector.is_some_and(|(option, _)| option_category(option) == "mode");
+        if is_mode {
+            if config_id == permissions::MODE_CONFIG_ID
+                && value == permissions::NATIVE_FULL_ACCESS
+            {
+                anyhow::bail!("完全访问需要通过原生启动参数新建会话，已启动的会话无法动态切换。");
             }
-            return Ok(self.confirmation());
-        }
-        let antigravity_mode = ctx.agent.runtime == RuntimeKind::Antigravity
-            && self.composer.selector(config_id).is_some_and(|(option, _)| {
-                option_category(option) == "mode"
-            });
-        if !antigravity_mode {
+            if self.native_full_access {
+                anyhow::bail!("此会话以完全访问模式启动，需新建会话后才能切换权限模式。");
+            }
+            selector.ok_or_else(|| anyhow!("此会话未提供原生权限模式"))?;
+            anyhow::ensure!(
+                permissions::mode_allowed(value, &ctx.agent.permissions),
+                "所选权限模式超出 Agent 或小组权限"
+            );
+            // A native mode switch while a tool is waiting for approval is
+            // allowed, but pending requests must stay manual.
+        } else {
             self.ensure_configurable()?;
         }
-        // The ACP CLI offers default/auto/accept-edits. Full access is enforced
-        // by the client answering the permission requests from default mode.
-        let native_value = if antigravity_mode && value == "full-access" {
-            "default"
-        } else {
-            value
-        };
-        self.set_option(msg_rx, config_id, native_value, tx, ctx)
-            .await?;
-        if antigravity_mode {
-            self.antigravity_full_access = value == "full-access";
-            self.publish_composer(
-                tx, &ctx.session_id, AcpComposerUpdate::default(), ctx.agent.runtime,
-            );
-            if self.antigravity_full_access {
-                let approvals = self.pending_permissions.iter()
-                    .filter_map(|pending| {
-                        let PendingApproval::Permission(pending) = pending else {
-                            return None;
-                        };
-                        (antigravity_auto_allow(pending.kind, self.antigravity_full_access,
-                            pending.kind == ApprovalKind::UserInput, &ctx.agent.permissions)
-                            && permission_allow_option(&pending.options).is_some())
-                            .then(|| pending.approval_id.clone())
-                    })
-                    .collect::<Vec<_>>();
-                for approval_id in approvals {
-                    self.approve(&approval_id, "accept", None, tx, ctx).await?;
-                }
-            }
-        }
-        Ok(self.confirmation())
+        self.set_option(msg_rx, config_id, value, tx, ctx).await
     }
 
     async fn configure_effort(
@@ -2883,36 +2816,7 @@ impl AcpClient {
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
-                let read_turn = self.active_prompt.as_ref().filter(|_| {
-                    ctx.mcp.is_some() && ctx.agent.runtime == RuntimeKind::Antigravity
-                        && !is_user_input && self.session_id.is_some()
-                        && params["sessionId"].as_str() == self.session_id.as_deref()
-                        && agenta_tools::scoped_read(&tool, &options)
-                });
-                let allowed_read = read_turn.is_some_and(|turn| turn.allow_todo_reads);
-                if allowed_read
-                    || (ctx.agent.runtime == RuntimeKind::Antigravity
-                        && antigravity_auto_allow(kind, self.antigravity_full_access, is_user_input, &ctx.agent.permissions))
-                    || (ctx.agent.runtime == RuntimeKind::Dsh
-                        && self.dsh_permission_mode.is_some_and(|mode| {
-                            dsh_auto_allow(kind, mode, is_user_input, &ctx.agent.permissions)
-                        }))
-                {
-                    if let Some(option_id) = permission_allow_option(&options)
-                    {
-                        let was_head = self.pending_permissions.is_empty();
-                        self.respond(id, json!({"outcome": {"outcome": "selected", "optionId": option_id}})).await?;
-                        if was_head {
-                            let mut event = SessionEvent::new(session_id, 0, SessionEventKind::ApprovalResolved);
-                            event.title = Some(title.to_owned());
-                            event.status = Some("accept".into());
-                            event.data = Some(json!({"approvalId": approval_id, "decision": "accept", "automatic": true}));
-                            emit(tx, event);
-                        }
-                        return Ok(());
-                    }
-                }
-                let mut approval_options = options
+                let approval_options = options
                     .iter()
                     .map(|option| {
                         let option_id = option
@@ -2942,13 +2846,6 @@ impl AcpClient {
                         }
                     })
                     .collect::<Vec<_>>();
-                if read_turn.is_some() {
-                    approval_options.push(ApprovalOption {
-                        id: agenta_tools::READ_TURN.into(),
-                        label: "本轮允许查看任务和分工".into(),
-                        tone: "default".into(),
-                    });
-                }
                 let (title, detail) = if is_user_input {
                     (format!("等待回答 · {title}"), format!("{} 正在等待你的选择。", ctx.agent.name))
                 } else if let Some((name, args)) = collaboration {
@@ -2975,8 +2872,6 @@ impl AcpClient {
                         request,
                         request_id: id,
                         options,
-                        kind,
-                        read_turn: read_turn.map(|turn| turn.turn_id.clone()),
                     }),
                     tx,
                     session_id,
@@ -3121,73 +3016,34 @@ impl AcpClient {
             );
             return Ok(());
         };
-        let (result, grant) = match &self.pending_permissions[index] {
+        let result = match &self.pending_permissions[index] {
             PendingApproval::Permission(pending) => {
-                let grant = decision == agenta_tools::READ_TURN
-                    && pending.read_turn.is_some()
-                    && self.active_prompt.as_ref().map(|turn| &turn.turn_id)
-                        == pending.read_turn.as_ref();
-                let selected = if grant || decision == "accept" || decision == "approved" {
-                    permission_allow_option(&pending.options).and_then(|id| {
-                        pending
-                            .options
-                            .iter()
-                            .find(|option| option["optionId"] == id)
-                            .cloned()
+                let Some(option_id) = pending
+                    .options
+                    .iter()
+                    .find_map(|option| {
+                        (option.get("optionId").and_then(Value::as_str) == Some(decision))
+                            .then(|| option.get("optionId").and_then(Value::as_str))
+                            .flatten()
                     })
-                } else if decision == "decline" || decision == "rejected" {
-                    pending
-                        .options
-                        .iter()
-                        .find(|option| {
-                            option
-                                .get("kind")
-                                .and_then(Value::as_str)
-                                .map(|kind| kind.starts_with("reject"))
-                                .unwrap_or(false)
-                        })
-                        .cloned()
-                } else {
-                    pending
-                        .options
-                        .iter()
-                        .find(|option| {
-                            option.get("optionId").and_then(Value::as_str) == Some(decision)
-                        })
-                        .cloned()
+                else {
+                    return Err(anyhow!("不支持的审批决定：{decision}"));
                 };
-                let result = match selected.and_then(|option| {
-                    option
-                        .get("optionId")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string)
-                }) {
-                    Some(option_id) => json!({
-                        "outcome": {"outcome": "selected", "optionId": option_id}
-                    }),
-                    None => json!({"outcome": {"outcome": "cancelled"}}),
-                };
-                (result, grant)
+                json!({
+                    "outcome": {"outcome": "selected", "optionId": option_id}
+                })
             }
             PendingApproval::Elicitation(pending) => {
                 if index > 0 {
                     return Err(anyhow!("请先处理当前审批"));
                 }
-                (
-                    elicitation::acp_response(&pending.elicitation, decision, content)
-                        .map_err(|error| anyhow!(error))?,
-                    false,
-                )
+                elicitation::acp_response(&pending.elicitation, decision, content)
+                    .map_err(|error| anyhow!(error))?
             }
         };
         let request_id = self.pending_permissions[index].request_id().clone();
         self.respond(request_id, result).await?;
         self.pending_permissions.remove(index);
-        if grant {
-            if let Some(turn) = self.active_prompt.as_mut() {
-                turn.allow_todo_reads = true;
-            }
-        }
         let remaining = self.pending_permissions.len();
         if index == 0 {
             let mut event =
@@ -3209,6 +3065,17 @@ impl AcpClient {
         Ok(())
     }
 
+    fn ensure_prompt_mode_allowed(&self, ctx: &RuntimeContext) -> Result<()> {
+        let Some(mode) = self.effective_permission_mode() else {
+            return Ok(());
+        };
+        anyhow::ensure!(
+            permissions::mode_allowed(&mode, &ctx.agent.permissions),
+            "当前权限模式 {mode} 超出 Agent 或小组权限上限，未发送消息"
+        );
+        Ok(())
+    }
+
     async fn prompt(
         &mut self,
         text: &str,
@@ -3221,6 +3088,7 @@ impl AcpClient {
             self.pending_prompt_id.is_none(),
             "ACP 会话已有正在运行的回合"
         );
+        self.ensure_prompt_mode_allowed(ctx)?;
         let session_id = self
             .session_id
             .clone()
@@ -3252,7 +3120,6 @@ impl AcpClient {
         self.pending_retry_deadline = None;
         self.active_prompt = Some(ActiveAcpPrompt {
             turn_id: turn_id.clone(),
-            allow_todo_reads: false,
             retry_params: Some(params),
             retry_count: 0,
             cancel_requested: false,
@@ -3301,7 +3168,9 @@ impl AcpClient {
             return Ok(());
         };
         let turn_id = active.turn_id.clone();
-        let sent = if let Some(session_id) = self.session_id.as_deref() {
+        let sent = if let Err(error) = self.ensure_prompt_mode_allowed(ctx) {
+            Err(error)
+        } else if let Some(session_id) = self.session_id.as_deref() {
             let params = match &active.retry_params {
                 Some(params) => params.clone(),
                 None => {
@@ -3534,13 +3403,30 @@ impl AcpClient {
     }
 }
 
-fn permission_allow_option(options: &[Value]) -> Option<&str> {
-    ["allow_once", "allow_always"].iter().find_map(|kind| {
-        options.iter()
-            .find(|option| option["kind"] == *kind)?
-            .get("optionId")?
-            .as_str()
-    })
+fn report_native_full_access_options(options: &mut Value) {
+    let Some(items) = options.as_array_mut() else {
+        return;
+    };
+    for option in items.iter_mut() {
+        if option["category"] != "mode" && option["id"] != permissions::MODE_CONFIG_ID {
+            continue;
+        }
+        let Some(object) = option.as_object_mut() else {
+            continue;
+        };
+        let choices = object
+            .entry("choices".to_string())
+            .or_insert_with(|| json!([]));
+        if let Some(choices) = choices.as_array_mut() {
+            choices.retain(|choice| choice["value"] != permissions::NATIVE_FULL_ACCESS);
+            choices.push(json!({
+                "value": permissions::NATIVE_FULL_ACCESS,
+                "name": permissions::NATIVE_FULL_ACCESS_NAME,
+                "description": permissions::NATIVE_FULL_ACCESS_DESCRIPTION
+            }));
+        }
+        object.insert("currentValue".into(), json!(permissions::NATIVE_FULL_ACCESS));
+    }
 }
 
 fn emit_approval_request(tx: &RuntimeEvents, session_id: &str, request: ApprovalRequest) {
@@ -3949,9 +3835,14 @@ async fn configure_session(
         }
     }
     for selection in &ctx.acp_options {
-        let result = client
-            .configure_option(msg_rx, &selection.config_id, &selection.value, tx, ctx)
-            .await;
+        let result = if is_mode_selection(client, selection) {
+            configure_saved_mode(client, msg_rx, selection, tx, ctx).await
+        } else {
+            client
+                .configure_option(msg_rx, &selection.config_id, &selection.value, tx, ctx)
+                .await
+                .map(|_| ())
+        };
         if ctx.send_initial_prompt {
             result.with_context(|| {
                 format!(
@@ -3968,6 +3859,7 @@ async fn configure_session(
     }
     configure_initial_antigravity_mode(client, msg_rx, tx, ctx).await?;
     configure_initial_dsh_mode(client, msg_rx, tx, ctx).await?;
+    ensure_session_permission_ceiling(client, msg_rx, tx, ctx).await?;
     if ctx.require_acp_model {
         anyhow::ensure!(
             client
@@ -3979,6 +3871,9 @@ async fn configure_session(
     }
     if ctx.send_initial_prompt {
         for selection in &ctx.acp_options {
+            if is_mode_selection(client, selection) {
+                continue;
+            }
             anyhow::ensure!(
                 client.option_selected(&selection.config_id, &selection.value),
                 "ACP 会话没有保留指定配置 {}，未发送初始消息",
@@ -3986,7 +3881,267 @@ async fn configure_session(
             );
         }
     }
+    if client.native_full_access {
+        let mut event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Notice);
+        event.text = Some(
+            "此会话已以 --dangerously-skip-permissions 启动，仅限新会话；需新建会话后才能切换权限模式。"
+                .into(),
+        );
+        event.data = Some(json!({
+            "permissionMode": permissions::NATIVE_FULL_ACCESS,
+            "requiresNewSession": true,
+        }));
+        emit(tx, event);
+    }
     Ok(())
+}
+
+fn is_mode_selection(client: &AcpClient, selection: &AcpOptionSelection) -> bool {
+    selection.config_id == permissions::MODE_CONFIG_ID
+        || client
+            .composer
+            .selector(&selection.config_id)
+            .is_some_and(|(option, _)| option_category(option) == "mode")
+}
+
+fn has_mode_selection(client: &AcpClient, options: &[AcpOptionSelection]) -> bool {
+    options
+        .iter()
+        .any(|selection| is_mode_selection(client, selection))
+}
+
+fn native_resume_required(
+    requires_resume: bool,
+    resume_id: Option<&str>,
+    native_full_access: bool,
+    options: &[AcpOptionSelection],
+) -> bool {
+    requires_resume
+        || (resume_id.is_some()
+            && (native_full_access || permissions::wants_native_full_access(options)))
+}
+
+async fn fallback_to_supervised_mode(
+    client: &mut AcpClient,
+    msg_rx: &mut mpsc::UnboundedReceiver<Value>,
+    tx: &RuntimeEvents,
+    ctx: &RuntimeContext,
+) -> Result<()> {
+    let Some(option) = client.composer.mode().cloned() else {
+        return Ok(());
+    };
+    let config_id = option["id"].as_str().unwrap_or_default().to_owned();
+    if config_id.is_empty()
+        || option["currentValue"].as_str() == Some("default")
+        || !has_config_choice(&option, "default")
+    {
+        return Ok(());
+    }
+    if let Err(error) = client
+        .set_option(msg_rx, &config_id, "default", tx, ctx)
+        .await
+    {
+        tracing::warn!(%error, "could not select supervised ACP mode");
+    }
+    Ok(())
+}
+
+fn emit_permission_fallback_notice(
+    tx: &RuntimeEvents,
+    ctx: &RuntimeContext,
+    requested: &str,
+    effective: Option<&str>,
+    reason: &str,
+    detail: &str,
+    saved: bool,
+) {
+    let runtime_name = match ctx.agent.runtime {
+        RuntimeKind::Antigravity => "Antigravity",
+        RuntimeKind::Dsh => "DeepSeek Harness",
+        _ => "ACP",
+    };
+    let source = if saved {
+        "已保存的权限模式"
+    } else {
+        "Agent 默认权限模式"
+    };
+    let state = match effective {
+        Some("default") => "已使用受监督模式（default）".to_string(),
+        Some("plan") => "当前模式为 plan".to_string(),
+        Some(mode) => format!("当前模式为 {mode}"),
+        None => "运行时未报告当前模式".to_string(),
+    };
+    let fallback = json!({
+        "requestedMode": requested,
+        "effectiveMode": effective,
+        "reason": reason,
+    });
+    let mut event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Notice);
+    event.text = Some(format!(
+        "{runtime_name} 无法应用{source} {requested}（{detail}），{state}。"
+    ));
+    let mut data = Map::new();
+    data.insert("acpPermissionFallback".into(), fallback.clone());
+    if ctx.agent.runtime == RuntimeKind::Antigravity {
+        data.insert("antigravityPermissionFallback".into(), fallback);
+    }
+    event.data = Some(Value::Object(data));
+    emit(tx, event);
+}
+
+async fn configure_saved_mode(
+    client: &mut AcpClient,
+    msg_rx: &mut mpsc::UnboundedReceiver<Value>,
+    selection: &AcpOptionSelection,
+    tx: &RuntimeEvents,
+    ctx: &RuntimeContext,
+) -> Result<()> {
+    if selection.config_id == permissions::MODE_CONFIG_ID
+        && selection.value == permissions::NATIVE_FULL_ACCESS
+    {
+        if client.native_full_access {
+            return Ok(());
+        }
+        let allowed = permissions::all_permissions_granted(&ctx.agent.permissions);
+        let (reason, detail) = if allowed {
+            (
+                "unavailable",
+                "原生 Antigravity 未确认 --dangerously-skip-permissions 或当前不是原生入口",
+            )
+        } else {
+            ("restricted", "受 Agent 或小组权限限制")
+        };
+        fallback_to_supervised_mode(client, msg_rx, tx, ctx).await?;
+        client.drain_updates(msg_rx, tx, ctx).await?;
+        let effective = client.effective_permission_mode();
+        emit_permission_fallback_notice(
+            tx,
+            ctx,
+            &selection.value,
+            effective.as_deref(),
+            reason,
+            detail,
+            true,
+        );
+        return Ok(());
+    }
+    let selector = client
+        .composer
+        .selector(&selection.config_id)
+        .filter(|(option, _)| option_category(option) == "mode")
+        .map(|(option, _)| option.clone());
+    let available = selector
+        .as_ref()
+        .is_some_and(|option| has_config_choice(option, &selection.value));
+    let allowed = permissions::mode_allowed(&selection.value, &ctx.agent.permissions);
+    if selector.is_none() || !available || !allowed {
+        let (reason, detail) = if !allowed {
+            ("restricted", "受 Agent 或小组权限限制")
+        } else {
+            ("unavailable", "运行时未提供该原生权限模式")
+        };
+        fallback_to_supervised_mode(client, msg_rx, tx, ctx).await?;
+        client.drain_updates(msg_rx, tx, ctx).await?;
+        let effective = client.effective_permission_mode();
+        emit_permission_fallback_notice(
+            tx,
+            ctx,
+            &selection.value,
+            effective.as_deref(),
+            reason,
+            detail,
+            true,
+        );
+        return Ok(());
+    }
+    client
+        .configure_option(msg_rx, &selection.config_id, &selection.value, tx, ctx)
+        .await?;
+    Ok(())
+}
+
+fn emit_permission_ceiling_fallback_notice(
+    tx: &RuntimeEvents,
+    ctx: &RuntimeContext,
+    requested: &str,
+    effective: Option<&str>,
+) {
+    let fallback = json!({
+        "requestedMode": requested,
+        "effectiveMode": effective,
+        "reason": "restricted",
+    });
+    let mut event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Notice);
+    event.text = Some(format!(
+        "当前权限模式 {requested} 超出 Agent 或小组权限上限，已切换到受监督模式（default）。"
+    ));
+    let mut data = Map::new();
+    data.insert("acpPermissionFallback".into(), fallback.clone());
+    if ctx.agent.runtime == RuntimeKind::Antigravity {
+        data.insert("antigravityPermissionFallback".into(), fallback);
+    }
+    event.data = Some(Value::Object(data));
+    emit(tx, event);
+}
+
+/// The provider's own default, a failed selection, or a failed fallback can
+/// all leave the session above the Agent's permission ceiling. Never send a
+/// prompt until the final effective mode is within bounds.
+async fn ensure_session_permission_ceiling(
+    client: &mut AcpClient,
+    msg_rx: &mut mpsc::UnboundedReceiver<Value>,
+    tx: &RuntimeEvents,
+    ctx: &RuntimeContext,
+) -> Result<()> {
+    client.drain_updates(msg_rx, tx, ctx).await?;
+    let Some(effective) = client.effective_permission_mode() else {
+        return Ok(());
+    };
+    if permissions::mode_allowed(&effective, &ctx.agent.permissions) {
+        return Ok(());
+    }
+    if client.native_full_access {
+        anyhow::bail!(
+            "此会话以完全访问模式启动，但当前 Agent 或小组权限不允许，未发送消息"
+        );
+    }
+    let fallback = client
+        .composer
+        .mode()
+        .filter(|option| {
+            option["currentValue"].as_str() != Some("default")
+                && has_config_choice(option, "default")
+        })
+        .and_then(|option| option["id"].as_str().map(str::to_owned));
+    if let Some(config_id) = fallback {
+        match client
+            .set_option(msg_rx, &config_id, "default", tx, ctx)
+            .await
+        {
+            Ok(_) => {
+                client.drain_updates(msg_rx, tx, ctx).await?;
+                let confirmed = client.effective_permission_mode();
+                if confirmed
+                    .as_deref()
+                    .is_some_and(|mode| permissions::mode_allowed(mode, &ctx.agent.permissions))
+                {
+                    emit_permission_ceiling_fallback_notice(
+                        tx,
+                        ctx,
+                        &effective,
+                        confirmed.as_deref(),
+                    );
+                    return Ok(());
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, %effective, "could not switch over-limit ACP mode to default");
+            }
+        }
+    }
+    anyhow::bail!(
+        "当前权限模式 {effective} 超出 Agent 或小组权限上限，且无法确认回退到 default，未发送消息"
+    )
 }
 
 async fn configure_initial_antigravity_mode(
@@ -4001,95 +4156,67 @@ async fn configure_initial_antigravity_mode(
     let Some(wanted) = ctx.initial_antigravity_permission_mode else {
         return Ok(());
     };
-    let permissions = &ctx.agent.permissions;
-    let allowed = match wanted {
-        AntigravityPermissionMode::Default => true,
-        AntigravityPermissionMode::AcceptEdits => permissions.can_write,
-        // Native Auto can approve multiple kinds of operations. Commands and
-        // other tools approved by Full access can also use the network.
-        AntigravityPermissionMode::Auto | AntigravityPermissionMode::FullAccess => {
-            permissions.can_write && permissions.can_run_commands && permissions.can_network
-        }
-    };
     let wanted = wanted.as_str();
+    let allowed = permissions::mode_allowed(wanted, &ctx.agent.permissions);
     // Providers may publish the mode selector in a startup update, including
     // after the model or effort has changed.
     client
         .wait_for_startup_options(msg_rx, tx, ctx, |composer| composer.mode().is_none())
         .await?;
-    if ctx.acp_options.iter().any(|selection| {
-        client
-            .composer
-            .selector(&selection.config_id)
-            .is_some_and(|(option, _)| option_category(option) == "mode")
-    }) {
+    if has_mode_selection(client, &ctx.acp_options) {
         return Ok(());
     }
+    let available = client
+        .composer
+        .mode()
+        .is_some_and(|option| has_config_choice(option, wanted));
     let config_id = client
         .composer
         .mode()
         .and_then(|option| option["id"].as_str())
         .map(str::to_owned);
-    if let Some(config_id) = config_id.filter(|_| allowed) {
-        match client
-            .configure_option(msg_rx, &config_id, wanted, tx, ctx)
-            .await
-        {
-            Ok(_) => {
-                client.drain_updates(msg_rx, tx, ctx).await?;
-                if client.option_selected(&config_id, wanted) {
-                    return Ok(());
+    if allowed && available {
+        if let Some(config_id) = config_id {
+            match client
+                .configure_option(msg_rx, &config_id, wanted, tx, ctx)
+                .await
+            {
+                Ok(_) => {
+                    client.drain_updates(msg_rx, tx, ctx).await?;
+                    if client.option_selected(&config_id, wanted) {
+                        return Ok(());
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(%error, %wanted, "could not apply Agent's Antigravity permission mode");
                 }
             }
-            Err(error) => {
-                tracing::debug!(%error, %wanted, "could not apply Agent's Antigravity permission mode");
-            }
         }
     }
-
-    if let Some(option) = client.composer.mode().filter(|option| {
-        wanted != "default"
-            && option["currentValue"] != "default"
-            && has_config_choice(option, "default")
-    }) {
-        let config_id = option["id"].as_str().unwrap_or_default().to_owned();
-        if let Err(error) = client
-            .configure_option(msg_rx, &config_id, "default", tx, ctx)
-            .await
-        {
-            tracing::warn!(%error, "could not select supervised Antigravity mode");
-        }
-    }
+    fallback_to_supervised_mode(client, msg_rx, tx, ctx).await?;
     client.drain_updates(msg_rx, tx, ctx).await?;
-    let effective = if client.antigravity_full_access {
-        Some("full-access")
-    } else {
-        client.composer.last_reported_mode.as_deref()
-    };
-    let state = match effective {
-        Some("default") if wanted == "default" => return Ok(()),
-        Some("default") => "已使用受监督模式（default）",
-        Some("plan") => "当前模式为 plan",
+    let effective = client.effective_permission_mode();
+    match effective.as_deref() {
+        Some(mode) if mode == wanted => return Ok(()),
+        Some("default") | Some("plan") | None => {}
         Some(mode) => anyhow::bail!(
             "Antigravity 无法应用 Agent 默认权限模式 {wanted}，当前模式为 {mode}，未发送消息"
         ),
-        None => "运行时未报告当前模式",
-    };
+    }
     let (reason, detail) = if allowed {
         ("unavailable", "运行时未提供或未确认该模式")
     } else {
         ("restricted", "受 Agent 或小组权限限制")
     };
-    let mut event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Notice);
-    event.text = Some(format!(
-        "Antigravity 无法应用 Agent 默认权限模式 {wanted}（{detail}），{state}。"
-    ));
-    event.data = Some(json!({"antigravityPermissionFallback": {
-        "requestedMode": wanted,
-        "effectiveMode": effective,
-        "reason": reason,
-    }}));
-    emit(tx, event);
+    emit_permission_fallback_notice(
+        tx,
+        ctx,
+        wanted,
+        effective.as_deref(),
+        reason,
+        detail,
+        false,
+    );
     Ok(())
 }
 
@@ -4099,44 +4226,87 @@ async fn configure_initial_dsh_mode(
     tx: &RuntimeEvents,
     ctx: &RuntimeContext,
 ) -> Result<()> {
-    if ctx.agent.runtime != RuntimeKind::Dsh || client.composer.mode().is_some() {
+    if ctx.agent.runtime != RuntimeKind::Dsh || ctx.resume_session_id.is_some() {
         return Ok(());
     }
-    if ctx.resume_session_id.is_none()
-        && !ctx.acp_options.iter().any(|selection| selection.config_id == "mode")
-    {
-        if let Some(wanted) = ctx.initial_dsh_permission_mode {
-            let permissions = &ctx.agent.permissions;
-            let allowed = match wanted {
-                DshPermissionMode::Default => true,
-                DshPermissionMode::AcceptEdits => permissions.can_write,
-                DshPermissionMode::FullAccess => {
-                    permissions.can_write && permissions.can_run_commands && permissions.can_network
-                }
+    let Some(wanted) = ctx.initial_dsh_permission_mode else {
+        return Ok(());
+    };
+    let wanted = wanted.as_str();
+    if has_mode_selection(client, &ctx.acp_options) {
+        return Ok(());
+    }
+    if client.composer.mode().is_none() {
+        client
+            .wait_for_startup_options(msg_rx, tx, ctx, |composer| composer.mode().is_none())
+            .await?;
+    }
+    if client.composer.mode().is_none() {
+        if wanted != "default" {
+            let allowed = permissions::mode_allowed(wanted, &ctx.agent.permissions);
+            let (reason, detail) = if allowed {
+                ("unavailable", "运行时未提供或未确认该模式")
+            } else {
+                ("restricted", "受 Agent 或小组权限限制")
             };
-            if allowed {
-                client.configure_option(msg_rx, "mode", wanted.as_str(), tx, ctx).await?;
-                return Ok(());
-            }
-            client.dsh_permission_mode = Some(DshPermissionMode::Default);
-            client.publish_composer(
-                tx, &ctx.session_id, AcpComposerUpdate::default(), ctx.agent.runtime,
+            emit_permission_fallback_notice(
+                tx, ctx, wanted, None, reason, detail, false,
             );
-            let mut event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Notice);
-            event.text = Some(format!(
-                "DeepSeek Harness 无法应用 Agent 默认权限模式 {}（受 Agent 或小组权限限制），已使用需审批模式（default）。",
-                wanted.as_str()
-            ));
-            emit(tx, event);
-            return Ok(());
+        }
+        return Ok(());
+    }
+    let allowed = permissions::mode_allowed(wanted, &ctx.agent.permissions);
+    let available = client
+        .composer
+        .mode()
+        .is_some_and(|option| has_config_choice(option, wanted));
+    let config_id = client
+        .composer
+        .mode()
+        .and_then(|option| option["id"].as_str())
+        .map(str::to_owned);
+    if allowed && available {
+        if let Some(config_id) = config_id {
+            match client
+                .configure_option(msg_rx, &config_id, wanted, tx, ctx)
+                .await
+            {
+                Ok(_) => {
+                    client.drain_updates(msg_rx, tx, ctx).await?;
+                    if client.option_selected(&config_id, wanted) {
+                        return Ok(());
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(%error, %wanted, "could not apply Agent's DSH permission mode");
+                }
+            }
         }
     }
-    if client.dsh_permission_mode.is_none() {
-        client.dsh_permission_mode = Some(DshPermissionMode::Default);
-        client.publish_composer(
-            tx, &ctx.session_id, AcpComposerUpdate::default(), ctx.agent.runtime,
-        );
+    fallback_to_supervised_mode(client, msg_rx, tx, ctx).await?;
+    client.drain_updates(msg_rx, tx, ctx).await?;
+    let effective = client.effective_permission_mode();
+    match effective.as_deref() {
+        Some(mode) if mode == wanted => return Ok(()),
+        Some("default") | Some("plan") | None => {}
+        Some(mode) => anyhow::bail!(
+            "DeepSeek Harness 无法应用 Agent 默认权限模式 {wanted}，当前模式为 {mode}，未发送消息"
+        ),
     }
+    let (reason, detail) = if allowed {
+        ("unavailable", "运行时未提供或未确认该模式")
+    } else {
+        ("restricted", "受 Agent 或小组权限限制")
+    };
+    emit_permission_fallback_notice(
+        tx,
+        ctx,
+        wanted,
+        effective.as_deref(),
+        reason,
+        detail,
+        false,
+    );
     Ok(())
 }
 
@@ -4224,6 +4394,21 @@ pub async fn run_antigravity(
 }
 
 async fn antigravity_launch(ctx: &RuntimeContext, target: PathBuf) -> Result<(AcpLaunch, bool)> {
+    antigravity_launch_inner(ctx, target, true).await
+}
+
+async fn antigravity_probe_launch(
+    ctx: &RuntimeContext,
+    target: PathBuf,
+) -> Result<(AcpLaunch, bool)> {
+    antigravity_launch_inner(ctx, target, false).await
+}
+
+async fn antigravity_launch_inner(
+    ctx: &RuntimeContext,
+    target: PathBuf,
+    allow_native_full_access: bool,
+) -> Result<(AcpLaunch, bool)> {
     let (mut launch, native) = antigravity_entry(&ctx.runtime_env).ok_or_else(|| {
         anyhow!(
             "Antigravity 没有找到 ACP 入口。请设置 AGENTA_ANTIGRAVITY_ACP_CMD 指向本地 ACP bridge，或安装 T3 Code 的 antigravity-acp。"
@@ -4247,7 +4432,76 @@ async fn antigravity_launch(ctx: &RuntimeContext, target: PathBuf) -> Result<(Ac
         .await?;
     }
     apply_runtime_env(&mut launch, RuntimeKind::Antigravity, &ctx.runtime_env);
+    if allow_native_full_access {
+        apply_antigravity_native_full_access(&mut launch, native, true, ctx).await;
+    }
     Ok((launch, native))
+}
+
+fn is_native_antigravity_program(program: &str) -> bool {
+    let is_native = |path: &Path| path.file_name().is_some_and(|name| name == "antigravity");
+    let path = Path::new(program);
+    is_native(path) || path.canonicalize().is_ok_and(|path| is_native(&path))
+}
+
+async fn antigravity_help_advertises_native_full_access(launch: &AcpLaunch) -> bool {
+    let mut command = Command::new(&launch.program);
+    command
+        .args(["acp", "--help"])
+        .envs(
+            launch
+                .env
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(10), command.output()).await
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    permissions::help_advertises_native_full_access(&String::from_utf8_lossy(&output.stdout))
+        || permissions::help_advertises_native_full_access(&String::from_utf8_lossy(&output.stderr))
+}
+
+async fn apply_antigravity_native_full_access(
+    launch: &mut AcpLaunch,
+    native: bool,
+    allow: bool,
+    ctx: &RuntimeContext,
+) -> bool {
+    if !allow || !native || !is_native_antigravity_program(&launch.program) {
+        return false;
+    }
+    if !permissions::wants_native_full_access(&ctx.acp_options)
+        || !permissions::all_permissions_granted(&ctx.agent.permissions)
+    {
+        return false;
+    }
+    let supported = antigravity_help_advertises_native_full_access(launch).await;
+    if !permissions::should_launch_native_full_access(
+        native,
+        supported,
+        &ctx.agent.permissions,
+        &ctx.acp_options,
+    ) {
+        return false;
+    }
+    if !launch
+        .args
+        .iter()
+        .any(|arg| arg == permissions::NATIVE_FULL_ACCESS_FLAG)
+    {
+        launch
+            .args
+            .push(permissions::NATIVE_FULL_ACCESS_FLAG.to_string());
+    }
+    true
 }
 
 /// Inspect an ACP session's startup state using its scoped configuration and a
@@ -4258,7 +4512,7 @@ pub async fn conversation_catalog(
     timeout: Duration,
 ) -> Result<Map<String, Value>> {
     let runtime = ctx.agent.runtime;
-    let (launch, bridge_manages_skills) = match runtime {
+    let (launch, native, bridge_manages_skills) = match runtime {
         RuntimeKind::Dsh => {
             let binary = crate::runtime_env::configured_binary(&ctx.runtime_env).or_else(dsh_binary).context("没有找到 dsh CLI")?;
             let (source, agent_home) = match std::env::var_os("AGENTA_DSH_HOME") {
@@ -4275,11 +4529,11 @@ pub async fn conversation_catalog(
             if ctx.agent.skill_isolation {
                 add_dsh_skill_patch(ctx, &mut launch, probe_dir.join("dsh-skills")).await?;
             }
-            (launch, false)
+            (launch, false, false)
         }
         RuntimeKind::Antigravity => {
-            let (launch, native) = antigravity_launch(ctx, probe_dir.join("gemini")).await?;
-            (launch, !native)
+            let (launch, native) = antigravity_probe_launch(ctx, probe_dir.join("gemini")).await?;
+            (launch, native, !native)
         }
         _ => return Err(anyhow!("此运行时不使用 ACP")),
     };
@@ -4294,6 +4548,17 @@ pub async fn conversation_catalog(
     data.entry("modelChoiceId").or_insert(Value::Null);
     data.entry("options").or_insert_with(|| json!([]));
     data.entry("commands").or_insert(Value::Null);
+    let offer_native_full_access = runtime == RuntimeKind::Antigravity
+        && native
+        && permissions::all_permissions_granted(&ctx.agent.permissions)
+        && is_native_antigravity_program(&launch.program)
+        && antigravity_help_advertises_native_full_access(&launch).await;
+    permissions::catalog_mode_choices(
+        &mut data,
+        runtime,
+        &ctx.agent.permissions,
+        offer_native_full_access,
+    );
     data.insert("configuredModelChoiceId".into(), json!(configured_model));
     data.insert("images".into(), json!(capabilities.images));
     data.insert(
@@ -4318,6 +4583,17 @@ pub async fn run(
     launch: AcpLaunch,
 ) -> Result<()> {
     let session_id = ctx.session_id.clone();
+    let native_full_access = ctx.agent.runtime == RuntimeKind::Antigravity
+        && launch
+            .args
+            .iter()
+            .any(|arg| arg == permissions::NATIVE_FULL_ACCESS_FLAG);
+    let resume_required = native_resume_required(
+        tx.requires_resume(),
+        ctx.resume_session_id.as_deref(),
+        native_full_access,
+        &ctx.acp_options,
+    );
     emit(&tx, status_event(&session_id, SessionStatus::Starting));
 
     tokio::fs::create_dir_all(&ctx.cwd).await.ok();
@@ -4397,8 +4673,7 @@ pub async fn run(
             None
         },
         pending_permissions: VecDeque::new(),
-        antigravity_full_access: false,
-        dsh_permission_mode: None,
+        native_full_access,
         started_tools: HashSet::new(),
         tool_meta: HashMap::new(),
         assistant_text: String::new(),
@@ -4439,7 +4714,7 @@ pub async fn run(
             }
             match restored {
                 Ok(result) => (result, true),
-                Err(error) if tx.requires_resume() || is_unrecoverable_resume_error(&error) => {
+                Err(error) if resume_required || is_unrecoverable_resume_error(&error) => {
                     return Err(error.context("无法恢复原 ACP 会话，消息尚未发送"))
                 }
                 Err(error) => {
@@ -4456,7 +4731,7 @@ pub async fn run(
                 }
             }
         }
-        Some(_) if tx.requires_resume() => return Err(anyhow!("ACP 未声明恢复能力，消息尚未发送")),
+        Some(_) if resume_required => return Err(anyhow!("ACP 未声明恢复能力，消息尚未发送")),
         Some(_) => {
             simple_event(
                 &tx,
@@ -4477,7 +4752,7 @@ pub async fn run(
     };
     let acp_session_id = if resumed {
         anyhow::ensure!(
-            !tx.requires_resume()
+            !resume_required
                 || session_result
                     .get("sessionId")
                     .and_then(Value::as_str)
@@ -4902,6 +5177,7 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agenta_protocol::{AntigravityPermissionMode, DshPermissionMode};
     mod antigravity;
     mod eof;
     mod idle;
@@ -6030,62 +6306,612 @@ done
         assert_eq!(changes[0]["deletions"], 2);
     }
 
-    #[test]
-    fn antigravity_full_access_respects_agent_permissions() {
-        let mut perms = agenta_protocol::AgentPermissions {
-            can_write: false,
-            can_network: false,
-            can_run_commands: true,
-            allowed_machines: vec!["local".into()],
-        };
-        assert!(!antigravity_auto_allow(ApprovalKind::FileChange, true, false, &perms));
-        assert!(antigravity_auto_allow(ApprovalKind::Command, true, false, &perms));
-        assert!(!antigravity_auto_allow(ApprovalKind::UserInput, true, false, &perms));
-        assert!(!antigravity_auto_allow(ApprovalKind::Elicitation, true, false, &perms));
-        assert!(!antigravity_auto_allow(ApprovalKind::Other, true, false, &perms));
-        assert!(!antigravity_auto_allow(ApprovalKind::Command, true, true, &perms));
-
-        perms.can_write = true;
-        perms.can_run_commands = false;
-        assert!(antigravity_auto_allow(ApprovalKind::FileChange, true, false, &perms));
-        assert!(!antigravity_auto_allow(ApprovalKind::Command, true, false, &perms));
-        assert!(!antigravity_auto_allow(ApprovalKind::Other, true, false, &perms));
-    }
-
-    #[test]
-    fn dsh_auto_allow_respects_mode_and_agent_permissions() {
-        let mut perms = agenta_protocol::AgentPermissions {
+    fn all_permissions() -> agenta_protocol::AgentPermissions {
+        agenta_protocol::AgentPermissions {
             can_write: true,
             can_network: true,
             can_run_commands: true,
             allowed_machines: vec!["local".into()],
+        }
+    }
+
+    #[test]
+    fn acp_mode_bounds_cover_native_and_synonym_modes() {
+        let all = all_permissions();
+        let no_write = agenta_protocol::AgentPermissions {
+            can_write: false,
+            ..all.clone()
         };
-        assert!(!dsh_auto_allow(ApprovalKind::FileChange, DshPermissionMode::Default, false, &perms));
-        assert!(!dsh_auto_allow(ApprovalKind::Command, DshPermissionMode::Default, false, &perms));
+        let no_network = agenta_protocol::AgentPermissions {
+            can_network: false,
+            ..all.clone()
+        };
+        let no_commands = agenta_protocol::AgentPermissions {
+            can_run_commands: false,
+            ..all.clone()
+        };
+        for mode in ["default", "plan", "ask-for-approval", "read-only", "custom"] {
+            assert!(permissions::mode_allowed(mode, &no_write), "{mode}");
+            assert!(permissions::mode_allowed(mode, &no_network), "{mode}");
+            assert!(permissions::mode_allowed(mode, &no_commands), "{mode}");
+        }
+        for mode in ["accept-edits", "auto-accept-edits"] {
+            assert!(permissions::mode_allowed(mode, &all), "{mode}");
+            assert!(!permissions::mode_allowed(mode, &no_write), "{mode}");
+            assert!(permissions::mode_allowed(mode, &no_network), "{mode}");
+        }
+        for mode in [
+            "auto",
+            "approve-for-me",
+            "full-access",
+            "native-full-access",
+        ] {
+            assert!(permissions::mode_allowed(mode, &all), "{mode}");
+            assert!(!permissions::mode_allowed(mode, &no_write), "{mode}");
+            assert!(!permissions::mode_allowed(mode, &no_network), "{mode}");
+            assert!(!permissions::mode_allowed(mode, &no_commands), "{mode}");
+        }
+    }
 
-        assert!(dsh_auto_allow(ApprovalKind::FileChange, DshPermissionMode::AcceptEdits, false, &perms));
-        assert!(!dsh_auto_allow(ApprovalKind::Command, DshPermissionMode::AcceptEdits, false, &perms));
-        assert!(!dsh_auto_allow(ApprovalKind::Other, DshPermissionMode::AcceptEdits, false, &perms));
-        assert!(!dsh_auto_allow(ApprovalKind::FileChange, DshPermissionMode::AcceptEdits, true, &perms));
+    #[test]
+    fn native_full_access_cli_flag_detection_and_launch_guards() {
+        assert!(permissions::help_advertises_native_full_access(
+            "  --dangerously-skip-permissions    Auto-approve all tool permission requests\n"
+        ));
+        assert!(!permissions::help_advertises_native_full_access(
+            "  --dangerously-skip-permissions-disabled    Nope\n"
+        ));
+        assert!(!permissions::help_advertises_native_full_access(
+            "mentions --dangerously-skip-permissions in prose\n"
+        ));
 
-        assert!(dsh_auto_allow(ApprovalKind::FileChange, DshPermissionMode::FullAccess, false, &perms));
-        assert!(dsh_auto_allow(ApprovalKind::Command, DshPermissionMode::FullAccess, false, &perms));
-        assert!(dsh_auto_allow(ApprovalKind::Other, DshPermissionMode::FullAccess, false, &perms));
-        assert!(!dsh_auto_allow(ApprovalKind::UserInput, DshPermissionMode::FullAccess, false, &perms));
-        assert!(!dsh_auto_allow(ApprovalKind::Elicitation, DshPermissionMode::FullAccess, false, &perms));
-        assert!(!dsh_auto_allow(ApprovalKind::Command, DshPermissionMode::FullAccess, true, &perms));
+        let all = all_permissions();
+        let explicit = AcpOptionSelection {
+            config_id: "mode".into(),
+            value: permissions::NATIVE_FULL_ACCESS.into(),
+        };
+        let selections = std::slice::from_ref(&explicit);
+        assert!(permissions::should_launch_native_full_access(
+            true, true, &all, selections
+        ));
+        assert!(!permissions::should_launch_native_full_access(
+            false, true, &all, selections
+        ));
+        assert!(!permissions::should_launch_native_full_access(
+            true, false, &all, selections
+        ));
+        for restricted in [
+            agenta_protocol::AgentPermissions {
+                can_write: false,
+                ..all.clone()
+            },
+            agenta_protocol::AgentPermissions {
+                can_network: false,
+                ..all.clone()
+            },
+            agenta_protocol::AgentPermissions {
+                can_run_commands: false,
+                ..all.clone()
+            },
+        ] {
+            assert!(!permissions::should_launch_native_full_access(
+                true, true, &restricted, selections
+            ));
+        }
+        for selection in [
+            AcpOptionSelection {
+                config_id: "mode".into(),
+                value: "full-access".into(),
+            },
+            AcpOptionSelection {
+                config_id: "model".into(),
+                value: permissions::NATIVE_FULL_ACCESS.into(),
+            },
+            AcpOptionSelection {
+                config_id: "permissions".into(),
+                value: permissions::NATIVE_FULL_ACCESS.into(),
+            },
+        ] {
+            assert!(!permissions::should_launch_native_full_access(
+                true,
+                true,
+                &all,
+                std::slice::from_ref(&selection)
+            ));
+        }
+        assert!(!permissions::should_launch_native_full_access(
+            true,
+            true,
+            &all,
+            &[]
+        ));
+    }
 
-        perms.can_write = false;
-        assert!(!dsh_auto_allow(ApprovalKind::FileChange, DshPermissionMode::AcceptEdits, false, &perms));
-        assert!(!dsh_auto_allow(ApprovalKind::FileChange, DshPermissionMode::FullAccess, false, &perms));
-        assert!(dsh_auto_allow(ApprovalKind::Command, DshPermissionMode::FullAccess, false, &perms));
-        assert!(!dsh_auto_allow(ApprovalKind::Other, DshPermissionMode::FullAccess, false, &perms));
+    #[tokio::test]
+    async fn native_full_access_launch_guard_rejects_bridge_probe_and_invalid_scope() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("agenta-native-program-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root)?;
+        let native = root.join("antigravity");
+        let bridge = root.join("antigravity-acp");
+        std::fs::write(&native, "")?;
+        std::fs::write(&bridge, "")?;
+        assert!(is_native_antigravity_program(&native.to_string_lossy()));
+        assert!(!is_native_antigravity_program(&bridge.to_string_lossy()));
 
-        perms.can_write = true;
-        perms.can_run_commands = false;
-        assert!(dsh_auto_allow(ApprovalKind::FileChange, DshPermissionMode::FullAccess, false, &perms));
-        assert!(!dsh_auto_allow(ApprovalKind::Command, DshPermissionMode::FullAccess, false, &perms));
-        assert!(!dsh_auto_allow(ApprovalKind::Other, DshPermissionMode::FullAccess, false, &perms));
+        let mut ctx = composer_context(std::env::temp_dir());
+        ctx.agent.permissions = all_permissions();
+        ctx.acp_options = vec![AcpOptionSelection {
+            config_id: "mode".into(),
+            value: permissions::NATIVE_FULL_ACCESS.into(),
+        }];
+        let launch = AcpLaunch {
+            program: native.to_string_lossy().into_owned(),
+            args: vec!["acp".into()],
+            env: Vec::new(),
+            label: "Antigravity ACP".into(),
+        };
+
+        let mut probe = launch.clone();
+        assert!(!apply_antigravity_native_full_access(&mut probe, true, false, &ctx).await);
+        assert!(!probe.args.iter().any(|arg| arg == permissions::NATIVE_FULL_ACCESS_FLAG));
+
+        let mut custom_bridge = launch.clone();
+        assert!(!apply_antigravity_native_full_access(&mut custom_bridge, false, true, &ctx).await);
+        assert!(!custom_bridge.args.iter().any(|arg| arg == permissions::NATIVE_FULL_ACCESS_FLAG));
+
+        let mut old_mode = ctx.clone();
+        old_mode.acp_options = vec![AcpOptionSelection {
+            config_id: "mode".into(),
+            value: "full-access".into(),
+        }];
+        let mut old = launch.clone();
+        assert!(!apply_antigravity_native_full_access(&mut old, true, true, &old_mode).await);
+
+        let mut model_value = ctx.clone();
+        model_value.acp_options = vec![AcpOptionSelection {
+            config_id: "model".into(),
+            value: permissions::NATIVE_FULL_ACCESS.into(),
+        }];
+        let mut model = launch.clone();
+        assert!(!apply_antigravity_native_full_access(&mut model, true, true, &model_value).await);
+
+        let mut restricted = ctx.clone();
+        restricted.agent.permissions.can_network = false;
+        let mut denied = launch.clone();
+        assert!(!apply_antigravity_native_full_access(&mut denied, true, true, &restricted).await);
+
+        let mut wrong_program = launch.clone();
+        wrong_program.program = bridge.to_string_lossy().into_owned();
+        assert!(!apply_antigravity_native_full_access(&mut wrong_program, true, true, &ctx).await);
+
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn native_full_access_resume_never_allows_a_replacement_session() {
+        let explicit = [AcpOptionSelection {
+            config_id: "mode".into(),
+            value: permissions::NATIVE_FULL_ACCESS.into(),
+        }];
+        assert!(native_resume_required(false, Some("native"), true, &[]));
+        assert!(native_resume_required(false, Some("native"), false, &explicit));
+        assert!(native_resume_required(true, Some("native"), false, &[]));
+        assert!(!native_resume_required(false, None, true, &explicit));
+        let model_value = [AcpOptionSelection {
+            config_id: "model".into(),
+            value: permissions::NATIVE_FULL_ACCESS.into(),
+        }];
+        assert!(!native_resume_required(
+            false,
+            Some("native"),
+            false,
+            &model_value
+        ));
+    }
+
+    #[tokio::test]
+    async fn over_limit_provider_mode_falls_back_to_confirmed_default_before_prompt() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("agenta-ceiling-fallback-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root)?;
+        let launch = AcpLaunch::shell(
+            "ACP ceiling fallback fixture",
+            r#"
+mode=auto
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native","configOptions":[{"id":"mode","category":"mode","currentValue":"auto","options":[{"value":"default","name":"Default"},{"value":"auto","name":"Auto"},{"value":"plan","name":"Plan"}]}]}}\n' "$id"
+            ;;
+        *'"method":"session/set_config_option"'*'"configId":"mode"'*'"value":"default"'*)
+            mode=default
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"id":"mode","category":"mode","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"auto","name":"Auto"},{"value":"plan","name":"Plan"}]}]}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*)
+            [ "$mode" = default ] || exit 7
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}\n'
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 9 ;;
+    esac
+done
+"#,
+        );
+        let mut ctx = composer_context(root.clone());
+        ctx.agent.permissions.can_network = false;
+        ctx.initial_prompt = Some("Run".into());
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        let (event_tx, mut events) = crate::lifecycle::test_channel();
+        let task = tokio::spawn(run(ctx, cmd_rx, event_tx, launch));
+        let mut saw_notice = false;
+        let mut saw_default = false;
+        let mut saw_answer = false;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = events.recv().await {
+                if event.kind == SessionEventKind::Notice
+                    && event.text.as_deref().is_some_and(|text| {
+                        text.contains("超出 Agent 或小组权限上限") && text.contains("default")
+                    })
+                {
+                    saw_notice = true;
+                }
+                if event.kind == SessionEventKind::AssistantMessage
+                    && event.text.as_deref() == Some("ok")
+                {
+                    saw_answer = true;
+                }
+                if let Some(composer) = event.data.as_ref().and_then(|data| data.get("composer")) {
+                    saw_default |= composer["permissionMode"] == "default";
+                }
+                if event.kind == SessionEventKind::TurnCompleted {
+                    break;
+                }
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .await??;
+        cmd_tx.send(RuntimeCommand::Stop).await?;
+        task.await??;
+        let _ = std::fs::remove_dir_all(root);
+        assert!(saw_notice, "missing ceiling fallback notice");
+        assert!(saw_default, "composer did not confirm default mode");
+        assert!(saw_answer, "initial prompt was not sent after fallback");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn over_limit_provider_mode_without_usable_default_fails_without_prompt() -> Result<()> {
+        for (options, reject_default) in [
+            (
+                r#"[{"value":"auto","name":"Auto"},{"value":"plan","name":"Plan"}]"#,
+                "0",
+            ),
+            (
+                r#"[{"value":"default","name":"Default"},{"value":"auto","name":"Auto"},{"value":"plan","name":"Plan"}]"#,
+                "1",
+            ),
+        ] {
+            let root = std::env::temp_dir().join(format!(
+                "agenta-ceiling-deny-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&root)?;
+            let mut launch = AcpLaunch::shell(
+                "ACP ceiling deny fixture",
+                r#"
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native","configOptions":[{"id":"mode","category":"mode","currentValue":"auto","options":%s}]}}\n' "$id" "$AGENTA_OPTIONS"
+            ;;
+        *'"method":"session/set_config_option"'*)
+            if [ "$AGENTA_REJECT_DEFAULT" = 1 ]; then
+                printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"default rejected"}}\n' "$id"
+            else
+                printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"unexpected option request"}}\n' "$id"
+            fi
+            ;;
+        *'"method":"session/prompt"'*)
+            touch prompt-sent
+            exit 8
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 9 ;;
+    esac
+done
+"#,
+            );
+            launch.env.push(("AGENTA_OPTIONS".into(), options.into()));
+            launch
+                .env
+                .push(("AGENTA_REJECT_DEFAULT".into(), reject_default.into()));
+            let mut ctx = composer_context(root.clone());
+            ctx.agent.permissions.can_network = false;
+            ctx.initial_prompt = Some("Run".into());
+            let (_cmd_tx, cmd_rx) = mpsc::channel(4);
+            let (event_tx, _events) = crate::lifecycle::test_channel();
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                run(ctx, cmd_rx, event_tx, launch),
+            )
+            .await?;
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("超出 Agent 或小组权限上限"), "{error}");
+            assert!(error.contains("未发送消息"), "{error}");
+            assert!(!root.join("prompt-sent").exists(), "{options}");
+            let _ = std::fs::remove_dir_all(root);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn over_limit_resumed_provider_mode_fails_without_prompt() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("agenta-ceiling-resume-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root)?;
+        let launch = AcpLaunch::shell(
+            "ACP resumed ceiling fixture",
+            r#"
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}\n' "$id"
+            ;;
+        *'"method":"session/resume"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native","configOptions":[{"id":"mode","category":"mode","currentValue":"auto","options":[{"value":"auto","name":"Auto"},{"value":"plan","name":"Plan"}]}]}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*)
+            touch prompt-sent
+            exit 8
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 9 ;;
+    esac
+done
+"#,
+        );
+        let mut ctx = composer_context(root.clone());
+        ctx.agent.permissions.can_network = false;
+        ctx.resume_session_id = Some("native".into());
+        ctx.send_initial_prompt = false;
+        let (_cmd_tx, cmd_rx) = mpsc::channel(4);
+        let (event_tx, _events) = crate::lifecycle::test_channel();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            run(ctx, cmd_rx, event_tx, launch),
+        )
+        .await?;
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("超出 Agent 或小组权限上限"), "{error}");
+        assert!(!root.join("prompt-sent").exists());
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn subsequent_prompt_does_not_send_known_over_limit_mode() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("agenta-ceiling-next-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root)?;
+        let launch = AcpLaunch::shell(
+            "ACP subsequent ceiling fixture",
+            r#"
+prompts=0
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native","configOptions":[{"id":"mode","category":"mode","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"auto","name":"Auto"},{"value":"plan","name":"Plan"}]}]}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*)
+            prompts=$((prompts + 1))
+            if [ "$prompts" -gt 1 ]; then
+                touch second-prompt-sent
+            fi
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"mode","category":"mode","currentValue":"auto","options":[{"value":"default","name":"Default"},{"value":"auto","name":"Auto"},{"value":"plan","name":"Plan"}]}]}}}\n'
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 9 ;;
+    esac
+done
+"#,
+        );
+        let mut ctx = composer_context(root.clone());
+        ctx.agent.permissions.can_network = false;
+        ctx.send_initial_prompt = false;
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        let (event_tx, mut events) = crate::lifecycle::test_channel();
+        let task = tokio::spawn(run(ctx, cmd_rx, event_tx, launch));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = events.recv().await {
+                if event.status.as_deref() == Some("waiting_input") {
+                    break;
+                }
+            }
+            cmd_tx
+                .send(RuntimeCommand::Send {
+                    text: "first".into(),
+                    attachments: Vec::new(),
+                    codex_options: None,
+                    queue_id: None,
+                    approval_reviewer: Default::default(),
+                    event_data: None,
+                    context_notes: None,
+                })
+                .await?;
+            let mut completed = false;
+            while let Some(event) = events.recv().await {
+                completed |= event.kind == SessionEventKind::TurnCompleted;
+                if completed
+                    && event.kind == SessionEventKind::Status
+                    && event.status.as_deref() == Some("waiting_input")
+                {
+                    break;
+                }
+            }
+            assert!(completed);
+            cmd_tx
+                .send(RuntimeCommand::Send {
+                    text: "second".into(),
+                    attachments: Vec::new(),
+                    codex_options: None,
+                    queue_id: None,
+                    approval_reviewer: Default::default(),
+                    event_data: None,
+                    context_notes: None,
+                })
+                .await?;
+            let mut saw_error = false;
+            while let Some(event) = events.recv().await {
+                if event.kind == SessionEventKind::Error {
+                    assert!(event
+                        .text
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("超出 Agent 或小组权限上限"));
+                    saw_error = true;
+                }
+                if saw_error
+                    && event.kind == SessionEventKind::Status
+                    && event.status.as_deref() == Some("waiting_input")
+                {
+                    break;
+                }
+            }
+            assert!(saw_error);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await??;
+        cmd_tx.send(RuntimeCommand::Stop).await?;
+        task.await??;
+        assert!(!root.join("second-prompt-sent").exists());
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_native_full_access_requires_mode_id_and_hides_provider_reserved_value() {
+        let all = all_permissions();
+        let mut data = json!({"options": [{
+            "id": "mode", "category": "mode", "name": "Mode", "currentValue": "default",
+            "choices": [
+                {"value": "default", "name": "Default"},
+                {"value": "accept-edits", "name": "Accept edits"},
+                {"value": "auto", "name": "Auto"},
+                {"value": "plan", "name": "Plan"},
+                {"value": "native-full-access", "name": "Spoofed"}
+            ]
+        }]});
+        permissions::catalog_mode_choices(
+            data.as_object_mut().unwrap(),
+            RuntimeKind::Antigravity,
+            &all,
+            true,
+        );
+        let choices = data["options"][0]["choices"].as_array().unwrap();
+        let values: Vec<_> = choices
+            .iter()
+            .map(|choice| choice["value"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            values,
+            ["default", "accept-edits", "auto", "plan", "native-full-access"]
+        );
+        assert_eq!(
+            choices.last().unwrap()["description"],
+            permissions::NATIVE_FULL_ACCESS_DESCRIPTION
+        );
+
+        let mut data = json!({"options": [{
+            "id": "mode", "category": "mode", "currentValue": "native-full-access",
+            "choices": [
+                {"value": "default", "name": "Default"},
+                {"value": "native-full-access", "name": "Spoofed"}
+            ]
+        }]});
+        permissions::catalog_mode_choices(
+            data.as_object_mut().unwrap(),
+            RuntimeKind::Antigravity,
+            &all,
+            false,
+        );
+        assert_eq!(data["options"][0]["currentValue"], Value::Null);
+        assert_eq!(data["options"][0]["choices"], json!([{"value": "default", "name": "Default"}]));
+
+        let mut data = json!({"options": [{
+            "id": "permissions", "category": "mode", "currentValue": "default",
+            "choices": [{"value": "default", "name": "Default"}]
+        }]});
+        permissions::catalog_mode_choices(
+            data.as_object_mut().unwrap(),
+            RuntimeKind::Antigravity,
+            &all,
+            true,
+        );
+        assert_eq!(data["options"][0]["choices"].as_array().unwrap().len(), 1);
+
+        let mut data = json!({"options": [{
+            "id": "mode", "category": "mode", "currentValue": "default",
+            "choices": [
+                {"value": "default", "name": "Default"},
+                {"value": "full-access", "name": "Full"}
+            ]
+        }]});
+        permissions::catalog_mode_choices(
+            data.as_object_mut().unwrap(),
+            RuntimeKind::Antigravity,
+            &all,
+            true,
+        );
+        assert_eq!(
+            data["options"][0]["choices"],
+            json!([
+                {"value": "default", "name": "Default"},
+                {"value": "full-access", "name": "Full"}
+            ])
+        );
+
+        let mut data = json!({"options": [{
+            "id": "mode", "category": "mode", "currentValue": "default",
+            "choices": [
+                {"value": "default", "name": "Default"},
+                {"value": "accept-edits", "name": "Edits"},
+                {"value": "auto", "name": "Auto"}
+            ]
+        }]});
+        let no_network = agenta_protocol::AgentPermissions {
+            can_network: false,
+            ..all.clone()
+        };
+        permissions::catalog_mode_choices(
+            data.as_object_mut().unwrap(),
+            RuntimeKind::Antigravity,
+            &no_network,
+            true,
+        );
+        let values: Vec<_> = data["options"][0]["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|choice| choice["value"].as_str().unwrap())
+            .collect();
+        assert_eq!(values, ["default", "accept-edits"]);
     }
 
     #[tokio::test]

@@ -1,5 +1,11 @@
 use super::*;
 
+async fn append_composer(state: &AppState, session_id: &str, composer: Value) {
+    let mut event = SessionEvent::new(session_id, 0, SessionEventKind::Status);
+    event.data = Some(json!({ "composer": composer }));
+    state.store.append_event(&mut event).await.unwrap();
+}
+
 #[tokio::test]
 async fn an_antigravity_agent_can_save_and_change_its_default_permission_mode() {
     use agenta_protocol::AntigravityPermissionMode;
@@ -301,38 +307,75 @@ async fn saved_legacy_permission_survives_composer_updates_and_a_failed_cold_sen
 }
 
 #[tokio::test]
-async fn stopped_antigravity_modes_are_validated_and_persisted() {
+async fn stopped_antigravity_modes_use_reported_choices_and_latest_permissions() {
     let state = fixture().await;
-    let (_, membership) = team(&state, "Antigravity", Vec::new()).await;
+    let (mut group, membership) = team(&state, "Antigravity", Vec::new()).await;
+    let mut agent = state.store.get_agent(&membership.agent_id).await.unwrap().unwrap();
+    agent.permissions.can_write = true;
+    agent.permissions.can_run_commands = true;
+    agent.permissions.can_network = true;
+    state.store.save_agent(&agent).await.unwrap();
     let mut session = launch(&state, json!({
-        "agentId": membership.agent_id, "temporaryWorkspace": true,
+        "agentId": membership.agent_id, "groupId": group.id, "temporaryWorkspace": true,
     })).await.unwrap();
     state.runtime_manager.stop(&session.id).await.unwrap();
     session.runtime = RuntimeKind::Antigravity;
     session.status = SessionStatus::Interrupted;
     session.acp_options = Some(vec![AcpOptionSelection { config_id: "thought_level".into(), value: "high".into() }]);
     state.store.save_session(&session).await.unwrap();
-    let mut catalog = SessionEvent::new(&session.id, 0, SessionEventKind::Status);
-    catalog.data = Some(json!({"composer": {"options": [{
-        "id": "mode", "category": "mode", "currentValue": "default",
-        "choices": [{"value": "default"}, {"value": "auto"}, {"value": "plan"}],
-    }]}}));
-    state.store.append_event(&mut catalog).await.unwrap();
-    for value in ["auto", "full-access", "plan"] {
+    append_composer(&state, &session.id, json!({"options": [
+        {
+            "id": "tool-mode", "category": "mode", "currentValue": "default",
+            "choices": [
+                {"value": "default"}, {"value": "accept-edits"}, {"value": "auto-accept-edits"},
+                {"value": "auto"}, {"value": "approve-for-me"}, {"value": "full-access"},
+                {"value": "plan"},
+            ],
+        },
+        {
+            "id": "thought_level", "category": "thought_level", "currentValue": "high",
+            "choices": [{"value": "low"}, {"value": "high"}],
+        },
+    ]})).await;
+    for value in ["auto", "full-access", "plan", "auto-accept-edits", "approve-for-me"] {
         let updated: Session = serde_json::from_value(dispatch(&state, "session.configureAcpOption", Some(json!({
-            "sessionId": session.id, "configId": "mode", "value": value,
+            "sessionId": session.id, "configId": "tool-mode", "value": value,
         }))).await.unwrap()).unwrap();
         let selections = updated.acp_options.unwrap();
-        assert!(selections.iter().any(|selection| selection.config_id == "mode" && selection.value == value));
+        assert!(selections.iter().any(|selection| selection.config_id == "tool-mode" && selection.value == value));
+        assert!(selections.iter().all(|selection| selection.config_id != "mode"));
         assert!(selections.iter().any(|selection| selection.config_id == "thought_level" && selection.value == "high"));
         assert!(updated.codex_options.is_none());
     }
     let rejected = dispatch(&state, "session.configureAcpOption", Some(json!({
-        "sessionId": session.id, "configId": "mode", "value": "unavailable",
+        "sessionId": session.id, "configId": "tool-mode", "value": "unavailable",
     }))).await.unwrap_err();
     assert!(rejected.message.contains("不支持"));
+    let wrong_id = dispatch(&state, "session.configureAcpOption", Some(json!({
+        "sessionId": session.id, "configId": "mode", "value": "plan",
+    }))).await.unwrap_err();
+    assert!(wrong_id.message.contains("尚未报告"));
+    let non_mode = dispatch(&state, "session.configureAcpOption", Some(json!({
+        "sessionId": session.id, "configId": "thought_level", "value": "low",
+    }))).await.unwrap_err();
+    assert!(non_mode.message.contains("未运行"));
+
+    group.permissions.can_write = false;
+    state.store.save_group(&group).await.unwrap();
+    for value in ["accept-edits", "auto-accept-edits", "auto", "approve-for-me"] {
+        let denied = dispatch(&state, "session.configureAcpOption", Some(json!({
+            "sessionId": session.id, "configId": "tool-mode", "value": value,
+        }))).await.unwrap_err();
+        assert!(denied.message.contains("权限"));
+    }
+    let updated: Session = serde_json::from_value(dispatch(&state, "session.configureAcpOption", Some(json!({
+        "sessionId": session.id, "configId": "tool-mode", "value": "plan",
+    }))).await.unwrap()).unwrap();
+    let selections = updated.acp_options.clone().unwrap();
+    assert!(selections.iter().any(|selection| selection.config_id == "tool-mode" && selection.value == "plan"));
+    assert!(selections.iter().any(|selection| selection.config_id == "thought_level" && selection.value == "high"));
     let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
-    assert!(saved.acp_options.as_ref().unwrap().iter().any(|selection| selection.config_id == "mode" && selection.value == "plan"));
+    assert!(saved.acp_options.as_ref().unwrap().iter().any(|selection| selection.config_id == "tool-mode" && selection.value == "plan"));
     let mut pending = saved;
     pending.status = SessionStatus::WaitingApproval;
     pending.pending_approval = Some(Box::new(ApprovalRequest {
@@ -351,7 +394,7 @@ async fn stopped_antigravity_modes_are_validated_and_persisted() {
 }
 
 #[tokio::test]
-async fn switched_stopped_antigravity_session_accepts_modes_before_first_turn() {
+async fn switched_stopped_antigravity_session_without_reported_mode_rejects_choices() {
     let state = fixture().await;
     let (_, membership) = team(&state, "Antigravity", Vec::new()).await;
     let mut session = launch(
@@ -371,38 +414,33 @@ async fn switched_stopped_antigravity_session_accepts_modes_before_first_turn() 
     state.store.save_session(&session).await.unwrap();
 
     for value in ["default", "accept-edits", "auto", "full-access"] {
-        let updated: Session = serde_json::from_value(
-            dispatch(
-                &state,
-                "session.configureAcpOption",
-                Some(json!({
-                    "sessionId": session.id,
-                    "configId": "mode",
-                    "value": value,
-                })),
-            )
-            .await
-            .unwrap(),
+        let rejected = dispatch(
+            &state,
+            "session.configureAcpOption",
+            Some(json!({
+                "sessionId": session.id,
+                "configId": "mode",
+                "value": value,
+            })),
         )
-        .unwrap();
-        let selections = updated.acp_options.unwrap();
-        assert!(selections
-            .iter()
-            .any(|selection| selection.config_id == "mode" && selection.value == value));
+        .await
+        .unwrap_err();
+        assert!(rejected.message.contains("尚未报告"));
     }
-
-    let rejected = dispatch(
+    let launch_only = dispatch(
         &state,
         "session.configureAcpOption",
         Some(json!({
             "sessionId": session.id,
             "configId": "mode",
-            "value": "unavailable",
+            "value": "native-full-access",
         })),
     )
     .await
     .unwrap_err();
-    assert!(rejected.message.contains("不支持"));
+    assert!(launch_only.message.contains("新建会话"));
+    let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
+    assert!(saved.acp_options.is_none());
     cleanup(state).await;
 }
 
@@ -636,6 +674,11 @@ async fn a_dsh_agent_can_save_default_permission_mode_and_session_can_configure_
         let saved = state.store.get_agent(&agent.id).await.unwrap().unwrap();
         assert_eq!(saved.dsh_permission_mode, Some(expected));
     }
+    let mut configured = state.store.get_agent(&agent.id).await.unwrap().unwrap();
+    configured.permissions.can_write = true;
+    configured.permissions.can_run_commands = true;
+    configured.permissions.can_network = true;
+    state.store.save_agent(&configured).await.unwrap();
 
     let mut session = launch(
         &state,
@@ -649,6 +692,28 @@ async fn a_dsh_agent_can_save_default_permission_mode_and_session_can_configure_
     session.acp_options = None;
     state.store.save_session(&session).await.unwrap();
 
+    append_composer(&state, &session.id, json!({"options": [{
+        "id": "mode", "category": "mode", "currentValue": "default",
+        "choices": [{"value": "default"}, {"value": "accept-edits"}],
+    }]})).await;
+    for value in ["full-access", "auto"] {
+        let rejected = dispatch(
+            &state,
+            "session.configureAcpOption",
+            Some(json!({
+                "sessionId": session.id,
+                "configId": "mode",
+                "value": value,
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert!(rejected.message.contains("不支持"));
+    }
+    append_composer(&state, &session.id, json!({"options": [{
+        "id": "mode", "category": "mode", "currentValue": "default",
+        "choices": [{"value": "default"}, {"value": "accept-edits"}, {"value": "full-access"}],
+    }]})).await;
     for value in ["full-access", "accept-edits", "default"] {
         let updated: Session = serde_json::from_value(
             dispatch(
@@ -669,18 +734,6 @@ async fn a_dsh_agent_can_save_default_permission_mode_and_session_can_configure_
             .iter()
             .any(|selection| selection.config_id == "mode" && selection.value == value));
     }
-    let rejected_auto = dispatch(
-        &state,
-        "session.configureAcpOption",
-        Some(json!({
-            "sessionId": session.id,
-            "configId": "mode",
-            "value": "auto",
-        })),
-    )
-    .await
-    .unwrap_err();
-    assert!(rejected_auto.message.contains("不支持"));
 
     let switched = dispatch(
         &state,
@@ -698,5 +751,658 @@ async fn a_dsh_agent_can_save_default_permission_mode_and_session_can_configure_
     .await
     .unwrap_err();
     assert!(rejected_codex.message.contains("仅适用于 DeepSeek Harness"));
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn native_full_access_is_launch_only_and_not_inherited() {
+    let state = fixture().await;
+    let (_, membership) = team(&state, "AG", vec![]).await;
+    let mut agent =
+        service::default_agent(RuntimeKind::Antigravity, "gemini-4-neon", Effort::High, "AG");
+    agent.permissions.can_write = true;
+    agent.permissions.can_run_commands = true;
+    agent.permissions.can_network = true;
+    state.store.save_agent(&agent).await.unwrap();
+    let launch_options = vec![
+        AcpOptionSelection {
+            config_id: "thought_level".into(),
+            value: "high".into(),
+        },
+        AcpOptionSelection {
+            config_id: "mode".into(),
+            value: "native-full-access".into(),
+        },
+    ];
+    assert!(crate::conversation_provider::validate_initial_acp_options(
+        &agent,
+        false,
+        Some(&launch_options),
+    )
+    .is_ok());
+    let legacy_full_access = vec![AcpOptionSelection {
+        config_id: "tool-mode".into(),
+        value: "full-access".into(),
+    }];
+    assert!(crate::conversation_provider::validate_initial_acp_options(
+        &agent,
+        false,
+        Some(&legacy_full_access),
+    )
+    .is_ok());
+    let mut restricted = agent.clone();
+    restricted.permissions.can_network = false;
+    assert!(crate::conversation_provider::validate_initial_acp_options(
+        &restricted,
+        false,
+        Some(&launch_options),
+    )
+    .is_err());
+    assert!(crate::conversation_provider::validate_initial_acp_options(
+        &agent,
+        true,
+        Some(&launch_options),
+    )
+    .is_err());
+    let mut dsh = agent.clone();
+    dsh.runtime = RuntimeKind::Dsh;
+    assert!(crate::conversation_provider::validate_initial_acp_options(
+        &dsh,
+        false,
+        Some(&launch_options),
+    )
+    .is_err());
+    let wrong_config = vec![AcpOptionSelection {
+        config_id: "tool-mode".into(),
+        value: "native-full-access".into(),
+    }];
+    assert!(crate::conversation_provider::validate_initial_acp_options(
+        &agent,
+        false,
+        Some(&wrong_config),
+    )
+    .is_err());
+    let mixed = vec![
+        AcpOptionSelection {
+            config_id: "mode".into(),
+            value: "native-full-access".into(),
+        },
+        AcpOptionSelection {
+            config_id: "tool-mode".into(),
+            value: "default".into(),
+        },
+    ];
+    assert!(crate::conversation_provider::validate_initial_acp_options(
+        &agent,
+        false,
+        Some(&mixed),
+    )
+    .is_err());
+
+    let mut session = launch(
+        &state,
+        json!({"agentId": membership.agent_id, "temporaryWorkspace": true}),
+    )
+    .await
+    .unwrap();
+    state.runtime_manager.stop(&session.id).await.unwrap();
+    session.agent_id = agent.id.clone();
+    session.runtime = RuntimeKind::Antigravity;
+    session.native_session_id = Some("native-ag".into());
+    session.status = SessionStatus::Interrupted;
+    session.acp_options = Some(launch_options.clone());
+    state.store.save_session(&session).await.unwrap();
+    append_composer(
+        &state,
+        &session.id,
+        json!({"options": [{
+            "id": "tool-mode", "category": "mode", "currentValue": "native-full-access",
+            "choices": [{"value": "default"}, {"value": "native-full-access"}],
+        }]}),
+    )
+    .await;
+
+    let recovery = runtime_recovery_context(&state, &session).await.unwrap();
+    assert_eq!(recovery.resume_session_id.as_deref(), Some("native-ag"));
+    assert!(recovery
+        .acp_options
+        .iter()
+        .any(|selection| selection.value == "native-full-access"));
+    assert!(recovery
+        .acp_options
+        .iter()
+        .any(|selection| selection.config_id == "thought_level"));
+
+    let copy: Session = serde_json::from_value(
+        dispatch(&state, "session.copy", Some(json!({"sessionId": session.id})))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        copy.acp_options,
+        Some(vec![AcpOptionSelection {
+            config_id: "thought_level".into(),
+            value: "high".into(),
+        }])
+    );
+
+    let enter = dispatch(
+        &state,
+        "session.configureAcpOption",
+        Some(json!({
+            "sessionId": session.id,
+            "configId": "tool-mode",
+            "value": "native-full-access",
+        })),
+    )
+    .await
+    .unwrap_err();
+    assert!(enter.message.contains("新建会话"));
+    let exit = dispatch(
+        &state,
+        "session.configureAcpOption",
+        Some(json!({
+            "sessionId": session.id,
+            "configId": "tool-mode",
+            "value": "default",
+        })),
+    )
+    .await
+    .unwrap_err();
+    assert!(exit.message.contains("启动型完全访问"));
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn composer_permission_events_cannot_grant_or_drop_launch_mode() {
+    let state = fixture().await;
+    let (_, membership) = team(&state, "AG", vec![]).await;
+    let mut session = launch(
+        &state,
+        json!({"agentId": membership.agent_id, "temporaryWorkspace": true}),
+    )
+    .await
+    .unwrap();
+    state.runtime_manager.stop(&session.id).await.unwrap();
+    session.runtime = RuntimeKind::Antigravity;
+    session.native_session_id = Some("native-ag".into());
+    session.status = SessionStatus::WaitingInput;
+    session.acp_options = Some(vec![AcpOptionSelection {
+        config_id: "mode".into(),
+        value: "default".into(),
+    }]);
+    state.store.save_session(&session).await.unwrap();
+
+    let mut event = SessionEvent::new(&session.id, 0, SessionEventKind::Status);
+    event.data = Some(json!({"composer": {
+        "permissionMode": "native-full-access",
+        "permissionModeConfigId": "tool-mode",
+        "options": [{
+            "id": "tool-mode", "category": "mode",
+            "choices": [{"value": "default"}, {"value": "native-full-access"}],
+        }],
+    }}));
+    crate::events::record_locked(&state, &mut event, true)
+        .await
+        .unwrap();
+    let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
+    assert!(saved
+        .acp_options
+        .as_ref()
+        .unwrap()
+        .iter()
+        .all(|selection| selection.value != "native-full-access"));
+
+    let mut authorized = saved;
+    authorized.acp_options = Some(vec![
+        AcpOptionSelection {
+            config_id: "thought_level".into(),
+            value: "high".into(),
+        },
+        AcpOptionSelection {
+            config_id: "mode".into(),
+            value: "native-full-access".into(),
+        },
+    ]);
+    state.store.save_session(&authorized).await.unwrap();
+    let mut ordinary_update = SessionEvent::new(&session.id, 0, SessionEventKind::Status);
+    ordinary_update.data = Some(json!({"composer": {
+        "permissionMode": "default",
+        "permissionModeConfigId": "tool-mode",
+        "options": [{
+            "id": "tool-mode", "category": "mode",
+            "choices": [{"value": "default"}, {"value": "accept-edits"}],
+        }],
+    }}));
+    crate::events::record_locked(&state, &mut ordinary_update, true)
+        .await
+        .unwrap();
+    let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
+    let selections = saved.acp_options.as_ref().unwrap();
+    assert!(selections.iter().any(|selection| {
+        selection.config_id == "mode" && selection.value == "native-full-access"
+    }));
+    assert!(selections
+        .iter()
+        .any(|selection| selection.config_id == "thought_level"));
+
+    let mut fallback = SessionEvent::new(&session.id, 0, SessionEventKind::Notice);
+    fallback.data = Some(json!({"acpPermissionFallback": {
+        "requestedMode": "native-full-access",
+        "effectiveMode": "default",
+        "reason": "restricted",
+    }}));
+    crate::events::record_locked(&state, &mut fallback, false)
+        .await
+        .unwrap();
+    let downgraded = state.store.get_session(&session.id).await.unwrap().unwrap();
+    let selections = downgraded.acp_options.as_ref().unwrap();
+    assert!(selections
+        .iter()
+        .all(|selection| selection.value != "native-full-access"));
+    assert!(selections
+        .iter()
+        .any(|selection| selection.config_id == "mode" && selection.value == "default"));
+    assert!(selections
+        .iter()
+        .any(|selection| selection.config_id == "thought_level" && selection.value == "high"));
+
+    let mut legacy = downgraded;
+    legacy.acp_options = Some(vec![AcpOptionSelection {
+        config_id: "thought_level".into(),
+        value: "high".into(),
+    }]);
+    state.store.save_session(&legacy).await.unwrap();
+    let mut legacy_event = SessionEvent::new(&session.id, 0, SessionEventKind::Status);
+    legacy_event.data = Some(json!({"composer": {
+        "permissionMode": "full-access",
+        "permissionModeConfigId": "tool-mode",
+        "options": [{
+            "id": "tool-mode", "category": "mode",
+            "choices": [{"value": "default"}, {"value": "full-access"}],
+        }],
+    }}));
+    crate::events::record_locked(&state, &mut legacy_event, true)
+        .await
+        .unwrap();
+    let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
+    let selections = saved.acp_options.unwrap();
+    assert!(selections.iter().any(|selection| {
+        selection.config_id == "tool-mode" && selection.value == "full-access"
+    }));
+    assert!(selections
+        .iter()
+        .all(|selection| selection.value != "native-full-access"));
+
+    let mut fallback_id = SessionEvent::new(&session.id, 0, SessionEventKind::Status);
+    fallback_id.data = Some(json!({"composer": {
+        "permissionMode": "accept-edits",
+        "options": [{
+            "id": "tool-mode", "category": "mode",
+            "choices": [{"value": "default"}, {"value": "accept-edits"}],
+        }],
+    }}));
+    crate::events::record_locked(&state, &mut fallback_id, true)
+        .await
+        .unwrap();
+    let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
+    assert!(saved.acp_options.unwrap().iter().any(|selection| {
+        selection.config_id == "tool-mode" && selection.value == "accept-edits"
+    }));
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn catalog_cache_key_tracks_group_permission_intersection() {
+    let state = fixture().await;
+    let (mut group, membership) = team(&state, "Cache", vec![]).await;
+    let scope = crate::conversation_provider::resolve_session_scope(
+        &state,
+        crate::conversation_provider::SessionScopeParams {
+            agent_id: Some(&membership.agent_id),
+            group_id: Some(&group.id),
+            temporary_workspace: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let before = crate::conversation_provider::catalog_cache_key(
+        &state,
+        &scope,
+        scope.agent.runtime,
+    )
+    .unwrap();
+    group.permissions.can_write = false;
+    state.store.save_group(&group).await.unwrap();
+    let scope_after = crate::conversation_provider::resolve_session_scope(
+        &state,
+        crate::conversation_provider::SessionScopeParams {
+            agent_id: Some(&membership.agent_id),
+            group_id: Some(&group.id),
+            temporary_workspace: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let after = crate::conversation_provider::catalog_cache_key(
+        &state,
+        &scope_after,
+        scope_after.agent.runtime,
+    )
+    .unwrap();
+    assert_ne!(before, after);
+    cleanup(state).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn active_acp_mode_updates_check_latest_permissions_and_confirmations() {
+    use agenta_protocol::{GroupPermissions, ModelInfo, RuntimeCapabilities, RuntimeInfo};
+    use std::os::unix::fs::PermissionsExt;
+
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let bin = state.home.join("antigravity-acp");
+    let script = r#"#!/usr/bin/env python3
+import json, sys
+
+model = "gemini-4-neon"
+mode = "default"
+effort = "high"
+
+def selector(config_id, category, current, choices):
+    return {"id": config_id, "category": category, "type": "select", "currentValue": current,
+            "options": [{"value": v, "name": v} for v in choices]}
+
+def options():
+    return [
+        selector("model", "model", model, ["gemini-4-neon"]),
+        selector("tool-mode", "mode", mode, ["default", "accept-edits", "auto", "plan", "review"]),
+        selector("thought_level", "thought_level", effort, ["low", "high"]),
+    ]
+
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req.get("id")
+    method = req.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"resume": {}}}}
+    elif method in ("session/new", "session/resume"):
+        result = {"sessionId": "ag-native-active", "configOptions": options()}
+    elif method == "session/set_config_option":
+        cid, val = req["params"]["configId"], req["params"]["value"]
+        if cid == "model" and val == "gemini-4-neon":
+            pass
+        elif cid == "tool-mode" and val in ("default", "accept-edits", "auto", "plan"):
+            mode = val
+        elif cid == "tool-mode" and val == "review":
+            pass
+        elif cid == "thought_level" and val in ("low", "high"):
+            effort = val
+        else:
+            print(json.dumps({"id": rid, "error": {"code": -32602, "message": "unsupported option"}}), flush=True)
+            continue
+        result = {"configOptions": options()}
+    elif method == "session/prompt":
+        print(json.dumps({"id": rid, "result": {"stopReason": "end_turn"}}), flush=True)
+        continue
+    elif method == "session/close":
+        break
+    else:
+        print(json.dumps({"id": rid, "error": {"code": -32601, "message": "method not found"}}), flush=True)
+        continue
+    print(json.dumps({"id": rid, "result": result}), flush=True)
+"#;
+    tokio::fs::write(&bin, script).await.unwrap();
+    tokio::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700))
+        .await
+        .unwrap();
+    dispatch(
+        &state,
+        "settings.update",
+        Some(json!({"runtimeConfig": {"antigravity": {"binaryPath": bin}}})),
+    )
+    .await
+    .unwrap();
+    *state.runtimes.write().await = vec![RuntimeInfo {
+        account_label: None,
+        checked_at: Some(chrono::Utc::now()),
+        model_source: None,
+        kind: RuntimeKind::Antigravity,
+        name: "Antigravity".into(),
+        available: true,
+        logged_in: true,
+        auth_status: Some(agenta_protocol::RuntimeAuthStatus::Authenticated),
+        adapter_ready: true,
+        path: Some(bin.to_string_lossy().into_owned()),
+        version: None,
+        detail: String::new(),
+        models: vec![ModelInfo {
+            id: "gemini-4-neon".into(),
+            name: "Gemini 4 Neon".into(),
+            description: String::new(),
+            is_default: true,
+            efforts: vec!["low".into(), "high".into()],
+            default_effort: Some("high".into()),
+            codex_fast: false,
+        }],
+        capabilities: RuntimeCapabilities::default(),
+    }];
+
+    let mut agent =
+        service::default_agent(RuntimeKind::Antigravity, "gemini-4-neon", Effort::High, "AG");
+    agent.permissions.can_write = true;
+    agent.permissions.can_run_commands = true;
+    agent.permissions.can_network = true;
+    state.store.save_agent(&agent).await.unwrap();
+    let mut group = service::default_group(&agent.id);
+    group.permissions = GroupPermissions::default();
+    state.store.save_group(&group).await.unwrap();
+    state
+        .store
+        .save_membership(&service::default_membership(&agent.id, &group.id))
+        .await
+        .unwrap();
+    let mut updates = state.broadcast_tx.subscribe();
+    let created = launch(
+        &state,
+        json!({
+            "agentId": agent.id,
+            "groupId": group.id,
+            "temporaryWorkspace": true,
+            "initialPrompt": "hello",
+        }),
+    )
+    .await
+    .unwrap();
+    let session = wait_for_input(&mut updates, &created.id).await;
+
+    let updated: Session = serde_json::from_value(
+        dispatch(
+            &state,
+            "session.configureAcpOption",
+            Some(json!({
+                "sessionId": session.id,
+                "configId": "tool-mode",
+                "value": "accept-edits",
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(updated.acp_options.as_ref().unwrap().iter().any(|selection| {
+        selection.config_id == "tool-mode" && selection.value == "accept-edits"
+    }));
+
+    let mut tight = state.store.get_group(&group.id).await.unwrap().unwrap();
+    tight.permissions.can_write = false;
+    state.store.save_group(&tight).await.unwrap();
+    for value in ["accept-edits", "auto"] {
+        let denied = dispatch(
+            &state,
+            "session.configureAcpOption",
+            Some(json!({
+                "sessionId": session.id,
+                "configId": "tool-mode",
+                "value": value,
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert!(denied.message.contains("权限"));
+    }
+    let updated: Session = serde_json::from_value(
+        dispatch(
+            &state,
+            "session.configureAcpOption",
+            Some(json!({
+                "sessionId": session.id,
+                "configId": "tool-mode",
+                "value": "plan",
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(updated.acp_options.as_ref().unwrap().iter().any(|selection| {
+        selection.config_id == "tool-mode" && selection.value == "plan"
+    }));
+
+    tight.permissions.can_write = true;
+    tight.permissions.can_network = false;
+    state.store.save_group(&tight).await.unwrap();
+    let denied = dispatch(
+        &state,
+        "session.configureAcpOption",
+        Some(json!({
+            "sessionId": session.id,
+            "configId": "tool-mode",
+            "value": "auto",
+        })),
+    )
+    .await
+    .unwrap_err();
+    assert!(denied.message.contains("权限"));
+    tight.permissions.can_network = true;
+    state.store.save_group(&tight).await.unwrap();
+
+    let unconfirmed = dispatch(
+        &state,
+        "session.configureAcpOption",
+        Some(json!({
+            "sessionId": session.id,
+            "configId": "tool-mode",
+            "value": "review",
+        })),
+    )
+    .await
+    .unwrap_err();
+    assert!(unconfirmed.message.contains("未确认") || unconfirmed.message.contains("未提供"));
+    let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
+    assert!(saved.acp_options.as_ref().unwrap().iter().all(|selection| {
+        selection.value != "review"
+    }));
+
+    let updated: Session = serde_json::from_value(
+        dispatch(
+            &state,
+            "session.configureAcpOption",
+            Some(json!({
+                "sessionId": session.id,
+                "configId": "thought_level",
+                "value": "low",
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let selections = updated.acp_options.unwrap();
+    assert!(selections.iter().any(|selection| {
+        selection.config_id == "tool-mode" && selection.value == "plan"
+    }));
+    assert!(selections
+        .iter()
+        .any(|selection| selection.config_id == "thought_level" && selection.value == "low"));
+
+    let launch_only = dispatch(
+        &state,
+        "session.configureAcpOption",
+        Some(json!({
+            "sessionId": session.id,
+            "configId": "tool-mode",
+            "value": "native-full-access",
+        })),
+    )
+    .await
+    .unwrap_err();
+    assert!(launch_only.message.contains("新建会话"));
+
+    consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn latest_reported_composer_mode_choices_win_over_older_events() {
+    let state = fixture().await;
+    let (_, membership) = team(&state, "Antigravity", Vec::new()).await;
+    let mut agent = state.store.get_agent(&membership.agent_id).await.unwrap().unwrap();
+    agent.permissions.can_write = true;
+    agent.permissions.can_run_commands = true;
+    agent.permissions.can_network = true;
+    state.store.save_agent(&agent).await.unwrap();
+    let mut session = launch(
+        &state,
+        json!({"agentId": membership.agent_id, "temporaryWorkspace": true}),
+    )
+    .await
+    .unwrap();
+    state.runtime_manager.stop(&session.id).await.unwrap();
+    session.runtime = RuntimeKind::Antigravity;
+    session.status = SessionStatus::Interrupted;
+    session.acp_options = None;
+    state.store.save_session(&session).await.unwrap();
+    append_composer(&state, &session.id, json!({"options": [{
+        "id": "tool-mode", "category": "mode", "currentValue": "default",
+        "choices": [{"value": "default"}, {"value": "auto"}],
+    }]})).await;
+    append_composer(&state, &session.id, json!({"options": [{
+        "id": "tool-mode", "category": "mode", "currentValue": "default",
+        "choices": [{"value": "default"}, {"value": "plan"}],
+    }]})).await;
+    let stale = dispatch(
+        &state,
+        "session.configureAcpOption",
+        Some(json!({
+            "sessionId": session.id,
+            "configId": "tool-mode",
+            "value": "auto",
+        })),
+    )
+    .await
+    .unwrap_err();
+    assert!(stale.message.contains("不支持"));
+    let updated: Session = serde_json::from_value(
+        dispatch(
+            &state,
+            "session.configureAcpOption",
+            Some(json!({
+                "sessionId": session.id,
+                "configId": "tool-mode",
+                "value": "plan",
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(updated.acp_options.unwrap().iter().any(|selection| {
+        selection.config_id == "tool-mode" && selection.value == "plan"
+    }));
     cleanup(state).await;
 }

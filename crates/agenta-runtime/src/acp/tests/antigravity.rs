@@ -15,6 +15,7 @@ effort = 'medium'
 configured = []
 prompt_id = None
 tool_id = 'command_1'
+interleaved_pending = set()
 
 def send(value):
     print(json.dumps(value), flush=True)
@@ -69,6 +70,34 @@ for line in sys.stdin:
         if 'expected_config' in fixture:
             assert configured == fixture['expected_config'], configured
         prompt_id = request_id
+        if fixture.get('interleaved'):
+            for rid, call_id, command, options in [
+                (900, 'call_a', 'printf a', [
+                    {'optionId': 'native-allow-a', 'kind': 'allow_once', 'name': 'Allow once'},
+                    {'optionId': 'native-always-a', 'kind': 'allow_always', 'name': 'Allow always'},
+                    {'optionId': 'native-reject-a', 'kind': 'reject_once', 'name': 'Reject'}]),
+                (901, 'call_b', 'printf b', [
+                    {'optionId': 'native-always-b', 'kind': 'allow_always', 'name': 'Allow always'},
+                    {'optionId': 'native-reject-b', 'kind': 'reject_once', 'name': 'Reject'}]),
+                (902, 'call_c', 'printf c', [
+                    {'optionId': 'native-allow-c', 'kind': 'allow_once', 'name': 'Allow once'},
+                    {'optionId': 'native-reject-c', 'kind': 'reject_once', 'name': 'Reject'}]),
+            ]:
+                update({'sessionUpdate': 'tool_call', 'toolCallId': call_id,
+                        'title': 'Run command', 'kind': 'execute', 'status': 'pending',
+                        'rawInput': {'CommandLine': command}})
+                send({'id': rid, 'method': 'session/request_permission', 'params': {
+                    'sessionId': 'native', 'toolCall': {'toolCallId': call_id, 'kind': 'execute'},
+                    'options': options}})
+                interleaved_pending.add(rid)
+            send({'id': 920, 'method': 'elicitation/create', 'params': {
+                'sessionId': 'native', 'message': 'Name this run?',
+                'requestedSchema': {'type': 'object',
+                    'properties': {'name': {'type': 'string', 'minLength': 2}},
+                    'required': ['name']}}})
+            interleaved_pending.add(920)
+            update({'sessionUpdate': 'usage_update', 'used': 1, 'size': 1000})
+            continue
         if 'assistant_chunks' in fixture:
             for chunk in fixture['assistant_chunks']:
                 update({'sessionUpdate': 'agent_message_chunk',
@@ -97,16 +126,32 @@ for line in sys.stdin:
         update({'sessionUpdate': 'tool_call', 'toolCallId': tool_id,
                 'title': 'Run command', 'kind': 'execute', 'status': 'pending',
                 'rawInput': {'CommandLine': 'printf ok', 'WorkingDirectory': '/tmp/project'}})
+        permission_options = (
+            [{'optionId': 'always', 'kind': 'allow_always', 'name': 'Allow always'}]
+            if fixture.get('always_only') else
+            [{'optionId': 'yes', 'kind': 'allow_once', 'name': 'Allow'},
+             {'optionId': 'no', 'kind': 'reject_once', 'name': 'Reject'}])
         send({'id': 900, 'method': 'session/request_permission', 'params': {
             'sessionId': 'native', 'toolCall': {'toolCallId': tool_id},
-            'options': [{'optionId': 'yes', 'kind': 'allow_once', 'name': 'Allow'},
-                        {'optionId': 'no', 'kind': 'reject_once', 'name': 'Reject'}]}})
+            'options': permission_options}})
         continue
     elif method == 'session/cancel':
         send({'id': prompt_id, 'result': {'stopReason': fixture.get('cancel_stop', 'cancelled')}})
         continue
     elif method == 'session/close':
         break
+    elif request_id in interleaved_pending:
+        interleaved_pending.remove(request_id)
+        expected = {
+            900: {'outcome': {'outcome': 'selected', 'optionId': 'native-allow-a'}},
+            901: {'outcome': {'outcome': 'selected', 'optionId': 'native-reject-b'}},
+            902: {'outcome': {'outcome': 'selected', 'optionId': 'native-allow-c'}},
+            920: {'action': 'accept', 'content': {'name': 'Ada'}},
+        }[request_id]
+        assert request['result'] == expected, request
+        if not interleaved_pending:
+            send({'id': prompt_id, 'result': {'stopReason': 'end_turn'}})
+        continue
     elif request_id == 920:
         expected = fixture['elicitation'].get('expect', {})
         assert request['result'].get('action') == expected.get('action', 'accept'), request['result']
@@ -124,7 +169,10 @@ for line in sys.stdin:
             ask_mcp(request_id + 1, 'check_delegations' if request_id == 910 else 'delegate')
         continue
     elif request_id == 900:
-        assert request['result']['outcome']['optionId'] == 'yes'
+        if fixture.get('always_only'):
+            assert request['result']['outcome']['optionId'] == 'always', request
+        else:
+            assert request['result']['outcome']['optionId'] == 'yes'
         update({'sessionUpdate': 'tool_call_update', 'toolCallId': tool_id,
                 'status': 'in_progress', 'rawOutput': {'output': 'o'}})
         if fixture.get('tool_failed'):
@@ -166,6 +214,26 @@ fn startup_provider(fixture: Value) -> AcpLaunch {
     launch
 }
 
+// Answers pending requests as the user so setup/mode tests can finish.
+// Dedicated tests assert that the runtime itself never auto-approves.
+fn fixture_allow_decision(event: &SessionEvent) -> String {
+    let options = event.data.as_ref().unwrap()["options"]
+        .as_array()
+        .unwrap();
+    for preferred in ["yes", "once"] {
+        if options.iter().any(|option| option["id"] == preferred) {
+            return preferred.to_string();
+        }
+    }
+    options
+        .iter()
+        .find(|option| option["tone"] == "primary")
+        .or_else(|| options.first())
+        .and_then(|option| option["id"].as_str())
+        .unwrap()
+        .to_string()
+}
+
 async fn first_prompt_events(ctx: RuntimeContext, fixture: Value) -> Result<Vec<SessionEvent>> {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (commands, receiver) = mpsc::channel(8);
@@ -175,10 +243,11 @@ async fn first_prompt_events(ctx: RuntimeContext, fixture: Value) -> Result<Vec<
         let mut completed = false;
         while let Some(event) = received.recv().await {
             if event.kind == SessionEventKind::ApprovalRequested {
+                let decision = fixture_allow_decision(&event);
                 commands
                     .send(RuntimeCommand::Approve {
                         approval_id: event.data.as_ref().unwrap()["id"].as_str().unwrap().into(),
-                        decision: "accept".into(),
+                        decision,
                         content: None,
                         reply: None,
                     })
@@ -217,18 +286,17 @@ async fn next_approval(
     }
 }
 
-fn confirmed_mode(events: &[SessionEvent]) -> Option<(&str, &str)> {
-    events
-        .iter()
-        .take_while(|event| event.kind != SessionEventKind::TurnStarted)
-        .filter_map(|event| {
-            let composer = event.data.as_ref()?.get("composer")?;
-            Some((
-                composer["permissionModeConfigId"].as_str()?,
-                composer["permissionMode"].as_str()?,
-            ))
-        })
-        .last()
+fn composer_mode<'a>(events: &'a [SessionEvent]) -> Option<(&'a str, &'a str)> {
+    events.iter().rev().find_map(|event| {
+        let options = event
+            .data
+            .as_ref()?
+            .get("composer")?
+            .get("options")?
+            .as_array()?;
+        let mode = options.iter().find(|option| option["category"] == "mode")?;
+        Some((mode["id"].as_str()?, mode["currentValue"].as_str()?))
+    })
 }
 
 fn fallback(events: &[SessionEvent]) -> Option<&Value> {
@@ -236,6 +304,128 @@ fn fallback(events: &[SessionEvent]) -> Option<&Value> {
         .iter()
         .filter(|event| event.kind == SessionEventKind::Notice)
         .find_map(|event| event.data.as_ref()?.get("antigravityPermissionFallback"))
+}
+
+fn acp_fallback(events: &[SessionEvent]) -> Option<&Value> {
+    events
+        .iter()
+        .filter(|event| event.kind == SessionEventKind::Notice)
+        .find_map(|event| event.data.as_ref()?.get("acpPermissionFallback"))
+}
+
+fn automatic_approvals(events: &[SessionEvent]) -> usize {
+    events
+        .iter()
+        .filter(|event| {
+            event.kind == SessionEventKind::ApprovalResolved
+                && event.data.as_ref().and_then(|data| data["automatic"].as_bool()) == Some(true)
+        })
+        .count()
+}
+
+fn permission_notice(events: &[SessionEvent]) -> bool {
+    events.iter().any(|event| {
+        event.kind == SessionEventKind::Notice
+            && event.text.as_deref().is_some_and(|text| {
+                text.contains("权限") || text.contains("full-access") || text.contains("default")
+            })
+    })
+}
+
+struct RunningSession {
+    commands: mpsc::Sender<RuntimeCommand>,
+    events: crate::lifecycle::TestEvents,
+    task: tokio::task::JoinHandle<Result<()>>,
+    history: Vec<SessionEvent>,
+}
+
+async fn start_session(ctx: RuntimeContext, fixture: Value) -> Result<RunningSession> {
+    let (commands, receiver) = mpsc::channel(8);
+    let (events, received) = crate::lifecycle::test_channel();
+    let task = tokio::spawn(run(ctx, receiver, events, startup_provider(fixture)));
+    Ok(RunningSession {
+        commands,
+        events: received,
+        task,
+        history: Vec::new(),
+    })
+}
+
+async fn next_event(session: &mut RunningSession) -> Result<SessionEvent> {
+    let event = tokio::time::timeout(Duration::from_secs(5), session.events.recv())
+        .await
+        .map_err(|_| anyhow::anyhow!("等待 ACP 事件超时"))?
+        .ok_or_else(|| anyhow::anyhow!("ACP 事件通道已关闭"))?;
+    session.history.push(event.clone());
+    Ok(event)
+}
+
+async fn await_approval(session: &mut RunningSession) -> Result<SessionEvent> {
+    loop {
+        let event = next_event(session).await?;
+        if event.kind == SessionEventKind::ApprovalRequested {
+            return Ok(event);
+        }
+    }
+}
+
+async fn prompt_until_approval(ctx: RuntimeContext, fixture: Value) -> Result<RunningSession> {
+    let mut session = start_session(ctx, fixture).await?;
+    await_approval(&mut session).await?;
+    Ok(session)
+}
+
+async fn approve_request(
+    commands: &mpsc::Sender<RuntimeCommand>,
+    event: &SessionEvent,
+    decision: &str,
+    content: Option<Value>,
+) -> Result<()> {
+    let approval_id = event.data.as_ref().unwrap()["id"].as_str().unwrap();
+    commands
+        .send(RuntimeCommand::Approve {
+            approval_id: approval_id.into(),
+            decision: decision.into(),
+            content,
+            reply: None,
+        })
+        .await?;
+    Ok(())
+}
+
+fn drain_available(session: &mut RunningSession) {
+    while let Ok(event) = session.events.try_recv() {
+        session.history.push(event);
+    }
+}
+
+async fn collect_until_done(session: &mut RunningSession) -> Result<()> {
+    let mut completed = session
+        .history
+        .iter()
+        .any(|event| event.kind == SessionEventKind::TurnCompleted);
+    loop {
+        let event = next_event(session).await?;
+        completed |= event.kind == SessionEventKind::TurnCompleted;
+        if completed
+            && event.kind == SessionEventKind::Status
+            && matches!(
+                event.status.as_deref(),
+                Some("waiting_input" | "failed" | "interrupted")
+            )
+        {
+            return Ok(());
+        }
+    }
+}
+
+async fn stop_session(session: RunningSession) -> Result<()> {
+    let _ = session.commands.send(RuntimeCommand::Stop).await;
+    let joined = tokio::time::timeout(Duration::from_secs(5), session.task)
+        .await
+        .map_err(|_| anyhow::anyhow!("ACP 会话停止超时"))?;
+    joined??;
+    Ok(())
 }
 
 #[tokio::test]
@@ -259,10 +449,11 @@ async fn agent_mode_is_configured_after_model_and_effort_before_the_first_prompt
     )
     .await?;
     assert_eq!(
-        confirmed_mode(&events),
+        composer_mode(&events),
         Some(("permissions", "accept-edits"))
     );
     assert!(fallback(&events).is_none());
+    assert_eq!(automatic_approvals(&events), 0);
     Ok(())
 }
 
@@ -279,8 +470,9 @@ async fn explicit_mode_overrides_the_agent_preset() -> Result<()> {
         json!({"mode_id": "permissions", "expected_config": [["permissions", "plan"]]}),
     )
     .await?;
-    assert_eq!(confirmed_mode(&events), Some(("permissions", "plan")));
+    assert_eq!(composer_mode(&events), Some(("permissions", "plan")));
     assert!(fallback(&events).is_none());
+    assert_eq!(automatic_approvals(&events), 0);
     Ok(())
 }
 
@@ -312,6 +504,12 @@ async fn unavailable_or_restricted_agent_modes_fall_back_to_supervised() -> Resu
             json!(["default", "accept-edits"]),
             "restricted",
         ),
+        (
+            FullAccess,
+            [true, true, true],
+            json!(["default", "accept-edits", "auto", "plan"]),
+            "unavailable",
+        ),
     ] {
         let mut ctx = preset_context(wanted);
         let [can_write, can_run_commands, can_network] = permissions;
@@ -327,35 +525,37 @@ async fn unavailable_or_restricted_agent_modes_fall_back_to_supervised() -> Resu
             }),
         )
         .await?;
-        assert_eq!(confirmed_mode(&events), Some(("mode", "default")));
-        assert_eq!(
-            fallback(&events),
-            Some(&json!({
-                "requestedMode": wanted.as_str(),
-                "effectiveMode": "default",
-                "reason": reason,
-            }))
-        );
+        assert_eq!(composer_mode(&events), Some(("mode", "default")));
+        let notice = fallback(&events).expect("fallback notice");
+        assert_eq!(notice["requestedMode"], wanted.as_str());
+        assert_eq!(notice["effectiveMode"], "default");
+        assert_eq!(notice["reason"], reason);
         assert!(events
             .iter()
             .any(|event| event.kind == SessionEventKind::ApprovalRequested));
+        assert_eq!(automatic_approvals(&events), 0);
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn inherited_full_access_requires_native_default_confirmation() -> Result<()> {
+async fn native_full_access_applies_when_offered_and_keeps_approvals_manual() -> Result<()> {
     let mut ctx = preset_context(AntigravityPermissionMode::FullAccess);
     ctx.agent.permissions.can_network = true;
     let events = first_prompt_events(
         ctx,
-        json!({"mode": "accept-edits", "expected_config": [["mode", "default"]]}),
+        json!({
+            "modes": ["default", "accept-edits", "auto", "plan", "full-access"],
+            "expected_config": [["mode", "full-access"]],
+        }),
     )
     .await?;
-    assert_eq!(confirmed_mode(&events), Some(("mode", "full-access")));
+    assert_eq!(composer_mode(&events), Some(("mode", "full-access")));
+    assert!(fallback(&events).is_none());
     assert!(events
         .iter()
-        .all(|event| event.kind != SessionEventKind::ApprovalRequested));
+        .any(|event| event.kind == SessionEventKind::ApprovalRequested));
+    assert_eq!(automatic_approvals(&events), 0);
     Ok(())
 }
 
@@ -368,13 +568,14 @@ async fn fallback_accepts_plan_or_an_unreported_mode() -> Result<()> {
         )
         .await?;
         assert_eq!(
-            confirmed_mode(&events),
+            composer_mode(&events),
             effective.map(|mode| ("mode", mode))
         );
         assert_eq!(
             fallback(&events).unwrap()["effectiveMode"],
             json!(effective)
         );
+        assert_eq!(automatic_approvals(&events), 0);
         if effective.is_none() {
             assert!(events.iter().all(|event| event
                 .data
@@ -410,360 +611,539 @@ async fn agent_preset_blocks_first_prompt_when_supervised_fallback_is_rejected()
 }
 
 #[tokio::test]
-async fn full_access_restores_before_the_prompt_and_preserves_sparse_tool_details() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let mut ctx = composer_context(std::env::temp_dir());
-        ctx.initial_prompt = Some("Run the command".into());
-        ctx.acp_options = vec![AcpOptionSelection {
+async fn restored_native_full_access_applies_before_prompt_and_preserves_sparse_tool_details() -> Result<()> {
+    let mut ctx = composer_context(std::env::temp_dir());
+    ctx.agent.permissions.can_network = true;
+    ctx.initial_prompt = Some("Run the command".into());
+    ctx.acp_options = vec![AcpOptionSelection {
+        config_id: "mode".into(),
+        value: "full-access".into(),
+    }];
+    let events = first_prompt_events(
+        ctx,
+        json!({
+            "modes": ["default", "accept-edits", "auto", "plan", "full-access"],
+            "expected_config": [["mode", "full-access"]],
+        }),
+    )
+    .await?;
+    assert_eq!(composer_mode(&events), Some(("mode", "full-access")));
+    assert!(fallback(&events).is_none());
+    assert!(events
+        .iter()
+        .any(|event| event.kind == SessionEventKind::ApprovalRequested));
+    assert_eq!(automatic_approvals(&events), 0);
+    let tool = events
+        .iter()
+        .find(|event| event.kind == SessionEventKind::ToolCompleted)
+        .unwrap();
+    assert_eq!(tool.title.as_deref(), Some("printf ok"));
+    assert_eq!(tool.tool.as_deref(), Some("bash"));
+    assert_eq!(tool.text.as_deref(), Some("ok"));
+    assert_eq!(tool.data.as_ref().unwrap()["cwd"], "/tmp/project");
+    assert_eq!(tool.data.as_ref().unwrap()["exitCode"], 0);
+    let plan = events
+        .iter()
+        .find(|event| event.kind == SessionEventKind::Plan)
+        .unwrap();
+    assert_eq!(
+        plan.data.as_ref().unwrap()["steps"][0]["status"],
+        "completed"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn saved_full_access_falls_back_when_provider_does_not_offer_it() -> Result<()> {
+    let mut ctx = composer_context(std::env::temp_dir());
+    ctx.agent.permissions.can_network = true;
+    ctx.initial_prompt = Some("Run the command".into());
+    ctx.acp_options = vec![AcpOptionSelection {
+        config_id: "mode".into(),
+        value: "full-access".into(),
+    }];
+    let events = first_prompt_events(
+        ctx,
+        json!({
+            "mode": "accept-edits",
+            "modes": ["default", "accept-edits", "auto", "plan"],
+            "expected_config": [["mode", "default"]],
+        }),
+    )
+    .await?;
+    assert_eq!(composer_mode(&events), Some(("mode", "default")));
+    let fallback = fallback(&events).expect("saved mode fallback");
+    assert_eq!(fallback["requestedMode"], "full-access");
+    assert_eq!(fallback["effectiveMode"], "default");
+    assert_eq!(fallback["reason"], "unavailable");
+    assert!(events
+        .iter()
+        .any(|event| event.kind == SessionEventKind::ApprovalRequested));
+    assert_eq!(automatic_approvals(&events), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_tool_approvals_are_manual_without_fabricated_read_grant() -> Result<()> {
+    let mut ctx = composer_context(std::env::temp_dir());
+    ctx.initial_prompt = Some("Check assignments".into());
+    ctx.mcp = Some(crate::manager::McpBridge {
+        command: "fixture".into(),
+        port: 0,
+    });
+    let events = first_prompt_events(ctx, json!({"mcp": true})).await?;
+    let requested: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == SessionEventKind::ApprovalRequested)
+        .collect();
+    assert_eq!(requested.len(), 3);
+    assert_eq!(
+        requested
+            .iter()
+            .map(|event| event.data.as_ref().unwrap()["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["910", "911", "912"]
+    );
+    for event in requested {
+        let ids: Vec<_> = event.data.as_ref().unwrap()["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|option| option["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["always", "once"]);
+    }
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == SessionEventKind::ApprovalResolved)
+            .count(),
+        3
+    );
+    assert_eq!(automatic_approvals(&events), 0);
+    assert_eq!(turn_completed(&events).status.as_deref(), Some("end_turn"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn generic_accept_does_not_select_allow_always() -> Result<()> {
+    let mut ctx = composer_context(std::env::temp_dir());
+    ctx.initial_prompt = Some("Run the command".into());
+    let mut session = prompt_until_approval(ctx, json!({"always_only": true})).await?;
+    let approval = session.history.last().unwrap().clone();
+    let ids: Vec<_> = approval.data.as_ref().unwrap()["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|option| option["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["always"]);
+    let (reply, acknowledgement) = tokio::sync::oneshot::channel();
+    session
+        .commands
+        .send(RuntimeCommand::Approve {
+            approval_id: approval.data.as_ref().unwrap()["id"].as_str().unwrap().into(),
+            decision: "accept".into(),
+            content: None,
+            reply: Some(reply),
+        })
+        .await?;
+    assert!(acknowledgement.await?.is_err());
+    drain_available(&mut session);
+    assert!(!session
+        .history
+        .iter()
+        .any(|event| event.kind == SessionEventKind::ApprovalResolved));
+    approve_request(&session.commands, &approval, "always", None).await?;
+    collect_until_done(&mut session).await?;
+    assert_eq!(automatic_approvals(&session.history), 0);
+    assert_eq!(
+        turn_completed(&session.history).status.as_deref(),
+        Some("end_turn")
+    );
+    stop_session(session).await
+}
+
+#[tokio::test]
+async fn native_full_access_switch_keeps_pending_approval_manual() -> Result<()> {
+    let mut ctx = composer_context(std::env::temp_dir());
+    ctx.initial_prompt = Some("Run command".into());
+    ctx.agent.permissions.can_network = true;
+    let mut session = prompt_until_approval(
+        ctx,
+        json!({"modes": ["default", "accept-edits", "auto", "plan", "full-access"]}),
+    )
+    .await?;
+    let approval = session.history.last().unwrap().clone();
+    let (reply, confirmed) = tokio::sync::oneshot::channel();
+    session
+        .commands
+        .send(RuntimeCommand::ConfigureAcpOption {
             config_id: "mode".into(),
             value: "full-access".into(),
-        }];
-        let (commands, receiver) = mpsc::channel(8);
-        let (events, mut received) = crate::lifecycle::test_channel();
-        let task = tokio::spawn(run(ctx, receiver, events, provider()));
-        let mut history = Vec::new();
-        while let Some(event) = received.recv().await {
-            let done = event.kind == SessionEventKind::TurnCompleted;
-            history.push(event);
-            if done {
-                break;
-            }
-        }
-        assert!(history
-            .iter()
-            .all(|event| event.kind != SessionEventKind::ApprovalRequested));
-        assert!(history.iter().any(|event| event
-            .data
-            .as_ref()
-            .is_some_and(|data| data["composer"]["permissionMode"] == "full-access")));
-        let tool = history
-            .iter()
-            .find(|event| event.kind == SessionEventKind::ToolCompleted)
-            .unwrap();
-        assert_eq!(tool.title.as_deref(), Some("printf ok"));
-        assert_eq!(tool.tool.as_deref(), Some("bash"));
-        assert_eq!(tool.text.as_deref(), Some("ok"));
-        assert_eq!(tool.data.as_ref().unwrap()["cwd"], "/tmp/project");
-        assert_eq!(tool.data.as_ref().unwrap()["exitCode"], 0);
-        let plan = history
-            .iter()
-            .find(|event| event.kind == SessionEventKind::Plan)
-            .unwrap();
-        assert_eq!(
-            plan.data.as_ref().unwrap()["steps"][0]["status"],
-            "completed"
-        );
-        commands.send(RuntimeCommand::Stop).await?;
-        task.await??;
-        Ok::<(), anyhow::Error>(())
-    })
-    .await?
-}
-
-#[tokio::test]
-async fn only_approved_todo_reads_are_automatic_and_only_during_one_turn() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(6), async {
-        let mut ctx = composer_context(std::env::temp_dir());
-        ctx.initial_prompt = Some("Check assignments".into());
-        ctx.mcp = Some(crate::manager::McpBridge {
-            command: "fixture".into(),
-            port: 0,
-        });
-        let (commands, receiver) = mpsc::channel(8);
-        let (sink, mut events) = crate::lifecycle::test_channel();
-        let task = tokio::spawn(run(
-            ctx,
-            receiver,
-            sink.clone(),
-            startup_provider(json!({"mcp":true})),
-        ));
-        let mut ids = vec![];
-        let mut turns = 0;
-        let mut automatic = 0;
-        while let Some(event) = events.recv().await {
-            match event.kind {
-                SessionEventKind::ApprovalRequested => {
-                    let request = event.data.unwrap();
-                    assert_eq!(request["kind"], "other");
-                    let id = request["id"].as_str().unwrap().to_owned();
-                    let has_grant = request["options"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|option| option["id"] == agenta_tools::READ_TURN);
-                    assert_eq!(has_grant, id != "912");
-                    let decision = if ids.is_empty() {
-                        agenta_tools::READ_TURN
-                    } else {
-                        "accept"
-                    };
-                    ids.push(id.clone());
-                    commands
-                        .send(RuntimeCommand::Approve {
-                            approval_id: id,
-                            decision: decision.into(),
-                            content: None,
-                            reply: None,
-                        })
-                        .await?;
-                }
-                SessionEventKind::ApprovalResolved
-                    if event.data.unwrap_or_default()["automatic"] == true =>
-                {
-                    automatic += 1
-                }
-                SessionEventKind::Status if event.status.as_deref() == Some("waiting_input") => {
-                    turns += 1;
-                    if turns == 2 {
-                        break;
-                    }
-                    assert!(sink.reserve_send());
-                    commands
-                        .send(RuntimeCommand::Send {
-                            text: "Check again".into(),
-                            attachments: vec![],
-                            codex_options: None,
-                            queue_id: None,
-                            approval_reviewer: Default::default(),
-                            event_data: None,
-                            context_notes: None,
-                        })
-                        .await?;
-                }
-                _ => {}
-            }
-        }
-        assert_eq!(ids, ["910", "912", "910", "911", "912"]);
-        assert_eq!(automatic, 1);
-        commands.send(RuntimeCommand::Stop).await?;
-        task.await??;
-        Ok::<(), anyhow::Error>(())
-    })
-    .await?
-}
-
-#[tokio::test]
-async fn full_access_switch_keeps_restricted_pending_commands_manual() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let mut ctx = composer_context(std::env::temp_dir());
-        ctx.initial_prompt = Some("Run command".into());
-        ctx.agent.permissions.can_run_commands = false;
-        let (commands, receiver) = mpsc::channel(8);
-        let (sink, mut events) = crate::lifecycle::test_channel();
-        let task = tokio::spawn(run(ctx, receiver, sink, provider()));
-        while events.recv().await.unwrap().kind != SessionEventKind::ApprovalRequested {}
-        let (reply, confirmed) = tokio::sync::oneshot::channel();
-        commands
-            .send(RuntimeCommand::ConfigureAcpOption {
-                config_id: "mode".into(),
-                value: "full-access".into(),
-                reply,
-            })
-            .await?;
-        confirmed.await??;
-        commands
-            .send(RuntimeCommand::Approve {
-                approval_id: "900".into(),
-                decision: "yes".into(),
-                content: None,
-                reply: None,
-            })
-            .await?;
-        loop {
-            let event = events.recv().await.unwrap();
-            if event.kind == SessionEventKind::ApprovalResolved {
-                assert_eq!(event.data.unwrap()["decision"], "yes");
-                break;
-            }
-        }
-        commands.send(RuntimeCommand::Stop).await?;
-        task.await??;
-        Ok::<(), anyhow::Error>(())
-    })
-    .await?
+            reply,
+        })
+        .await?;
+    let confirmation = confirmed.await??;
+    assert!(confirmation
+        .selections
+        .iter()
+        .any(|selection| selection.config_id == "mode" && selection.value == "full-access"));
+    drain_available(&mut session);
+    assert_eq!(composer_mode(&session.history), Some(("mode", "full-access")));
+    assert!(!session
+        .history
+        .iter()
+        .any(|event| event.kind == SessionEventKind::ApprovalResolved));
+    approve_request(&session.commands, &approval, "yes", None).await?;
+    collect_until_done(&mut session).await?;
+    let resolved: Vec<_> = session
+        .history
+        .iter()
+        .filter(|event| event.kind == SessionEventKind::ApprovalResolved)
+        .collect();
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].data.as_ref().unwrap()["decision"], "yes");
+    assert_eq!(automatic_approvals(&session.history), 0);
+    assert_eq!(
+        turn_completed(&session.history).status.as_deref(),
+        Some("end_turn")
+    );
+    stop_session(session).await
 }
 
 #[tokio::test]
 async fn permission_modes_change_while_a_tool_is_waiting_for_approval() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let mut ctx = composer_context(std::env::temp_dir());
-        ctx.initial_prompt = Some("Run the command".into());
-        let (commands, receiver) = mpsc::channel(8);
-        let (events, mut received) = crate::lifecycle::test_channel();
-        let task = tokio::spawn(run(ctx, receiver, events, provider()));
-        while let Some(event) = received.recv().await {
-            if event.kind == SessionEventKind::ApprovalRequested {
-                break;
-            }
-        }
-        for value in ["unsupported", "auto", "full-access"] {
-            let (reply, acknowledgement) = tokio::sync::oneshot::channel();
-            commands
-                .send(RuntimeCommand::ConfigureAcpOption {
-                    config_id: "mode".into(),
-                    value: value.into(),
-                    reply,
-                })
-                .await?;
-            let result = acknowledgement.await?;
-            if value == "unsupported" {
-                assert!(result.is_err());
-            } else {
-                assert!(result?
-                    .selections
-                    .iter()
-                    .any(|selection| selection.config_id == "mode" && selection.value == value));
-            }
-        }
-        let mut approved = false;
-        while let Some(event) = received.recv().await {
-            approved |= event.kind == SessionEventKind::ApprovalResolved;
-            if event.kind == SessionEventKind::TurnCompleted {
-                break;
-            }
-        }
-        assert!(approved);
-        commands.send(RuntimeCommand::Stop).await?;
-        task.await??;
-        Ok::<(), anyhow::Error>(())
-    })
-    .await?
-}
-
-#[tokio::test]
-async fn full_access_keeps_user_input_interactive() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let mut ctx = composer_context(std::env::temp_dir());
-        ctx.initial_prompt = Some("Ask a question".into());
-        ctx.acp_options = vec![AcpOptionSelection {
-            config_id: "mode".into(),
-            value: "full-access".into(),
-        }];
-        let (commands, receiver) = mpsc::channel(8);
-        let (events, mut received) = crate::lifecycle::test_channel();
-        let task = tokio::spawn(run(ctx, receiver, events, provider()));
-        while let Some(event) = received.recv().await {
-            if event.kind == SessionEventKind::ApprovalRequested {
-                assert_eq!(event.data.as_ref().unwrap()["kind"], "user_input");
-                commands
-                    .send(RuntimeCommand::Approve {
-                        approval_id: event.data.unwrap()["id"].as_str().unwrap().into(),
-                        decision: "accept".into(),
-                        content: None,
-                        reply: None,
-                    })
-                    .await?;
-                break;
-            }
-        }
-        while let Some(event) = received.recv().await {
-            if event.kind == SessionEventKind::TurnCompleted {
-                break;
-            }
-        }
-        commands.send(RuntimeCommand::Stop).await?;
-        task.await??;
-        Ok::<(), anyhow::Error>(())
-    })
-    .await?
-}
-
-#[tokio::test]
-async fn dsh_mode_switches_live_and_auto_approves_pending_command() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let mut ctx = composer_context(std::env::temp_dir());
-        ctx.agent.runtime = RuntimeKind::Dsh;
-        ctx.initial_prompt = Some("Run the command".into());
-        let (commands, receiver) = mpsc::channel(8);
-        let (events, mut received) = crate::lifecycle::test_channel();
-        let task = tokio::spawn(run(
-            ctx,
-            receiver,
-            events,
-            startup_provider(json!({"modes": []})),
-        ));
-        while let Some(event) = received.recv().await {
-            if event.kind == SessionEventKind::ApprovalRequested {
-                break;
-            }
-        }
-        let (bad_reply, bad_ack) = tokio::sync::oneshot::channel();
-        commands
-            .send(RuntimeCommand::ConfigureAcpOption {
-                config_id: "mode".into(),
-                value: "auto".into(),
-                reply: bad_reply,
-            })
-            .await?;
-        assert!(bad_ack.await?.is_err());
-
+    let mut ctx = composer_context(std::env::temp_dir());
+    ctx.agent.permissions.can_network = true;
+    ctx.initial_prompt = Some("Run the command".into());
+    let mut session = prompt_until_approval(ctx, json!({})).await?;
+    let approval = session.history.last().unwrap().clone();
+    for (value, expected) in [
+        ("unsupported", None),
+        ("full-access", None),
+        ("auto", Some("auto")),
+        ("accept-edits", Some("accept-edits")),
+    ] {
         let (reply, acknowledgement) = tokio::sync::oneshot::channel();
-        commands
+        session
+            .commands
             .send(RuntimeCommand::ConfigureAcpOption {
                 config_id: "mode".into(),
-                value: "full-access".into(),
+                value: value.into(),
                 reply,
             })
             .await?;
-        let confirmed = acknowledgement.await??;
-        assert!(confirmed
-            .selections
-            .iter()
-            .any(|selection| selection.config_id == "mode" && selection.value == "full-access"));
-
-        let mut approved = false;
-        while let Some(event) = received.recv().await {
-            if event.kind == SessionEventKind::ApprovalResolved {
-                approved = event.data.as_ref().is_some_and(|d| d["decision"] == "accept");
+        let result = acknowledgement.await?;
+        match expected {
+            Some(mode) => {
+                let confirmation = result?;
+                assert!(confirmation
+                    .selections
+                    .iter()
+                    .any(|selection| selection.config_id == "mode" && selection.value == mode));
             }
-            if event.kind == SessionEventKind::TurnCompleted {
-                break;
-            }
+            None => assert!(result.is_err(), "{value} must not be offered"),
         }
-        assert!(approved);
-        commands.send(RuntimeCommand::Stop).await?;
-        task.await??;
-        Ok::<(), anyhow::Error>(())
-    })
-    .await?
+        drain_available(&mut session);
+        assert_eq!(automatic_approvals(&session.history), 0);
+        assert!(!session
+            .history
+            .iter()
+            .any(|event| event.kind == SessionEventKind::ApprovalResolved));
+    }
+    assert_eq!(
+        composer_mode(&session.history),
+        Some(("mode", "accept-edits"))
+    );
+    approve_request(&session.commands, &approval, "yes", None).await?;
+    collect_until_done(&mut session).await?;
+    let resolved: Vec<_> = session
+        .history
+        .iter()
+        .filter(|event| event.kind == SessionEventKind::ApprovalResolved)
+        .collect();
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].data.as_ref().unwrap()["decision"], "yes");
+    assert_eq!(automatic_approvals(&session.history), 0);
+    assert_eq!(
+        turn_completed(&session.history).status.as_deref(),
+        Some("end_turn")
+    );
+    stop_session(session).await
 }
 
 #[tokio::test]
-async fn dsh_initial_permission_mode_applies_and_respects_restrictions() -> Result<()> {
+async fn mode_switch_cannot_exceed_agent_permissions() -> Result<()> {
+    let mut ctx = composer_context(std::env::temp_dir());
+    ctx.initial_prompt = Some("Run the command".into());
+    let mut session = prompt_until_approval(
+        ctx,
+        json!({"modes": ["default", "accept-edits", "auto", "full-access"]}),
+    )
+    .await?;
+    let approval = session.history.last().unwrap().clone();
+    for (value, allowed) in [
+        ("accept-edits", true),
+        ("auto", false),
+        ("full-access", false),
+    ] {
+        let (reply, acknowledgement) = tokio::sync::oneshot::channel();
+        session
+            .commands
+            .send(RuntimeCommand::ConfigureAcpOption {
+                config_id: "mode".into(),
+                value: value.into(),
+                reply,
+            })
+            .await?;
+        let result = acknowledgement.await?;
+        assert_eq!(
+            result.is_ok(),
+            allowed,
+            "{value} permission intersection: {result:?}"
+        );
+        drain_available(&mut session);
+        assert!(!session
+            .history
+            .iter()
+            .any(|event| event.kind == SessionEventKind::ApprovalResolved));
+    }
+    approve_request(&session.commands, &approval, "yes", None).await?;
+    collect_until_done(&mut session).await?;
+    assert_eq!(automatic_approvals(&session.history), 0);
+    assert_eq!(
+        turn_completed(&session.history).status.as_deref(),
+        Some("end_turn")
+    );
+    stop_session(session).await
+}
+
+#[tokio::test]
+async fn native_full_access_keeps_user_input_interactive() -> Result<()> {
+    let mut ctx = preset_context(AntigravityPermissionMode::FullAccess);
+    ctx.agent.permissions.can_network = true;
+    ctx.initial_prompt = Some("Ask a question".into());
+    let mut session = prompt_until_approval(
+        ctx,
+        json!({
+            "modes": ["default", "accept-edits", "auto", "plan", "full-access"],
+            "expected_config": [["mode", "full-access"]],
+        }),
+    )
+    .await?;
+    let approval = session.history.last().unwrap();
+    assert_eq!(approval.data.as_ref().unwrap()["kind"], "user_input");
+    assert_eq!(
+        composer_mode(&session.history),
+        Some(("mode", "full-access"))
+    );
+    assert_eq!(automatic_approvals(&session.history), 0);
+    let decision = fixture_allow_decision(approval);
+    approve_request(&session.commands, approval, &decision, None).await?;
+    collect_until_done(&mut session).await?;
+    assert_eq!(automatic_approvals(&session.history), 0);
+    assert_eq!(
+        turn_completed(&session.history).status.as_deref(),
+        Some("end_turn")
+    );
+    stop_session(session).await
+}
+
+#[tokio::test]
+async fn dsh_native_modes_switch_without_auto_approving_pending_request() -> Result<()> {
+    let mut ctx = composer_context(std::env::temp_dir());
+    ctx.agent.runtime = RuntimeKind::Dsh;
+    ctx.initial_prompt = Some("Run the command".into());
+    let mut session =
+        prompt_until_approval(ctx, json!({"modes": [], "expected_config": []})).await?;
+    let approval = session.history.last().unwrap().clone();
+    assert!(session.history.iter().all(|event| event
+        .data
+        .as_ref()
+        .and_then(|data| data.pointer("/composer/permissionMode"))
+        .is_none()));
+    for value in ["auto", "full-access"] {
+        let (reply, acknowledgement) = tokio::sync::oneshot::channel();
+        session
+            .commands
+            .send(RuntimeCommand::ConfigureAcpOption {
+                config_id: "mode".into(),
+                value: value.into(),
+                reply,
+            })
+            .await?;
+        assert!(
+            acknowledgement.await?.is_err(),
+            "{value} must not be invented"
+        );
+    }
+    drain_available(&mut session);
+    assert!(!session
+        .history
+        .iter()
+        .any(|event| event.kind == SessionEventKind::ApprovalResolved));
+    approve_request(&session.commands, &approval, "yes", None).await?;
+    collect_until_done(&mut session).await?;
+    assert_eq!(automatic_approvals(&session.history), 0);
+    assert_eq!(
+        turn_completed(&session.history).status.as_deref(),
+        Some("end_turn")
+    );
+    stop_session(session).await?;
+
+    let mut ctx = composer_context(std::env::temp_dir());
+    ctx.agent.runtime = RuntimeKind::Dsh;
+    ctx.agent.permissions.can_network = true;
+    ctx.initial_prompt = Some("Run the command".into());
+    let mut session = prompt_until_approval(
+        ctx,
+        json!({"modes": ["default", "accept-edits", "full-access"]}),
+    )
+    .await?;
+    let approval = session.history.last().unwrap().clone();
+    for value in ["accept-edits", "full-access"] {
+        let (reply, acknowledgement) = tokio::sync::oneshot::channel();
+        session
+            .commands
+            .send(RuntimeCommand::ConfigureAcpOption {
+                config_id: "mode".into(),
+                value: value.into(),
+                reply,
+            })
+            .await?;
+        let confirmation = acknowledgement.await??;
+        assert!(confirmation
+            .selections
+            .iter()
+            .any(|selection| selection.config_id == "mode" && selection.value == value));
+        drain_available(&mut session);
+        assert!(!session
+            .history
+            .iter()
+            .any(|event| event.kind == SessionEventKind::ApprovalResolved));
+    }
+    assert_eq!(
+        composer_mode(&session.history),
+        Some(("mode", "full-access"))
+    );
+    approve_request(&session.commands, &approval, "yes", None).await?;
+    collect_until_done(&mut session).await?;
+    let resolved: Vec<_> = session
+        .history
+        .iter()
+        .filter(|event| event.kind == SessionEventKind::ApprovalResolved)
+        .collect();
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].data.as_ref().unwrap()["decision"], "yes");
+    assert_eq!(automatic_approvals(&session.history), 0);
+    assert_eq!(
+        turn_completed(&session.history).status.as_deref(),
+        Some("end_turn")
+    );
+    stop_session(session).await
+}
+
+#[tokio::test]
+async fn dsh_initial_permission_mode_uses_native_selector_and_falls_back() -> Result<()> {
     let mut allowed_ctx = composer_context(std::env::temp_dir());
     allowed_ctx.agent.runtime = RuntimeKind::Dsh;
     allowed_ctx.agent.permissions.can_network = true;
     allowed_ctx.agent.dsh_permission_mode = Some(DshPermissionMode::FullAccess);
     allowed_ctx.initial_dsh_permission_mode = Some(DshPermissionMode::FullAccess);
     allowed_ctx.initial_prompt = Some("Run the command".into());
-    let allowed_events = first_prompt_events(allowed_ctx, json!({"modes": []})).await?;
-    assert_eq!(confirmed_mode(&allowed_events), Some(("mode", "full-access")));
+    let allowed_events = first_prompt_events(
+        allowed_ctx,
+        json!({
+            "modes": ["default", "accept-edits", "full-access"],
+            "expected_config": [["mode", "full-access"]],
+        }),
+    )
+    .await?;
+    assert_eq!(
+        composer_mode(&allowed_events),
+        Some(("mode", "full-access"))
+    );
+    assert!(!permission_notice(&allowed_events));
     assert!(allowed_events
-        .iter()
-        .all(|event| event.kind != SessionEventKind::ApprovalRequested));
-    assert!(allowed_events
-        .iter()
-        .any(|event| event.kind == SessionEventKind::ApprovalResolved
-            && event.data.as_ref().is_some_and(|d| d["automatic"] == true)));
-
-    let mut restricted_ctx = composer_context(std::env::temp_dir());
-    restricted_ctx.agent.runtime = RuntimeKind::Dsh;
-    restricted_ctx.agent.permissions.can_network = false;
-    restricted_ctx.agent.dsh_permission_mode = Some(DshPermissionMode::FullAccess);
-    restricted_ctx.initial_dsh_permission_mode = Some(DshPermissionMode::FullAccess);
-    restricted_ctx.initial_prompt = Some("Run the command".into());
-    let restricted_events = first_prompt_events(restricted_ctx, json!({"modes": []})).await?;
-    assert_eq!(confirmed_mode(&restricted_events), Some(("mode", "default")));
-    assert!(restricted_events
         .iter()
         .any(|event| event.kind == SessionEventKind::ApprovalRequested));
-    assert!(restricted_events.iter().any(|event| {
-        event.kind == SessionEventKind::Notice
-            && event
-                .text
-                .as_deref()
-                .is_some_and(|text| text.contains("受 Agent 或小组权限限制"))
-    }));
+    assert_eq!(automatic_approvals(&allowed_events), 0);
+    assert_eq!(
+        turn_completed(&allowed_events).status.as_deref(),
+        Some("end_turn")
+    );
+
+    for (permissions, modes, reason) in [
+        (
+            [true, true, true],
+            json!(["default", "accept-edits"]),
+            "unavailable",
+        ),
+        (
+            [true, true, false],
+            json!(["default", "accept-edits", "full-access"]),
+            "restricted",
+        ),
+    ] {
+        let mut ctx = composer_context(std::env::temp_dir());
+        ctx.agent.runtime = RuntimeKind::Dsh;
+        let [can_write, can_run_commands, can_network] = permissions;
+        ctx.agent.permissions.can_write = can_write;
+        ctx.agent.permissions.can_run_commands = can_run_commands;
+        ctx.agent.permissions.can_network = can_network;
+        ctx.agent.dsh_permission_mode = Some(DshPermissionMode::FullAccess);
+        ctx.initial_dsh_permission_mode = Some(DshPermissionMode::FullAccess);
+        ctx.initial_prompt = Some("Run the command".into());
+        let events = first_prompt_events(
+            ctx,
+            json!({
+                "mode": "accept-edits",
+                "modes": modes,
+                "expected_config": [["mode", "default"]],
+            }),
+        )
+        .await?;
+        assert_eq!(
+            composer_mode(&events),
+            Some(("mode", "default")),
+            "{reason}"
+        );
+        assert!(permission_notice(&events), "{reason}");
+        let notice = acp_fallback(&events).expect("ACP fallback data");
+        assert_eq!(notice["requestedMode"], "full-access");
+        assert_eq!(notice["effectiveMode"], "default");
+        assert_eq!(notice["reason"], reason);
+        assert!(fallback(&events).is_none());
+        assert!(events
+            .iter()
+            .any(|event| event.kind == SessionEventKind::ApprovalRequested));
+        assert_eq!(automatic_approvals(&events), 0);
+    }
+
+    let mut ctx = composer_context(std::env::temp_dir());
+    ctx.agent.runtime = RuntimeKind::Dsh;
+    ctx.agent.permissions.can_network = true;
+    ctx.agent.dsh_permission_mode = Some(DshPermissionMode::FullAccess);
+    ctx.initial_dsh_permission_mode = Some(DshPermissionMode::FullAccess);
+    ctx.initial_prompt = Some("Run the command".into());
+    let events = first_prompt_events(ctx, json!({"modes": [], "expected_config": []})).await?;
+    assert_eq!(composer_mode(&events), None);
+    assert!(events.iter().all(|event| event
+        .data
+        .as_ref()
+        .and_then(|data| data.pointer("/composer/permissionMode"))
+        .is_none()));
+    assert!(permission_notice(&events));
+    let notice = acp_fallback(&events).expect("ACP fallback data");
+    assert_eq!(notice["requestedMode"], "full-access");
+    assert!(notice["effectiveMode"].is_null());
+    assert_eq!(notice["reason"], "unavailable");
+    assert!(fallback(&events).is_none());
+    assert!(events
+        .iter()
+        .any(|event| event.kind == SessionEventKind::ApprovalRequested));
+    assert_eq!(automatic_approvals(&events), 0);
     Ok(())
 }
 
@@ -933,48 +1313,135 @@ async fn antigravity_unsupported_elicitation_only_allows_decline_or_cancel() -> 
 }
 
 #[tokio::test]
-async fn dsh_full_access_never_auto_approves_elicitation() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let mut ctx = composer_context(std::env::temp_dir());
-        ctx.agent.runtime = RuntimeKind::Dsh;
-        ctx.agent.permissions.can_write = true;
-        ctx.agent.permissions.can_run_commands = true;
-        ctx.agent.dsh_permission_mode = Some(DshPermissionMode::FullAccess);
-        ctx.initial_dsh_permission_mode = Some(DshPermissionMode::FullAccess);
-        ctx.initial_prompt = Some("Run the command".into());
-        let fixture = json!({
-            "modes": [],
+async fn dsh_native_full_access_never_auto_approves_elicitation() -> Result<()> {
+    let mut ctx = composer_context(std::env::temp_dir());
+    ctx.agent.runtime = RuntimeKind::Dsh;
+    ctx.agent.permissions.can_network = true;
+    ctx.agent.dsh_permission_mode = Some(DshPermissionMode::FullAccess);
+    ctx.initial_dsh_permission_mode = Some(DshPermissionMode::FullAccess);
+    ctx.initial_prompt = Some("Run the command".into());
+    let events = first_prompt_events(
+        ctx,
+        json!({
+            "modes": ["default", "full-access"],
+            "expected_config": [["mode", "full-access"]],
             "elicitation": {
                 "requestedSchema": {"type": "object", "properties": {}},
                 "expect": {"action": "accept"}
             }
-        });
-        let (commands, receiver) = mpsc::channel(8);
-        let (events, mut received) = crate::lifecycle::test_channel();
-        let task = tokio::spawn(run(ctx, receiver, events, startup_provider(fixture)));
-        let requested = next_approval(&mut received).await;
-        let data = requested.data.unwrap();
-        assert_eq!(data["kind"], "elicitation");
-        let (reply, acknowledgement) = tokio::sync::oneshot::channel();
-        commands
-            .send(RuntimeCommand::Approve {
-                approval_id: data["id"].as_str().unwrap().into(),
-                decision: "accept".into(),
-                content: None,
-                reply: Some(reply),
-            })
-            .await?;
-        acknowledgement.await??;
-        while let Some(event) = received.recv().await {
-            if event.kind == SessionEventKind::TurnCompleted {
-                break;
-            }
+        }),
+    )
+    .await?;
+    assert_eq!(
+        composer_mode(&events),
+        Some(("mode", "full-access"))
+    );
+    assert!(events.iter().any(|event| {
+        event.kind == SessionEventKind::ApprovalRequested
+            && event
+                .data
+                .as_ref()
+                .is_some_and(|data| data["kind"] == "elicitation")
+    }));
+    assert_eq!(automatic_approvals(&events), 0);
+    assert_eq!(turn_completed(&events).status.as_deref(), Some("end_turn"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn interleaved_approvals_preserve_native_option_ids_and_order() -> Result<()> {
+    let mut ctx = composer_context(std::env::temp_dir());
+    ctx.initial_prompt = Some("Run interleaved".into());
+    let mut session = prompt_until_approval(ctx, json!({"interleaved": true})).await?;
+    let first_approval = session.history.last().unwrap().clone();
+    loop {
+        let event = next_event(&mut session).await?;
+        if event
+            .data
+            .as_ref()
+            .and_then(|data| data.pointer("/composer/contextUsage"))
+            .is_some()
+        {
+            break;
         }
-        commands.send(RuntimeCommand::Stop).await?;
-        task.await??;
-        Ok::<(), anyhow::Error>(())
-    })
-    .await?
+    }
+    for (expected_id, expected_options, decision, content) in [
+        (
+            "900",
+            vec!["native-allow-a", "native-always-a", "native-reject-a"],
+            "native-allow-a",
+            None,
+        ),
+        (
+            "901",
+            vec!["native-always-b", "native-reject-b"],
+            "native-reject-b",
+            None,
+        ),
+        (
+            "902",
+            vec!["native-allow-c", "native-reject-c"],
+            "native-allow-c",
+            None,
+        ),
+        ("920", vec![], "accept", Some(json!({"name": "Ada"}))),
+    ] {
+        let approval = if expected_id == "900" {
+            first_approval.clone()
+        } else {
+            await_approval(&mut session).await?
+        };
+        let data = approval.data.as_ref().unwrap();
+        assert_eq!(data["id"], expected_id);
+        if expected_id == "920" {
+            assert_eq!(data["kind"], "elicitation");
+            assert_eq!(data["elicitation"]["mode"], "form");
+        } else {
+            assert_eq!(data["kind"], "command");
+            let ids: Vec<_> = data["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|option| option["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(ids, expected_options);
+        }
+        approve_request(&session.commands, &approval, decision, content).await?;
+    }
+    collect_until_done(&mut session).await?;
+    let requested: Vec<_> = session
+        .history
+        .iter()
+        .filter(|event| event.kind == SessionEventKind::ApprovalRequested)
+        .map(|event| event.data.as_ref().unwrap()["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(requested, ["900", "901", "902", "920"]);
+    let resolved: Vec<_> = session
+        .history
+        .iter()
+        .filter(|event| event.kind == SessionEventKind::ApprovalResolved)
+        .collect();
+    assert_eq!(resolved.len(), 4);
+    assert_eq!(
+        resolved
+            .iter()
+            .map(|event| event.data.as_ref().unwrap()["decision"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["native-allow-a", "native-reject-b", "native-allow-c", "accept"]
+    );
+    assert_eq!(
+        resolved
+            .iter()
+            .map(|event| event.data.as_ref().unwrap()["remaining"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [3, 2, 1, 0]
+    );
+    assert_eq!(automatic_approvals(&session.history), 0);
+    assert_eq!(
+        turn_completed(&session.history).status.as_deref(),
+        Some("end_turn")
+    );
+    stop_session(session).await
 }
 
 fn event_texts<'a>(events: &'a [SessionEvent], kind: SessionEventKind) -> Vec<&'a str> {
@@ -1166,10 +1633,11 @@ async fn antigravity_cancel_restores_buffered_warning_without_network_failure() 
         let mut interrupted = false;
         while let Some(event) = received.recv().await {
             if event.kind == SessionEventKind::ApprovalRequested {
+                let decision = fixture_allow_decision(&event);
                 commands
                     .send(RuntimeCommand::Approve {
                         approval_id: event.data.as_ref().unwrap()["id"].as_str().unwrap().into(),
-                        decision: "accept".into(),
+                        decision,
                         content: None,
                         reply: None,
                     })

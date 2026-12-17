@@ -1,32 +1,6 @@
 //! Normalize the two ACP representations without mistaking a shell command for an MCP call.
 use super::{tool_command, Value};
 
-pub(super) const READ_TURN: &str = "agenta_allow_todo_reads_this_turn";
-
-// A display label is not permission evidence. Require a structured call to
-// this bridge, known read-only arguments and a provider's one-time grant.
-pub(super) fn scoped_read(tool: &Value, options: &[Value]) -> bool {
-    if tool["rawInput"]["ServerName"] != "agenta"
-        || !options
-            .iter()
-            .any(|o| o["kind"] == "allow_once" && o["optionId"].is_string())
-        || options.iter().any(|o| o["optionId"] == READ_TURN)
-    {
-        return false;
-    }
-    match call(tool) {
-        Some(("get_todo_context", args)) => args.as_object().is_some_and(|m| m.is_empty()),
-        Some(("check_delegations", args)) => args.as_object().is_some_and(|m| {
-            m.iter().all(|(key, value)| match key.as_str() {
-                "assignment_id" | "todo_id" => value.is_string(),
-                "message_offset" => value.is_u64(),
-                _ => false,
-            })
-        }),
-        _ => false,
-    }
-}
-
 fn local_review(action: &Value) -> bool {
     let expected = serde_json::json!({"kind":"todoComplete"});
     *action == expected
@@ -109,31 +83,6 @@ pub(super) fn approval(name: &str, args: &Value) -> (String, String) {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn read_grants_require_structured_read_only_calls_and_one_time_options() {
-        let once = [json!({"optionId":"one","kind":"allow_once"})];
-        let read = json!({"kind":"execute","rawInput":{"ServerName":"agenta",
-            "ToolName":"check_delegations","Arguments":{"assignment_id":"session"}}});
-        assert!(scoped_read(&read, &once));
-        assert!(!scoped_read(
-            &read,
-            &[json!({"optionId":"all", "kind":"allow_always"})]
-        ));
-        assert!(!scoped_read(
-            &json!({"title":"mcp__agenta__get_todo_context"}),
-            &once
-        ));
-        for (k, v) in [
-            ("ToolName", "accept_delegation"),
-            ("ServerName", "other"),
-            ("command", "pwd"),
-        ] {
-            let mut changed = read.clone();
-            changed["rawInput"][k] = json!(v);
-            assert!(!scoped_read(&changed, &once));
-        }
-    }
 
     #[test]
     fn recognizes_both_providers_but_never_relabels_commands_or_foreign_tools() {

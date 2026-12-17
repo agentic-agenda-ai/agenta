@@ -3146,6 +3146,11 @@ pub(crate) async fn create_scoped_session_locked(
     if params.acp_options.as_ref().is_some_and(|options| !options.is_empty()) && !is_acp {
         return Err(invalid_params("这些会话设置需要 ACP 运行时"));
     }
+    crate::conversation_provider::validate_initial_acp_options(
+        &agent,
+        shared,
+        params.acp_options.as_deref(),
+    )?;
     if let Some(model) = requested_model {
         if model != agent.model || runtime_changed {
             if is_acp {
@@ -4111,7 +4116,10 @@ async fn runtime_recovery_context_with_memories(
         initial_prompt: None,
         initial_attachments: Vec::new(),
         require_acp_model,
-        acp_options: session.acp_options.clone().unwrap_or_default(),
+        acp_options: crate::conversation_provider::sanitize_acp_options(
+            session.acp_options.clone(),
+        )
+        .unwrap_or_default(),
         initial_antigravity_permission_mode: None,
         initial_dsh_permission_mode: None,
         effort_override: session.reasoning_effort.clone(),

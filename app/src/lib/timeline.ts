@@ -1,5 +1,5 @@
 import { t } from "./i18n";
-import type { ApprovalRequest, Session, SessionEvent, SessionStatus } from "../protocol";
+import type { ApprovalOption, ApprovalRequest, Session, SessionEvent, SessionStatus } from "../protocol";
 import { sessionStatusLabel } from "./format";
 import { parseMemoryContext, type MemoryContextInfo } from "./memoryContext";
 
@@ -986,7 +986,40 @@ function toolReadPaths(input: unknown, locations: unknown): string[] {
   return paths([args.path ?? args.filePath ?? args.file_path ?? args.relativePath ?? args.fileName ?? args.filename]);
 }
 
-function approvalResult(decision: string, optionLabel?: string): string {
+const approvalCancelWords = ["取消", "cancel", "abort"];
+const approvalRejectWords = ["拒绝", "deny", "reject", "decline"];
+const approvalApproveWords = ["批准", "允许", "approve", "allow", "accept"];
+
+function exactApprovalWord(text: string, words: readonly string[]) {
+  return words.includes(text.trim().toLowerCase());
+}
+
+function nativeApprovalText(option: ApprovalOption | undefined): string | undefined {
+  const label = option?.label?.trim();
+  if (!label) return undefined;
+  const normalized = label.toLowerCase();
+  if (exactApprovalWord(normalized, approvalCancelWords)) return t("已取消审批");
+  if (exactApprovalWord(normalized, approvalRejectWords)) return t("已拒绝");
+  if (exactApprovalWord(normalized, approvalApproveWords)) {
+    return nativeApprovalOutcome(option) === false ? t(label) : t("已批准");
+  }
+  return t(label);
+}
+
+function nativeApprovalOutcome(option: ApprovalOption | undefined): boolean | undefined {
+  if (!option) return undefined;
+  const tone = option.tone?.trim().toLowerCase();
+  if (tone === "primary") return true;
+  if (tone === "danger") return false;
+  const label = option.label?.trim() ?? "";
+  if (exactApprovalWord(label, approvalApproveWords)) return true;
+  if (exactApprovalWord(label, approvalRejectWords) || exactApprovalWord(label, approvalCancelWords)) return false;
+  return undefined;
+}
+
+function approvalResult(decision: string, option?: ApprovalOption): string {
+  const native = nativeApprovalText(option);
+  if (native) return native;
   switch (decision) {
     case "acceptForSession":
     case "approved_for_session":
@@ -1003,7 +1036,7 @@ function approvalResult(decision: string, optionLabel?: string): string {
     case "abort":
       return t("已取消审批");
     default:
-      return optionLabel ? t(optionLabel) : t("审批已处理");
+      return t("审批已处理");
   }
 }
 
@@ -1404,8 +1437,10 @@ function parseQuestionAnswer(
         const decision = String(data.decision ?? event.status ?? "");
         const request = typeof data.approvalId === "string" ? approvals.get(data.approvalId) : undefined;
         const option = request?.options?.find((option) => option.id === decision);
-        const text = approvalResult(decision, option?.label);
-        if (inline && (acceptedApprovalDecisions.has(decision) || option?.tone === "primary")) {
+        const text = approvalResult(decision, option);
+        const outcome = nativeApprovalOutcome(option);
+        const accepted = outcome ?? (option ? false : acceptedApprovalDecisions.has(decision));
+        if (inline && accepted) {
           entries.push({ kind: "approvalReceipt", text, title: request?.title, ...source });
         } else {
           entries.push({ kind: "notice", text, noticeTone: "warning", ...source });

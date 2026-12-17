@@ -20,15 +20,20 @@ function installFixture() {
   const snapshot = {
     settings: { onboarded: true, defaultAgentId: "outsider", defaultGroupId: "team" },
     agents: [
-      { id: "member", name: "Team agent", runtime: "codex", model: "fixture-model", effort: "medium" },
-      { id: "outsider", name: "Outside agent", runtime: "fake", model: "fake-smart", effort: "medium" },
-      { id: "secondary", name: "Second agent", runtime: "codex", model: "fixture-alt", effort: "low" },
+      { id: "member", name: "Team agent", runtime: "codex", model: "fixture-model", effort: "medium",
+        permissions: { canWrite: true, canRunCommands: true, canNetwork: true, allowedMachines: ["local"] } },
+      { id: "outsider", name: "Outside agent", runtime: "fake", model: "fake-smart", effort: "medium",
+        permissions: { canWrite: true, canRunCommands: true, canNetwork: true, allowedMachines: ["local"] } },
+      { id: "secondary", name: "Second agent", runtime: "codex", model: "fixture-alt", effort: "low",
+        permissions: { canWrite: true, canRunCommands: true, canNetwork: true, allowedMachines: ["local"] } },
       { id: "antigravity-agent", name: "Antigravity developer", runtime: "antigravity", model: "gemini-4-neon", effort: "high",
         permissions: { canWrite: true, canRunCommands: true, canNetwork: true, allowedMachines: ["local"] } },
     ],
     groups: [
-      { id: "team", leadAgentId: "member", allowedWorkspaceIds: ["repo"] },
-      { id: "antigravity-team", leadAgentId: "antigravity-agent", allowedWorkspaceIds: ["repo"] },
+      { id: "team", leadAgentId: "member", allowedWorkspaceIds: ["repo"],
+        permissions: { canWrite: true, canRunCommands: true, canNetwork: true } },
+      { id: "antigravity-team", leadAgentId: "antigravity-agent", allowedWorkspaceIds: ["repo"],
+        permissions: { canWrite: true, canRunCommands: true, canNetwork: true } },
     ],
     memberships: [{ groupId: "team", agentId: "secondary" }], workspaces: [workspace], inbox: [], routines: [], memories: [],
     runtimes: [{
@@ -68,12 +73,18 @@ function installFixture() {
     diff: "diff --git a/report.md b/report.md\n--- a/report.md\n+++ b/report.md\n@@ -0,0 +1 @@\n+Report diff",
     stat: "report.md | 1 +",
   };
+  const nativeAntigravityModes = [
+    { value: "default", name: "Default", description: "Ask before edits and commands, per your permission settings." },
+    { value: "accept-edits", name: "Accept edits", description: "Approve file edits in the workspace without asking." },
+    { value: "auto", name: "Auto", description: "Approve edits and safe commands; ask before irreversible actions." },
+  ];
   const fixture = window.fixture = {
     calls: [], delayed: {}, hold: { "session.events": true }, fail: {}, opens: [], externalOpens: [], inspections: {}, sources,
     lastSequence: events.project.length,
     queue: { messages: [], paused: false, sendingId: null, error: null },
     fileFailure: false, clipboard: "", clipboardBlocked: false,
     permissionPresets: ["ask-for-approval", "auto-accept-edits", "approve-for-me", "full-access"],
+    acpModeChoices: [...nativeAntigravityModes],
     setModelFast(modelId, codexFast) {
       const model = snapshot.runtimes.find((entry) => entry.kind === "codex")?.models.find((entry) => entry.id === modelId);
       if (!model) return;
@@ -207,12 +218,7 @@ function installFixture() {
               category: "mode",
               name: "Mode",
               currentValue: "default",
-              choices: [
-                { value: "default", name: "Default", description: "Ask before edits and commands, per your permission settings." },
-                { value: "accept-edits", name: "Accept edits", description: "Approve file edits in the workspace without asking." },
-                { value: "auto", name: "Auto", description: "Approve edits and safe commands; ask before irreversible actions." },
-                { value: "plan", name: "Plan", description: "Plan carefully before executing a task." },
-              ],
+              choices: fixture.acpModeChoices,
             },
           ],
         });
@@ -1589,13 +1595,40 @@ async function run() {
 
     const approvalProbe = "runtime.codexPermissionPresets";
     const permissionChangesBeforeProbe = await count("session.configurePermissions");
+    const permissionSnapshot = () => page(() => {
+      const el = document.querySelector(".composer-footer-permission");
+      return el ? { disabled: el.disabled, label: el.textContent.trim(), mode: el.getAttribute("data-mode") } : null;
+    });
+    const permissionLabels = ["按需审批", "自动接受编辑", "自动", "完全访问", "只读模式", "需审批", "不弹审批", "默认"];
     const expectApprovalWhileProbing = async (sessionId) => {
       await waitCall(approvalProbe);
       assert.equal((await lastCall(approvalProbe)).sessionId, sessionId);
-      await shows('.composer-footer-permission[data-mode="on-request"]:disabled', "按需审批");
+      if (sessionId) {
+        await shows('.composer-footer-permission[data-mode="on-request"]:disabled', "按需审批");
+      } else {
+        // A draft with no declared mode must not claim the runtime default
+        // before the probe answers.
+        await until(() => {
+          const el = document.querySelector(".composer-footer-permission");
+          return Boolean(el && el.disabled);
+        });
+        const probing = await permissionSnapshot();
+        assert.ok(probing, "Empty draft shows the permission control while probing");
+        assert.equal(permissionLabels.includes(probing.label), false,
+          `Empty draft must not claim a permission while probing (got ${probing.label})`);
+      }
       assert.equal(await count("session.configurePermissions"), permissionChangesBeforeProbe);
       await release(approvalProbe);
-      await shows(".composer-footer-permission:not(:disabled)", "自动接受编辑");
+      if (sessionId) {
+        // The legacy on-request policy stays truthful instead of being guessed
+        // as auto-accept-edits once native presets resolve.
+        await shows(".composer-footer-permission:not(:disabled)", "按需审批");
+      } else {
+        await until(() => {
+          const el = document.querySelector(".composer-footer-permission");
+          return Boolean(el && !el.disabled);
+        });
+      }
     };
     await page((probe) => {
       window.fixture.update({ runtime: "antigravity", model: "gemini-4-neon", status: "waiting_input", codexOptions: null });
@@ -1615,7 +1648,7 @@ async function run() {
     log("COMPOSER-CODEX-APPROVAL-PROBE");
 
     await click("nav button", "project");
-    await shows(".composer-footer-permission", "自动接受编辑");
+    await shows(".composer-footer-permission", "按需审批");
     const probesBeforeTurn = await count(approvalProbe);
     const configureCount = () => count("session.configurePermissions");
     const restartCount = () => count("session.restartWithPermissions");
@@ -1908,6 +1941,41 @@ async function run() {
     assert.equal(await configureCount(), mcpBefore.configure);
     assert.equal(await restartCount(), mcpBefore.restart);
 
+    // Codex extra-permission requests keep their native decisions and show the requested scope.
+    await page(() => window.fixture.update({
+      status: "waiting_approval", turnId: "extra-permission-turn", nativeSessionId: "native-permission",
+      pendingApproval: {
+        id: "extra-permission", sessionId: "project", kind: "other", title: "需要批准：扩展权限",
+        detail: "读取 /fixture/secret.txt；联网", command: null, cwd: "/fixture/cwd-not-an-authorization-scope",
+        options: [
+          { id: "accept", label: "本轮允许这些权限", tone: "primary" },
+          { id: "acceptForSession", label: "本会话允许这些权限", tone: "default" },
+          { id: "decline", label: "拒绝", tone: "danger" },
+        ],
+        createdAt: "2026-12-04T08:00:00Z",
+      },
+      codexOptions: { permissionMode: "on-request", permissionPreset: "auto-accept-edits" },
+    }));
+    await shows(".approval-card [data-approval-source]", "Codex · 确认操作");
+    await shows(".approval-card .todo-approval-detail", "读取 /fixture/secret.txt");
+    await shows(".approval-card .todo-approval-detail", "联网");
+    assert.equal(await page(() => document.querySelector(".approval-card")?.innerText.includes("/fixture/cwd-not-an-authorization-scope")), false,
+      "the approval card must not present cwd as part of the requested scope");
+    assert.equal(await page(() => document.querySelector(".approval-card")?.innerText.includes("工作目录")), false);
+    assert.equal(await page(() => document.querySelector(".approval-card h3")?.textContent?.trim()), "扩展权限");
+    assert.equal(await page(() => document.querySelector(".approval-card h3")?.textContent?.includes("需要批准")), false);
+    await shows(".approval-actions", "本轮允许这些权限");
+    await shows(".approval-actions", "本会话允许这些权限");
+    await shows(".approval-actions", "拒绝");
+    const extraApprovalBefore = await count("session.approve");
+    assert.equal(await count("session.approve"), extraApprovalBefore, "the approval card must not decide on its own");
+    await click(".approval-actions button", "本会话允许这些权限");
+    await until((n) => window.fixture.calls.filter((call) => call.method === "session.approve").length > n, extraApprovalBefore);
+    assert.deepEqual(await lastCall("session.approve"), {
+      sessionId: "project", approvalId: "extra-permission", decision: "acceptForSession",
+    });
+    log("CONV-CODEX-EXTRA-PERMISSION");
+
     await page(() => window.fixture.update({
       status: "waiting_input", turnId: null, pendingApproval: null, codexOptions: null,
     }));
@@ -2095,6 +2163,13 @@ async function run() {
     await until(() => Boolean(document.querySelector(".composer-model-picker:popover-open")));
     assert.equal(await page(() => Boolean(document.querySelector(".composer-model-picker")?.innerText.includes("计划模式"))), false);
     assert.equal(await page(() => Boolean(document.querySelector("[data-composer-effort-glyph]"))), false);
+    await page(() => {
+      window.fixture.acpModeChoices = [
+        { value: "default", name: "Default", description: "Ask before edits and commands, per your permission settings." },
+        { value: "accept-edits", name: "Accept edits", description: "Approve file edits in the workspace without asking." },
+        { value: "auto", name: "Auto", description: "Approve edits and safe commands; ask before irreversible actions." },
+      ];
+    });
     await click('.composer-model-picker [role="tab"][aria-label="Antigravity"]');
     await click(".picker-model-row [role=option] .picker-model-name", "Gemini 4 Neon");
     await shows("[data-model-picker-effort]", "Extra High");
@@ -2107,21 +2182,16 @@ async function run() {
       const menu = document.querySelector(selector);
       const items = [...menu.querySelectorAll('[role="menuitemradio"]')];
       const labels = items.map((item) => item.getAttribute("aria-label"));
-      return items.length === 4 &&
+      return items.length === 3 &&
         labels.includes("需审批") &&
         labels.includes("自动接受编辑") &&
         labels.includes("自动") &&
-        labels.includes("完全访问") &&
+        !labels.includes("完全访问") &&
         !labels.includes("计划模式");
     }, antigravityMenu), true);
-    await page(() => {
-      const target = document.querySelector('[data-composer-permissions] [role="menuitemradio"][aria-label="完全访问"]');
-      target?.dispatchEvent(new PointerEvent("pointerover", { bubbles: true }));
-    });
-    await shows(antigravityMenu, "完全访问");
-    await click('[data-composer-permissions] [role="menuitemradio"][aria-label="完全访问"]');
+    await click('[data-composer-permissions] [role="menuitemradio"][aria-label="自动"]');
     await until(() => !document.querySelector("[data-composer-permissions]"));
-    await shows('.composer-model-picker__footer [data-composer-permissions-trigger]', "完全访问");
+    await shows('.composer-model-picker__footer [data-composer-permissions-trigger]', "自动");
     await press("Escape");
     await until(() => !document.querySelector(".composer-model-picker:popover-open"));
     await fill(field, "Start Antigravity conversation");
@@ -2131,7 +2201,7 @@ async function run() {
       const createCall = await lastCall("session.create");
       assert.equal(createCall.runtimeOverride, "antigravity");
       assert.equal(createCall.modelOverride, "gemini-4-neon");
-      assert.deepEqual(createCall.acpOptions, [{ configId: "mode", value: "full-access" }]);
+      assert.deepEqual(createCall.acpOptions, [{ configId: "mode", value: "auto" }]);
     }
     log("ANTIGRAVITY-01");
 
@@ -2146,8 +2216,15 @@ async function run() {
       return true;
     });
     await shows(".composer-model-trigger", "Fixture model");
-    await shows(".composer-footer-permission", "自动接受编辑");
-    assert.equal(await page(() => document.querySelector(".composer-footer-permission")?.textContent?.trim()), "自动接受编辑");
+    // A fresh draft may show no recorded preset or the runtime default, but it
+    // must not inherit the previous turn's preset just because the agent
+    // changed back to Codex.
+    await until(() => {
+      const el = document.querySelector(".composer-footer-permission");
+      return Boolean(el && !el.disabled);
+    });
+    assert.notEqual(await page(() => document.querySelector(".composer-footer-permission")?.textContent?.trim()),
+      "自动接受编辑");
     await click(".composer-footer-permission");
     const footerMenu = "[data-composer-permissions]";
     await shows(footerMenu, "自动批准编辑，其他操作前询问。");
@@ -2156,13 +2233,11 @@ async function run() {
       const menu = document.querySelector(selector);
       const anchor = document.querySelector(".composer-footer-permission");
       const items = [...menu.querySelectorAll('[role="menuitemradio"]')];
-      const checked = menu.querySelector('[role="menuitemradio"][aria-checked="true"], [role="menuitemradio"][data-checked]');
       const menuRect = menu.getBoundingClientRect();
       const anchorRect = anchor.getBoundingClientRect();
       return (
         items.length === 4 &&
-        (menuRect.bottom <= anchorRect.top + 4 || menuRect.top >= anchorRect.bottom - 4) &&
-        Boolean(checked?.getAttribute("aria-label")?.includes("自动接受编辑"))
+        (menuRect.bottom <= anchorRect.top + 4 || menuRect.top >= anchorRect.bottom - 4)
       );
     }, footerMenu), true);
     await page(() => {
@@ -2237,14 +2312,26 @@ async function run() {
 
     await click("nav button", "antigravity-agent");
     await shows(".modal", "默认审批模式");
+    {
+      const modes = await page(() => {
+        const select = document.querySelector('select[aria-labelledby="antigravity-permission-label"]');
+        return [...select.options].filter((option) => option.value).map((option) => ({
+          value: option.value,
+          label: option.textContent?.trim() ?? "",
+        }));
+      });
+      assert.deepEqual(modes.map((mode) => mode.value).sort(), ["accept-edits", "auto", "default"]);
+      assert.equal(modes.some((mode) => mode.value === "full-access" || mode.value === "native-full-access"), false);
+      assert.equal(modes.some((mode) => mode.label.includes("完全访问")), false);
+    }
     await page(() => {
       const select = document.querySelector('select[aria-labelledby="antigravity-permission-label"]');
-      select.value = "full-access";
+      select.value = "auto";
       select.dispatchEvent(new Event("change", { bubbles: true }));
     });
     await click(".modal-foot button", "保存");
-    await shows('.composer-footer-permission[data-mode="full-access"]', "完全访问");
-    assert.equal((await lastCall("agent.update")).antigravityPermissionMode, "full-access");
+    await shows('.composer-footer-permission[data-mode="auto"]', "自动");
+    assert.equal((await lastCall("agent.update")).antigravityPermissionMode, "auto");
     const createWithMode = async (prompt) => {
       const before = await count("session.create");
       await fill(field, prompt);
@@ -2261,6 +2348,45 @@ async function run() {
     await shows('.composer-footer-permission[data-mode="accept-edits"]', "自动接受编辑");
     assert.equal(await createWithMode("Override the mode once"), "accept-edits");
     log("COMPOSER-ANTIGRAVITY-AGENT-DEFAULT");
+
+    // Antigravity's native full-access launch mode is selectable for a new conversation,
+    // labelled 完全访问 while the provider's own value stays on the wire.
+    const setAcpModeChoices = (choices) => page((value) => { window.fixture.acpModeChoices = value; }, choices);
+    const createFromAntigravityDraft = async (prompt) => {
+      const before = await count("session.create");
+      await fill(field, prompt);
+      await click(".composer-send-actions .send-button");
+      await until((n) => window.fixture.calls.filter((call) => call.method === "session.create").length > n, before);
+      const created = await lastCall("session.create");
+      assert.equal(created.agentId, "antigravity-agent");
+      await until(() => !document.querySelector(".composer-shell--standalone > .todo-conversation-status")?.innerText.includes("发送中"));
+      return created;
+    };
+    for (const nativeValue of ["native-full-access", "full-access"]) {
+      await click("nav button", "project");
+      const nativeChoice = nativeValue === "native-full-access"
+        ? { value: nativeValue, name: "完全访问", description: "以 --dangerously-skip-permissions 启动，仅限新会话" }
+        : { value: nativeValue, name: "Full access", description: "Native full access." };
+      await setAcpModeChoices([
+        { value: "default", name: "Default", description: "Ask before edits and commands, per your permission settings." },
+        { value: "auto", name: "Auto", description: "Approve edits and safe commands; ask before irreversible actions." },
+        nativeChoice,
+      ]);
+      await click("nav button", "antigravity-draft");
+      await shows('.composer-footer-permission[data-mode="auto"]:enabled', "自动");
+      await click(".composer-footer-permission");
+      await until(() => Boolean(document.querySelector('[data-composer-permissions] [role="menuitemradio"][aria-label="完全访问"]')));
+      await click('[data-composer-permissions] [role="menuitemradio"][aria-label="完全访问"]');
+      await shows(`.composer-footer-permission[data-mode="${nativeValue}"]:enabled`, "完全访问");
+      const created = await createFromAntigravityDraft("Use native full access " + nativeValue);
+      assert.deepEqual(created.acpOptions, [{ configId: "mode", value: nativeValue }]);
+    }
+    await setAcpModeChoices([
+      { value: "default", name: "Default", description: "Ask before edits and commands, per your permission settings." },
+      { value: "accept-edits", name: "Accept edits", description: "Approve file edits in the workspace without asking." },
+      { value: "auto", name: "Auto", description: "Approve edits and safe commands; ask before irreversible actions." },
+    ]);
+    log("ANTIGRAVITY-NATIVE-FULL-ACCESS");
 
     await click("nav button", "project");
     await page(() => {
@@ -2634,50 +2760,44 @@ async function run() {
     assert.equal(await page((history) => document.querySelector(history).querySelectorAll(".work-tool").length, history), 3);
     log("CONV-TOOL-LIVE-FAILURE-COPY");
 
-    // CONV-DSH-PERMISSIONS: DSH shows interactive permission selector even without native mode options
+    // CONV-DSH-PERMISSIONS: DSH only exposes a permission menu when the runtime reports a native mode.
     await click("nav button", "project");
-    await page(() => {
-      window.fixture.event("status", {
-        composer: {
-          options: [
-            {
-              id: "model", category: "model", name: "Model", currentValue: "dsh-fast",
-              choices: [{ value: "dsh-fast", name: "DeepSeek-V4.1-Flash" }],
-            },
-            {
-              id: "reasoning_effort", category: "thought_level", name: "Reasoning effort", currentValue: "max",
-              choices: [{ value: "max", name: "Max" }],
-            },
-          ],
-        },
-      });
-      window.fixture.update({ runtime: "dsh", status: "running", turnId: "dsh-turn", pendingApproval: null });
-    });
-    const dshPerm = ".composer-footer-permission";
-    await until((selector) => {
-      const btn = document.querySelector(selector);
-      return Boolean(btn && !btn.disabled && btn.textContent?.includes("需审批"));
-    }, dshPerm);
-    await click(dshPerm);
-    await until(() => {
-      const items = [...document.querySelectorAll('[data-composer-permissions] [role="menuitemradio"]')];
-      const labels = items.map((el) => el.getAttribute("aria-label"));
-      return labels.includes("需审批") && labels.includes("自动接受编辑") && labels.includes("完全访问");
-    });
-    const acpOptBefore = await count("session.configureAcpOption");
-    const acpPermissionBefore = {
-      configure: await count("session.configurePermissions"), restart: await count("session.restartWithPermissions"),
-    };
-    await click('[data-composer-permissions] [role="menuitemradio"][aria-label="完全访问"]');
-    await until((n) => window.fixture.calls.filter((c) => c.method === "session.configureAcpOption").length > n, acpOptBefore);
+    const dshOptions = [
+      {
+        id: "model", category: "model", name: "Model", currentValue: "dsh-fast",
+        choices: [{ value: "dsh-fast", name: "DeepSeek-V4.1-Flash" }],
+      },
+      {
+        id: "reasoning_effort", category: "thought_level", name: "Reasoning effort", currentValue: "max",
+        choices: [{ value: "max", name: "Max" }],
+      },
+    ];
+    const reportDshOptions = (options) => page((value) => {
+      window.fixture.event("status", { composer: { options: value } });
+    }, options);
+    const dshAcpBefore = await count("session.configureAcpOption");
+    await page(() => window.fixture.update({ runtime: "dsh", status: "running", turnId: "dsh-turn", pendingApproval: null }));
+    await reportDshOptions(dshOptions);
+    await until(() => !document.querySelector(".composer-footer-permission"));
+    assert.equal(await page(() => Boolean(document.querySelector("[data-composer-permissions-trigger]"))), false);
+    assert.equal(await count("session.configureAcpOption"), dshAcpBefore,
+      "a runtime without a native mode must not synthesize a permission change");
+
+    await reportDshOptions([
+      ...dshOptions,
+      {
+        id: "mode", category: "mode", name: "权限", currentValue: "default",
+        choices: [{ value: "default", name: "需审批" }, { value: "accept-edits", name: "自动接受编辑" }],
+      },
+    ]);
+    await shows('.composer-footer-permission[data-mode="default"]:enabled', "需审批");
+    await click(".composer-footer-permission");
+    await click('[data-composer-permissions] [role="menuitemradio"][aria-label="自动接受编辑"]');
+    await until((n) => window.fixture.calls.filter((c) => c.method === "session.configureAcpOption").length > n, dshAcpBefore);
     assert.deepEqual(await lastCall("session.configureAcpOption"), {
-      sessionId: "project",
-      configId: "mode",
-      value: "full-access",
+      sessionId: "project", configId: "mode", value: "accept-edits",
     });
-    await shows('.composer-footer-permission[data-mode="full-access"]:enabled', "完全访问");
-    assert.equal(await count("session.configurePermissions"), acpPermissionBefore.configure);
-    assert.equal(await count("session.restartWithPermissions"), acpPermissionBefore.restart);
+    await shows('.composer-footer-permission[data-mode="accept-edits"]:enabled', "自动接受编辑");
     log("CONV-DSH-PERMISSIONS");
 
     // CONV-ELICITATION: interactive authorization cards

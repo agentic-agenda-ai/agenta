@@ -142,6 +142,7 @@ where
         session.branch.clone_from(&worktree.branch);
     }
     session.native_session_id = None;
+    session.acp_options = crate::conversation_provider::strip_launch_mode_options(session.acp_options);
     session.turn_id = None;
     session.pending_approval = None;
     session.status = SessionStatus::WaitingInput;
@@ -251,6 +252,7 @@ pub(crate) async fn fork_locked(
         default_approval_reviewer,
         ..source.clone()
     };
+    session.acp_options = crate::conversation_provider::strip_launch_mode_options(session.acp_options);
     let worktree = fork_directory(state, workspace.as_ref(), &session).await?;
     session.worktree_path = Some(worktree.path.clone());
     session.branch.clone_from(&worktree.branch);

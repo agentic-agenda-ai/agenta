@@ -50,6 +50,64 @@ fn is_automatic_resume_event(event: &SessionEvent) -> bool {
         .is_some_and(|data| data["autoResume"] == true && data["reason"] != "manualResume")
 }
 
+fn apply_permission_fallback_notice(session: &mut Session, event: &SessionEvent) {
+    if event.kind != SessionEventKind::Notice {
+        return;
+    }
+    let Some(fallback) = event
+        .data
+        .as_ref()
+        .and_then(|data| data.get("acpPermissionFallback"))
+    else {
+        return;
+    };
+    if fallback.get("requestedMode").and_then(serde_json::Value::as_str)
+        != Some(crate::conversation_provider::NATIVE_FULL_ACCESS)
+    {
+        return;
+    }
+    let effective = fallback
+        .get("effectiveMode")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if effective == Some(crate::conversation_provider::NATIVE_FULL_ACCESS) {
+        return;
+    }
+    let Some(options) = session.acp_options.as_mut() else {
+        return;
+    };
+    let Some(launch) = options
+        .iter()
+        .find(|selection| {
+            selection.value == crate::conversation_provider::NATIVE_FULL_ACCESS
+        })
+        .cloned()
+    else {
+        return;
+    };
+    options.retain(|selection| {
+        selection.value != crate::conversation_provider::NATIVE_FULL_ACCESS
+    });
+    if let Some(effective) = effective {
+        let mode_config_id = if launch.config_id.trim().is_empty() {
+            "mode".to_owned()
+        } else {
+            launch.config_id.clone()
+        };
+        options.retain(|selection| {
+            selection.config_id != "mode" && selection.config_id != mode_config_id
+        });
+        options.push(agenta_protocol::AcpOptionSelection {
+            config_id: mode_config_id,
+            value: effective.to_owned(),
+        });
+    }
+    if options.is_empty() {
+        session.acp_options = None;
+    }
+}
+
 pub async fn consume(
     state: AppState,
     mut rx: mpsc::UnboundedReceiver<agenta_runtime::RuntimeEvent>,
@@ -151,16 +209,39 @@ pub(crate) async fn record_locked(
                         if let Some(mode) = composer.and_then(|data| data["permissionMode"].as_str()) {
                             let config_id = composer
                                 .and_then(|data| data["permissionModeConfigId"].as_str())
+                                .or_else(|| {
+                                    composer
+                                        .and_then(|data| data["options"].as_array())
+                                        .and_then(|options| {
+                                            options
+                                                .iter()
+                                                .find(|option| option["category"] == "mode")
+                                        })
+                                        .and_then(|option| option["id"].as_str())
+                                })
                                 .unwrap_or("mode");
-                            let options = session.acp_options.get_or_insert_with(Vec::new);
-                            options.retain(|selection| {
-                                selection.config_id != "mode" && selection.config_id != config_id
-                            });
-                            options.push(agenta_protocol::AcpOptionSelection {
-                                config_id: config_id.into(),
-                                value: mode.into(),
-                            });
+                            let launch_authorized =
+                                crate::conversation_provider::has_authorized_launch_mode(
+                                    session.acp_options.as_deref(),
+                                );
+                            // A runtime must never grant itself the launch-only mode, and
+                            // ordinary updates must keep an already-authorized startup mode.
+                            if mode != crate::conversation_provider::NATIVE_FULL_ACCESS
+                                && !launch_authorized
+                            {
+                                let options = session.acp_options.get_or_insert_with(Vec::new);
+                                options.retain(|selection| {
+                                    selection.config_id != "mode" && selection.config_id != config_id
+                                });
+                                options.push(agenta_protocol::AcpOptionSelection {
+                                    config_id: config_id.into(),
+                                    value: mode.into(),
+                                });
+                            }
                         }
+                        session.acp_options = crate::conversation_provider::sanitize_acp_options(
+                            session.acp_options.take(),
+                        );
                     }
                     if let Some(turn_id) = event.data.as_ref().and_then(|data| data.get("turnId")) {
                         session.turn_id = turn_id.as_str().map(str::to_owned);
@@ -274,6 +355,12 @@ pub(crate) async fn record_locked(
                     && session.pending_approval.is_none()
                 {
                     session.status = SessionStatus::WaitingInput;
+                }
+            }
+            SessionEventKind::Notice => {
+                // Native startup fallback is process-level config and can arrive before begin_send.
+                if session.runtime == RuntimeKind::Antigravity {
+                    apply_permission_fallback_notice(&mut session, event);
                 }
             }
             _ => {}
