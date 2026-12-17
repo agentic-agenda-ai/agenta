@@ -180,6 +180,13 @@ function installFixture() {
             emit({ type: "todoUpserted", todo: completed });
             emit({ type: "sessionUpserted", session: previous });
           };
+          window.agendaFixture.setContinuedStage = (status) => {
+            const item = todos.find(entry => entry.id === "continued");
+            const updatedAt = new Date().toISOString();
+            Object.assign(item, { status, updatedAt, progress: status === "done" ? 100 : 0,
+              completedAt: status === "done" ? day(-1) : null, completionUnread: false });
+            emit({ type: "todoUpserted", todo: item });
+          };
           window.agendaFixture.addContinuedFollowup = () => {
             const routine = {
               ...followup, id: "continued-followup", title: "Check completed delivery",
@@ -816,6 +823,16 @@ async function run() {
       "A completed Todo shows its scheduled follow-up after the active turn ends");
     assert.equal(await textOf(scheduledStatus), composerText);
 
+    // A new user request reopens the Todo without moving the reader or losing the timer.
+    await page(() => window.agendaFixture.setContinuedStage("in_progress"));
+    await settled();
+    const reopened = await completedTodoActivity();
+    assert.equal(reopened.phase, "进行中");
+    assert.equal(reopened.sessionState, "waiting_followup");
+    assert.equal(reopened.rowFollowup, true);
+    assert.equal(await exists('.todo-detail-stage[data-stage="done"]'), false);
+    await page(() => window.agendaFixture.setContinuedStage("done"));
+    await settled();
     const detailAction = ".todo-heading-actions .primary-button";
     assert.equal(await textOf(detailAction), "查看完成记录");
     await click(detailAction);
