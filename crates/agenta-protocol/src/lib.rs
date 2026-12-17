@@ -1762,6 +1762,7 @@ pub enum PendingActionStatus {
     Pending,
     Approved,
     Rejected,
+    Superseded,
     Failed,
 }
 
@@ -1771,6 +1772,7 @@ impl PendingActionStatus {
             Self::Pending => "pending",
             Self::Approved => "approved",
             Self::Rejected => "rejected",
+            Self::Superseded => "superseded",
             Self::Failed => "failed",
         }
     }
@@ -1780,6 +1782,7 @@ impl PendingActionStatus {
             "pending" => Self::Pending,
             "approved" => Self::Approved,
             "rejected" => Self::Rejected,
+            "superseded" => Self::Superseded,
             "failed" => Self::Failed,
             _ => return None,
         })
