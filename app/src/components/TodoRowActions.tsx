@@ -129,7 +129,6 @@ export function useTodoRowActions(): TodoRowActionsController {
       } else if (action === "delete") {
         await rpc("todo.delete", { id: todo.id });
         toast(t("Todo 已删除"), "success");
-        await refresh().catch(() => {});
       } else {
         await rpc<Todo>("todo.complete", { id: todo.id, done: action === "complete" });
         toast(t(action === "complete" ? "已标记完成" : action === "reopen" ? "已重新打开" : "已恢复为待开始"), "success");

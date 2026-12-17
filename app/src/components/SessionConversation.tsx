@@ -263,7 +263,7 @@ const ConversationLog = memo(function ConversationLog({
   const scrollKey = `${preview ? "preview:" : ""}${sessionId}:${view}`;
   const restoredScrollKey = useRef<string | undefined>(undefined);
   const saveScrollFrame = useRef(0);
-  const { bootstrap, connection, toast } = useApp();
+  const { bootstrap, connection, toast, historyStart, loadOlder } = useApp();
   const openPreviewFile = useCallback((path: string) => {
     void window.agenta?.openSessionFile?.(sessionId, path).catch(() => toast(t("文件不可用"), "error"));
   }, [sessionId, toast]);
@@ -372,6 +372,42 @@ const ConversationLog = memo(function ConversationLog({
     setShowJump(true);
     saveConversationScrollPosition(scrollKey, captureConversationScroll(log, false));
   }, [scrollKey]);
+
+  const firstSeq = historyStart?.[sessionId] ?? 1;
+  const [paging, setPaging] = useState(false);
+  const prepend = useRef<{
+    start: number;
+    height: number;
+    position: ReturnType<typeof captureConversationScroll>;
+  } | null>(null);
+  const fetchEarlier = useCallback(async (target?: number) => {
+    setPaging(true);
+    try {
+      await loadOlder(sessionId, firstSeq, target);
+    } catch {
+      // RPC has already reported the error. Keep the cursor available for retry.
+      prepend.current = null;
+    } finally {
+      setPaging(false);
+    }
+  }, [loadOlder, sessionId, firstSeq]);
+
+  useEffect(() => {
+    if (firstSeq <= 1 || connection !== "online") return;
+    if (finding) void fetchEarlier(1);
+    else if (targetSeq && targetSeq < firstSeq) void fetchEarlier(targetSeq);
+  }, [connection, firstSeq, finding, targetSeq, targetRequest, fetchEarlier]);
+
+  useLayoutEffect(() => {
+    const saved = prepend.current;
+    const log = scrollRef.current;
+    if (!saved || saved.start === firstSeq || !log) return;
+    prepend.current = null;
+    if (Math.abs(log.scrollTop - saved.position.scrollTop) > 2) return;
+    if (saved.position.anchor) restoreConversationScroll(log, saved.position);
+    else log.scrollTop += log.scrollHeight - saved.height;
+    handleTurnJump(log);
+  }, [firstSeq, handleTurnJump]);
 
   useLayoutEffect(syncLatest, [syncLatest, displayRows, unmatchedOptimistic, work]);
   useLayoutEffect(() => {
@@ -591,6 +627,21 @@ const ConversationLog = memo(function ConversationLog({
         }}
       >
         <div className="transcript-rows chat-content-lane" ref={rowsRef}>
+          {firstSeq > 1 && (
+            <div className="transcript-history" aria-busy={paging}>
+              <button type="button" disabled={paging || connection !== "online"} onClick={() => {
+                const log = scrollRef.current;
+                if (log) {
+                  prepend.current = { start: firstSeq, height: log.scrollHeight, position: captureConversationScroll(log, false) };
+                  handleTurnJump(log);
+                }
+                void fetchEarlier();
+              }}>{paging ? t("正在读取会话…") : t("加载更早的消息")}</button>
+              {!paging && <button type="button" disabled={connection !== "online"} onClick={() => void fetchEarlier(1)}>
+                {t("加载全部轮次")}
+              </button>}
+            </div>
+          )}
           <WorkLogToolContext value={toolContext}>{renderedRows}</WorkLogToolContext>
           {renderedRows.length === 0 ? (
             <div className="event dim">

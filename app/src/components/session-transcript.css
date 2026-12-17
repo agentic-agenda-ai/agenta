@@ -30,6 +30,17 @@
   min-width: 0;
 }
 
+.transcript-history {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+}
+
+.transcript-history button {
+  font-size: 12px;
+  color: var(--accent);
+}
+
 .transcript-message {
   min-width: 0;
 }

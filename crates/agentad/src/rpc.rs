@@ -849,11 +849,16 @@ async fn dispatch_inner(
                 .await
                 .map_err(internal)?
                 .ok_or_else(|| not_found("会话不存在"))?;
-            let events = state
-                .store
-                .list_events(&params.session_id, params.after_seq)
-                .await
-                .map_err(internal)?;
+            let events = if params.page_size.is_some() || params.before_seq.is_some() {
+                state.store.event_page(
+                    &params.session_id,
+                    params.after_seq,
+                    params.before_seq,
+                    params.page_size.unwrap_or(400),
+                ).await
+            } else {
+                state.store.list_events(&params.session_id, params.after_seq).await
+            }.map_err(internal)?;
             to_value(SessionEventsResult { events, session })
         }
         "session.markRead" => {
@@ -4396,51 +4401,30 @@ async fn handle_todo_delete(state: &AppState, params: Option<Value>) -> Result<V
     for id in removed {
         state.broadcast(ServerEvent::RoutineRemoved { id });
     }
-    let sessions = state
-        .store
-        .session_ids_for_todo(&params.id)
-        .await
-        .map_err(internal)?;
-    for session_id in sessions {
-        let _ = state.runtime_manager.stop(&session_id).await;
-        crate::conversation_checkpoints::discard(&session_id);
-        let _ = conversation_queue::pause_stopped(state, &session_id).await;
-        if let Ok(Some(mut session)) = state.store.get_session(&session_id).await {
-            network_recovery::cancel_pending(state, &mut session, None, "todoDeleted").await?;
-            if cleanup_session_worktree(state, &session)
-                .await
-                .unwrap_or(false)
-            {
-                session.worktree_path = None;
-                session.branch = None;
-            }
-            session.todo_id = None;
-            session.assignment = None;
-            session.status = SessionStatus::Interrupted;
-            session.turn_id = None;
-            session.pending_approval = None;
-            session.updated_at = Utc::now();
-            if state.store.save_session(&session).await.is_ok() {
-                state.broadcast(ServerEvent::SessionUpserted { session });
-            }
+    let mut sessions = state.store.sessions_for_todo(&params.id).await.map_err(internal)?;
+    for session in &mut sessions {
+        let _ = state.runtime_manager.stop(&session.id).await;
+        crate::conversation_checkpoints::discard(&session.id);
+        conversation_queue::pause_stopped(state, &session.id).await.map_err(internal)?;
+        network_recovery::cancel_pending(state, session, None, "todoDeleted").await?;
+        if cleanup_session_worktree(state, session).await.unwrap_or(false) {
+            session.worktree_path = None;
+            session.branch = None;
         }
+        session.todo_id = None;
+        session.assignment = None;
+        session.status = SessionStatus::Interrupted;
+        session.turn_id = None;
+        session.pending_approval = None;
+        session.updated_at = Utc::now();
     }
-    for mut child in state.store.list_todos().await.map_err(internal)? {
-        if child.parent_id.as_deref() == Some(params.id.as_str()) {
-            child.parent_id = None;
-            child.updated_at = Utc::now();
-            state.store.save_todo(&child).await.map_err(internal)?;
-            state.broadcast(ServerEvent::TodoUpserted { todo: child });
-        }
+    let children = state.store.delete_todo_and_detach(&params.id, &sessions).await.map_err(internal)?;
+    for session in sessions {
+        state.broadcast(ServerEvent::SessionUpserted { session });
     }
-    agenta_core::memory::delete_for_scope(&state.store, MemoryScope::Todo, &params.id)
-        .await
-        .map_err(internal)?;
-    state
-        .store
-        .delete_todo(&params.id)
-        .await
-        .map_err(internal)?;
+    for todo in children {
+        state.broadcast(ServerEvent::TodoUpserted { todo });
+    }
     state.broadcast(ServerEvent::TodoRemoved { id: params.id });
     Ok(json!({"ok": true}))
 }

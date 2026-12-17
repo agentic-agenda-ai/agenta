@@ -37,3 +37,15 @@ export function mergeWorkSnapshot(current: Bootstrap | null, incoming: Bootstrap
     sessions: mergeRecords(current.sessions, incoming.sessions),
   };
 }
+
+// Keep the authoritative snapshot intact until deletion succeeds. Failed RPCs
+// reveal the latest socket revision, including any edits made in the meantime.
+export function hideTodos(snapshot: Bootstrap, ids: ReadonlySet<string>): Bootstrap {
+  if (!ids.size) return snapshot;
+  return {
+    ...snapshot,
+    todos: snapshot.todos.filter(todo => !ids.has(todo.id)),
+    memories: snapshot.memories.filter(memory => memory.scope !== "todo" || !ids.has(memory.scopeId)),
+    routines: snapshot.routines.filter(routine => !routine.todoId || !ids.has(routine.todoId)),
+  };
+}

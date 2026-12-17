@@ -572,6 +572,10 @@ async fn ask_user_reason_and_todo_complete_and_delete_cleanup() {
         .await
         .unwrap()
         .is_empty());
+    let detached = state.store.get_session(&session.id).await.unwrap().unwrap();
+    assert!(detached.todo_id.is_none() && detached.assignment.is_none());
+    assert_eq!(detached.status, SessionStatus::Interrupted);
+    assert!(detached.pending_approval.is_none() && detached.turn_id.is_none());
     let detached_child = state.store.get_todo(&child.id).await.unwrap().unwrap();
     assert_eq!(detached_child.parent_id, None);
     cleanup(state).await;
@@ -846,5 +850,32 @@ async fn scheduled_followup_tags_wakeup_event_and_run_now_dispatches_without_dou
     );
 
     consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn event_pages_limit_rows_and_bytes_without_losing_large_events() {
+    let state = fixture().await;
+    for size in [1, 2, 1_200_000, 600_000, 600_000, 3] {
+        let mut event = SessionEvent::new("page", 0, SessionEventKind::AssistantMessage);
+        event.text = Some("a".repeat(size));
+        state.store.append_event(&mut event).await.unwrap();
+    }
+    let store = &state.store;
+    for (before, limit, expected) in [
+        (None, 400, vec![5, 6]),
+        (Some(5), 400, vec![4]),
+        (Some(4), 400, vec![3]),
+        (Some(3), 1, vec![2]),
+        (Some(2), 1, vec![1]),
+        (Some(1), 400, vec![]),
+    ] {
+        let page = store.event_page("page", None, before, limit).await.unwrap();
+        assert_eq!(page.iter().map(|e| e.seq).collect::<Vec<_>>(), expected);
+        if before == Some(4) {
+            assert_eq!(page[0].text.as_ref().unwrap().len(), 1_200_000);
+        }
+    }
+    assert_eq!(store.list_events("page", None).await.unwrap().len(), 6);
     cleanup(state).await;
 }

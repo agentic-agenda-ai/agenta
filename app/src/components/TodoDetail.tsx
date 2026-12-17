@@ -1316,7 +1316,6 @@ export function TodoDetail({
     try {
       await rpc("todo.delete", { id: todo.id });
       toast(t("Todo 已删除"), "success");
-      await refresh().catch(() => {});
     } catch (error) {
       setUpdateError(error instanceof Error ? t(error.message) : t("删除 Todo 失败"));
     } finally {

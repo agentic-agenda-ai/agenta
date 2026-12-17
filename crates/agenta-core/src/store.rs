@@ -117,6 +117,8 @@ impl Store {
                 WHERE kind IN ('inbox','todo') AND json_extract(data,'$.source.externalId') IS NOT NULL",
             "CREATE INDEX IF NOT EXISTS idx_session_todo ON entities(json_extract(data,'$.todoId'),updated_at DESC)
                 WHERE kind='session'",
+            "CREATE INDEX IF NOT EXISTS idx_todo_parent ON entities(json_extract(data,'$.parentId'))
+                WHERE kind='todo'",
             crate::reminders::TODO_DUE_INDEX,
             crate::reminders::INBOX_SNOOZE_INDEX,
             "CREATE TABLE IF NOT EXISTS session_events (
@@ -1168,6 +1170,36 @@ impl Store {
         Ok(out)
     }
 
+    /// Read a contiguous suffix without pulling large tool outputs across the
+    /// SQLite worker boundary. Always return the newest row, even if oversized.
+    pub async fn event_page(
+        &self,
+        session_id: &str,
+        after: Option<i64>,
+        before: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<SessionEvent>> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "WITH recent AS (
+                SELECT seq, length(CAST(data AS BLOB)) AS bytes FROM session_events
+                WHERE session_id=?1 AND seq>?2 AND seq<?3 ORDER BY seq DESC LIMIT ?4
+             ), budget AS (
+                SELECT seq, sum(bytes) OVER (ORDER BY seq DESC) AS total FROM recent
+             )
+             SELECT data FROM session_events
+             WHERE session_id=?1 AND seq>=COALESCE(
+                (SELECT min(seq) FROM budget WHERE total<=1048576), (SELECT max(seq) FROM recent)
+             ) AND seq<?3 ORDER BY seq",
+        )
+        .bind(session_id)
+        .bind(after.unwrap_or(0))
+        .bind(before.unwrap_or(i64::MAX))
+        .bind(limit.clamp(1, 1000))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(|data| Ok(serde_json::from_str(data)?)).collect()
+    }
+
     pub async fn latest_codex_permission_mode(&self, session_id: &str) -> Result<Option<String>> {
         Ok(sqlx::query_scalar(
             "SELECT json_extract(data, '$.data.composer.permissionMode')
@@ -1317,14 +1349,41 @@ impl Store {
         Ok(())
     }
 
-    pub async fn session_ids_for_todo(&self, todo_id: &str) -> Result<Vec<Id>> {
-        Ok(self
-            .list_sessions()
-            .await?
-            .into_iter()
-            .filter(|session| session.todo_id.as_deref() == Some(todo_id))
-            .map(|session| session.id)
-            .collect())
+    /// The caller holds the session update lock and has stopped the associated runtimes.
+    /// Commit all detached records before broadcasting any of them.
+    pub async fn delete_todo_and_detach(
+        &self,
+        todo_id: &str,
+        sessions: &[Session],
+    ) -> Result<Vec<Todo>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        for session in sessions {
+            Self::put_on(&mut *tx, "session", &session.id, session).await?;
+        }
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT data FROM entities WHERE kind='todo' AND json_extract(data,'$.parentId')=?",
+        )
+        .bind(todo_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut children = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut child = serde_json::from_str::<StoredTodo<Todo>>(&row)?.into_todo();
+            child.parent_id = None;
+            child.updated_at = Utc::now();
+            Self::save_todo_on(&mut tx, &child).await?;
+            children.push(child);
+        }
+        sqlx::query("DELETE FROM memories WHERE scope='todo' AND scope_id=?")
+            .bind(todo_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM entities WHERE kind='todo' AND id=?")
+            .bind(todo_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(children)
     }
 }
 

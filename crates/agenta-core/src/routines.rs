@@ -282,20 +282,14 @@ pub async fn clear_agent(store: &Store, agent_id: &str) -> Result<()> {
 
 pub async fn delete_for_todo(store: &Store, todo_id: &str) -> Result<Vec<String>> {
     let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
-    let rows: Vec<String> = sqlx::query_scalar("SELECT data FROM routines")
-        .fetch_all(&mut *tx)
-        .await?;
-    let mut deleted = Vec::new();
-    for row in rows {
-        let routine: Routine = serde_json::from_str(&row)?;
-        if routine.todo_id.as_deref() == Some(todo_id) {
-            cancel_pending(&mut tx, &routine.id).await?;
-            sqlx::query("DELETE FROM routines WHERE id=?")
-                .bind(&routine.id)
-                .execute(&mut *tx)
-                .await?;
-            deleted.push(routine.id);
-        }
+    let deleted: Vec<String> = sqlx::query_scalar(
+        "DELETE FROM routines WHERE json_extract(data,'$.todoId')=? RETURNING id",
+    )
+    .bind(todo_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    for id in &deleted {
+        cancel_pending(&mut tx, id).await?;
     }
     tx.commit().await?;
     Ok(deleted)

@@ -4,6 +4,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -21,7 +22,8 @@ import type {
   Workspace,
 } from "./protocol";
 import { RpcClient, type ConnectionStatus } from "./lib/rpc";
-import { latestWorkRecord, mergeWorkSnapshot } from "./lib/workSnapshot";
+import { historyRequest, mergeEvents, readOlder } from "./lib/historyPage";
+import { hideTodos, latestWorkRecord, mergeWorkSnapshot } from "./lib/workSnapshot";
 
 export type ToastLevel = "info" | "success" | "warning" | "error";
 
@@ -43,6 +45,8 @@ type AppContextValue = {
   rpc: <T>(method: string, params?: unknown, options?: RpcOptions) => Promise<T>;
   onEvent: (listener: (event: ServerEvent) => void) => () => void;
   refresh: () => Promise<void>;
+  historyStart: Record<string, number>;
+  loadOlder: (sessionId: string, beforeSeq: number, target?: number) => Promise<void>;
   loadEvents: (sessionId: string, options?: RpcOptions) => Promise<void>;
   toast: (message: string, level?: ToastLevel) => void;
   dismissToast: (id: number) => void;
@@ -62,13 +66,6 @@ function upsert<T extends { id: string }>(
   const next = list.slice();
   next[index] = entry;
   return next;
-}
-
-function mergeEvents(existing: SessionEvent[], incoming: SessionEvent[]): SessionEvent[] {
-  const bySeq = new Map<number, SessionEvent>();
-  for (const event of existing) bySeq.set(event.seq, event);
-  for (const event of incoming) bySeq.set(event.seq, event);
-  return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
 }
 
 type InboxOrRoutineEvent = Extract<
@@ -111,6 +108,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const clientRef = useRef<RpcClient | null>(null);
   const eventsRef = useRef<Record<string, SessionEvent[]>>({});
   // A socket event can arrive before history has been loaded or across a reconnect gap.
+  const [deleting, setDeleting] = useState<ReadonlySet<string>>(new Set());
+  const visibleBootstrap = useMemo(() => bootstrap && hideTodos(bootstrap, deleting), [bootstrap, deleting]);
+  const [historyStart, setHistoryStart] = useState<Record<string, number>>({});
+  const olderLoads = useRef(new Map<string, Promise<void>>());
   const historyThrough = useRef(new Map<string, number>());
   const historyLoads = useRef(new Map<string, Promise<void>>());
   const wasOffline = useRef(false);
@@ -140,6 +141,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     // Preserve socket mutations received during bootstrap, including conversations
     // created just before a late snapshot and deletions published as a new snapshot.
     const changes: InboxOrRoutineEvent[] = [];
+    const removedTodos = new Set<string>();
     const sessionChanges: Session[] = [];
     let pushed: Bootstrap | undefined;
     const stop = clientRef.current?.onEvent((event) => {
@@ -147,6 +149,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         pushed = event.bootstrap;
         changes.length = 0;
         sessionChanges.length = 0;
+      } else if (event.type === "todoRemoved") {
+        removedTodos.add(event.id);
       } else if (event.type === "sessionUpserted") {
         sessionChanges.push(event.session);
       } else if (
@@ -173,7 +177,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             pendingActions: pushed.pendingActions,
           }
         : data;
-      const snapshot = changes.reduce(applyInboxOrRoutineEvent, base);
+      const snapshot = hideTodos(changes.reduce(applyInboxOrRoutineEvent, base), removedTodos);
       snapshot.sessions = sessionChanges.reduce((sessions, session) => upsert(sessions, session, latestWorkRecord), snapshot.sessions);
       setBootstrap((current) => mergeWorkSnapshot(current, snapshot));
       return snapshot;
@@ -199,12 +203,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
     async <T,>(method: string, params?: unknown, options?: RpcOptions): Promise<T> => {
       const client = clientRef.current;
       if (!client) throw new Error(t("Agenta 后台服务客户端正在初始化"));
+      const id = method === "todo.delete" ? (params as { id?: string })?.id : undefined;
+      if (id) setDeleting(current => new Set(current).add(id));
       try {
-        return await client.rpc<T>(method, params);
+        const result = await client.rpc<T>(method, params);
+        if (id) setBootstrap(current => current && hideTodos(current, new Set([id])));
+        return result;
       } catch (cause) {
         const message = cause instanceof Error ? cause.message : String(cause);
         if (!options?.quiet) toast(t(message), "error");
         throw cause;
+      } finally {
+        if (id) setDeleting(current => {
+          const next = new Set(current);
+          next.delete(id);
+          return next;
+        });
       }
     },
     [toast],
@@ -218,16 +232,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
     (sessionId: string, options?: RpcOptions) => {
       const pending = historyLoads.current.get(sessionId);
       if (pending) return pending;
-      const afterSeq = historyThrough.current.get(sessionId) ?? 0;
-      const request = rpc<SessionEventsResult>("session.events", { sessionId, afterSeq }, options).then((result) => {
+      const through = historyThrough.current.get(sessionId);
+      const request = rpc<SessionEventsResult>("session.events", historyRequest(sessionId, through), options).then((result) => {
         if (historyLoads.current.get(sessionId) !== request) return;
-        const last = result.events.at(-1)?.seq ?? afterSeq;
+        if (through === undefined) {
+          setHistoryStart(current => ({ ...current, [sessionId]: result.events[0]?.seq ?? 1 }));
+        }
+        const last = result.events.at(-1)?.seq ?? through ?? 0;
         historyThrough.current.set(sessionId, Math.max(last, historyThrough.current.get(sessionId) ?? 0));
         setEventsBySession((current) => {
           if (current[sessionId] !== undefined && result.events.length === 0) return current;
           return {
             ...current,
-            [sessionId]: mergeEvents(current[sessionId] ?? [], result.events),
+            [sessionId]: mergeEvents(
+              through === undefined ? (current[sessionId] ?? []).filter(e => e.seq > last) : current[sessionId] ?? [],
+              result.events,
+            ),
           };
         });
         setBootstrap((current) =>
@@ -244,6 +264,25 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [rpc],
   );
 
+  const loadOlder = useCallback((sessionId: string, beforeSeq: number, target?: number) => {
+    const pending = olderLoads.current.get(sessionId);
+    if (pending) return pending;
+    const request = readOlder(sessionId, beforeSeq, target, async params => {
+      if (!historyThrough.current.has(sessionId)) return [];
+      return (await rpc<SessionEventsResult>("session.events", params)).events;
+    }).then(page => {
+      if (olderLoads.current.get(sessionId) !== request) return;
+      setEventsBySession(current => ({
+        ...current, [sessionId]: mergeEvents(current[sessionId] ?? [], page.events),
+      }));
+      setHistoryStart(current => ({ ...current, [sessionId]: page.start }));
+    }).finally(() => {
+      if (olderLoads.current.get(sessionId) === request) olderLoads.current.delete(sessionId);
+    });
+    olderLoads.current.set(sessionId, request);
+    return request;
+  }, [rpc]);
+
   const resync = useCallback(async () => {
     const snapshot = await receiveSnapshot(() => rpc<Bootstrap>("app.bootstrap", {}, { quiet: true }));
     setError(null);
@@ -255,7 +294,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
       for (const id of removed) {
         historyThrough.current.delete(id);
         historyLoads.current.delete(id);
+        olderLoads.current.delete(id);
       }
+      setHistoryStart(current => {
+        const active = { ...current };
+        for (const id of removed) delete active[id];
+        return active;
+      });
       setEventsBySession((current) => {
         const active = { ...current };
         for (const id of removed) delete active[id];
@@ -313,11 +358,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           );
           break;
         case "todoRemoved":
-          setBootstrap((current) =>
-            current
-              ? { ...current, todos: current.todos.filter((todo) => todo.id !== event.id) }
-              : current,
-          );
+          setBootstrap(current => current && hideTodos(current, new Set([event.id])));
           break;
         case "routineUpserted":
         case "routineRemoved":
@@ -420,7 +461,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [refresh, resync, toast]);
 
   const value: AppContextValue = {
-    bootstrap,
+    bootstrap: visibleBootstrap,
+    historyStart,
+    loadOlder,
     loading,
     error,
     connection,
