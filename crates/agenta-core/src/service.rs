@@ -899,6 +899,29 @@ pub async fn restart_candidate_seq(store: &Store, session: &Session) -> Result<O
     Ok(seq)
 }
 
+// Record the exact authorization chosen in the desktop UI. A queued
+// follow-up cannot mint this grant or carry it to a different assignee.
+fn selected_scope(session: &Session, todo: &Todo) -> Result<String> {
+    Ok(serde_json::to_string(&(
+        &todo.id, &todo.assignee_agent_id, &session.agent_id, &session.group_id,
+        &session.membership_id, &session.workspace_id,
+    ))?)
+}
+
+pub async fn record_session_choice(store: &Store, session: &Session, todo: &Todo) -> Result<()> {
+    if session.assignment.is_none() && session.todo_id.as_ref() == Some(&todo.id)
+        && session.group_id == todo.group_id && todo.assignee_is_explicit
+        && todo.assignee_agent_id.is_some() && todo.assignee_agent_id.as_ref() != Some(&session.agent_id)
+    {
+        let key = format!("session-choice:{}", session.id);
+        let value = selected_scope(session, todo)?;
+        if store.kv_get(&key).await?.as_ref() != Some(&value) {
+            store.kv_set(&key, &value).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Recheck the current Todo and group before delivering background work.
 /// A member acts on a lead's assignment, but keeps their own membership and
 /// workspace grants. Reassignment must never redirect a queued reply.
@@ -907,7 +930,7 @@ pub async fn session_scope_block(
     session: &Session,
     todo: &Todo,
 ) -> Result<Option<&'static str>> {
-    check_session_scope(store, session, todo, false).await
+    check_session_scope(store, session, todo, false, true).await
 }
 
 /// A project can receive a reply from its assigned Agent's scratch conversation.
@@ -919,7 +942,7 @@ pub async fn reply_scope_block(
 ) -> Result<Option<&'static str>> {
     let scratch = session.assignment.is_none() && session.workspace_id.is_none()
         && todo.assignee_agent_id.as_ref() == Some(&session.agent_id);
-    check_session_scope(store, session, todo, scratch).await
+    check_session_scope(store, session, todo, scratch, false).await
 }
 
 async fn check_session_scope(
@@ -927,6 +950,7 @@ async fn check_session_scope(
     session: &Session,
     todo: &Todo,
     scratch_reply: bool,
+    allow_choice: bool,
 ) -> Result<Option<&'static str>> {
     let owner = if let Some(work) = &session.assignment {
         if work.accepted_at.is_some() || !todo.status.is_open() {
@@ -939,9 +963,12 @@ async fn check_session_scope(
     } else {
         &session.agent_id
     };
+    let alternate = todo.assignee_is_explicit && todo.assignee_agent_id.as_ref() != Some(owner);
     if session.todo_id.as_ref() != Some(&todo.id)
         || session.group_id != todo.group_id
-        || (todo.assignee_is_explicit && todo.assignee_agent_id.as_ref() != Some(owner))
+        || (alternate && (!allow_choice || session.assignment.is_some()
+            || store.kv_get(&format!("session-choice:{}", session.id)).await?
+                != Some(selected_scope(session, todo)?)))
         || (!scratch_reply && !todo.workspace_ids.is_empty()
             && !session
                 .workspace_id
@@ -955,6 +982,9 @@ async fn check_session_scope(
         let Some(group) = store.get_group(group_id).await? else {
             return Ok(Some("会话小组已移除"));
         };
+        if alternate && session.membership_id.is_none() && group.lead_agent_id != *owner {
+            return Ok(Some("会话成员授权已移除"));
+        }
         if session.assignment.is_some() && group.lead_agent_id != *owner {
             return Ok(Some("原组长已变更，请由新组长重新分工"));
         }

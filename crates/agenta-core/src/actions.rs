@@ -97,7 +97,9 @@ pub async fn request(
     action: &ApprovalAction,
     now: DateTime<Utc>,
 ) -> Result<(PendingAction, Option<Todo>)> {
-    request_with_chief_review(store, session_id, todo_id, title, detail, action, now, None).await
+    request_with_chief_review(store, session_id, todo_id, title, detail, action, now, None)
+        .await
+        .map(|(action, todo, _)| (action, todo))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -110,7 +112,7 @@ pub async fn request_with_chief_review(
     action: &ApprovalAction,
     now: DateTime<Utc>,
     initial_chief_review: Option<&ChiefReview>,
-) -> Result<(PendingAction, Option<Todo>)> {
+) -> Result<(PendingAction, Option<Todo>, Vec<PendingAction>)> {
     let title = title.trim();
     let detail = detail.trim();
     ensure!(!title.is_empty(), "请填写待批准动作的标题");
@@ -138,7 +140,7 @@ pub async fn request_with_chief_review(
                         .await?
                         .context("自动投递缺少审批记录")?;
                     tx.commit().await?;
-                    return Ok((previous, None));
+                    return Ok((previous, None, Vec::new()));
                 }
                 Some((profile, message_id, key, text))
             } else {
@@ -147,6 +149,32 @@ pub async fn request_with_chief_review(
         }
         _ => None,
     };
+    // Replace only this session's delivery. Validation and the new insert
+    // share the transaction so a failed resubmission keeps the original live.
+    let mut replaced = Vec::new();
+    if let (Some(todo_id), ApprovalAction::TodoComplete) = (todo_id, action) {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "UPDATE pending_actions SET status='superseded', resolved_at=?, result='已由新验收申请替代'
+             WHERE session_id=? AND todo_id=? AND status='pending'
+               AND json_extract(action,'$.kind')='todoComplete' RETURNING id",
+        )
+        .bind(now.timestamp_millis())
+        .bind(session_id)
+        .bind(todo_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        for id in ids {
+            sqlx::query(
+                "UPDATE event_queue SET state='done', finished_at=?, lease=NULL, lease_until=NULL,
+                 wait_reason=NULL WHERE key=? AND kind='chief_review' AND state IN ('ready','leased')",
+            )
+            .bind(now.timestamp_millis())
+            .bind(format!("chief_review:{id}"))
+            .execute(&mut *tx)
+            .await?;
+            replaced.push(get_on(&mut tx, &id).await?.context("原验收申请不存在")?);
+        }
+    }
     if auto_delivery.is_none() {
         let pending: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pending_actions WHERE session_id=? AND status='pending'",
@@ -183,6 +211,16 @@ pub async fn request_with_chief_review(
         let saved_todo = if initial_chief_review.is_none() && !has_other_hold {
             todo.status = TodoStatus::NeedsMe;
             todo.needs_me_reason = Some(format!("{APPROVAL_REASON}{}", truncate(title, 200)));
+            todo.updated_at = now;
+            Store::save_todo_on(&mut tx, &todo).await?;
+            Some(todo)
+        } else if todo.status == TodoStatus::NeedsMe
+            && replaced.iter().any(|old| todo.needs_me_reason.as_ref() == Some(&pending_reason(old)))
+        {
+            todo.needs_me_reason = next_pending_reason_on(&mut *tx, todo_id).await?;
+            if todo.needs_me_reason.is_none() {
+                todo.status = TodoStatus::InProgress;
+            }
             todo.updated_at = now;
             Store::save_todo_on(&mut tx, &todo).await?;
             Some(todo)
@@ -250,7 +288,7 @@ pub async fn request_with_chief_review(
         updated_todo = Some(todo);
     }
     tx.commit().await?;
-    Ok((action, updated_todo))
+    Ok((action, updated_todo, replaced))
 }
 
 fn truncate(value: &str, limit: usize) -> String {

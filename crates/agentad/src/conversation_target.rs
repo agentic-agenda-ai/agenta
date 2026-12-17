@@ -671,6 +671,14 @@ pub(crate) async fn configure_target(
             .save_session_handoff(&mut session, &mut status_event, &mut notice_event, agent_changed)
             .await
             .map_err(internal)?;
+        if agent_changed && !crate::space_worker::is_shared_session(&session.id) {
+            if let Some(id) = session.todo_id.as_deref() {
+                if let Some(todo) = state.store.get_todo(id).await.map_err(internal)? {
+                    agenta_core::service::record_session_choice(&state.store, &session, &todo)
+                        .await.map_err(internal)?;
+                }
+            }
+        }
         for event in [status_event, notice_event] {
             state.broadcast(ServerEvent::SessionEvent { event });
         }

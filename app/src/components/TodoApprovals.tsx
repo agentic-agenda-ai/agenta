@@ -36,6 +36,7 @@ function outcomeLabel(action: PendingAction): string {
   if (action.autoAuthorized) {
     return t(action.status === "failed" ? "自动回复失败" : "群策略已自动授权");
   }
+  if (action.status === "superseded") return t("已由新验收申请替代");
   if (action.status === "failed") return t("执行失败");
   if (action.action.kind === "askUser") return t(action.status === "approved" ? "已回答" : "已关闭");
   if (action.action.kind === "todoComplete") {
@@ -474,10 +475,10 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
           <span className="settings-row-meta">{outcomeLabel(action)} · {action.resolvedAt
             ? dateTime(action.resolvedAt) : t("提交于 {0}", dateTime(action.createdAt))}</span>
         </div>
-        {review ? <ChiefReviewSummary review={action.chiefReview} />
+        {review ? (action.status !== "superseded" && <ChiefReviewSummary review={action.chiefReview} />)
           : question ? <div className="question-markdown approval-question-detail" dir="auto"><Markdown text={action.detail} /></div>
             : <p className="approval-detail">{action.detail}</p>}
-        {action.result ? (
+        {action.result && action.status !== "superseded" ? (
           review ? (
             <div className="todo-action-result todo-action-result-markdown">
               <Markdown text={t(action.result)} />

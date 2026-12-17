@@ -93,7 +93,9 @@ async fn reopen_after_input(
     let candidate: Option<String> = sqlx::query_scalar(
         "SELECT t.id FROM entities s JOIN entities t ON t.id=json_extract(s.data,'$.todoId')
          WHERE s.kind='session' AND s.id=? AND json_extract(s.data,'$.assignment') IS NULL
-           AND t.kind='todo' AND json_extract(t.data,'$.status')='done'",
+           AND t.kind='todo' AND (json_extract(t.data,'$.status')='done' OR
+             (json_extract(t.data,'$.assigneeIsExplicit')=1 AND
+              json_extract(t.data,'$.assigneeAgentId')<>json_extract(s.data,'$.agentId')))",
     )
     .bind(id)
     .fetch_optional(state.store.pool())
@@ -107,6 +109,16 @@ async fn reopen_after_input(
         || (created && session.created_at < submitted)
     {
         return Ok(());
+    }
+    // Existing conversations predate the choice record. Only a new desktop
+    // message can authorize them, never a timer, replay or member callback.
+    if !created && !crate::space_worker::is_shared_session(id) {
+        if let Some(todo) = state.store.get_todo(&todo_id).await? {
+            service::record_session_choice(&state.store, &session, &todo).await?;
+            if todo.status != TodoStatus::Done {
+                return Ok(());
+            }
+        }
     }
     if let Some(todo) = service::reopen_after_input(&state.store, &todo_id, submitted).await? {
         state.broadcast(ServerEvent::TodoUpserted { todo });
@@ -3152,6 +3164,7 @@ pub(crate) async fn create_scoped_session_locked(
     assignment: Option<agenta_protocol::MemberAssignment>,
 ) -> Result<Session, RpcError> {
     let shared = crate::space_worker::is_shared_session(&session_id);
+    let explicit_agent = params.agent_id.is_some() && !shared && assignment.is_none();
     let request = create_request(params.request_id.take(), &params)?;
     if let Some(request) = &request {
         if let Some(session) = replay_create(state, "session", request).await? {
@@ -3458,6 +3471,9 @@ pub(crate) async fn create_scoped_session_locked(
             attachments::remove_turn(&staged).await;
             return Err(internal(error));
         }
+    }
+    if let Some(todo) = todo.as_ref().filter(|_| explicit_agent) {
+        service::record_session_choice(&state.store, &session, todo).await.map_err(internal)?;
     }
     state.broadcast(ServerEvent::SessionUpserted { session: session.clone() });
     if !context_notes.memory_items.is_empty() {
@@ -4467,10 +4483,12 @@ async fn handle_todo_delete(state: &AppState, params: Option<Value>) -> Result<V
         }
         session.todo_id = None;
         session.assignment = None;
-        session.status = SessionStatus::Interrupted;
-        session.turn_id = None;
-        session.pending_approval = None;
-        session.updated_at = Utc::now();
+        if matches!(session.status, SessionStatus::Starting | SessionStatus::Running | SessionStatus::WaitingApproval) {
+            session.status = SessionStatus::Interrupted;
+            session.turn_id = None;
+            session.pending_approval = None;
+            session.updated_at = Utc::now();
+        }
     }
     let children = state.store.delete_todo_and_detach(&params.id, &sessions).await.map_err(internal)?;
     for session in sessions {

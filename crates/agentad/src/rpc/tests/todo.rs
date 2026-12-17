@@ -1,6 +1,19 @@
 use super::*;
 
 #[tokio::test]
+async fn tier_warning_is_deduplicated_per_session_and_model() {
+    let state = fixture().await;
+    for (session, model) in [("a","m"), ("a","m"), ("a","other"), ("b","m")] {
+        let mut event = SessionEvent::new(session, 0, SessionEventKind::Notice);
+        event.text = Some(format!("Configured service tier `priority` is not advertised as supported for model `{model}` and will be omitted"));
+        crate::events::record_locked(&state, &mut event, true).await.unwrap();
+    }
+    assert_eq!(state.store.event_count("a").await.unwrap(), 2);
+    assert_eq!(state.store.event_count("b").await.unwrap(), 1);
+    cleanup(state).await;
+}
+
+#[tokio::test]
 async fn an_agent_todo_inherits_the_group_and_records_where_it_came_from() {
     let (state, events) = fixture_with_events().await;
     let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
@@ -174,6 +187,37 @@ fn comment_review() -> ApprovalAction {
         url: "https://github.com/acme/agenta/pull/7".into(),
         body: "发布结果已核对".into(),
     }
+}
+
+#[tokio::test]
+async fn repeated_acceptance_only_replaces_this_sessions_pending_delivery() {
+    use agenta_core::actions;
+    use agenta_protocol::PendingActionStatus;
+    let state = fixture().await;
+    let (todo, session) = todo_for_acceptance(&state).await;
+    let mut other = session.clone();
+    other.id = new_id();
+    state.store.save_session(&other).await.unwrap();
+    let parallel = request_review(&state, &other, "另一会话", ApprovalAction::TodoComplete).await;
+    let comment = request_review(&state, &session, "评论", comment_review()).await;
+    let mut old = request_review(&state, &session, "验收", ApprovalAction::TodoComplete).await;
+    for n in 1..=4 {
+        let title = format!("第 {n} 版");
+        let current = request_review(&state, &session, &title, ApprovalAction::TodoComplete).await;
+        let replaced = actions::get(&state.store, &old.id).await.unwrap().unwrap();
+        assert_eq!(replaced.status, PendingActionStatus::Superseded);
+        assert!(replaced.resolved_at.is_some());
+        assert!(dispatch(&state, "approval.resolve", Some(json!({
+            "id": old.id, "decision": "approve"
+        }))).await.is_err());
+        old = current;
+    }
+    assert_eq!(actions::pending_for_todo(&state.store, &todo.id).await.unwrap().len(), 3);
+    for action in [parallel, comment, old] {
+        assert_eq!(actions::get(&state.store, &action.id).await.unwrap().unwrap().status,
+            PendingActionStatus::Pending);
+    }
+    cleanup(state).await;
 }
 
 #[tokio::test]
@@ -565,6 +609,16 @@ async fn ask_user_reason_and_todo_complete_and_delete_cleanup() {
         .unwrap()
         .is_none());
 
+    let mut snapshots = Vec::new();
+    for status in [SessionStatus::WaitingInput, SessionStatus::Completed, SessionStatus::Archived,
+        SessionStatus::Failed, SessionStatus::Interrupted, SessionStatus::Running, SessionStatus::WaitingApproval] {
+        let mut copy = session.clone();
+        copy.id = new_id();
+        copy.status = status;
+        copy.updated_at = Utc::now() - chrono::Duration::days(3);
+        state.store.save_session(&copy).await.unwrap();
+        snapshots.push(copy);
+    }
     dispatch(&state, "todo.delete", Some(json!({ "id": todo.id })))
         .await
         .unwrap();
@@ -572,6 +626,17 @@ async fn ask_user_reason_and_todo_complete_and_delete_cleanup() {
         .await
         .unwrap()
         .is_empty());
+    for before in snapshots {
+        let after = state.store.get_session(&before.id).await.unwrap().unwrap();
+        assert!(after.todo_id.is_none());
+        if matches!(before.status, SessionStatus::Running | SessionStatus::WaitingApproval) {
+            assert_eq!(after.status, SessionStatus::Interrupted);
+            assert!(after.updated_at > before.updated_at);
+        } else {
+            assert_eq!(after.status, before.status);
+            assert_eq!(after.updated_at, before.updated_at);
+        }
+    }
     let detached = state.store.get_session(&session.id).await.unwrap().unwrap();
     assert!(detached.todo_id.is_none() && detached.assignment.is_none());
     assert_eq!(detached.status, SessionStatus::Interrupted);

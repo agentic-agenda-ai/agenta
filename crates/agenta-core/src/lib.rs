@@ -1,4 +1,5 @@
 pub mod actions;
+mod event_storage;
 mod collaboration;
 pub mod spaces;
 pub mod automation;

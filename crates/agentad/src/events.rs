@@ -132,11 +132,27 @@ pub(crate) async fn apply_delivery(
     Ok(())
 }
 
+fn tier_notice_key(event: &SessionEvent) -> Option<String> {
+    if event.kind != SessionEventKind::Notice {
+        return None;
+    }
+    let (tier, rest) = event.text.as_deref()?.strip_prefix("Configured service tier ")?
+        .split_once(" is not advertised as supported for model ")?;
+    let model = rest.split_whitespace().next()?.trim_matches('`');
+    Some(format!("tier-warning:{}:{}:{model}", event.session_id, tier.trim_matches('`')))
+}
+
 pub(crate) async fn record_locked(
     state: &AppState,
     event: &mut SessionEvent,
     current: bool,
 ) -> anyhow::Result<()> {
+    let tier_warning = tier_notice_key(event);
+    if let Some(key) = &tier_warning {
+        if state.store.kv_get(key).await?.is_some() {
+            return Ok(());
+        }
+    }
     if event.kind == SessionEventKind::Notice {
         if let Some(seq) = event.data.as_ref()
             .filter(|data| data["autoResume"] == true && data["reason"] == "daemonRestart")
@@ -447,6 +463,18 @@ pub(crate) async fn record_locked(
         state.broadcast(ServerEvent::SessionUpserted {
             session: session.clone(),
         });
+        if current_turn && event.kind == SessionEventKind::TurnCompleted
+            && matches!(event.status.as_deref(), Some("completed" | "end_turn"))
+        {
+            let store = state.store.clone();
+            let id = event.session_id.clone();
+            let end = event.seq;
+            tokio::spawn(async move {
+                if let Err(error) = store.compact_turn(&id, end).await {
+                    tracing::warn!(%error, session_id = id, "could not compact turn deltas");
+                }
+            });
+        }
         if current {
             if let Err(error) =
                 crate::conversation_queue::after_event(state, &session, event, current_turn).await
@@ -459,6 +487,9 @@ pub(crate) async fn record_locked(
         state.broadcast(ServerEvent::SessionEvent {
             event: event.clone(),
         });
+    }
+    if let Some(key) = tier_warning {
+        state.store.kv_set(&key, "shown").await?;
     }
     Ok(())
 }

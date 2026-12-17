@@ -288,8 +288,8 @@ async fn session_timer_passes_deferred_reviews_only_for_its_origin() {
         let origin = idle_session(&state, &mut updates, &todo, "Origin").await;
         let sibling = idle_session(&state, &mut updates, &todo, "Other conversation").await;
         let old = request_approval(&state, &origin, "Old submission").await;
-        let current = request_approval(&state, &origin, "Pending submission").await;
         let callback = resolve_approval(&state, &old, "reject").await;
+        let current = request_approval(&state, &origin, "Pending submission").await;
         assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
         assert_eq!(delivery(&state, &callback).await.0, "ready");
         crate::chief_review::enqueue(&state, &todo.id, &current)

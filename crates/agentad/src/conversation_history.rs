@@ -146,7 +146,7 @@ where
     session.turn_id = None;
     session.pending_approval = None;
     session.status = SessionStatus::WaitingInput;
-    session.event_count = audit.len() as i64 + 1;
+    session.event_count = marker_seq;
     session.last_event_at = Some(marker.created_at);
     session.updated_at = Utc::now();
 

@@ -1546,6 +1546,7 @@
   "验收完成": "Accept and complete",
   "验收记录": "Acceptance record",
   "已处理的请求 · {0}": "Resolved requests · {0}",
+  "已由新验收申请替代": "Replaced by a newer submission",
   "已退回": "Changes requested",
   "外发消息须由已批准的动作创建": "External messages must come from an approved action",
   "今日": "Today",

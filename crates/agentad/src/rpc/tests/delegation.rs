@@ -261,6 +261,32 @@ async fn duplicate_member_names_require_an_exact_id_even_when_another_name_match
 }
 
 #[tokio::test]
+async fn explicit_alternate_agent_has_scoped_tools_until_reassignment() {
+    let state = fixture().await;
+    let (group, lead) = team(&state, "Lead", vec![]).await;
+    let chosen = member(&state, &group, "Selected").await;
+    let next = member(&state, &group, "Next").await;
+    let (mut todo, _) = lead_session(&state, &group, &lead).await;
+    let session = launch(&state, json!({
+        "todoId": todo.id, "agentId": chosen.id, "temporaryWorkspace": true,
+        "initialPrompt": "Inspect"
+    })).await.unwrap();
+    assert_eq!(session.agent_id, chosen.id);
+    let saved = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    assert_eq!(saved.assignee_agent_id, todo.assignee_agent_id);
+    context(&state, &session.id).await;
+    dispatch(&state, "session.followup", Some(json!({
+        "sessionId": session.id, "delaySeconds": 60, "prompt": "Check again"
+    }))).await.unwrap();
+    submit_completion(&state, &session).await.unwrap();
+    assert!(service::reply_scope_block(&state.store, &session, &saved).await.unwrap().is_some());
+    todo.assignee_agent_id = Some(next.id);
+    state.store.save_todo(&todo).await.unwrap();
+    assert!(service::session_scope_block(&state.store, &session, &todo).await.unwrap().is_some());
+    cleanup(state).await;
+}
+
+#[tokio::test]
 async fn reassigned_main_session_cannot_report_progress_or_request_approval() {
     let state = fixture().await;
     let (group, lead) = team(&state, "Lead", vec![]).await;

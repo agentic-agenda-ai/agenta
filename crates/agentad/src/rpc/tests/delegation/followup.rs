@@ -179,7 +179,6 @@ async fn deferred_acceptance_does_not_hide_new_work_or_bypass_user_decisions() {
         assert!(deliver_next_for_test(&state).await.unwrap());
 
         let old = submit_review(&state, &leader, "Previous delivery").await;
-        let current = submit_review(&state, &leader, "Current delivery").await;
         dispatch(
             &state,
             "approval.resolve",
@@ -187,6 +186,7 @@ async fn deferred_acceptance_does_not_hide_new_work_or_bypass_user_decisions() {
         )
         .await
         .unwrap();
+        let current = submit_review(&state, &leader, "Current delivery").await;
         assert!(deliver_next_for_test(&state).await.unwrap());
         let target = format!("todo:{}", todo.id);
         // A deferred decision, stale receipt and chief review all precede the live reply.

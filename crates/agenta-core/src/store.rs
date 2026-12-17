@@ -1050,6 +1050,7 @@ impl Store {
         .fetch_one(&mut *conn)
         .await?;
         event.seq = seq;
+        crate::event_storage::limit_output(event);
         let data = serde_json::to_string(event)?;
         sqlx::query(
             "INSERT INTO session_events (id, session_id, seq, data, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -1358,7 +1359,17 @@ impl Store {
     ) -> Result<Vec<Todo>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         for session in sessions {
-            Self::put_on(&mut *tx, "session", &session.id, session).await?;
+            sqlx::query(
+                "UPDATE entities SET data=?, updated_at=CASE
+                 WHEN json_extract(data,'$.updatedAt')=? THEN updated_at ELSE ? END
+                 WHERE kind='session' AND id=?",
+            )
+            .bind(serde_json::to_string(session)?)
+            .bind(session.updated_at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+            .bind(session.updated_at.to_rfc3339())
+            .bind(&session.id)
+            .execute(&mut *tx)
+            .await?;
         }
         let rows: Vec<String> = sqlx::query_scalar(
             "SELECT data FROM entities WHERE kind='todo' AND json_extract(data,'$.parentId')=?",

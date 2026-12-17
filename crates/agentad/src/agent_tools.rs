@@ -762,7 +762,7 @@ pub(crate) async fn request_approval(
     } else {
         None
     };
-    let (action, reviewed_todo) = actions::request_with_chief_review(
+    let (action, reviewed_todo, replaced) = actions::request_with_chief_review(
         &state.store,
         &scope.session.id,
         Some(&todo.id),
@@ -774,6 +774,9 @@ pub(crate) async fn request_approval(
     )
     .await
     .map_err(invalid_params)?;
+    for action in replaced {
+        state.broadcast(ServerEvent::PendingActionUpserted { action });
+    }
     if action.auto_authorized {
         state.broadcast(ServerEvent::PendingActionUpserted {
             action: action.clone(),
@@ -781,6 +784,9 @@ pub(crate) async fn request_approval(
         return Ok(action);
     }
     if let Some(mut review) = initial_review {
+        if let Some(todo) = &reviewed_todo {
+            state.broadcast(ServerEvent::TodoUpserted { todo: todo.clone() });
+        }
         if crate::chief_review::enqueue(state, &todo.id, &action.id)
             .await
             .is_ok()
@@ -1108,13 +1114,15 @@ async fn clear_approval_reason(state: &AppState, todo_id: &str, title: &str) {
 const MAX_OPEN_ASSIGNMENTS: usize = 6;
 
 async fn require_lead(state: &AppState, scope: &SessionScope) -> Result<Group, RpcError> {
+    if scope.session.assignment.is_some() {
+        return Err(conflict("仅组长会话可使用分工管理工具"));
+    }
     let group_id = scope
         .session
         .group_id
         .clone()
         .ok_or_else(|| conflict("这段对话不属于任何小组，无法委派"))?;
-    if scope.session.assignment.is_some()
-        || require_todo(scope)?.group_id.as_ref() != Some(&group_id)
+    if require_todo(scope)?.group_id.as_ref() != Some(&group_id)
         || matches!(
             scope.session.status,
             agenta_protocol::SessionStatus::Archived | agenta_protocol::SessionStatus::Completed
