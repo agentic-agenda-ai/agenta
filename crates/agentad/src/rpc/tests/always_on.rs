@@ -277,6 +277,122 @@ async fn received(state: &AppState, session: &Session, text: &str) -> bool {
 }
 
 #[tokio::test]
+async fn session_timer_passes_deferred_reviews_only_for_its_origin() {
+    for case in [
+        "origin", "legacy", "retry", "other", "unbound", "question", "approval", "blocked",
+    ] {
+        let (state, events) = fixture_with_events().await;
+        let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+        let mut updates = state.broadcast_tx.subscribe();
+        let todo = start_todo(&state).await;
+        let origin = idle_session(&state, &mut updates, &todo, "Origin").await;
+        let sibling = idle_session(&state, &mut updates, &todo, "Other conversation").await;
+        let old = request_approval(&state, &origin, "Old submission").await;
+        let current = request_approval(&state, &origin, "Pending submission").await;
+        let callback = resolve_approval(&state, &old, "reject").await;
+        assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+        assert_eq!(delivery(&state, &callback).await.0, "ready");
+        crate::chief_review::enqueue(&state, &todo.id, &current)
+            .await
+            .unwrap();
+        let (timer, mut key) = queue_timer(&state, &origin, "Check the release").await;
+        let pool = state.store.pool();
+        match case {
+            "legacy" => {
+                sqlx::query(
+                    "UPDATE event_queue SET payload=json_remove(payload,'$.sessionId') WHERE key=?",
+                )
+                .bind(&key)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+            "retry" | "other" => {
+                let retry = format!("retry:{key}");
+                let recipient = if case == "other" {
+                    &sibling.id
+                } else {
+                    &origin.id
+                };
+                sqlx::query("UPDATE event_queue SET key=?,payload=json_set(payload,'$.retrySessionId',?) WHERE key=?")
+                    .bind(&retry).bind(recipient).bind(&key).execute(pool).await.unwrap();
+                key = retry;
+            }
+            "unbound" => {
+                sqlx::query(
+                    "UPDATE routines SET data=json_remove(data,'$.originSessionId') WHERE id=?",
+                )
+                .bind(&timer.id)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+            "question" => {
+                dispatch(
+                    &state,
+                    "session.askUser",
+                    Some(json!({
+                        "sessionId":origin.id, "question":"Which release?"
+                    })),
+                )
+                .await
+                .unwrap();
+            }
+            "approval" => {
+                dispatch(&state, "approval.request", Some(json!({
+                    "sessionId":origin.id, "title":"Comment", "detail":"Ask before sending",
+                    "action":{"kind":"githubComment","url":"https://github.com/example/agenta/pull/42","body":"Ready"}
+                }))).await.unwrap();
+            }
+            "blocked" => {
+                let mut held = saved_todo(&state, &todo).await;
+                held.status = TodoStatus::Blocked;
+                state.store.save_todo(&held).await.unwrap();
+            }
+            _ => {}
+        }
+        let eligible = !matches!(case, "other" | "unbound");
+        assert_eq!(
+            scheduler::deliver_next_for_test(&state).await.unwrap(),
+            eligible,
+            "{case}"
+        );
+        if matches!(case, "origin" | "legacy" | "retry") {
+            assert_eq!(
+                delivery(&state, &key).await,
+                ("done".into(), Some(origin.id.clone()), None)
+            );
+            wait_for_callback(&mut updates, &origin, "Check the release").await;
+            assert!(!received(&state, &sibling, "Check the release").await);
+        } else {
+            assert_eq!(delivery(&state, &key).await.0, "ready", "{case}");
+            let history = background(&state, &todo).await;
+            let expected = match case {
+                "question" => "等待用户答复",
+                "approval" => "等待处理审批",
+                "blocked" => "等待 Todo 解除阻塞",
+                _ => "等待同一 Todo 中更早的任务",
+            };
+            assert_eq!(run(&history, &key)["reason"], expected, "{case}");
+        }
+        assert_eq!(delivery(&state, &callback).await.0, "ready");
+        assert_eq!(
+            delivery(&state, &format!("chief_review:{current}")).await.0,
+            "ready"
+        );
+        assert!(
+            agenta_core::actions::pending_for_todo(&state.store, &todo.id)
+                .await
+                .unwrap()
+                .iter()
+                .any(|a| a.id == current)
+        );
+        consumer.abort();
+        cleanup(state).await;
+    }
+}
+
+#[tokio::test]
 async fn agent_timer_targets_its_origin_and_explains_an_unavailable_legacy_origin() {
     let (state, events) = fixture_with_events().await;
     let consumer = tokio::spawn(crate::events::consume(state.clone(), events));

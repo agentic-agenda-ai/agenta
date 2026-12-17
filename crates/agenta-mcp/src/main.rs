@@ -266,7 +266,7 @@ impl Bridge {
             .and_then(Value::as_str)
             .unwrap_or("(未知时间)");
         Ok(format!(
-            "已安排跟进，将在 {when} 唤醒这段对话。再次调用会替换这个跟进。"
+            "已安排跟进，预计 {when} 到点入队。会话忙、后台暂停、任务阻塞或等待操作审批时会延后，原因可在「定时跟进 → 后台运行」查看。再次安排只替换未到期的跟进。"
         ))
     }
 
@@ -871,7 +871,7 @@ fn tools() -> Value {
         },
         {
             "name": "schedule_followup",
-            "description": "为当前 Todo 安排一次跨回合/跨重启的自动跟进。适合较长时间等待（如 30 分钟以上、跨天或等外部回复）；若运行时具备原生会中 schedule 工具且仅需几分钟短时等待，优先用原生 schedule 保持运行态。调用 schedule_followup 后会先结束当前回合，到点由 Agenta 唤醒这段对话。同一会话同一 Todo 只保留一个待执行跟进，再次调用会替换它。",
+            "description": "为当前 Todo 安排一次跨回合/跨重启的自动跟进。适合较长时间等待（如 30 分钟以上、跨天或等外部回复）；若运行时具备原生会中 schedule 工具且仅需几分钟短时等待，优先用原生 schedule 保持运行态。调用 schedule_followup 后会先结束当前回合，到点入队，原会话空闲且没有阻塞时派发。再次调用只替换同一会话未到期的跟进。",
             "inputSchema": {
                 "type": "object",
                 "properties": {

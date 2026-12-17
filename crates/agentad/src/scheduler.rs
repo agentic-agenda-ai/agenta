@@ -373,15 +373,18 @@ async fn start(state: &AppState, event: &Event) -> Result<()> {
             )
         );
     let relevant = |s: &&agenta_protocol::Session| !targeted || Some(&s.id) == addressed_session;
-    if todo.status == TodoStatus::Blocked
-        || sessions.iter().filter(relevant).any(|s| {
-            matches!(
-                s.status,
-                SessionStatus::Starting | SessionStatus::Running | SessionStatus::WaitingApproval
-            ) || s.pending_approval.is_some()
-        })
-    {
-        return defer(state, event, "等待 Todo 解除阻塞或会话空闲").await;
+    if todo.status == TodoStatus::Blocked {
+        return defer(state, event, "等待 Todo 解除阻塞").await;
+    }
+    if sessions.iter().filter(relevant).any(|s| {
+        s.status == SessionStatus::WaitingApproval || s.pending_approval.is_some()
+    }) {
+        return defer(state, event, "等待处理审批").await;
+    }
+    if sessions.iter().filter(relevant).any(|s| {
+        matches!(s.status, SessionStatus::Starting | SessionStatus::Running)
+    }) {
+        return defer(state, event, "等待会话空闲").await;
     }
     let restart_followup = match previous {
         Some(session) if session_timer && scheduled_origin == Some(&session.id) => {
@@ -389,14 +392,21 @@ async fn start(state: &AppState, event: &Event) -> Result<()> {
         }
         _ => false,
     };
-    let pending = if todo.status == TodoStatus::NeedsMe || restart_followup {
+    // Ordinary Todo schedules must not inherit the original session's exception.
+    let origin_timer = session_timer
+        && scheduled_origin.is_some()
+        && scheduled_origin == addressed_session
+        && routine.as_ref().and_then(|r| r.todo_id.as_ref()) == Some(&todo.id)
+        && event.target == format!("todo:{}", todo.id);
+    let check_holds = todo.status == TodoStatus::NeedsMe || restart_followup || origin_timer;
+    let pending = if check_holds {
         actions::pending_for_todo(&state.store, &todo.id).await?
     } else {
         Vec::new()
     };
-    // A previous delivery awaiting acceptance does not require a decision
-    // before the lead can review new work. All other holds remain in force.
-    let review_only = member_reply
+    // A pending delivery review alone must not starve a member receipt or a
+    // return to the session that requested the timer. Keep the review intact.
+    let review_only = (member_reply || origin_timer)
         && pending.iter().any(|action| {
             todo.needs_me_reason.as_deref() == Some(actions::pending_reason(action).as_str())
         })
@@ -425,7 +435,14 @@ async fn start(state: &AppState, event: &Event) -> Result<()> {
             let recovery_hold = restart_hold
                 || matches!(reason, Some(INTERRUPTED_DISPATCH_REASON | UNCONFIRMED_DISPATCH_REASON));
             let Some(session) = previous.filter(|_| approval_outcome && recovery_hold) else {
-                return defer(state, event, "等待处理 Todo 的「需要我」事项").await;
+                let hold = if pending.iter().any(|a| matches!(a.action, ApprovalAction::AskUser)) {
+                    "等待用户答复"
+                } else if pending.iter().any(|a| !matches!(a.action, ApprovalAction::TodoComplete)) {
+                    "等待处理审批"
+                } else {
+                    "等待处理 Todo 的「需要我」事项"
+                };
+                return defer(state, event, hold).await;
             };
             // A handoff record binds this failure hold to the same session and Todo revision.
             if reason != Some(INTERRUPTED_DISPATCH_REASON)
@@ -437,7 +454,7 @@ async fn start(state: &AppState, event: &Event) -> Result<()> {
             }
         }
     }
-    if todo.status == TodoStatus::NeedsMe || restart_followup {
+    if check_holds {
         if !review_only
             && pending
                 .iter()

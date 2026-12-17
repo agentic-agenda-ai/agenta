@@ -30,6 +30,10 @@ pub async fn set_paused(store: &Store, todo_id: &str, paused: bool) -> Result<()
 
 const RUNS: &str = "
     SELECT q.*, r.data AS routine_data, json_extract(r.data,'$.originSessionId') AS legacy_origin,
+           CASE WHEN q.state='ready' AND q.wait_reason IS NULL AND q.error IS NULL THEN
+             EXISTS(SELECT 1 FROM event_queue prior WHERE prior.target=q.target
+                    AND prior.rowid<q.rowid AND prior.state IN ('ready','leased','dispatching'))
+           ELSE 0 END AS queued_behind,
            EXISTS(SELECT 1 FROM event_queue WHERE key='retry:' || q.key) AS retried
     FROM event_queue q LEFT JOIN routines r ON r.id=json_extract(q.payload,'$.routineId')
     WHERE q.target=? AND q.kind='start'";
@@ -75,6 +79,9 @@ async fn read_run(
     };
     let (status, note) = match (state, dispatched_at, outcome) {
         ("ready" | "leased", _, _) if paused => (Status::Queued, Some("后台已暂停，继续后处理")),
+        ("ready", _, _) if row.try_get::<bool, _>("queued_behind")? => {
+            (Status::Queued, Some("等待同一 Todo 中更早的任务"))
+        }
         ("ready" | "leased", _, _) => (Status::Queued, row.try_get("wait_reason")?),
         // A provider RPC error after reservation may still have reached the provider.
         ("dispatching", _, _) | ("failed", Some(_), _) => (Status::Unconfirmed, None),

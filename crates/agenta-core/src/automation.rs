@@ -131,7 +131,8 @@ pub(crate) async fn enqueue_at_on(
 }
 
 // Deferred review callbacks can leave unclaimed chief reviews behind them.
-// Let member receipts reach the scheduler, which rechecks the live approvals.
+// Let member receipts and timers bound to the original session reach the
+// scheduler, which rechecks live approvals. Legacy timers omit sessionId.
 // Leased work and older receipts for this Todo always stay ordered.
 pub async fn claim(store: &Store, now: DateTime<Utc>) -> Result<Option<Event>> {
     let lease = Uuid::new_v4().to_string();
@@ -147,7 +148,16 @@ pub async fn claim(store: &Store, now: DateTime<Utc>) -> Result<Option<Event>> {
                   AND (q.key GLOB 'approval:*' OR q.key GLOB 'question:*' OR q.key GLOB 'retry:approval:*' OR q.key GLOB 'retry:question:*')
                   AND prior.key NOT GLOB 'approval:*' AND prior.key NOT GLOB 'question:*'
                   AND prior.key NOT GLOB 'retry:approval:*' AND prior.key NOT GLOB 'retry:question:*')
-                OR ((q.key GLOB 'delegation:*' OR q.key GLOB 'retry:delegation:*')
+                OR ((q.key GLOB 'delegation:*' OR q.key GLOB 'retry:delegation:*'
+                   OR (q.kind='start' AND (q.key GLOB 'routine:*' OR q.key GLOB 'retry:routine:*')
+                     AND json_extract(q.payload,'$.followup') IS 1
+                     AND EXISTS (SELECT 1 FROM routines r
+                       WHERE r.id=json_extract(q.payload,'$.routineId')
+                         AND json_extract(r.data,'$.todoId')=json_extract(q.payload,'$.todoId')
+                         AND q.target='todo:' || json_extract(r.data,'$.todoId')
+                         AND json_extract(r.data,'$.originSessionId')=COALESCE(
+                           json_extract(q.payload,'$.retrySessionId'),json_extract(q.payload,'$.sessionId'),
+                           json_extract(r.data,'$.originSessionId')))))
                   AND (prior.kind='chief_review' OR prior.key GLOB 'approval:*' OR prior.key GLOB 'retry:approval:*')
                   AND EXISTS (SELECT 1 FROM event_queue head WHERE head.target=q.target
                     AND head.rowid<=prior.rowid AND head.state='ready' AND head.wait_reason IS NOT NULL
