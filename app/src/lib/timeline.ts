@@ -121,6 +121,7 @@ const legacyDaemonRestartNotices = new Set([
 ]);
 const daemonRestartNotice = "Agenta 后台服务已重启，上轮执行已中断。";
 const daemonRestartOutcomes = new Map([
+  ["answered", "上轮已输出最终回复，未收到结束回执。可直接发新消息。"],
   ["completed", "Agenta 后台服务已重启，上轮执行已完成。"],
   ["failed", "Agenta 后台服务已重启，上轮执行失败。"],
   ["interrupted", daemonRestartNotice],
@@ -1604,8 +1605,9 @@ function parseQuestionAnswer(
           entries.push({ kind: "notice", text: event.text, kickoff: true, ...source });
         }
         const restarted = data.interruption === "daemonRestart";
+        const replyDelivered = data.previousTurnOutcome === "completed" || data.previousTurnOutcome === "answered";
         if (restarted) {
-          if (data.previousTurnOutcome !== "completed") {
+          if (!replyDelivered) {
             for (const item of assistantItems.values()) {
               if (!item.complete && item.entry.text.trim()) item.entry.interrupted = true;
             }
@@ -1675,7 +1677,7 @@ function parseQuestionAnswer(
                 ? t(daemonRestartNotice)
                 : event.text!;
             const isWarningRestart =
-              (restarted && data.previousTurnOutcome !== "completed") ||
+              (restarted && !replyDelivered) ||
               legacyDaemonRestartNotices.has(rawText) ||
               rawText === daemonRestartNotice;
             const noticeTone: FeedbackEntry["noticeTone"] = isWarningRestart

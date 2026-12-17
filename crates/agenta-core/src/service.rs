@@ -547,6 +547,51 @@ async fn persisted_turn_end_on(
     Ok(end)
 }
 
+// Only Codex identifies a delivered final answer independently of turn completion.
+// Inspect the tail first: any subsequent work (including tools without turn IDs)
+// invalidates the answer. Composer snapshots such as token usage are passive.
+async fn persisted_final_answer_on(
+    conn: &mut SqliteConnection,
+    session: &Session,
+    turn_id: Option<&str>,
+) -> Result<Option<i64>> {
+    let Some(turn_id) = turn_id.filter(|id| !id.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let candidate = sqlx::query_as::<_, (i64, String)>(
+        "WITH latest AS (
+            SELECT seq, data FROM session_events WHERE session_id = ?1
+              AND NOT (json_extract(data, '$.kind') = 'status'
+                       AND json_extract(data, '$.status') IS NULL
+                       AND json_extract(data, '$.data.composer') IS NOT NULL)
+              AND NOT (json_extract(data, '$.kind') = 'turn_completed'
+                       AND COALESCE(json_extract(data, '$.data.turn.id'), ?2) <> ?2)
+            ORDER BY seq DESC LIMIT 1
+         )
+         SELECT seq, json_extract(data, '$.text') FROM latest
+         WHERE json_extract(data, '$.kind') = 'assistant_message'
+           AND json_type(data, '$.text') = 'text'
+           AND json_extract(data, '$.data.phase') = 'final_answer'
+           AND json_extract(data, '$.data.turnId') = ?2
+           AND (json_extract(data, '$.data.threadId') IS NULL
+                OR json_extract(data, '$.data.threadId') = ?3)",
+    )
+    .bind(&session.id)
+    .bind(turn_id)
+    .bind(&session.native_session_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((seq, text)) = candidate else {
+        return Ok(None);
+    };
+    if text.trim().is_empty()
+        || unblocked_turn_attempt_count_on(conn, &session.id, turn_id, seq).await?.is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some(seq))
+}
+
 async fn starting_codex_turn_on(
     conn: &mut SqliteConnection,
     session: &Session,
@@ -654,6 +699,13 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
             };
         }
         let end = persisted_turn_end_on(&mut tx, &session.id, turn_id.as_deref()).await?;
+        let answer_seq = if end.is_none() && active && !was_waiting_for_approval
+            && session.runtime == RuntimeKind::Codex
+        {
+            persisted_final_answer_on(&mut tx, &session, turn_id.as_deref()).await?
+        } else {
+            None
+        };
         let (outcome, status) = match end
             .as_ref()
             .map(|(_, status, superseded)| (status.as_deref(), *superseded))
@@ -666,19 +718,20 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
             }
             Some((Some("failed"), false)) => ("failed", SessionStatus::Failed),
             Some(_) => ("ended", SessionStatus::WaitingInput),
+            None if answer_seq.is_some() => ("answered", SessionStatus::WaitingInput),
             None => ("unknown", SessionStatus::Interrupted),
         };
         session.status = status;
         session.last_turn_outcome = SessionTurnOutcome::from_turn_status(outcome);
-        if matches!(outcome, "completed" | "ended" | "failed" | "unknown") {
+        if matches!(outcome, "completed" | "ended" | "answered" | "failed" | "unknown") {
             session.unread = true;
         }
         let mut event = SessionEvent::new(&session.id, 0, SessionEventKind::Notice);
         event.text = Some(
-            if outcome == "unknown" {
-                "Agenta 后台服务已重启，上一轮没有记录到结束结果。可在原会话中检查进展后继续。"
-            } else {
-                "Agenta 后台服务已重启，上一轮的结束结果已保留。"
+            match outcome {
+                "unknown" => "Agenta 后台服务已重启，上一轮没有记录到结束结果。可在原会话中检查进展后继续。",
+                "answered" => "上轮已输出最终回复，未收到结束回执。可直接发新消息。",
+                _ => "Agenta 后台服务已重启，上一轮的结束结果已保留。",
             }
             .to_string(),
         );
@@ -688,6 +741,7 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
             "wasWaitingApproval": was_waiting_for_approval,
             "previousTurnOutcome": outcome,
             "previousTurnEndSeq": end.as_ref().map(|(seq, _, _)| *seq),
+            "previousFinalAnswerSeq": answer_seq,
         }));
         Store::save_session_with_event_on(&mut tx, &mut session, &mut event).await?;
         if let Some(todo_id) = session
@@ -925,13 +979,6 @@ pub async fn restart_can_receive_followup(store: &Store, session: &Session) -> R
         Some(latest)
     };
     let Some(restart) = restart else { return Ok(false) };
-    if !restart.data.as_ref().is_some_and(|data| {
-        data["interruption"] == "daemonRestart"
-            && data["previousTurnOutcome"].as_str().unwrap_or("unknown") == "unknown"
-            && data["wasWaitingApproval"] != true
-    }) {
-        return Ok(false);
-    }
     restart_turn_is_unblocked(store, session, &restart).await
 }
 
@@ -940,15 +987,15 @@ async fn restart_turn_is_unblocked(
     session: &Session,
     restart: &SessionEvent,
 ) -> Result<bool> {
-    if session.pending_approval.is_some() {
+    let Some(data) = restart.data.as_ref() else { return Ok(false) };
+    if session.pending_approval.is_some()
+        || data["interruption"] != "daemonRestart"
+        || data["previousTurnOutcome"].as_str().unwrap_or("unknown") != "unknown"
+        || data["wasWaitingApproval"] == true
+    {
         return Ok(false);
     }
-    let Some(turn_id) = restart
-        .data
-        .as_ref()
-        .and_then(|data| data["turnId"].as_str())
-        .filter(|id| !id.trim().is_empty())
-    else {
+    let Some(turn_id) = data["turnId"].as_str().filter(|id| !id.trim().is_empty()) else {
         return Ok(false);
     };
 
@@ -959,6 +1006,17 @@ async fn restart_turn_is_unblocked(
 /// evidence, including unresolved requests without turn IDs, scoped to that turn.
 pub async fn next_continuation_attempt(
     store: &Store,
+    session_id: &str,
+    turn_id: &str,
+    before_seq: i64,
+) -> Result<Option<i64>> {
+    let mut conn = store.pool().acquire().await?;
+    let attempts = unblocked_turn_attempt_count_on(&mut conn, session_id, turn_id, before_seq).await?;
+    Ok(attempts.filter(|count| *count < 3).map(|count| count + 1))
+}
+
+async fn unblocked_turn_attempt_count_on(
+    conn: &mut SqliteConnection,
     session_id: &str,
     turn_id: &str,
     before_seq: i64,
@@ -1028,9 +1086,9 @@ pub async fn next_continuation_attempt(
     .bind(session_id)
     .bind(before_seq)
     .bind(turn_id)
-    .fetch_optional(store.pool())
+    .fetch_optional(conn)
     .await?;
-    Ok(attempts.filter(|count| *count < 3).map(|count| count + 1))
+    Ok(attempts)
 }
 
 pub async fn auto_resumable_restart_sessions(store: &Store) -> Result<Vec<(Session, i64)>> {
@@ -2085,6 +2143,85 @@ mod tests {
             Some(crate::actions::pending_reason(&question))
         );
         assert_eq!(recover_active_sessions(&store).await.unwrap(), 0);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn restart_requires_a_final_answer_at_the_tail_of_the_active_codex_turn() {
+        use SessionEventKind::*;
+        let dir = temp_dir("restart-answered");
+        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+        for (case, later) in [
+            ("usage", Some(Status)), ("command", Some(ToolStarted)), ("tool", Some(ToolCompleted)),
+            ("edit", Some(FileChange)), ("edit-start", Some(Status)), ("error", Some(Error)),
+            ("steer", Some(UserMessage)), ("stream", Some(AssistantDelta)), ("next", Some(TurnStarted)),
+            ("failed", Some(TurnCompleted)), ("cancelled", Some(TurnCompleted)),
+            ("commentary", None), ("partial_answer", None), ("missing", None), ("empty", None),
+            ("other-turn", None), ("other-thread", None), ("approval", None), ("question", None),
+            ("stop", None), ("antigravity", None), ("dsh", None), ("starting", None),
+        ] {
+            let mut todo = Todo::new("Review");
+            todo.status = TodoStatus::InProgress;
+            store.save_todo(&todo).await.unwrap();
+            let mut session = recovery_session(case, &todo.id, SessionStatus::Running);
+            session.turn_id = Some("turn".into());
+            match case {
+                "starting" => {
+                    session.status = SessionStatus::Starting;
+                    session.turn_id = None;
+                }
+                "approval" => session.status = SessionStatus::WaitingApproval,
+                "antigravity" => session.runtime = RuntimeKind::Antigravity,
+                "dsh" => session.runtime = RuntimeKind::Dsh,
+                _ => {}
+            }
+            store.save_session(&session).await.unwrap();
+            let mut start = SessionEvent::new(case, 0, TurnStarted);
+            start.data = Some(json!({"turn": {"id": "turn"}, "threadId": session.native_session_id}));
+            store.append_event(&mut start).await.unwrap();
+            if matches!(case, "question" | "stop") {
+                let mut block = SessionEvent::new(case, 0, if case == "stop" { Notice } else { QuestionRequested });
+                block.data = Some(json!({"turnId": "turn", "requestId": "q", "stopRequested": case == "stop"}));
+                store.append_event(&mut block).await.unwrap();
+            }
+            let mut answer = SessionEvent::new(case, 0, AssistantMessage)
+                .text(if case == "empty" { "  \n " } else { "Done" });
+            let mut data = json!({"turnId": "turn", "phase": "final_answer", "threadId": session.native_session_id});
+            match case {
+                "partial_answer" | "commentary" => data["phase"] = json!(case),
+                "missing" => data = json!({"itemId": "old"}),
+                "other-turn" => data["turnId"] = json!("earlier"),
+                "other-thread" => data["threadId"] = json!("child"),
+                _ => {}
+            }
+            answer.data = Some(data);
+            store.append_event(&mut answer).await.unwrap();
+            if let Some(kind) = later {
+                let mut event = SessionEvent::new(case, 0, kind);
+                event.data = Some(match case {
+                    "usage" => json!({"composer": {"contextUsage": {}}}),
+                    "edit-start" => json!({"itemStarted": "fileChange"}),
+                    "failed" | "cancelled" => {
+                        event.status = Some(case.into());
+                        json!({"turn": {"id": "turn"}})
+                    }
+                    _ => json!({}),
+                });
+                store.append_event(&mut event).await.unwrap();
+            }
+            assert_eq!(recover_active_sessions(&store).await.unwrap(), 1);
+            let saved = store.get_session(case).await.unwrap().unwrap();
+            let expected = match case {
+                "usage" | "starting" => SessionStatus::WaitingInput,
+                "failed" => SessionStatus::Failed,
+                _ => SessionStatus::Interrupted,
+            };
+            assert_eq!(saved.status, expected, "{case}");
+            if expected == SessionStatus::WaitingInput {
+                assert!(restart_candidate_seq(&store, &saved).await.unwrap().is_none());
+                assert_eq!(store.get_todo(&todo.id).await.unwrap().unwrap().status, TodoStatus::InProgress);
+            }
+        }
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 

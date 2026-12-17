@@ -1209,6 +1209,20 @@ test("restart notices distinguish a recorded completion, an unknown outcome, and
   ]);
 });
 
+test("a delivered final answer without a receipt stays readable with an informational notice", () => {
+  const rows = buildTimeline([
+    event(1, "turn_started", { data: { turn: { id: "t" } } }),
+    event(2, "assistant_message", { text: "Answer", data: { itemId: "a", phase: "final_answer", turnId: "t" } }),
+    event(3, "notice", {
+      text: "Restarted", data: { interruption: "daemonRestart", previousTurnOutcome: "answered", previousFinalAnswerSeq: 2 },
+    }),
+  ], "inline", "waiting_input");
+  assert.deepEqual(rows.map(row => [row.kind, row.text, row.noticeTone]), [
+    ["assistant", "Answer", undefined],
+    ["notice", "上轮已输出最终回复，未收到结束回执。可直接发新消息。", "info"],
+  ]);
+});
+
 test("automatic continuation is reported after acknowledgement", () => {
   const restart = event(1, "notice", {
     text: "Restarted before the turn ended",

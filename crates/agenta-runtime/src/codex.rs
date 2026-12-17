@@ -949,13 +949,12 @@ impl CodexClient {
                             }
                         }
                     }
-                    self.handle_item(item, false, None, tx, ctx);
+                    self.handle_item(item, false, &params, tx, ctx);
                 }
             }
             "item/completed" => {
                 if let Some(item) = params.get("item") {
-                    let turn_id = params.get("turnId").and_then(Value::as_str);
-                    self.handle_item(item, true, turn_id, tx, ctx);
+                    self.handle_item(item, true, &params, tx, ctx);
                 }
             }
             // Codex reviewed its own approval request. Surface the verdict in
@@ -1134,11 +1133,12 @@ impl CodexClient {
         &mut self,
         item: &Value,
         completed: bool,
-        turn_id: Option<&str>,
+        params: &Value,
         tx: &RuntimeEvents,
         ctx: &RuntimeContext,
     ) {
         let session_id = &ctx.session_id;
+        let turn_id = params.get("turnId").and_then(Value::as_str);
         let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
         let item_id = item.get("id").and_then(Value::as_str).unwrap_or_default();
         match item_type {
@@ -1162,7 +1162,13 @@ impl CodexClient {
                     let mut event =
                         SessionEvent::new(session_id, 0, SessionEventKind::AssistantMessage);
                     event.text = Some(text.to_string());
-                    event.data = Some(json!({"itemId": item_id}));
+                    // A late item belongs to its wire turn, never the currently active turn.
+                    event.data = Some(json!({
+                        "itemId": item_id,
+                        "turnId": turn_id,
+                        "threadId": params.get("threadId").and_then(Value::as_str),
+                        "phase": item.get("phase").and_then(Value::as_str),
+                    }));
                     emit(tx, event);
                 }
             }
@@ -1251,6 +1257,11 @@ impl CodexClient {
                     event.status = Some(status.to_string());
                     event.data = Some(json!({"itemId": item_id, "changes": changes}));
                     emit(tx, event);
+                } else {
+                    // Preserve the start across a crash without a second file-change row.
+                    let mut event = SessionEvent::new(session_id, 0, SessionEventKind::Status);
+                    event.data = Some(json!({"itemStarted": item_type, "itemId": item_id}));
+                    emit(tx, event);
                 }
             }
             "reasoning" => {
@@ -1312,6 +1323,24 @@ impl CodexClient {
                         Some(json!({"itemId": item_id, "arguments": item.get("arguments")}));
                     emit(tx, event);
                 }
+            }
+            "collabAgentToolCall" | "dynamicToolCall" | "imageView" | "imageGeneration" | "sleep" => {
+                // Record activity without copying child prompts, tool payloads or image bytes.
+                let mut event = SessionEvent::new(session_id, 0, if completed {
+                    SessionEventKind::ToolCompleted
+                } else {
+                    SessionEventKind::ToolStarted
+                });
+                let tool = item.get("tool").and_then(Value::as_str).unwrap_or(item_type);
+                event.tool = Some(tool.to_owned());
+                event.title = Some(tool.to_owned());
+                event.status = Some(if completed {
+                    item.get("status").and_then(Value::as_str).unwrap_or("completed")
+                } else {
+                    "running"
+                }.to_owned());
+                event.data = Some(json!({"itemId": item_id, "turnId": turn_id, "itemType": item_type}));
+                emit(tx, event);
             }
             "webSearch" => {
                 let (kind, status) = if completed {
@@ -4561,6 +4590,40 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
         client.handle_notification("thread/status/changed", json!({
             "threadId": "thread", "status": {"type": "active", "activeFlags": []}
         }), &tx, &ctx).await.unwrap();
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn codex_items_keep_wire_identity_and_follow_up_tool_activity() {
+        let ctx = context(&std::env::temp_dir());
+        let (mut client, _, _child) = wire_client();
+        let (tx, mut events) = crate::lifecycle::test_channel();
+        client.turn_id = Some("current".into());
+        for thread in ["child", "thread"] {
+            client.handle_notification("item/completed", json!({
+                "threadId": thread, "turnId": "earlier",
+                "item": {"id": "a", "type": "agentMessage", "phase": "commentary", "text": "Update"}
+            }), &tx, &ctx).await.unwrap();
+        }
+        assert_eq!(events.try_recv().unwrap().data.unwrap(), json!({
+            "itemId": "a", "threadId": "thread", "turnId": "earlier", "phase": "commentary"
+        }));
+        for item in ["collabAgentToolCall", "dynamicToolCall", "imageGeneration", "imageView", "sleep"] {
+            for (method, kind) in [
+                ("item/started", SessionEventKind::ToolStarted),
+                ("item/completed", SessionEventKind::ToolCompleted),
+            ] {
+                client.handle_notification(method, json!({
+                    "threadId": "thread", "turnId": "current",
+                    "item": {"type": item, "id": "tool", "prompt": "private", "result": "large"}
+                }), &tx, &ctx).await.unwrap();
+                let event = events.try_recv().unwrap();
+                assert_eq!(event.kind, kind);
+                assert_eq!(event.data.unwrap(), json!({
+                    "itemId": "tool", "itemType": item, "turnId": "current"
+                }));
+            }
+        }
         assert!(events.try_recv().is_err());
     }
 

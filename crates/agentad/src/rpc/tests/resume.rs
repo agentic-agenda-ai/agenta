@@ -32,6 +32,11 @@ while IFS= read -r frame; do
                 printf '{"id":%s,"result":{"thread":{"id":"original-thread","status":{"type":"idle"}}}}\n' "$id"
             fi
             ;;
+        *'"method":"turn/start"'*'"text":"lost receipt"'*)
+            printf '%s\n' '{"method":"turn/started","params":{"threadId":"original-thread","turn":{"id":"answered-turn","status":"inProgress"}}}'
+            printf '{"id":%s,"result":{"turn":{"id":"answered-turn","status":"inProgress"}}}\n' "$id"
+            printf '%s\n' '{"method":"item/completed","params":{"threadId":"original-thread","turnId":"answered-turn","item":{"type":"agentMessage","id":"reply","phase":"final_answer","text":"Delivered"}}}'
+            ;;
         *'"method":"turn/start"'*'"text":"network fault fixture"'*)
             printf \
                 '%s\n' \
@@ -935,6 +940,56 @@ async fn expired_anchor_leaves_network_retry_for_explicit_cancellation() {
         assert_eq!(data["networkRecovery"]["scheduledSeq"], scheduled.seq);
         assert_eq!(data["stopRequested"], true);
     }
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn startup_preserves_codex_final_answer_without_resubmitting_the_turn() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut session = codex_worktree_before_turn(&state).await;
+    session.status = SessionStatus::WaitingInput;
+    state.store.save_session(&session).await.unwrap();
+    let mut updates = state.broadcast_tx.subscribe();
+    dispatch(&state, "session.send", Some(json!({
+        "sessionId": session.id, "text": "lost receipt",
+    }))).await.unwrap();
+    let answer_seq = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let ServerEvent::SessionEvent { event } = updates.recv().await.unwrap() {
+                if event.session_id == session.id && event.kind == SessionEventKind::AssistantMessage {
+                    break event.seq;
+                }
+            }
+        }
+    }).await.unwrap();
+    state.runtime_manager.stop_for_history(&session.id).await.unwrap();
+    assert_eq!(service::recover_active_sessions(&state.store).await.unwrap(), 1);
+    conversation_queue::recover(&state).await.unwrap();
+    run_startup_recovery(&state).await;
+    let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, SessionStatus::WaitingInput);
+    assert_eq!(saved.native_session_id, session.native_session_id);
+    assert!(saved.turn_id.is_none() && saved.last_turn_outcome.is_none() && saved.unread);
+    let history = state.store.list_events(&session.id, None).await.unwrap();
+    let restart = history.last().unwrap();
+    let data = restart.data.as_ref().unwrap();
+    assert_eq!(data["previousTurnOutcome"], "answered");
+    assert_eq!(data["previousFinalAnswerSeq"], answer_seq);
+    assert!(data["previousTurnEndSeq"].is_null());
+    assert!(!service::restart_can_auto_continue(&state.store, &saved, restart.seq).await.unwrap());
+    assert_eq!(service::recover_active_sessions(&state.store).await.unwrap(), 0);
+
+    dispatch(&state, "session.send", Some(json!({
+        "sessionId": session.id, "text": "next request",
+    }))).await.unwrap();
+    wait_for_approval(&mut updates, &session.id).await;
+    let frames = wire(&state.home.join("bin")).await;
+    let prompts: Vec<_> = frames.iter().filter(|f| f["method"] == "turn/start")
+        .map(|f| f["params"]["input"][0]["text"].as_str().unwrap()).collect();
+    assert_eq!(prompts, ["lost receipt", "next request"]);
+    consumer.abort();
+    let _ = consumer.await;
     cleanup(state).await;
 }
 
