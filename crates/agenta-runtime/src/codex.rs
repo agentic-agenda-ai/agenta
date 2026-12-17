@@ -1168,6 +1168,7 @@ impl CodexClient {
                         "turnId": turn_id,
                         "threadId": params.get("threadId").and_then(Value::as_str),
                         "phase": item.get("phase").and_then(Value::as_str),
+                        "delivery": item.get("delivery").and_then(Value::as_str),
                     }));
                     emit(tx, event);
                 }
@@ -1324,22 +1325,39 @@ impl CodexClient {
                     emit(tx, event);
                 }
             }
-            "collabAgentToolCall" | "dynamicToolCall" | "imageView" | "imageGeneration" | "sleep" => {
+            "collabAgentToolCall"
+            | "dynamicToolCall"
+            | "imageView"
+            | "imageGeneration"
+            | "sleep" => {
                 // Record activity without copying child prompts, tool payloads or image bytes.
-                let mut event = SessionEvent::new(session_id, 0, if completed {
-                    SessionEventKind::ToolCompleted
-                } else {
-                    SessionEventKind::ToolStarted
-                });
-                let tool = item.get("tool").and_then(Value::as_str).unwrap_or(item_type);
+                let mut event = SessionEvent::new(
+                    session_id,
+                    0,
+                    if completed {
+                        SessionEventKind::ToolCompleted
+                    } else {
+                        SessionEventKind::ToolStarted
+                    },
+                );
+                let tool = item
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .unwrap_or(item_type);
                 event.tool = Some(tool.to_owned());
                 event.title = Some(tool.to_owned());
-                event.status = Some(if completed {
-                    item.get("status").and_then(Value::as_str).unwrap_or("completed")
-                } else {
-                    "running"
-                }.to_owned());
-                event.data = Some(json!({"itemId": item_id, "turnId": turn_id, "itemType": item_type}));
+                event.status = Some(
+                    if completed {
+                        item.get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("completed")
+                    } else {
+                        "running"
+                    }
+                    .to_owned(),
+                );
+                event.data =
+                    Some(json!({"itemId": item_id, "turnId": turn_id, "itemType": item_type}));
                 emit(tx, event);
             }
             "webSearch" => {
@@ -4602,13 +4620,22 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
         for thread in ["child", "thread"] {
             client.handle_notification("item/completed", json!({
                 "threadId": thread, "turnId": "earlier",
-                "item": {"id": "a", "type": "agentMessage", "phase": "commentary", "text": "Update"}
+                "item": {"id": "a", "type": "agentMessage", "phase": "commentary", "text": "Update", "delivery": "async"}
             }), &tx, &ctx).await.unwrap();
         }
-        assert_eq!(events.try_recv().unwrap().data.unwrap(), json!({
-            "itemId": "a", "threadId": "thread", "turnId": "earlier", "phase": "commentary"
-        }));
-        for item in ["collabAgentToolCall", "dynamicToolCall", "imageGeneration", "imageView", "sleep"] {
+        assert_eq!(
+            events.try_recv().unwrap().data.unwrap(),
+            json!({
+                "itemId": "a", "threadId": "thread", "turnId": "earlier", "phase": "commentary", "delivery": "async"
+            })
+        );
+        for item in [
+            "collabAgentToolCall",
+            "dynamicToolCall",
+            "imageGeneration",
+            "imageView",
+            "sleep",
+        ] {
             for (method, kind) in [
                 ("item/started", SessionEventKind::ToolStarted),
                 ("item/completed", SessionEventKind::ToolCompleted),
@@ -4619,9 +4646,12 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
                 }), &tx, &ctx).await.unwrap();
                 let event = events.try_recv().unwrap();
                 assert_eq!(event.kind, kind);
-                assert_eq!(event.data.unwrap(), json!({
-                    "itemId": "tool", "itemType": item, "turnId": "current"
-                }));
+                assert_eq!(
+                    event.data.unwrap(),
+                    json!({
+                        "itemId": "tool", "itemType": item, "turnId": "current"
+                    })
+                );
             }
         }
         assert!(events.try_recv().is_err());

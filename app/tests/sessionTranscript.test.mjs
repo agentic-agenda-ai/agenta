@@ -1347,6 +1347,9 @@ test("inline notice entries distinguish warning, success, and info noticeTone", 
       data: { approvalId: "ap-1", decision: "cancel" },
     }),
     event(8, "notice", {
+      text: "Restarted", data: { interruption: "daemonRestart", previousTurnOutcome: "waiting_question" },
+    }),
+    event(9, "notice", {
       text: "已取消自动续跑。",
       data: { networkRecovery: { phase: "cancelled" } },
     }),
@@ -1362,6 +1365,7 @@ test("inline notice entries distinguish warning, success, and info noticeTone", 
       ["后台服务重启后已自动恢复原会话继续执行", "success"],
       ["已在原 ACP 会话中请求继续运行。", "success"],
       ["已取消审批", "warning"],
+      ["上轮仍在等待你的回答。", "info"],
     ],
   );
   const offlineNotices = buildTimeline(events, "inline", "waiting_input", false).filter((row) => row.kind === "notice");

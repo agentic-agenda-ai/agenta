@@ -127,9 +127,10 @@ function TodoConversationStatus({ session, events, connected, submitting, stoppi
   const lastTurn = status === "waiting_input" && !outcome
     ? events?.reduce<SessionEvent | undefined>((last, event) => {
       if (event.kind === "turn_started" || event.kind === "user_message") return undefined;
-      if (event.kind === "notice" && (event.data as { previousTurnOutcome?: string } | null)?.previousTurnOutcome === "answered") return undefined;
-      const retry = (event.data as { willRetry?: boolean } | null)?.willRetry;
-      return event.kind === "turn_completed" || (event.kind === "error" && !retry && !preSendFailure(event))
+      const data = event.data as { previousTurnOutcome?: string; waitingQuestion?: boolean; willRetry?: boolean } | null;
+      if (event.kind === "notice" && (data?.previousTurnOutcome === "answered" || data?.previousTurnOutcome === "waiting_question")) return undefined;
+      if (event.kind === "turn_completed" && data?.waitingQuestion) return undefined;
+      return event.kind === "turn_completed" || (event.kind === "error" && !data?.willRetry && !preSendFailure(event))
         ? event : last;
     }, undefined)
     : undefined;

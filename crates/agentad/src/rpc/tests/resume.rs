@@ -951,20 +951,39 @@ async fn startup_preserves_codex_final_answer_without_resubmitting_the_turn() {
     session.status = SessionStatus::WaitingInput;
     state.store.save_session(&session).await.unwrap();
     let mut updates = state.broadcast_tx.subscribe();
-    dispatch(&state, "session.send", Some(json!({
-        "sessionId": session.id, "text": "lost receipt",
-    }))).await.unwrap();
+    dispatch(
+        &state,
+        "session.send",
+        Some(json!({
+            "sessionId": session.id, "text": "lost receipt",
+        })),
+    )
+    .await
+    .unwrap();
     let answer_seq = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let ServerEvent::SessionEvent { event } = updates.recv().await.unwrap() {
-                if event.session_id == session.id && event.kind == SessionEventKind::AssistantMessage {
+                if event.session_id == session.id
+                    && event.kind == SessionEventKind::AssistantMessage
+                {
                     break event.seq;
                 }
             }
         }
-    }).await.unwrap();
-    state.runtime_manager.stop_for_history(&session.id).await.unwrap();
-    assert_eq!(service::recover_active_sessions(&state.store).await.unwrap(), 1);
+    })
+    .await
+    .unwrap();
+    state
+        .runtime_manager
+        .stop_for_history(&session.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        service::recover_active_sessions(&state.store)
+            .await
+            .unwrap(),
+        1
+    );
     conversation_queue::recover(&state).await.unwrap();
     run_startup_recovery(&state).await;
     let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
@@ -977,16 +996,34 @@ async fn startup_preserves_codex_final_answer_without_resubmitting_the_turn() {
     assert_eq!(data["previousTurnOutcome"], "answered");
     assert_eq!(data["previousFinalAnswerSeq"], answer_seq);
     assert!(data["previousTurnEndSeq"].is_null());
-    assert!(!service::restart_can_auto_continue(&state.store, &saved, restart.seq).await.unwrap());
-    assert_eq!(service::recover_active_sessions(&state.store).await.unwrap(), 0);
+    assert!(
+        !service::restart_can_auto_continue(&state.store, &saved, restart.seq)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        service::recover_active_sessions(&state.store)
+            .await
+            .unwrap(),
+        0
+    );
 
-    dispatch(&state, "session.send", Some(json!({
-        "sessionId": session.id, "text": "next request",
-    }))).await.unwrap();
+    dispatch(
+        &state,
+        "session.send",
+        Some(json!({
+            "sessionId": session.id, "text": "next request",
+        })),
+    )
+    .await
+    .unwrap();
     wait_for_approval(&mut updates, &session.id).await;
     let frames = wire(&state.home.join("bin")).await;
-    let prompts: Vec<_> = frames.iter().filter(|f| f["method"] == "turn/start")
-        .map(|f| f["params"]["input"][0]["text"].as_str().unwrap()).collect();
+    let prompts: Vec<_> = frames
+        .iter()
+        .filter(|f| f["method"] == "turn/start")
+        .map(|f| f["params"]["input"][0]["text"].as_str().unwrap())
+        .collect();
     assert_eq!(prompts, ["lost receipt", "next request"]);
     consumer.abort();
     let _ = consumer.await;

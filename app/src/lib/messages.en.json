@@ -2225,6 +2225,7 @@
   "Agenta 后台服务已重启，上轮执行已结束。": "The Agenta background service restarted. The previous turn ended.",
   "Agenta 后台服务已重启，上轮执行没有结束记录。": "The Agenta background service restarted without a recorded outcome for the previous turn.",
   "上轮已输出最终回复，未收到结束回执。可直接发新消息。": "The final reply arrived without a turn completion signal. You can send a new message.",
+  "上轮仍在等待你的回答。": "The previous turn is still waiting for your answer.",
   "与 Agenta 后台服务断开": "Disconnected from Agenta background service",
   "后台服务已重启，会话已中断": "Session interrupted after background service restart",
   "Agenta 后台服务未连接": "Agenta background service is disconnected",

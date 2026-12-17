@@ -214,7 +214,8 @@ impl Store {
         sqlx::query(
             "UPDATE entities AS session SET data=json_set(data, '$.lastTurnOutcome', (
                 SELECT CASE
-                    WHEN json_extract(e.data,'$.kind')='turn_completed' THEN
+                    WHEN json_extract(e.data,'$.kind')='turn_completed'
+                         AND COALESCE(json_extract(e.data,'$.data.waitingQuestion'),0)=0 THEN
                         CASE json_extract(e.data,'$.status')
                             WHEN 'completed' THEN 'completed'
                             WHEN 'end_turn' THEN 'completed'

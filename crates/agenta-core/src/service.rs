@@ -518,17 +518,62 @@ async fn legacy_restart_timeout(
     Ok(restart)
 }
 
+/// Project the same provider receipt during live delivery and restart recovery.
+/// An ACP prompt can end successfully while its question still awaits an answer.
+#[derive(Clone, Copy)]
+pub enum TurnEnd {
+    Superseded,
+    WaitingQuestion,
+    Finished(SessionTurnOutcome),
+    Other,
+}
+
+impl TurnEnd {
+    pub fn classify(status: Option<&str>, superseded: bool, waiting_question: bool) -> Self {
+        if superseded {
+            return Self::Superseded;
+        }
+        match status.and_then(SessionTurnOutcome::from_turn_status) {
+            Some(SessionTurnOutcome::Completed) | None if waiting_question => Self::WaitingQuestion,
+            Some(outcome) => Self::Finished(outcome),
+            None => Self::Other,
+        }
+    }
+
+    pub fn apply(self, session: &mut Session) {
+        session.pending_approval = None;
+        session.turn_id = None;
+        session.last_turn_outcome = match self {
+            Self::Finished(outcome) => Some(outcome),
+            _ => None,
+        };
+        session.status = match self {
+            Self::Superseded => SessionStatus::Starting,
+            Self::WaitingQuestion | Self::Finished(SessionTurnOutcome::Completed) => {
+                session.unread = true;
+                SessionStatus::WaitingInput
+            }
+            Self::Finished(SessionTurnOutcome::Failed) => {
+                session.unread = true;
+                SessionStatus::Failed
+            }
+            Self::Finished(SessionTurnOutcome::Interrupted) => SessionStatus::Interrupted,
+            Self::Other => session.status,
+        };
+    }
+}
+
 async fn persisted_turn_end_on(
     conn: &mut SqliteConnection,
     session_id: &str,
     turn_id: Option<&str>,
-) -> Result<Option<(i64, Option<String>, bool)>> {
+) -> Result<Option<(i64, TurnEnd)>> {
     let Some(turn_id) = turn_id else {
         return Ok(None);
     };
     // Older ACP clients reused request numbers after reattaching. A queued prompt
     // can persist its running status before its first TurnStarted acknowledgement.
-    let end = sqlx::query_as(
+    let end = sqlx::query_as::<_, (i64, Option<String>, bool, bool)>(
         "WITH latest AS (
              SELECT seq, data FROM session_events WHERE session_id = ?
                AND COALESCE(json_extract(data, '$.data.turn.id'), json_extract(data, '$.data.turnId')) = ?
@@ -537,14 +582,20 @@ async fn persisted_turn_end_on(
              ORDER BY seq DESC LIMIT 1
          )
          SELECT seq, json_extract(data, '$.status'),
-                COALESCE(json_extract(data, '$.data.superseded'), 0)
+                COALESCE(json_extract(data, '$.data.superseded'), 0),
+                COALESCE(json_extract(data, '$.data.waitingQuestion'), 0)
          FROM latest WHERE json_extract(data, '$.kind') = 'turn_completed'",
     )
     .bind(session_id)
     .bind(turn_id)
     .fetch_optional(conn)
     .await?;
-    Ok(end)
+    Ok(end.map(|(seq, status, superseded, waiting)| {
+        (
+            seq,
+            TurnEnd::classify(status.as_deref(), superseded, waiting),
+        )
+    }))
 }
 
 // Only Codex identifies a delivered final answer independently of turn completion.
@@ -564,14 +615,18 @@ async fn persisted_final_answer_on(
               AND NOT (json_extract(data, '$.kind') = 'status'
                        AND json_extract(data, '$.status') IS NULL
                        AND json_extract(data, '$.data.composer') IS NOT NULL)
-              AND NOT (json_extract(data, '$.kind') = 'turn_completed'
-                       AND COALESCE(json_extract(data, '$.data.turn.id'), ?2) <> ?2)
+              AND NOT (json_extract(data, '$.kind') = 'notice'
+                       AND (json_extract(data, '$.data.groupContextSync') IS NOT NULL
+                            OR COALESCE(json_extract(data, '$.data.watchdog'), '') = 'stalled_turn'))
+              AND NOT (json_extract(data, '$.kind') IN ('turn_completed', 'assistant_message')
+                       AND COALESCE(json_extract(data, '$.data.turn.id'), json_extract(data, '$.data.turnId'), ?2) <> ?2)
             ORDER BY seq DESC LIMIT 1
          )
          SELECT seq, json_extract(data, '$.text') FROM latest
          WHERE json_extract(data, '$.kind') = 'assistant_message'
            AND json_type(data, '$.text') = 'text'
            AND json_extract(data, '$.data.phase') = 'final_answer'
+           AND COALESCE(json_extract(data, '$.data.delivery'), '') <> 'async'
            AND json_extract(data, '$.data.turnId') = ?2
            AND (json_extract(data, '$.data.threadId') IS NULL
                 OR json_extract(data, '$.data.threadId') = ?3)",
@@ -585,7 +640,9 @@ async fn persisted_final_answer_on(
         return Ok(None);
     };
     if text.trim().is_empty()
-        || unblocked_turn_attempt_count_on(conn, &session.id, turn_id, seq).await?.is_none()
+        || unblocked_turn_attempt_count_on(conn, &session.id, turn_id, seq)
+            .await?
+            .is_none()
     {
         return Ok(None);
     }
@@ -699,37 +756,52 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
             };
         }
         let end = persisted_turn_end_on(&mut tx, &session.id, turn_id.as_deref()).await?;
-        let answer_seq = if end.is_none() && active && !was_waiting_for_approval
+        let answer_seq = if end.is_none()
+            && active
+            && !was_waiting_for_approval
             && session.runtime == RuntimeKind::Codex
         {
             persisted_final_answer_on(&mut tx, &session, turn_id.as_deref()).await?
         } else {
             None
         };
-        let (outcome, status) = match end
-            .as_ref()
-            .map(|(_, status, superseded)| (status.as_deref(), *superseded))
-        {
-            Some((_, true) | (Some("interrupted" | "cancelled"), false)) => {
-                ("interrupted", SessionStatus::Interrupted)
+        let outcome = if let Some((_, receipt)) = end {
+            receipt.apply(&mut session);
+            match receipt {
+                TurnEnd::Finished(SessionTurnOutcome::Completed) => "completed",
+                TurnEnd::Finished(SessionTurnOutcome::Failed) => "failed",
+                TurnEnd::Finished(SessionTurnOutcome::Interrupted) => "interrupted",
+                TurnEnd::WaitingQuestion => "waiting_question",
+                TurnEnd::Superseded => {
+                    // A superseding prompt needs a live runtime to take over.
+                    session.status = SessionStatus::Interrupted;
+                    session.last_turn_outcome = Some(SessionTurnOutcome::Interrupted);
+                    "interrupted"
+                }
+                TurnEnd::Other => {
+                    session.status = SessionStatus::WaitingInput;
+                    session.unread = true;
+                    "ended"
+                }
             }
-            Some((Some("completed" | "end_turn"), false)) => {
-                ("completed", SessionStatus::WaitingInput)
-            }
-            Some((Some("failed"), false)) => ("failed", SessionStatus::Failed),
-            Some(_) => ("ended", SessionStatus::WaitingInput),
-            None if answer_seq.is_some() => ("answered", SessionStatus::WaitingInput),
-            None => ("unknown", SessionStatus::Interrupted),
-        };
-        session.status = status;
-        session.last_turn_outcome = SessionTurnOutcome::from_turn_status(outcome);
-        if matches!(outcome, "completed" | "ended" | "answered" | "failed" | "unknown") {
+        } else {
+            session.last_turn_outcome = None;
             session.unread = true;
-        }
+            if answer_seq.is_some() {
+                session.status = SessionStatus::WaitingInput;
+                "answered"
+            } else {
+                session.status = SessionStatus::Interrupted;
+                "unknown"
+            }
+        };
         let mut event = SessionEvent::new(&session.id, 0, SessionEventKind::Notice);
         event.text = Some(
             match outcome {
-                "unknown" => "Agenta 后台服务已重启，上一轮没有记录到结束结果。可在原会话中检查进展后继续。",
+                "unknown" => {
+                    "Agenta 后台服务已重启，上一轮没有记录到结束结果。可在原会话中检查进展后继续。"
+                }
+                "waiting_question" => "上轮仍在等待你的回答。",
                 "answered" => "上轮已输出最终回复，未收到结束回执。可直接发新消息。",
                 _ => "Agenta 后台服务已重启，上一轮的结束结果已保留。",
             }
@@ -740,7 +812,7 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
             "interruption": "daemonRestart",
             "wasWaitingApproval": was_waiting_for_approval,
             "previousTurnOutcome": outcome,
-            "previousTurnEndSeq": end.as_ref().map(|(seq, _, _)| *seq),
+            "previousTurnEndSeq": end.map(|(seq, _)| seq),
             "previousFinalAnswerSeq": answer_seq,
         }));
         Store::save_session_with_event_on(&mut tx, &mut session, &mut event).await?;
@@ -987,7 +1059,9 @@ async fn restart_turn_is_unblocked(
     session: &Session,
     restart: &SessionEvent,
 ) -> Result<bool> {
-    let Some(data) = restart.data.as_ref() else { return Ok(false) };
+    let Some(data) = restart.data.as_ref() else {
+        return Ok(false);
+    };
     if session.pending_approval.is_some()
         || data["interruption"] != "daemonRestart"
         || data["previousTurnOutcome"].as_str().unwrap_or("unknown") != "unknown"
@@ -1011,7 +1085,8 @@ pub async fn next_continuation_attempt(
     before_seq: i64,
 ) -> Result<Option<i64>> {
     let mut conn = store.pool().acquire().await?;
-    let attempts = unblocked_turn_attempt_count_on(&mut conn, session_id, turn_id, before_seq).await?;
+    let attempts =
+        unblocked_turn_attempt_count_on(&mut conn, session_id, turn_id, before_seq).await?;
     Ok(attempts.filter(|count| *count < 3).map(|count| count + 1))
 }
 
@@ -2152,13 +2227,32 @@ mod tests {
         let dir = temp_dir("restart-answered");
         let store = Store::open(&dir.join("agenta.db")).await.unwrap();
         for (case, later) in [
-            ("usage", Some(Status)), ("command", Some(ToolStarted)), ("tool", Some(ToolCompleted)),
-            ("edit", Some(FileChange)), ("edit-start", Some(Status)), ("error", Some(Error)),
-            ("steer", Some(UserMessage)), ("stream", Some(AssistantDelta)), ("next", Some(TurnStarted)),
-            ("failed", Some(TurnCompleted)), ("cancelled", Some(TurnCompleted)),
-            ("commentary", None), ("partial_answer", None), ("missing", None), ("empty", None),
-            ("other-turn", None), ("other-thread", None), ("approval", None), ("question", None),
-            ("stop", None), ("antigravity", None), ("dsh", None), ("starting", None),
+            ("usage", Some(Status)),
+            ("sync", Some(Notice)),
+            ("late", Some(AssistantMessage)),
+            ("command", Some(ToolStarted)),
+            ("tool", Some(ToolCompleted)),
+            ("edit", Some(FileChange)),
+            ("edit-start", Some(Status)),
+            ("error", Some(Error)),
+            ("steer", Some(UserMessage)),
+            ("stream", Some(AssistantDelta)),
+            ("next", Some(TurnStarted)),
+            ("failed", Some(TurnCompleted)),
+            ("cancelled", Some(TurnCompleted)),
+            ("commentary", None),
+            ("partial_answer", None),
+            ("missing", None),
+            ("empty", None),
+            ("other-turn", None),
+            ("other-thread", None),
+            ("async", None),
+            ("approval", None),
+            ("question", None),
+            ("stop", None),
+            ("antigravity", None),
+            ("dsh", None),
+            ("starting", None),
         ] {
             let mut todo = Todo::new("Review");
             todo.status = TodoStatus::InProgress;
@@ -2177,11 +2271,22 @@ mod tests {
             }
             store.save_session(&session).await.unwrap();
             let mut start = SessionEvent::new(case, 0, TurnStarted);
-            start.data = Some(json!({"turn": {"id": "turn"}, "threadId": session.native_session_id}));
+            start.data =
+                Some(json!({"turn": {"id": "turn"}, "threadId": session.native_session_id}));
             store.append_event(&mut start).await.unwrap();
             if matches!(case, "question" | "stop") {
-                let mut block = SessionEvent::new(case, 0, if case == "stop" { Notice } else { QuestionRequested });
-                block.data = Some(json!({"turnId": "turn", "requestId": "q", "stopRequested": case == "stop"}));
+                let mut block = SessionEvent::new(
+                    case,
+                    0,
+                    if case == "stop" {
+                        Notice
+                    } else {
+                        QuestionRequested
+                    },
+                );
+                block.data = Some(
+                    json!({"turnId": "turn", "requestId": "q", "stopRequested": case == "stop"}),
+                );
                 store.append_event(&mut block).await.unwrap();
             }
             let mut answer = SessionEvent::new(case, 0, AssistantMessage)
@@ -2190,6 +2295,7 @@ mod tests {
             match case {
                 "partial_answer" | "commentary" => data["phase"] = json!(case),
                 "missing" => data = json!({"itemId": "old"}),
+                "async" => data["delivery"] = json!("async"),
                 "other-turn" => data["turnId"] = json!("earlier"),
                 "other-thread" => data["threadId"] = json!("child"),
                 _ => {}
@@ -2200,6 +2306,8 @@ mod tests {
                 let mut event = SessionEvent::new(case, 0, kind);
                 event.data = Some(match case {
                     "usage" => json!({"composer": {"contextUsage": {}}}),
+                    "sync" => json!({"groupContextSync": {"groupId": "group"}}),
+                    "late" => json!({"turnId": "older", "phase": "commentary"}),
                     "edit-start" => json!({"itemStarted": "fileChange"}),
                     "failed" | "cancelled" => {
                         event.status = Some(case.into());
@@ -2212,14 +2320,20 @@ mod tests {
             assert_eq!(recover_active_sessions(&store).await.unwrap(), 1);
             let saved = store.get_session(case).await.unwrap().unwrap();
             let expected = match case {
-                "usage" | "starting" => SessionStatus::WaitingInput,
+                "usage" | "starting" | "sync" | "late" => SessionStatus::WaitingInput,
                 "failed" => SessionStatus::Failed,
                 _ => SessionStatus::Interrupted,
             };
             assert_eq!(saved.status, expected, "{case}");
             if expected == SessionStatus::WaitingInput {
-                assert!(restart_candidate_seq(&store, &saved).await.unwrap().is_none());
-                assert_eq!(store.get_todo(&todo.id).await.unwrap().unwrap().status, TodoStatus::InProgress);
+                assert!(restart_candidate_seq(&store, &saved)
+                    .await
+                    .unwrap()
+                    .is_none());
+                assert_eq!(
+                    store.get_todo(&todo.id).await.unwrap().unwrap().status,
+                    TodoStatus::InProgress
+                );
             }
         }
         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -2288,6 +2402,7 @@ mod tests {
             ("started", RuntimeKind::Dsh),
             ("queued", RuntimeKind::Antigravity),
             ("finished", RuntimeKind::Dsh),
+            ("question", RuntimeKind::Antigravity),
         ] {
             let mut session = recovery_session(id, "", SessionStatus::Running);
             session.todo_id = None;
@@ -2308,6 +2423,12 @@ mod tests {
                     .data(json!({"turn": {"id": "acp-3"}}))
             };
             store.append_event(&mut start).await.unwrap();
+            if id == "question" {
+                let mut waiting = SessionEvent::new(id, 0, SessionEventKind::TurnCompleted)
+                    .data(json!({"turn": {"id": "acp-3"}, "waitingQuestion": true}))
+                    .status("end_turn");
+                store.append_event(&mut waiting).await.unwrap();
+            }
             if id == "finished" {
                 let mut failure = SessionEvent::new(id, 0, SessionEventKind::TurnCompleted)
                     .data(json!({"turn": {"id": "acp-3"}}));
@@ -2315,7 +2436,19 @@ mod tests {
                 store.append_event(&mut failure).await.unwrap();
             }
         }
-        assert_eq!(recover_active_sessions(&store).await.unwrap(), 3);
+        assert_eq!(recover_active_sessions(&store).await.unwrap(), 4);
+        let waiting = store.get_session("question").await.unwrap().unwrap();
+        assert_eq!(waiting.status, SessionStatus::WaitingInput);
+        assert!(waiting.last_turn_outcome.is_none() && waiting.unread);
+        let notice = store
+            .get_session_event("question", 4)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            notice.data.unwrap()["previousTurnOutcome"],
+            "waiting_question"
+        );
         let finished = store.get_session("finished").await.unwrap().unwrap();
         assert_eq!(finished.status, SessionStatus::Failed);
         assert_eq!(finished.last_turn_outcome, Some(SessionTurnOutcome::Failed));

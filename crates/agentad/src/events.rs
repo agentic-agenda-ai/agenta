@@ -307,45 +307,13 @@ pub(crate) async fn record_locked(
                 session.last_turn_outcome = None;
             }
             SessionEventKind::TurnCompleted if current_turn => {
-                let waiting_question = event
-                    .data
-                    .as_ref()
-                    .and_then(|data| data.get("waitingQuestion"))
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true);
-                let superseded = event
-                    .data
-                    .as_ref()
-                    .and_then(|data| data.get("superseded"))
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                if superseded {
-                    session.status = SessionStatus::Starting;
-                    session.last_turn_outcome = None;
-                } else if waiting_question {
-                    session.status = SessionStatus::WaitingInput;
-                    session.last_turn_outcome = None;
-                    session.unread = true;
-                } else {
-                    session.last_turn_outcome =
-                        event.status.as_deref().and_then(SessionTurnOutcome::from_turn_status);
-                    match session.last_turn_outcome {
-                        Some(SessionTurnOutcome::Failed) => {
-                            session.status = SessionStatus::Failed;
-                            session.unread = true;
-                        }
-                        Some(SessionTurnOutcome::Interrupted) => {
-                            session.status = SessionStatus::Interrupted
-                        }
-                        Some(SessionTurnOutcome::Completed) => {
-                            session.status = SessionStatus::WaitingInput;
-                            session.unread = true;
-                        }
-                        None => {}
-                    }
-                }
-                session.pending_approval = None;
-                session.turn_id = None;
+                let data = event.data.as_ref();
+                agenta_core::service::TurnEnd::classify(
+                    event.status.as_deref(),
+                    data.is_some_and(|data| data["superseded"] == true),
+                    data.is_some_and(|data| data["waitingQuestion"] == true),
+                )
+                .apply(&mut session);
             }
             SessionEventKind::Error if current => {
                 // Errors can be recoverable; the runtime will emit a status
