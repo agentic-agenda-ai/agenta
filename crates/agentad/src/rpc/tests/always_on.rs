@@ -445,7 +445,7 @@ async fn agent_timer_targets_its_origin_and_explains_an_unavailable_legacy_origi
 }
 
 #[tokio::test]
-async fn completed_todo_followup_requires_a_new_message_in_its_linked_session() {
+async fn user_input_reopens_accepted_todo_and_followup_stays_in_original_session() {
     let (state, events) = fixture_with_events().await;
     let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
     let mut updates = state.broadcast_tx.subscribe();
@@ -457,7 +457,11 @@ async fn completed_todo_followup_requires_a_new_message_in_its_linked_session() 
     let completed = saved_todo(&state, &todo).await;
     assert_eq!(completed.status, TodoStatus::Done);
     assert!(completed.completion_unread);
-    let completed_at = completed.completed_at.unwrap();
+    assert!(completed.completed_at.is_some());
+    assert!(delivery_rpc(&state, "session.send", Some(json!({
+        "sessionId": origin.id, "text":""
+    }))).await.is_err());
+    assert_eq!(saved_todo(&state, &todo).await.status, TodoStatus::Done);
 
     let prompt = "Check the finished result";
     schedule_timer(&state, &origin, prompt)
@@ -474,22 +478,16 @@ async fn completed_todo_followup_requires_a_new_message_in_its_linked_session() 
     .unwrap();
     wait_for_callback(&mut updates, &origin, user_message).await;
     assert!(received(&state, &origin, user_message).await);
-    schedule_timer(&state, &sibling, prompt)
-        .await
-        .expect_err("a user message in another session cannot authorize a follow-up");
-    assert!(routines::list(&state.store).await.unwrap().is_empty());
-
+    let reopened = saved_todo(&state, &todo).await;
+    assert_eq!(reopened.status, TodoStatus::InProgress);
+    assert_eq!(reopened.progress, 0);
+    assert!(!reopened.completion_unread);
+    assert!(reopened.completed_at.is_none());
+    assert_eq!(agenta_core::actions::get(&state.store, &approval).await.unwrap().unwrap().status,
+        PendingActionStatus::Approved);
     let (routine, key) = queue_timer(&state, &origin, prompt).await;
-    let scheduled_at = routine.scheduled_while_completed_at.unwrap();
-    assert!(scheduled_at >= completed_at);
-    let persisted = routines::find(&state.store, &routine.id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(persisted.scheduled_while_completed_at, Some(scheduled_at));
-
+    assert!(routine.scheduled_while_completed_at.is_none());
     assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
-    assert_eq!(saved_todo(&state, &todo).await.status, TodoStatus::Done);
     wait_for_callback(&mut updates, &origin, prompt).await;
     let history = background(&state, &todo).await;
     let followup = run(&history, &key);
@@ -502,9 +500,39 @@ async fn completed_todo_followup_requires_a_new_message_in_its_linked_session() 
         2
     );
     let after_followup = saved_todo(&state, &todo).await;
-    assert_eq!(after_followup.status, TodoStatus::Done);
-    assert_eq!(after_followup.completed_at, Some(completed_at));
+    assert_eq!(after_followup.status, TodoStatus::InProgress);
+    assert!(after_followup.completed_at.is_none());
 
+    consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn queued_input_and_new_sessions_reopen_but_create_replay_does_not() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let todo = start_todo(&state).await;
+    let origin = idle_session(&state, &mut updates, &todo, "Start").await;
+    let finish = || delivery_rpc(&state, "todo.complete", Some(json!({"id": todo.id, "done":true})));
+    finish().await.unwrap();
+    let queued = "Another request";
+    delivery_rpc(&state, "session.queueAdd", Some(json!({"sessionId":origin.id,"text":queued})))
+        .await.unwrap();
+    assert_eq!(saved_todo(&state, &todo).await.status, TodoStatus::InProgress);
+    wait_for_callback(&mut updates, &origin, queued).await;
+    finish().await.unwrap();
+    let create = || delivery_rpc(&state, "session.create", Some(json!({
+        "todoId": todo.id, "initialPrompt":"New discussion", "requestId":"reopen-test"
+    })));
+    let created = create().await.unwrap();
+    assert_eq!(saved_todo(&state, &todo).await.status, TodoStatus::InProgress);
+    wait_for_input(&mut updates, created["id"].as_str().unwrap()).await;
+    let submitted = Utc::now();
+    finish().await.unwrap();
+    assert!(service::reopen_after_input(&state.store, &todo.id, submitted).await.unwrap().is_none());
+    assert_eq!(create().await.unwrap()["id"], created["id"]);
+    assert_eq!(saved_todo(&state, &todo).await.status, TodoStatus::Done);
     consumer.abort();
     cleanup(state).await;
 }
@@ -546,15 +574,15 @@ async fn completed_todo_followup_skips_a_timer_queued_before_recompletion() {
     .unwrap();
     wait_for_callback(&mut updates, &origin, user_message).await;
 
-    assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+    assert!(!scheduler::deliver_next_for_test(&state).await.unwrap());
     assert_eq!(
         run(&background(&state, &todo).await, &key)["status"],
         "skipped"
     );
     assert!(!received(&state, &origin, prompt).await);
     let after_tick = saved_todo(&state, &todo).await;
-    assert_eq!(after_tick.status, TodoStatus::Done);
-    assert_eq!(after_tick.completed_at, Some(completed_at));
+    assert_eq!(after_tick.status, TodoStatus::InProgress);
+    assert!(after_tick.completed_at.is_none());
 
     consumer.abort();
     cleanup(state).await;
@@ -1144,15 +1172,11 @@ async fn agent_timers_after_restart_continue_open_and_completed_todos_in_place()
     let approval = request_approval(&state, &done_origin, "Accept the result").await;
     resolve_approval(&state, &approval, "approve").await;
     let completed_at = saved_todo(&state, &done).await.completed_at.unwrap();
-    let user_message = "Continue after acceptance";
-    delivery_rpc(
-        &state,
-        "session.send",
-        Some(json!({"sessionId": done_origin.id, "text": user_message})),
-    )
-    .await
-    .unwrap();
-    wait_for_callback(&mut updates, &done_origin, user_message).await;
+    // An older daemon allowed follow-ups after a new message without
+    // reopening the accepted Todo. Preserve such timers across upgrades.
+    let mut legacy = SessionEvent::new(&done_origin.id, 0, SessionEventKind::UserMessage)
+        .text("Continue after acceptance");
+    state.store.append_event(&mut legacy).await.unwrap();
     let done_prompt = "Check the accepted result after restart";
     let scheduled = schedule_timer(&state, &done_origin, done_prompt)
         .await

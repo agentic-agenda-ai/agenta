@@ -56,8 +56,62 @@ pub async fn dispatch(
     method: &str,
     params: Option<Value>,
 ) -> Result<Value, RpcError> {
+    // These explicit user actions are distinct from automatic follow-ups,
+    // which also produce UserMessage events in the runtime transcript.
+    let message_session = match method {
+        "session.send" | "session.steer" | "session.queueAdd" => params
+            .as_ref()
+            .and_then(|p| p["sessionId"].as_str())
+            .map(str::to_owned),
+        _ => None,
+    };
+    let submitted = (message_session.is_some() || method == "session.create").then(Utc::now);
     // Keep the large method-dispatch future off caller stacks, including concurrent RPCs.
-    Box::pin(dispatch_inner(state, method, params)).await
+    let result = Box::pin(dispatch_inner(state, method, params)).await?;
+    let session_id = if method == "session.create" {
+        result["id"].as_str()
+    } else {
+        message_session.as_deref()
+    };
+    if let (Some(id), Some(submitted)) = (session_id, submitted) {
+        // Delivery has succeeded. Never report a send failure and invite a
+        // duplicate message if the subsequent Todo update fails.
+        if let Err(error) = Box::pin(reopen_after_input(state, id, submitted, method == "session.create")).await {
+            tracing::warn!(%error, session_id = id, "could not reopen Todo after user input");
+        }
+    }
+    Ok(result)
+}
+
+async fn reopen_after_input(
+    state: &AppState,
+    id: &str,
+    submitted: chrono::DateTime<Utc>,
+    created: bool,
+) -> anyhow::Result<()> {
+    // Do not wait for the global session lock again on ordinary sends.
+    let candidate: Option<String> = sqlx::query_scalar(
+        "SELECT t.id FROM entities s JOIN entities t ON t.id=json_extract(s.data,'$.todoId')
+         WHERE s.kind='session' AND s.id=? AND json_extract(s.data,'$.assignment') IS NULL
+           AND t.kind='todo' AND json_extract(t.data,'$.status')='done'",
+    )
+    .bind(id)
+    .fetch_optional(state.store.pool())
+    .await?;
+    let Some(todo_id) = candidate else { return Ok(()) };
+    let _update = state.session_updates.lock().await;
+    let Some(session) = state.store.get_session(id).await? else { return Ok(()) };
+    // Replaying an idempotent create must not undo a later acceptance.
+    if session.todo_id.as_ref() != Some(&todo_id)
+        || session.assignment.is_some()
+        || (created && session.created_at < submitted)
+    {
+        return Ok(());
+    }
+    if let Some(todo) = service::reopen_after_input(&state.store, &todo_id, submitted).await? {
+        state.broadcast(ServerEvent::TodoUpserted { todo });
+    }
+    Ok(())
 }
 
 async fn dispatch_inner(

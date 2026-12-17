@@ -1334,6 +1334,42 @@ pub async fn report_progress(
     Ok((todo, Some(update)))
 }
 
+/// Reopen only the completion that predates the user's message. A new
+/// acceptance can race a slow send, so recheck inside the write transaction.
+pub async fn reopen_after_input(store: &Store, id: &str, submitted: DateTime<Utc>) -> Result<Option<Todo>> {
+    let done = |todo: &Todo| {
+        todo.status == TodoStatus::Done && todo.completed_at.unwrap_or(todo.updated_at) < submitted
+    };
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let Some(mut todo) = Store::get_todo_on(&mut *tx, id).await?.filter(done) else {
+        return Ok(None);
+    };
+    let completed = todo.completed_at.unwrap_or(todo.updated_at);
+    apply_todo_update(&mut todo, UpdateTodoParams {
+        id: id.to_owned(),
+        status: Some(TodoStatus::InProgress),
+        progress: Some(0),
+        clear_needs_me: Some(true),
+        ..Default::default()
+    })?;
+    // A timer queued before acceptance would have been skipped on a closed
+    // Todo. Reopening must not make that stale occurrence runnable again.
+    sqlx::query(
+        "UPDATE event_queue SET state='done', finished_at=?, wait_reason=NULL
+         WHERE target=? AND kind='start' AND state='ready' AND dispatched_at IS NULL
+           AND queued_at<=? AND (key GLOB 'routine:*' OR key GLOB 'retry:routine:*')
+           AND json_extract(payload,'$.followup')=1",
+    )
+    .bind(Utc::now().timestamp_millis())
+    .bind(format!("todo:{id}"))
+    .bind(completed.timestamp_millis())
+    .execute(&mut *tx)
+    .await?;
+    Store::save_todo_on(&mut tx, &todo).await?;
+    tx.commit().await?;
+    Ok(Some(todo))
+}
+
 pub async fn update_todo(store: &Store, params: UpdateTodoParams) -> Result<Todo> {
     // Serialize the graph read and write so two updates cannot introduce a cycle.
     let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
