@@ -127,6 +127,89 @@ async fn legacy_sidebar_json_loads_with_pin_and_transcript() {
 }
 
 #[tokio::test]
+async fn legacy_session_backfills_missing_last_turn_at_from_last_event_at() {
+    let state = fixture().await;
+    let now = Utc::now();
+    let event_at = now - chrono::Duration::days(2);
+    let polluted_updated_at = now - chrono::Duration::hours(1);
+
+    async fn legacy_session(
+        state: &AppState,
+        last_event_at: Option<chrono::DateTime<Utc>>,
+        updated_at: chrono::DateTime<Utc>,
+    ) -> Session {
+        let session = temporary_session(state).await;
+        let mut legacy = state.store.get_session(&session.id).await.unwrap().unwrap();
+        legacy.last_turn_at = None;
+        legacy.last_event_at = last_event_at;
+        legacy.updated_at = updated_at;
+        state.store.save_session(&legacy).await.unwrap();
+        assert!(state
+            .store
+            .get_session(&legacy.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_turn_at
+            .is_none());
+        legacy
+    }
+
+    let renamed_legacy = legacy_session(&state, Some(event_at), polluted_updated_at).await;
+    let renamed: Session = call(
+        &state,
+        "session.updateSidebar",
+        json!({
+            "sessionId": renamed_legacy.id,
+            "action": {"type": "rename", "title": "Legacy rename"},
+        }),
+    )
+    .await;
+    assert_eq!(renamed.last_turn_at, Some(event_at));
+    assert_eq!(renamed.last_event_at, Some(event_at));
+    assert!(renamed.updated_at > polluted_updated_at);
+
+    let pinned_legacy = legacy_session(&state, Some(event_at), polluted_updated_at).await;
+    let pinned: Session = call(
+        &state,
+        "session.updateSidebar",
+        json!({"sessionId": pinned_legacy.id, "action": {"type": "pin"}}),
+    )
+    .await;
+    assert_eq!(pinned.last_turn_at, Some(event_at));
+    assert_eq!(pinned.last_event_at, Some(event_at));
+
+    let archived_legacy = legacy_session(&state, Some(event_at), polluted_updated_at).await;
+    let archived: Session = call(
+        &state,
+        "session.archive",
+        json!({"sessionId": archived_legacy.id}),
+    )
+    .await;
+    assert_eq!(archived.status, SessionStatus::Archived);
+    assert_eq!(archived.last_turn_at, Some(event_at));
+    assert_eq!(archived.last_event_at, Some(event_at));
+
+    let restored: Session = call(
+        &state,
+        "session.restore",
+        json!({"sessionId": archived_legacy.id}),
+    )
+    .await;
+    assert_eq!(restored.last_turn_at, Some(event_at));
+
+    let without_events = legacy_session(&state, None, polluted_updated_at).await;
+    let renamed_other: Session = call(
+        &state,
+        "session.rename",
+        json!({"sessionId": without_events.id, "title": "No event history"}),
+    )
+    .await;
+    assert_eq!(renamed_other.last_turn_at, Some(polluted_updated_at));
+    cleanup(state).await;
+}
+
+#[tokio::test]
 async fn sidebar_rejects_removed_actions() {
     let state = fixture().await;
     let session = temporary_session(&state).await;
