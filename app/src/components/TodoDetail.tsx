@@ -442,10 +442,23 @@ export function TodoDetail({
     session.status === "archived" && session.id === (historySessionId ?? selectedSessionId));
   const evidenceSession = evidence && bootstrap?.sessions.find((session) => session.id === evidence.sessionId);
   const initialTabSessionId = archived ? sortedAllSessions[0]?.id : (selectedSessionId ?? activeSessionId);
-  const sessionTabs = useConversationTabs(initialTabSessionId);
+  const sessionTabs = useConversationTabs(initialTabSessionId, { memoryKey: todo.id });
   const [closedSessionIds, setClosedSessionIds] = useState<ReadonlySet<string>>(
     () => readClosedSessionTabs(todo.id),
   );
+  const restoredUtilityApplied = useRef(false);
+  const [utilityRestoreSettled, setUtilityRestoreSettled] = useState(false);
+  const explicitSessionTarget = Boolean(
+    selectedSessionId
+    || (messageTarget?.sessionId && sessions.some((session) => session.id === messageTarget.sessionId)),
+  );
+  const pendingInteraction = Boolean(
+    runtimeApproval
+    || questionSession
+    || pendingRequests.some((action) => action.action.kind !== "todoComplete")
+    || (attentionSession && todo.needsMeReason?.trim().startsWith("等待回答：")),
+  );
+  const canRestoreUtilityPreview = !explicitSessionTarget && !pendingInteraction;
   const activeTab = sessionTabs.active;
   const activeDraftId = !archived && activeTab?.kind === "draft" ? activeTab.draftId : undefined;
   const activeTabSession = activeTab && activeTab.kind !== "draft"
@@ -661,7 +674,13 @@ export function TodoDetail({
     });
   }, [draftAgents, draftCheckouts, draftIndexReady, draftOverrides, todo.id, todoDraftIds]);
 
-  useAutoMarkSessionRead(displayedSession, online && tab === "sessions" && !evidenceSession && !historySession, rpc, detailBody);
+  useAutoMarkSessionRead(
+    displayedSession,
+    utilityRestoreSettled && online && tab === "sessions" && !evidenceSession && !historySession
+      && activeTab?.kind === "session",
+    rpc,
+    detailBody,
+  );
   useAutoMarkTodoCompletionRead(todo, online && tab === "overview", rpc, detailBody);
 
   useLayoutEffect(() => {
@@ -671,6 +690,7 @@ export function TodoDetail({
         sortedAllSessions.map((entry) => entry.id),
         { ensureOneDraft: false, closedSessionIds, collapsedSessionIds },
       );
+      setUtilityRestoreSettled(true);
       return;
     }
     sessionTabs.syncSessions(
@@ -684,14 +704,31 @@ export function TodoDetail({
         ...(draftIndexReady ? { draftIds: todoDraftIds } : {}),
       },
     );
+    if (!restoredUtilityApplied.current) {
+      restoredUtilityApplied.current = true;
+      const cached = sessionTabs.rememberedUtilityTabs;
+      if (cached?.tabs.length) {
+        const validSessionIds = new Set(sortedActiveSessions.map((entry) => entry.id));
+        const tabs = cached.tabs.filter((tab) =>
+          validSessionIds.has(tab.sessionId) && !closedSessionIds.has(tab.sessionId));
+        sessionTabs.restoreUtilityTabs(
+          { tabs, activeKey: canRestoreUtilityPreview ? cached.activeKey : undefined },
+          canRestoreUtilityPreview,
+        );
+      }
+    }
+    setUtilityRestoreSettled(true);
   }, [
     activeDraftId,
     archived,
+    canRestoreUtilityPreview,
     closedSessionIds,
     collapsedSessionIds,
     draftIndexReady,
     evidenceSession,
     historySession,
+    sessionTabs.rememberedUtilityTabs,
+    sessionTabs.restoreUtilityTabs,
     sessionTabs.syncSessions,
     sortedActiveSessions,
     sortedAllSessions,

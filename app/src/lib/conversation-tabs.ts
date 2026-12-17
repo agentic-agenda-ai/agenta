@@ -82,6 +82,63 @@ export function writeActiveDraftId(
   }
 }
 
+export type ConversationUtilityTab =
+  | { kind: "artifacts" | "changes"; sessionId: string }
+  | { kind: "artifact"; sessionId: string; artifact: ConversationArtifact };
+
+export type CachedConversationUtilityTabs = {
+  tabs: ConversationUtilityTab[];
+  activeKey?: string;
+};
+
+export function isConversationUtilityTab(tab: ConversationTab): tab is ConversationUtilityTab {
+  return tab.kind === "artifact" || tab.kind === "artifacts" || tab.kind === "changes";
+}
+
+// Window-scoped only: remember utility tabs (artifact, directory, changes) and
+// their active selection without persisting session/draft tabs or file contents.
+const windowUtilityTabs = new Map<string, CachedConversationUtilityTabs>();
+
+export function readWindowConversationUtilityTabs(todoId: string): CachedConversationUtilityTabs | undefined {
+  const cached = windowUtilityTabs.get(todoId);
+  return cached ? { tabs: cached.tabs.slice(), activeKey: cached.activeKey } : undefined;
+}
+
+export function writeWindowConversationUtilityTabs(
+  todoId: string,
+  tabs: readonly ConversationUtilityTab[],
+  activeKey?: string,
+): void {
+  if (!tabs.length) {
+    windowUtilityTabs.delete(todoId);
+    return;
+  }
+  windowUtilityTabs.set(todoId, { tabs: tabs.slice(), activeKey });
+}
+
+export function mergeUtilityTabs(
+  state: ConversationTabsState,
+  cached: CachedConversationUtilityTabs | undefined,
+  activate = false,
+): ConversationTabsState {
+  if (!cached?.tabs.length) return state;
+  let tabs = state.tabs;
+  let changed = false;
+  const keys = new Set(tabs.map(conversationTabKey));
+  for (const tab of cached.tabs) {
+    const key = conversationTabKey(tab);
+    if (keys.has(key)) continue;
+    keys.add(key);
+    tabs = [...tabs, tab];
+    changed = true;
+  }
+  const activeKey = activate && cached.activeKey && keys.has(cached.activeKey)
+    ? cached.activeKey
+    : state.activeKey;
+  if (!changed && activeKey === state.activeKey) return state;
+  return { tabs, activeKey };
+}
+
 function draftSequence(id: string): number | undefined {
   const match = /^draft-(\d+)$/.exec(id);
   return match ? Number(match[1]) : undefined;

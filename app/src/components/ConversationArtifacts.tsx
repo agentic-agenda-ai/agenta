@@ -46,10 +46,15 @@ import { assignmentOrigin } from "../lib/teamTasks";
 import {
   closeConversationTab,
   conversationTabKey,
+  isConversationUtilityTab,
+  mergeUtilityTabs,
   nextDraftId,
   openConversationTab,
   promoteDraftTab,
+  readWindowConversationUtilityTabs,
   syncSessionTabs,
+  writeWindowConversationUtilityTabs,
+  type CachedConversationUtilityTabs,
   type ConversationTab,
   type ConversationTabsState,
 } from "../lib/conversation-tabs";
@@ -304,7 +309,12 @@ type WorkspaceProps = {
   children: ReactNode;
 };
 
-export function useConversationTabs(initialSessionId?: string) {
+export function useConversationTabs(initialSessionId?: string, options?: { memoryKey?: string }) {
+  const memoryKey = options?.memoryKey;
+  const rememberedUtilityTabs = useMemo(
+    () => (memoryKey ? readWindowConversationUtilityTabs(memoryKey) : undefined),
+    [memoryKey],
+  );
   const initial = useMemo<ConversationTabsState>(
     () =>
       initialSessionId
@@ -317,6 +327,17 @@ export function useConversationTabs(initialSessionId?: string) {
   const state = saved ?? initial;
   const latestTabs = useRef(state.tabs);
   latestTabs.current = state.tabs;
+  const utilityCacheHydrated = useRef(false);
+  useLayoutEffect(() => {
+    if (!memoryKey) return;
+    const utilityTabs = state.tabs.filter(isConversationUtilityTab);
+    if (utilityTabs.length) utilityCacheHydrated.current = true;
+    if (!utilityCacheHydrated.current && rememberedUtilityTabs?.tabs.length) return;
+    const activeKey = state.activeKey && utilityTabs.some((tab) => conversationTabKey(tab) === state.activeKey)
+      ? state.activeKey
+      : undefined;
+    writeWindowConversationUtilityTabs(memoryKey, utilityTabs, activeKey);
+  }, [memoryKey, rememberedUtilityTabs, state]);
   const open = useCallback(
     (tab: ConversationTab) => {
       if (tab.kind === "draft") knownDraftIds.current.add(tab.draftId);
@@ -370,6 +391,17 @@ export function useConversationTabs(initialSessionId?: string) {
     [initial],
   );
   const reset = useCallback(() => setSaved(undefined), []);
+  const restoreUtilityTabs = useCallback(
+    (cached: CachedConversationUtilityTabs | undefined, activate = false) => {
+      utilityCacheHydrated.current = true;
+      if (!cached?.tabs.length) {
+        if (memoryKey) writeWindowConversationUtilityTabs(memoryKey, [], undefined);
+        return;
+      }
+      setSaved((previous) => mergeUtilityTabs(previous ?? initial, cached, activate));
+    },
+    [initial, memoryKey],
+  );
 
   const active =
     state.tabs.find((tab) => conversationTabKey(tab) === state.activeKey) ?? state.tabs[0];
@@ -377,9 +409,11 @@ export function useConversationTabs(initialSessionId?: string) {
   return {
     ...state,
     initialSessionId,
+    rememberedUtilityTabs,
     open,
     close,
     syncSessions,
+    restoreUtilityTabs,
     promoteDraft,
     openNewDraft,
     reset,

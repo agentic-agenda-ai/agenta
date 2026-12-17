@@ -3027,7 +3027,7 @@ async function run() {
       };
       const lead = {
         id: "many-lead", todoId: todo.id, groupId: todo.groupId, agentId: "default-agent",
-        title: "Lead coordination", status: "waiting_input", runtime: "fake", model: "fake-smart",
+        title: "Lead coordination", status: "running", turnId: "many-lead-turn", runtime: "fake", model: "fake-smart",
         effort: "medium", createdAt: at, updatedAt: at, unread: false, eventCount: 1,
         defaultApprovalReviewer: "user", worktreePath: "/fixture/many-assignments-worktree",
       };
@@ -3116,6 +3116,45 @@ async function run() {
       call.method === "session.artifactPreview" && call.params?.sessionId === "many-member-15" &&
       call.params?.path === "reports/member-15.md")), true,
       "Artifact preview should load from the selected member session");
+    const artifactTabSelector = '.conversation-navigator-tabs .conversation-reader-tab[data-tab-kind="artifact"]';
+    const openTodoFromList = async (title) => {
+      await click(".todo-row", title);
+      await shows(".detail-pane h1", title);
+    };
+    const activeMemberArtifact = () => until((selector) => {
+      const tab = [...document.querySelectorAll(selector)].find((entry) => entry.getClientRects().length);
+      const key = tab?.querySelector('button[role="tab"]')?.getAttribute("data-tab-key") ?? "";
+      return Boolean(tab?.hasAttribute("data-active") &&
+        key.includes("many-member-15") && key.includes("reports/member-15.md"));
+    }, artifactTabSelector);
+    await activeMemberArtifact();
+
+    // A plain Todo round-trip must keep the open artifact tab and its active preview,
+    // even though the Todo also has a normal running session that would otherwise win focus.
+    await openTodoFromList("Editable fixture");
+    assert.equal(await page((selector) => [...document.querySelectorAll(selector)]
+      .some((tab) => tab.getClientRects().length &&
+        (tab.querySelector('button[role="tab"]')?.getAttribute("data-tab-key") ?? "")
+          .includes("many-member-15")), artifactTabSelector), false,
+      "Artifact tabs must not leak into another Todo");
+    assert.equal(await page(() => [...document.querySelectorAll(".conversation-artifact-preview")]
+      .some((preview) => preview.getClientRects().length && preview.innerText.includes("Member 15 report"))), false,
+      "Artifact preview must not stay visible in another Todo");
+
+    await openTodoFromList("Many assignments fixture");
+    await activeMemberArtifact();
+    await until(() => [...document.querySelectorAll(".conversation-artifact-preview")]
+      .some((preview) => preview.getClientRects().length && preview.innerText.includes("Member 15 report")));
+    assert.equal(await page(() => window.todoDetailFixture.calls
+      .filter((call) => call.method === "session.artifactPreview" &&
+        call.params?.path === "reports/member-15.md")
+      .every((call) => call.params?.sessionId === "many-member-15")), true,
+      "The restored preview must stay owned by the member session");
+    assert.equal(await page(() => [...document.querySelectorAll(
+      '.conversation-navigator-tabs .conversation-reader-tab[data-session-id="many-lead"]',
+    )].some((tab) => tab.getClientRects().length)), true,
+      "A normal running session keeps its tab while the artifact stays active");
+
     await until(() => Boolean(document.querySelector(".conversation-return-to-chat")?.getClientRects().length));
     await click(".conversation-return-to-chat");
     await until(() => {
@@ -3124,6 +3163,27 @@ async function run() {
         !conversation.innerText.includes("Lead coordination"));
     });
     await shows(".team-back", "组长");
+
+    // The artifact tab stays open after returning to chat: reopen and close it directly,
+    // then round-trip Todos again to prove the closed tab stays closed.
+    await click(`${artifactTabSelector} button[role="tab"]`);
+    await activeMemberArtifact();
+    await click(`${artifactTabSelector} .conversation-tab-close`);
+    await until((selector) => ![...document.querySelectorAll(selector)]
+      .some((tab) => tab.getClientRects().length), artifactTabSelector);
+    await until(() => {
+      const conversation = document.querySelector(".session-conversation");
+      return Boolean(conversation?.getClientRects().length && conversation.innerText.includes("Member 15") &&
+        !conversation.innerText.includes("Lead coordination"));
+    });
+
+    await openTodoFromList("Editable fixture");
+    await openTodoFromList("Many assignments fixture");
+    await until((selector) => ![...document.querySelectorAll(selector)]
+      .some((tab) => tab.getClientRects().length), artifactTabSelector);
+    assert.equal(await page(() => [...document.querySelectorAll(".conversation-artifact-preview")]
+      .some((preview) => preview.getClientRects().length && preview.innerText.includes("Member 15 report"))), false,
+      "A manually closed artifact must not reappear after switching Todos");
 
     assert.deepEqual(errors, []);
     console.log("PASS: TASK-001–017, multi-session side-by-side drafts, chief review evidence, and existing Todo flows");
