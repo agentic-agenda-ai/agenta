@@ -389,6 +389,8 @@ def shared_assignment_scenario(daemon, bridge, todo_id, lead_id):
     eventually(replies_delivered)
     assert not pending_for_member()
 
+    # Acceptance records the receipt on the assignment. User memories stay untouched.
+    memories_before = rpc("app.bootstrap")["memories"]
     note = "确认是前缀里带了时间戳"
     accepted = bridge.tool("accept_delegation", assignment_id=assignment_id, note=note)
     assert "已采纳" in accepted and title in accepted, accepted
@@ -399,8 +401,7 @@ def shared_assignment_scenario(daemon, bridge, todo_id, lead_id):
     assert current["status"] == "in_progress" and not current["completedAt"], current
     for field in ("assigneeAgentId", "progress", "progressReport"):
         assert current.get(field) == parent.get(field), (field, current)
-    assert any(m["scopeId"] == todo_id and title in m["content"] and note in m["content"]
-               for m in snapshot["memories"]), snapshot["memories"]
+    assert snapshot["memories"] == memories_before, snapshot["memories"]
 
 
 def agent_tools_scenario(daemon):
