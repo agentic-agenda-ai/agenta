@@ -5,6 +5,8 @@ import { ComposerModelPicker } from "../src/components/ComposerModelPicker";
 import { resolveRuntimeModels, saveFavoriteModels, type FavoriteModelRef } from "../src/lib/model-favorites";
 import type { ModelInfo, RuntimeInfo } from "../src/protocol";
 import "../src/styles.css";
+import "../src/theme.css";
+import "../src/styles/t3-chat.css";
 
 type PickerProps = ComponentProps<typeof ComposerModelPicker>;
 
@@ -32,7 +34,10 @@ const runtimes = [
 ];
 const models = resolveRuntimeModels(runtimes);
 const permissions = [
-  { value: "on-request", label: "Ask first", description: "Requires approval", icon: () => null },
+  {
+    value: "on-request", label: "Ask first", icon: () => null,
+    description: "Requires approval before executing commands, editing files or accessing resources outside the current workspace.",
+  },
   { value: "read-only", label: "Read only", description: "Read-only access", icon: () => null },
   { value: "full-access", label: "Full access", description: "Disallowed by policy", icon: () => null, disabled: true },
 ];

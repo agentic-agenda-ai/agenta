@@ -56,8 +56,7 @@ export function ComposerPermissionsSection({
   onChange: (value: string) => void;
 }) {
   const [previewMode, setPreviewMode] = useState<string | null>(null);
-  const shownMode = previewMode ?? value;
-  const shown = options.find((option) => option.value === shownMode);
+  const shown = options.find((option) => option.value === (previewMode ?? value));
   const descriptionId = useId();
   const hintId = hint ? `${descriptionId}-hint` : undefined;
 
@@ -114,25 +113,44 @@ export function ComposerPermissionsSection({
           {option.description}
         </span>
       ))}
-      <div data-permission-preview="" className="grid gap-0.5" aria-hidden="true">
-        {shown ? (
-          <>
+      {/* Every preview shares one grid cell so hovering never changes the menu height. */}
+      <div className="grid min-w-0 grid-cols-1 items-start wrap-anywhere" aria-hidden="true">
+        {options.map((option) => {
+          const active = option === shown;
+          return (
+            <div
+              key={option.value}
+              data-permission-preview={active ? "" : undefined}
+              className={cn(
+                "col-start-1 row-start-1 grid gap-0.5",
+                !active && "invisible",
+              )}
+            >
+              <span
+                className={
+                  option.value === value
+                    ? "text-foreground text-sm font-medium"
+                    : "text-muted-foreground text-sm"
+                }
+              >
+                {option.label}
+              </span>
+              <span className="min-h-8 text-muted-foreground text-xs leading-4">
+                {option.description}
+              </span>
+            </div>
+          );
+        })}
+        {!options.some((option) => option.value === value) && (
           <span
-            className={
-              shownMode === value ? "text-foreground text-sm font-medium" : "text-muted-foreground text-sm"
-            }
+            data-permission-preview={shown ? undefined : ""}
+            className={cn(
+              "col-start-1 row-start-1 text-muted-foreground",
+              value === "default" ? "text-sm" : "text-xs leading-4",
+              shown && "invisible",
+            )}
           >
-            {shown.label}
-          </span>
-          <span className="min-h-8 text-muted-foreground text-xs leading-4">
-            {shown.description}
-          </span>
-          </>
-        ) : shownMode === "default" ? (
-          <span className="text-muted-foreground text-sm">{t("默认")}</span>
-        ) : (
-          <span className="text-muted-foreground text-xs leading-4">
-            {t("当前权限未记录，请选择权限。")}
+            {value === "default" ? t("默认") : t("当前权限未记录，请选择权限。")}
           </span>
         )}
       </div>

@@ -303,9 +303,40 @@ async function run() {
       assert.equal(await page(() => document.querySelector("[data-composer-permissions-trigger]").disabled), true);
     });
 
+    await check("running permission previews keep the original pointer target", async () => {
+      for (const mode of ["", "default", "on-request"]) {
+        await reset({ runtimeBusy: true, permissionDisabled: false, activePermissionMode: mode });
+        await click("[data-composer-permissions-trigger]");
+        const geometry = () => page(async () => {
+          const menu = document.querySelector("[data-composer-permissions]");
+          await Promise.all(menu.closest("[data-slot=menu-popup]").getAnimations().map((a) => a.finished));
+          await new Promise(requestAnimationFrame);
+          const target = menu.querySelector('[aria-label="Read only"]');
+          const { x, y, width, height } = target.getBoundingClientRect();
+          return { x: x + width / 2, y: y + height / 2, height: menu.offsetHeight };
+        });
+        const before = await geometry();
+        await page(() => document.querySelector('[role=menuitemradio][aria-label="Read only"]')
+          .dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" })));
+        assert.match(await page(() => document.querySelector("[data-permission-preview]").innerText), /Read-only access/);
+        assert.deepEqual(await geometry(), before, `preview moved for ${mode || "unrecorded"}`);
+        await page(() => document.querySelector('[role=menuitemradio][aria-label="Read only"]').focus());
+        await key("ArrowLeft");
+        await page(() => {
+          // Hidden Electron windows move activeElement without emitting focusin.
+          if (!document.hasFocus()) document.activeElement.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+        });
+        assert.match(await page(() => document.querySelector("[data-permission-preview]").innerText), /Requires approval/);
+        assert.deepEqual(await geometry(), before, "keyboard focus moved the menu");
+        assert.deepEqual((await state()).permissions, []);
+        await page(({ x, y }) => document.elementFromPoint(x, y).click(), before);
+        assert.deepEqual((await state()).permissions, ["read-only"]);
+      }
+    });
+
     assert.deepEqual(consoleErrors, [], "renderer console errors");
     assert.deepEqual(failures, [], "model picker scenarios");
-    console.log("Composer model picker: 8 scenarios passed");
+    console.log("Composer model picker: 9 scenarios passed");
   } finally {
     win.destroy();
   }
