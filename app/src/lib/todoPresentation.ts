@@ -1,4 +1,5 @@
 import type { Bootstrap, PendingAction, Session, Todo } from "../protocol";
+import { sessionDisplayTime } from "./conversationRecovery";
 import { dateTime, formatNeedsMeReason } from "./format";
 import { t } from "./i18n";
 import { isRestartAttention, todoStepLabel, type TodoNextStep } from "./todoLifecycle";
@@ -49,6 +50,10 @@ export function todoStepInfo(step: TodoNextStep, todoId?: string, actions?: Pend
 
 export { echoesTodoTitle } from "./todoTitle";
 
+export function todoDeleteConfirmation(title: string) {
+  return t("删除 Todo「{0}」？关联的定时跟进和记忆也会清理，会话将归档并保留历史。", summarizeTodoTitle(title));
+}
+
 export function reviewTeamCounts(todo: Todo, sessions: readonly Session[]) {
   const members = sessions.filter(s => s.todoId === todo.id && s.groupId === todo.groupId &&
     s.status !== "archived" && s.assignment);
@@ -71,12 +76,14 @@ export function todoRowContext({ agents, groups, sessions, pendingActions = [] }
   const requestById = new Map(pendingActions.map((action) => [action.id, action]));
   // A row's recency should include work done in any live session, not only
   // the Todo record update.
-  const latestSessionActivityByTodo = new Map<string, string>();
+  const latestSessionActivityByTodo = new Map<string, { at: string; time: number }>();
   for (const session of sessions) {
     if (!session.todoId || session.status === "archived") continue;
-    const at = session.lastTurnAt ?? session.updatedAt;
+    const at = sessionDisplayTime(session);
+    if (!at) continue;
+    const time = Date.parse(at);
     const previous = latestSessionActivityByTodo.get(session.todoId);
-    if (!previous || Date.parse(at) > Date.parse(previous)) latestSessionActivityByTodo.set(session.todoId, at);
+    if (!previous || time > previous.time) latestSessionActivityByTodo.set(session.todoId, { at, time });
   }
   return (todo: Todo, step?: TodoNextStep) => {
     const group = todo.groupId ? groupById.get(todo.groupId) : undefined;
@@ -88,9 +95,10 @@ export function todoRowContext({ agents, groups, sessions, pendingActions = [] }
     const team = step?.kind === "review" ? reviewTeamCounts(todo, sessions) : undefined;
     const agent = agentById.get(reviewer?.agentId ?? session?.agentId ?? "")
       ?? agentById.get(todo.assigneeAgentId ?? "") ?? agentById.get(group?.leadAgentId ?? "");
-    const latestSessionActivityAt = latestSessionActivityByTodo.get(todo.id);
-    const activityAt = latestSessionActivityAt && Date.parse(latestSessionActivityAt) > Date.parse(todo.updatedAt)
-      ? latestSessionActivityAt : todo.updatedAt;
+    const latestSessionActivity = latestSessionActivityByTodo.get(todo.id);
+    const todoUpdatedAt = Date.parse(todo.updatedAt);
+    const activityAt = latestSessionActivity && (!Number.isFinite(todoUpdatedAt) || latestSessionActivity.time > todoUpdatedAt)
+      ? latestSessionActivity.at : todo.updatedAt;
     return {
       group,
       name: reviewer?.agentName || agent?.name,

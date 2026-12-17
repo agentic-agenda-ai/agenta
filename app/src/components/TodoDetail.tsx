@@ -47,7 +47,7 @@ import {
   compareTodoRequests, isChiefReviewActive, isRestartAttention, isTurnOutcome, sessionTurnOutcome,
   todoDependentIds, todoSessionFollowupDetails, type TodoNextStep,
 } from "../lib/todoLifecycle";
-import { reviewTeamProgress, todoStepInfo } from "../lib/todoPresentation";
+import { reviewTeamProgress, todoDeleteConfirmation, todoStepInfo } from "../lib/todoPresentation";
 import { TodoStageIcon, TodoStepIcon, TodoTurnResult } from "./TodoList";
 import { useAutoMarkSessionRead, useAutoMarkTodoCompletionRead } from "../lib/notifications";
 import {
@@ -1309,7 +1309,7 @@ export function TodoDetail({
 
   async function deleteTodo() {
     if (!online || detailBusy || running || updatingTodo.current) return;
-    if (!window.confirm(t("删除 Todo「{0}」？关联的定时跟进和记忆也会清理，会话将转为独立会话。", title))) return;
+    if (!window.confirm(todoDeleteConfirmation(title))) return;
     updatingTodo.current = true;
     setUpdating(true);
     setUpdateError(undefined);

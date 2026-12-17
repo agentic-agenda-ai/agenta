@@ -1525,10 +1525,20 @@ async function run() {
     assert.equal(await exists(todoMenu), false, "Escape closes the Todo row menu");
     assert.equal(await exists(`${row("tomorrow")}:focus`), true, "Escape returns focus to the Todo row");
 
-    await page(() => { window.confirm = () => true; });
+    await page(() => {
+      window.agendaFixture.deleteConfirmations = [];
+      window.confirm = (message) => {
+        window.agendaFixture.deleteConfirmations.push(message);
+        return true;
+      };
+    });
     await openTodoMenu("tomorrow");
     await click(`${todoMenu} button[data-item="delete"]`);
     await settled();
+    assert.equal(
+      await page(() => window.agendaFixture.deleteConfirmations.at(-1)),
+      "删除 Todo「Midnight deadline」？关联的定时跟进和记忆也会清理，会话将归档并保留历史。",
+    );
     assert.equal(await exists(row("tomorrow")), false, "Hide the Todo before the delete RPC resolves");
     await page(() => { window.agendaFixture.failDeletion(); delete window.confirm; });
     await waitFor(row("tomorrow"));

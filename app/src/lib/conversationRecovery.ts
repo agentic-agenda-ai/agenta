@@ -116,23 +116,41 @@ export function conversationRunningLabel(session: Session, events: readonly Sess
   }
 }
 
-export function sessionSortTime(session: Pick<Session, "createdAt" | "updatedAt" | "lastTurnAt">): number {
-  const primary = session.lastTurnAt ? Date.parse(session.lastTurnAt) : NaN;
-  if (Number.isFinite(primary)) return primary;
-  const updated = Date.parse(session.updatedAt);
-  if (Number.isFinite(updated)) return updated;
-  const created = Date.parse(session.createdAt);
-  return Number.isFinite(created) ? created : 0;
+type SessionTimeFields = Pick<Session, "createdAt" | "updatedAt" | "lastTurnAt"> & {
+  lastEventAt?: string | null;
+};
+
+function parseSessionTime(value: string | null | undefined): { text: string; time: number } | undefined {
+  if (typeof value !== "string") return undefined;
+  const text = value.trim();
+  if (!text) return undefined;
+  const time = Date.parse(text);
+  return Number.isFinite(time) ? { text, time } : undefined;
+}
+
+function firstSessionTime(session: SessionTimeFields) {
+  return parseSessionTime(session.lastTurnAt)
+    ?? parseSessionTime(session.lastEventAt)
+    ?? parseSessionTime(session.updatedAt)
+    ?? parseSessionTime(session.createdAt);
+}
+
+export function sessionSortTime(session: SessionTimeFields): number {
+  return firstSessionTime(session)?.time ?? 0;
+}
+
+export function sessionDisplayTime(session: SessionTimeFields): string | undefined {
+  return firstSessionTime(session)?.text;
 }
 
 export function compareSessionsByRecency(
-  a: Pick<Session, "id" | "createdAt" | "updatedAt" | "lastTurnAt">,
-  b: Pick<Session, "id" | "createdAt" | "updatedAt" | "lastTurnAt">,
+  a: SessionTimeFields & Pick<Session, "id">,
+  b: SessionTimeFields & Pick<Session, "id">,
 ): number {
   const timeDiff = sessionSortTime(b) - sessionSortTime(a);
   if (timeDiff !== 0) return timeDiff;
-  const createdDiff = Date.parse(b.createdAt) - Date.parse(a.createdAt);
-  if (Number.isFinite(createdDiff) && createdDiff !== 0) return createdDiff;
+  const createdDiff = (parseSessionTime(b.createdAt)?.time ?? 0) - (parseSessionTime(a.createdAt)?.time ?? 0);
+  if (createdDiff !== 0) return createdDiff;
   return a.id.localeCompare(b.id);
 }
 

@@ -2087,7 +2087,7 @@
   "例如：前端, 紧急修复": "e.g. frontend, hotfix",
   "有 {0} 项待你确认：{1}": "{0} pending confirmation(s): {1}",
   "查看审批与验收": "View approvals & review",
-  "删除 Todo「{0}」？关联的定时跟进和记忆也会清理，会话将转为独立会话。": "Delete Todo “{0}”? Linked follow-up routines and Todo memories will be removed, and sessions will become standalone.",
+  "删除 Todo「{0}」？关联的定时跟进和记忆也会清理，会话将归档并保留历史。": "Delete Todo “{0}”? Linked follow-up routines and Todo memories will be removed, and sessions will be archived with their history kept.",
   "Todo 已删除": "Todo deleted",
   "删除 Todo 失败": "Failed to delete Todo",
   "删除 Todo": "Delete Todo",

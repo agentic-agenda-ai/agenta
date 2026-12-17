@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   compareSessionsByRecency, conversationRecovery, conversationRowStatus, conversationRunningLabel,
-  latestRestartRecoveryPhase, sessionSortTime,
+  latestRestartRecoveryPhase, sessionDisplayTime, sessionSortTime,
 } from "../src/lib/conversationRecovery.ts";
 import { todoNextSteps } from "../src/lib/todoLifecycle.ts";
 
@@ -175,7 +175,7 @@ test("compareSessionsByRecency keeps concurrent streaming sessions ordered by la
     ["s-sub", "s-whole"],
   );
 
-  // Legacy sessions without lastTurnAt fall back to updatedAt -> createdAt -> id.
+  // Legacy sessions without lastTurnAt fall back to lastEventAt -> updatedAt -> createdAt -> id.
   const legacyA = { id: "a", createdAt: "2026-12-15T09:00:00Z", updatedAt: "2026-12-15T12:00:00Z", lastTurnAt: null };
   const legacyB = { id: "b", createdAt: "2026-12-15T08:00:00Z", updatedAt: "2026-12-15T13:00:00Z", lastTurnAt: undefined };
   const legacyTieB = { id: "b-tie", createdAt: "2026-12-15T09:00:00Z", updatedAt: "2026-12-15T12:00:00Z", lastTurnAt: null };
@@ -183,4 +183,66 @@ test("compareSessionsByRecency keeps concurrent streaming sessions ordered by la
     [legacyTieB, legacyA, legacyB].sort(compareSessionsByRecency).map((s) => s.id),
     ["b", "a", "b-tie"],
   );
+});
+
+test("session time fallback skips invalid timestamps and prefers lastEventAt for legacy sessions", () => {
+  const times = {
+    created: "2026-12-15T08:00:00Z",
+    updated: "2026-12-15T10:00:00Z",
+    event: "2026-12-15T11:00:00Z",
+    turn: "2026-12-15T12:00:00Z",
+  };
+  const base = {
+    id: "session", createdAt: times.created, updatedAt: times.updated, lastEventAt: times.event,
+    lastTurnAt: times.turn,
+  };
+  assert.equal(sessionDisplayTime(base), times.turn);
+  assert.equal(sessionSortTime(base), Date.parse(times.turn));
+
+  // Legacy sessions use their latest event instead of a later metadata-only
+  // updatedAt bump, matching what the list displays.
+  const legacy = { ...base, lastTurnAt: null, updatedAt: "2026-12-15T15:00:00Z" };
+  assert.equal(sessionDisplayTime(legacy), times.event);
+  assert.equal(sessionSortTime(legacy), Date.parse(times.event));
+
+  assert.equal(sessionDisplayTime({ ...base, lastTurnAt: "not-a-date" }), times.event);
+  assert.equal(sessionDisplayTime({ ...base, lastTurnAt: "", lastEventAt: "invalid" }), times.updated);
+  assert.equal(sessionDisplayTime({ ...base, lastTurnAt: undefined, lastEventAt: null, updatedAt: "bad" }), times.created);
+  assert.equal(sessionDisplayTime({ createdAt: "bad", updatedAt: "bad", lastEventAt: "bad", lastTurnAt: "bad" }), undefined);
+  assert.equal(sessionSortTime({ createdAt: "bad", updatedAt: "bad", lastEventAt: "bad", lastTurnAt: "bad" }), 0);
+});
+
+test("legacy sessions sort by lastEventAt before updatedAt and keep stable ties", () => {
+  const bumpedLegacy = {
+    id: "legacy-bumped",
+    createdAt: "2026-12-15T08:00:00Z",
+    updatedAt: "2026-12-15T16:00:00Z",
+    lastEventAt: "2026-12-15T11:00:00Z",
+    lastTurnAt: null,
+  };
+  const invalidTurnLegacy = {
+    id: "invalid-turn",
+    createdAt: "2026-12-15T07:00:00Z",
+    updatedAt: "2026-12-15T14:00:00Z",
+    lastEventAt: "2026-12-15T10:00:00Z",
+    lastTurnAt: "not-a-date",
+  };
+  const newerTurn = {
+    id: "newer",
+    createdAt: "2026-12-15T12:00:00Z",
+    updatedAt: "2026-12-15T12:00:00Z",
+    lastEventAt: "2026-12-15T12:00:00Z",
+    lastTurnAt: "2026-12-15T12:00:00Z",
+  };
+  assert.deepEqual(
+    [bumpedLegacy, invalidTurnLegacy, newerTurn].sort(compareSessionsByRecency).map((s) => s.id),
+    ["newer", "legacy-bumped", "invalid-turn"],
+  );
+
+  const tied = [
+    { id: "b", createdAt: "2026-12-15T09:00:00Z", updatedAt: "2026-12-15T11:00:00Z", lastEventAt: "2026-12-15T11:00:00Z", lastTurnAt: null },
+    { id: "a", createdAt: "2026-12-15T09:00:00Z", updatedAt: "2026-12-15T11:00:00Z", lastEventAt: "2026-12-15T11:00:00Z", lastTurnAt: null },
+    { id: "newer-created", createdAt: "2026-12-15T10:00:00Z", updatedAt: "2026-12-15T11:00:00Z", lastEventAt: "2026-12-15T11:00:00Z", lastTurnAt: null },
+  ];
+  assert.deepEqual(tied.sort(compareSessionsByRecency).map((s) => s.id), ["newer-created", "a", "b"]);
 });

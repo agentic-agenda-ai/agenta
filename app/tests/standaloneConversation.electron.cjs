@@ -1157,6 +1157,31 @@ async function run() {
       await page(() => document.querySelector('[data-conversation-session="search-running"] time.todo-item-due')?.getAttribute("datetime")),
       turnTimestamps.tOld,
     );
+    // Legacy sessions with an invalid or missing lastTurnAt use lastEventAt
+    // before updatedAt, so metadata bumps do not reorder them or change their time.
+    await page((ts) => {
+      window.fixture.search.publish({ type: "sessionUpserted", session: {
+        id: "search-running", title: "Running fixture chat", todoId: null, agentId: "primary",
+        workspaceId: "repo", runtime: "fake", model: "fake-smart", effort: "medium", status: "running",
+        worktreePath: "/fixture/worktree", branch: "agenta/standalone", eventCount: 6, unread: false,
+        createdAt: ts.tOld, updatedAt: ts.tOldStream2, lastEventAt: ts.tOld, lastTurnAt: "not-a-date",
+      } });
+    }, turnTimestamps);
+    await until((ts) => {
+      const ids = [...document.querySelectorAll(".list-pane [data-conversation-session]")]
+        .map((node) => node.getAttribute("data-conversation-session"));
+      const iNew = ids.indexOf("search-running-newer");
+      const iOld = ids.indexOf("search-running");
+      const renderedEvent = document.querySelector('[data-conversation-session="search-running"] time.todo-item-due')?.getAttribute("datetime") === ts.tOld;
+      return iNew !== -1 && iOld !== -1 && iNew < iOld && renderedEvent;
+    }, turnTimestamps);
+    const idsAfterLegacyFallback = await orderIs();
+    assert.ok(idsAfterLegacyFallback.indexOf("search-running-newer") < idsAfterLegacyFallback.indexOf("search-running"),
+      `Expected lastEventAt fallback to keep legacy order, got ${JSON.stringify(idsAfterLegacyFallback)}`);
+    assert.equal(
+      await page(() => document.querySelector('[data-conversation-session="search-running"] time.todo-item-due')?.getAttribute("datetime")),
+      turnTimestamps.tOld,
+    );
     const longTitleMetrics = await page(() => {
       const rowEl = document.querySelector('[data-conversation-session="search-running-newer"]');
       const titleEl = rowEl?.querySelector(".todo-item-heading .todo-title");

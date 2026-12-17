@@ -2,7 +2,7 @@ import { Archive, ArchiveRestore, Pencil } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { t } from "../lib/i18n";
 import type { Session, Todo } from "../protocol";
-import { summarizeTodoTitle } from "../lib/todos";
+import { todoDeleteConfirmation } from "../lib/todoPresentation";
 import { useApp } from "../state";
 import { canStopConversation } from "./TodoConversation";
 import { EditTodoModal } from "./TodoDetail";
@@ -154,7 +154,7 @@ export function useTodoRowActions(): TodoRowActionsController {
       setEditing({ todoId: todo.id });
       return;
     }
-    if (action === "delete" && !window.confirm(t("删除 Todo「{0}」？关联的定时跟进和记忆也会清理，会话将转为独立会话。", summarizeTodoTitle(todo.title)))) return;
+    if (action === "delete" && !window.confirm(todoDeleteConfirmation(todo.title))) return;
     setMenu(null);
     void run(todo, action);
   }
