@@ -244,6 +244,10 @@ function installFixture() {
           emit({ type: "sessionUpserted", session: entry });
           return reply({ ok: true });
         }
+        case "todo.delete": {
+          window.agendaFixture.failDeletion = () => invalidParams("Fixture deletion rejected");
+          return;
+        }
         case "todo.update": {
           window.agendaFixture.todoCalls.push({ method, params });
           const entry = todos.find((item) => item.id === params?.id);
@@ -1488,6 +1492,15 @@ async function run() {
     await press("Escape");
     assert.equal(await exists(todoMenu), false, "Escape closes the Todo row menu");
     assert.equal(await exists(`${row("tomorrow")}:focus`), true, "Escape returns focus to the Todo row");
+
+    await page(() => { window.confirm = () => true; });
+    await openTodoMenu("tomorrow");
+    await click(`${todoMenu} button[data-item="delete"]`);
+    await settled();
+    assert.equal(await exists(row("tomorrow")), false, "Hide the Todo before the delete RPC resolves");
+    await page(() => { window.agendaFixture.failDeletion(); delete window.confirm; });
+    await waitFor(row("tomorrow"));
+    assert.equal(await selectedAlpha(), true, "A failed deletion leaves the selected Todo unchanged");
 
     await openTodoMenu("tomorrow", true);
     await click(`${todoMenu} button[data-item="edit"]`);

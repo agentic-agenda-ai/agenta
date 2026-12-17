@@ -169,7 +169,10 @@ function installFixture() {
         case "app.bootstrap": return respond(snapshot);
         case "session.events": return respond({
           session: snapshot.sessions.find(({ id }) => id === params.sessionId),
-          events: events[params.sessionId].filter(({ seq }) => seq > (params.afterSeq ?? 0)),
+          events: events[params.sessionId]
+            .filter(({ seq }) => seq > (params.afterSeq ?? 0) && seq < (params.beforeSeq ?? Infinity))
+            // Simulate a byte-limited first page while the socket is reconnecting.
+            .slice(params.pageSize && !params.beforeSeq && params.sessionId === "project" ? -3 : 0),
         });
         case "session.queue": return respond(fixture.queue);
         case "session.queueSendNow": {
@@ -414,6 +417,7 @@ async function run() {
     });
 
     await waitCall("session.events");
+    assert.equal((await lastCall("session.events")).pageSize, 400);
     const beforeHistoryResync = await count("app.bootstrap");
     await page(() => {
       window.fixture.event("assistant_message", {}, { text: "Recovered across the socket gap" }, false);
@@ -423,8 +427,12 @@ async function run() {
     await until((previous) => window.fixture.calls.filter((call) => call.method === "app.bootstrap").length > previous,
       beforeHistoryResync);
     await release("session.events");
-    await shows(".transcript-rows", "First project prompt");
     await shows(".transcript-rows", "Recovered across the socket gap");
+    assert.equal(await page(() => document.querySelector(".transcript-rows").textContent.includes("First project prompt")), false);
+    await click(".transcript-history button");
+    await shows(".transcript-rows", "First project prompt");
+    assert.equal((await lastCall("session.events")).beforeSeq, 2);
+    assert.equal(await page(() => document.querySelector(".transcript-history") === null), true);
     await shows(".transcript-rows", "Arrived before the history snapshot");
     log("CONV-HISTORY-RESYNC");
 
