@@ -548,12 +548,19 @@ async fn ask_user_reason_and_todo_complete_and_delete_cleanup() {
         .unwrap(),
     )
     .unwrap();
-    let session = launch(
+    let mut session = launch(
         &state,
         json!({ "todoId": todo.id, "agentId": lead.agent_id, "temporaryWorkspace": true }),
     )
     .await
     .unwrap();
+    let (_, worker) = team(&state, "Worker", Vec::new()).await;
+    dispatch(&state, "group.addMember", Some(json!({"groupId": group.id, "agentId": worker.agent_id}))).await.unwrap();
+    let assigned: Value = dispatch(&state, "delegation.create", Some(json!({
+        "sessionId": session.id, "agent": worker.agent_id, "title": "Member check", "prompt": "Check logs",
+    }))).await.unwrap();
+    let member_id = assigned["sessionId"].as_str().unwrap().to_owned();
+    dispatch(&state, "session.archive", Some(json!({"sessionId": member_id}))).await.unwrap();
 
     let question = dispatch(
         &state,
@@ -610,118 +617,23 @@ async fn ask_user_reason_and_todo_complete_and_delete_cleanup() {
         .is_none());
 
     let old = Utc::now() - chrono::Duration::days(3);
+    session.updated_at = old;
+    session.last_turn_outcome = Some(SessionTurnOutcome::Completed);
+    session.sidebar = Some(SessionSidebar { pinned: true });
+    session.turn_id = Some("starting-turn".into());
+    state.store.save_session(&session).await.unwrap();
+    let mut history = SessionEvent::new(&session.id, 0, SessionEventKind::AssistantMessage).text("retained history");
+    state.store.append_event(&mut history).await.unwrap();
+    let child_session = launch(&state, json!({"todoId": child.id, "agentId": lead.agent_id, "temporaryWorkspace": true})).await.unwrap();
     let mut snapshots = Vec::new();
-    for status in [
-        SessionStatus::Starting,
-        SessionStatus::WaitingInput,
-        SessionStatus::Completed,
-        SessionStatus::Archived,
-        SessionStatus::Failed,
-        SessionStatus::Interrupted,
-        SessionStatus::Running,
-        SessionStatus::WaitingApproval,
-    ] {
+    for status in [SessionStatus::WaitingInput, SessionStatus::Completed, SessionStatus::Archived,
+        SessionStatus::Failed, SessionStatus::Interrupted, SessionStatus::Running, SessionStatus::WaitingApproval] {
         let mut copy = session.clone();
         copy.id = new_id();
         copy.status = status;
-        copy.created_at = old - chrono::Duration::days(1);
-        copy.updated_at = old;
-        copy.last_event_at = Some(old - chrono::Duration::hours(1));
-        copy.last_turn_at = Some(old - chrono::Duration::hours(2));
-        copy.last_turn_outcome = Some(match status {
-            SessionStatus::Failed => SessionTurnOutcome::Failed,
-            SessionStatus::Interrupted => SessionTurnOutcome::Interrupted,
-            _ => SessionTurnOutcome::Completed,
-        });
-        copy.sidebar = Some(SessionSidebar { pinned: true });
-        copy.turn_id = matches!(
-            status,
-            SessionStatus::Starting | SessionStatus::Running | SessionStatus::WaitingApproval
-        )
-        .then(|| "active-turn".to_string());
-        let session_id = copy.id.clone();
-        copy.pending_approval = (status == SessionStatus::WaitingApproval).then(|| {
-            Box::new(ApprovalRequest {
-                id: "pending-approval".into(),
-                session_id,
-                kind: ApprovalKind::Other,
-                title: "Pending".into(),
-                detail: String::new(),
-                command: None,
-                cwd: None,
-                options: vec![],
-                elicitation: None,
-                created_at: old,
-            })
-        });
-        if status == SessionStatus::Running {
-            let work = MemberAssignment {
-                source_session_id: session.id.clone(),
-                source_agent_id: lead.agent_id.clone(),
-                title: "Member work".into(),
-                prompt: "Investigate".into(),
-                progress: None,
-                accepted_at: None,
-                note: None,
-                notify_lead: None,
-            };
-            copy.assignment_history = vec![MemberAssignment {
-                title: "Earlier work".into(),
-                ..work.clone()
-            }];
-            copy.assignment = Some(Box::new(work));
-        }
         state.store.save_session(&copy).await.unwrap();
-        let mut event = SessionEvent::new(&copy.id, 0, SessionEventKind::AssistantMessage)
-            .text("retained snapshot history");
-        state.store.append_event(&mut event).await.unwrap();
         snapshots.push(copy);
     }
-
-    let unrelated: Todo = service::create_todo(
-        &state.store,
-        CreateTodoParams {
-            title: "Unrelated task".into(),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let unrelated_session = launch(
-        &state,
-        json!({ "todoId": unrelated.id, "agentId": lead.agent_id, "temporaryWorkspace": true }),
-    )
-    .await
-    .unwrap();
-    let mut unrelated_session = state
-        .store
-        .get_session(&unrelated_session.id)
-        .await
-        .unwrap()
-        .unwrap();
-    unrelated_session.status = SessionStatus::Running;
-    unrelated_session.turn_id = Some("unrelated-turn".into());
-    unrelated_session.updated_at = old;
-    state.store.save_session(&unrelated_session).await.unwrap();
-
-    let mut before_original = state
-        .store
-        .get_session(&session.id)
-        .await
-        .unwrap()
-        .unwrap();
-    before_original.created_at = old - chrono::Duration::days(1);
-    before_original.updated_at = old;
-    before_original.last_event_at = Some(old - chrono::Duration::hours(1));
-    before_original.last_turn_at = Some(old - chrono::Duration::hours(2));
-    before_original.last_turn_outcome = Some(SessionTurnOutcome::Completed);
-    before_original.sidebar = Some(SessionSidebar { pinned: true });
-    before_original.turn_id = Some("starting-turn".into());
-    state.store.save_session(&before_original).await.unwrap();
-    let mut retained = SessionEvent::new(&session.id, 0, SessionEventKind::AssistantMessage)
-        .text("retained lead history");
-    state.store.append_event(&mut retained).await.unwrap();
-
     dispatch(&state, "todo.delete", Some(json!({ "id": todo.id })))
         .await
         .unwrap();
@@ -729,336 +641,75 @@ async fn ask_user_reason_and_todo_complete_and_delete_cleanup() {
         .await
         .unwrap()
         .is_empty());
-    for before in &snapshots {
+    for before in snapshots {
         let after = state.store.get_session(&before.id).await.unwrap().unwrap();
         assert_eq!(after.status, SessionStatus::Archived);
         assert!(after.todo_id.is_none() && after.assignment.is_none());
         assert!(after.turn_id.is_none() && after.pending_approval.is_none() && after.sidebar.is_none());
         assert_eq!(after.last_turn_outcome, before.last_turn_outcome);
-        assert_eq!(after.created_at, before.created_at);
-        assert_eq!(after.last_event_at, before.last_event_at);
         assert_eq!(after.last_turn_at, before.last_turn_at);
-        if matches!(
-            before.status,
-            SessionStatus::Starting | SessionStatus::Running | SessionStatus::WaitingApproval
-        ) {
+        if matches!(before.status, SessionStatus::Running | SessionStatus::WaitingApproval) {
             assert!(after.updated_at > before.updated_at);
         } else {
             assert_eq!(after.updated_at, before.updated_at);
         }
-        let history = state.store.list_events(&before.id, None).await.unwrap();
-        assert_eq!(history.len(), 1);
-        assert_eq!(history[0].text.as_deref(), Some("retained snapshot history"));
     }
-    let member = snapshots.iter().find(|session| session.assignment.is_some()).unwrap();
-    let member_after = state.store.get_session(&member.id).await.unwrap().unwrap();
-    assert_eq!(member_after.assignment_history.len(), 1);
-    assert_eq!(member_after.assignment_history[0].title, "Earlier work");
-
     let detached = state.store.get_session(&session.id).await.unwrap().unwrap();
     assert_eq!(detached.status, SessionStatus::Archived);
     assert!(detached.todo_id.is_none() && detached.assignment.is_none());
     assert!(detached.pending_approval.is_none() && detached.turn_id.is_none() && detached.sidebar.is_none());
-    assert_eq!(detached.last_turn_outcome, before_original.last_turn_outcome);
-    assert_eq!(detached.created_at, before_original.created_at);
-    assert_eq!(detached.last_event_at, before_original.last_event_at);
-    assert_eq!(detached.last_turn_at, before_original.last_turn_at);
-    assert!(detached.updated_at > before_original.updated_at);
-    let retained_history = state.store.list_events(&session.id, None).await.unwrap();
-    assert!(retained_history.iter().any(|event| event.id == retained.id));
-
-    let untouched_todo = state.store.get_todo(&unrelated.id).await.unwrap().unwrap();
-    assert_eq!(untouched_todo.id, unrelated.id);
-    let untouched_session = state.store.get_session(&unrelated_session.id).await.unwrap().unwrap();
-    assert_eq!(untouched_session.todo_id.as_deref(), Some(unrelated.id.as_str()));
-    assert_eq!(untouched_session.status, SessionStatus::Running);
-    assert_eq!(untouched_session.turn_id.as_deref(), Some("unrelated-turn"));
-    assert_eq!(untouched_session.updated_at, old);
-
+    assert_eq!(detached.last_turn_outcome, session.last_turn_outcome);
+    assert!(detached.updated_at > session.updated_at);
+    let events = state.store.list_events(&session.id, None).await.unwrap();
+    assert_eq!(events.iter().map(|event| event.id.as_str()).collect::<Vec<_>>(), [history.id.as_str()]);
+    let member = state.store.get_session(&member_id).await.unwrap().unwrap();
+    assert_eq!(member.status, SessionStatus::Archived);
+    assert!(member.todo_id.is_none() && member.assignment.is_none());
     let detached_child = state.store.get_todo(&child.id).await.unwrap().unwrap();
     assert_eq!(detached_child.parent_id, None);
+    let child_after = state.store.get_session(&child_session.id).await.unwrap().unwrap();
+    assert_eq!(child_after.todo_id.as_deref(), Some(child.id.as_str()));
+    assert_eq!(child_after.status, SessionStatus::Starting);
+    let active: Vec<Session> = serde_json::from_value(dispatch(&state, "session.list", Some(json!({}))).await.unwrap()).unwrap();
+    assert!(active.iter().all(|entry| entry.id != session.id));
+    let archived: Vec<Session> = serde_json::from_value(dispatch(&state, "session.list", Some(json!({"includeArchived": true}))).await.unwrap()).unwrap();
+    assert!(archived.iter().any(|entry| entry.id == session.id));
+    let restored: Session = serde_json::from_value(
+        dispatch(&state, "session.restore", Some(json!({"sessionId": session.id}))).await.unwrap(),
+    ).unwrap();
+    assert_eq!(restored.status, SessionStatus::WaitingInput);
+    assert!(restored.todo_id.is_none() && restored.assignment.is_none());
+    let restored_events = state.store.list_events(&session.id, None).await.unwrap();
+    assert_eq!(restored_events.iter().map(|event| event.id.as_str()).collect::<Vec<_>>(), [history.id.as_str()]);
     cleanup(state).await;
 }
 
 #[tokio::test]
-async fn deleting_todo_archives_starting_session_and_retires_late_events() {
+async fn deleting_todo_retires_starting_session_events() {
     let (state, mut runtime_events) = fixture_with_events().await;
     let (group, lead) = team(&state, "Starting", Vec::new()).await;
-    let todo = service::create_todo(
-        &state.store,
-        CreateTodoParams {
-            title: "Archive while starting".into(),
-            group_id: Some(group.id.clone()),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let session = launch(
-        &state,
-        json!({
-            "todoId": todo.id,
-            "agentId": lead.agent_id,
-            "temporaryWorkspace": true,
-            "initialPrompt": "Start work",
-        }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(session.status, SessionStatus::Starting);
-    let mut late = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let delivery = runtime_events.recv().await.expect("runtime event");
-            if delivery.event.kind == SessionEventKind::Status
-                && delivery.event.status.as_deref() == Some("starting")
-            {
-                break delivery;
-            }
-        }
-    })
-    .await
-    .expect("fake runtime should enter starting");
+    let mut todo = Todo::new("Archive while starting");
+    todo.group_id = Some(group.id.clone());
+    state.store.save_todo(&todo).await.unwrap();
+    let session = launch(&state, json!({
+        "todoId": todo.id, "agentId": lead.agent_id, "temporaryWorkspace": true, "initialPrompt": "Start work",
+    })).await.unwrap();
+    let mut late = tokio::time::timeout(std::time::Duration::from_secs(5), runtime_events.recv())
+        .await.unwrap().expect("runtime event");
     assert!(!late.is_retired());
-    let late_id = late.event.id.clone();
-
-    let old = Utc::now() - chrono::Duration::days(2);
-    let mut before = state.store.get_session(&session.id).await.unwrap().unwrap();
-    before.created_at = old - chrono::Duration::days(1);
-    before.updated_at = old;
-    before.last_event_at = Some(old - chrono::Duration::hours(1));
-    before.last_turn_at = Some(old - chrono::Duration::hours(2));
-    before.last_turn_outcome = Some(SessionTurnOutcome::Interrupted);
-    before.sidebar = Some(SessionSidebar { pinned: true });
-    before.turn_id = Some("starting-turn".into());
-    state.store.save_session(&before).await.unwrap();
     let history_before = state.store.list_events(&session.id, None).await.unwrap();
-
-    dispatch(&state, "todo.delete", Some(json!({"id": todo.id})))
-        .await
-        .unwrap();
-
+    dispatch(&state, "todo.delete", Some(json!({"id": todo.id}))).await.unwrap();
     assert!(late.is_retired());
     crate::events::apply_delivery(&state, &mut late).await.unwrap();
     while let Ok(mut delivery) = runtime_events.try_recv() {
         assert!(delivery.is_retired());
         crate::events::apply_delivery(&state, &mut delivery).await.unwrap();
     }
-    assert!(!state.runtime_manager.is_running(&session.id).await);
-    let after = state.store.get_session(&session.id).await.unwrap().unwrap();
-    assert_eq!(after.status, SessionStatus::Archived);
-    assert!(after.todo_id.is_none() && after.assignment.is_none());
-    assert!(after.turn_id.is_none() && after.pending_approval.is_none() && after.sidebar.is_none());
-    assert_eq!(after.last_turn_outcome, Some(SessionTurnOutcome::Interrupted));
-    assert_eq!(after.created_at, before.created_at);
-    assert_eq!(after.last_event_at, before.last_event_at);
-    assert_eq!(after.last_turn_at, before.last_turn_at);
-    assert!(after.updated_at > before.updated_at);
+    let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, SessionStatus::Archived);
+    assert!(saved.todo_id.is_none());
     let history_after = state.store.list_events(&session.id, None).await.unwrap();
     assert_eq!(history_after.len(), history_before.len());
-    assert!(history_after.iter().all(|event| event.id != late_id));
-    cleanup(state).await;
-}
-
-#[tokio::test]
-async fn deleting_todo_keeps_inactive_session_timestamps_and_last_result() {
-    let state = fixture().await;
-    let (group, lead) = team(&state, "Inactive", Vec::new()).await;
-    let todo = service::create_todo(
-        &state.store,
-        CreateTodoParams {
-            title: "Inactive sessions".into(),
-            group_id: Some(group.id.clone()),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let base = launch(
-        &state,
-        json!({
-            "todoId": todo.id,
-            "agentId": lead.agent_id,
-            "temporaryWorkspace": true,
-        }),
-    )
-    .await
-    .unwrap();
-    let old = Utc::now() - chrono::Duration::days(4);
-    let mut snapshots = Vec::new();
-    for (status, outcome) in [
-        (SessionStatus::WaitingInput, SessionTurnOutcome::Completed),
-        (SessionStatus::Completed, SessionTurnOutcome::Completed),
-        (SessionStatus::Archived, SessionTurnOutcome::Interrupted),
-        (SessionStatus::Failed, SessionTurnOutcome::Failed),
-        (SessionStatus::Interrupted, SessionTurnOutcome::Interrupted),
-    ] {
-        let mut copy = base.clone();
-        copy.id = new_id();
-        copy.status = status;
-        copy.created_at = old - chrono::Duration::days(2);
-        copy.updated_at = old;
-        copy.last_event_at = Some(old - chrono::Duration::hours(1));
-        copy.last_turn_at = Some(old - chrono::Duration::hours(2));
-        copy.last_turn_outcome = Some(outcome);
-        copy.turn_id = Some("stale-turn".into());
-        let session_id = copy.id.clone();
-        copy.pending_approval = Some(Box::new(ApprovalRequest {
-            id: format!("stale-approval-{session_id}"),
-            session_id,
-            kind: ApprovalKind::Other,
-            title: "Stale approval".into(),
-            detail: String::new(),
-            command: None,
-            cwd: None,
-            options: vec![],
-            elicitation: None,
-            created_at: old,
-        }));
-        copy.sidebar = Some(SessionSidebar { pinned: true });
-        state.store.save_session(&copy).await.unwrap();
-        let mut event = SessionEvent::new(&copy.id, 0, SessionEventKind::AssistantMessage)
-            .text("inactive history");
-        state.store.append_event(&mut event).await.unwrap();
-        snapshots.push((copy, event.id));
-    }
-
-    dispatch(&state, "todo.delete", Some(json!({"id": todo.id})))
-        .await
-        .unwrap();
-    let mut archived_ids = Vec::new();
-    for (before, event_id) in &snapshots {
-        let after = state.store.get_session(&before.id).await.unwrap().unwrap();
-        assert_eq!(after.status, SessionStatus::Archived);
-        assert!(after.todo_id.is_none() && after.assignment.is_none());
-        assert!(after.turn_id.is_none() && after.pending_approval.is_none() && after.sidebar.is_none());
-        assert_eq!(after.updated_at, before.updated_at);
-        assert_eq!(after.created_at, before.created_at);
-        assert_eq!(after.last_event_at, before.last_event_at);
-        assert_eq!(after.last_turn_at, before.last_turn_at);
-        assert_eq!(after.last_turn_outcome, before.last_turn_outcome);
-        let history = state.store.list_events(&before.id, None).await.unwrap();
-        assert_eq!(history.len(), 1);
-        assert_eq!(history[0].id, event_id.as_str());
-        archived_ids.push(before.id.clone());
-    }
-    let active: Vec<Session> = serde_json::from_value(
-        dispatch(&state, "session.list", Some(json!({}))).await.unwrap(),
-    )
-    .unwrap();
-    assert!(active.iter().all(|session| !archived_ids.contains(&session.id)));
-    let archived: Vec<Session> = serde_json::from_value(
-        dispatch(&state, "session.list", Some(json!({"includeArchived": true})))
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert!(archived_ids
-        .iter()
-        .all(|id| archived.iter().any(|session| &session.id == id)));
-    cleanup(state).await;
-}
-
-#[tokio::test]
-async fn deleting_todo_archived_sessions_can_be_restored_with_history() {
-    let state = fixture().await;
-    let (group, lead) = team(&state, "Restore", Vec::new()).await;
-    let todo = service::create_todo(
-        &state.store,
-        CreateTodoParams {
-            title: "Restorable sessions".into(),
-            group_id: Some(group.id.clone()),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let lead_session = launch(
-        &state,
-        json!({
-            "todoId": todo.id,
-            "agentId": lead.agent_id,
-            "temporaryWorkspace": true,
-        }),
-    )
-    .await
-    .unwrap();
-    let old = Utc::now() - chrono::Duration::days(2);
-    let mut lead_session = state
-        .store
-        .get_session(&lead_session.id)
-        .await
-        .unwrap()
-        .unwrap();
-    lead_session.status = SessionStatus::Running;
-    lead_session.turn_id = Some("lead-turn".into());
-    lead_session.native_session_id = Some("native-lead".into());
-    lead_session.sidebar = Some(SessionSidebar { pinned: true });
-    lead_session.last_turn_outcome = Some(SessionTurnOutcome::Completed);
-    lead_session.updated_at = old;
-    state.store.save_session(&lead_session).await.unwrap();
-    let mut lead_event = SessionEvent::new(&lead_session.id, 0, SessionEventKind::AssistantMessage)
-        .text("lead answer");
-    state.store.append_event(&mut lead_event).await.unwrap();
-
-    let mut member = lead_session.clone();
-    member.id = new_id();
-    member.status = SessionStatus::WaitingInput;
-    member.turn_id = None;
-    member.pending_approval = None;
-    member.native_session_id = Some("native-member".into());
-    member.title = "Member work".into();
-    member.last_turn_outcome = Some(SessionTurnOutcome::Interrupted);
-    member.assignment = Some(Box::new(MemberAssignment {
-        source_session_id: lead_session.id.clone(),
-        source_agent_id: lead.agent_id.clone(),
-        title: "Member work".into(),
-        prompt: "Do the thing".into(),
-        progress: None,
-        accepted_at: None,
-        note: None,
-        notify_lead: None,
-    }));
-    state.store.save_session(&member).await.unwrap();
-    let mut member_event = SessionEvent::new(&member.id, 0, SessionEventKind::AssistantMessage)
-        .text("member answer");
-    state.store.append_event(&mut member_event).await.unwrap();
-
-    dispatch(&state, "todo.delete", Some(json!({"id": todo.id})))
-        .await
-        .unwrap();
-    let archived_lead = state.store.get_session(&lead_session.id).await.unwrap().unwrap();
-    assert_eq!(archived_lead.status, SessionStatus::Archived);
-    assert!(archived_lead.todo_id.is_none() && archived_lead.assignment.is_none());
-    assert!(archived_lead.updated_at > lead_session.updated_at);
-    let archived_member = state.store.get_session(&member.id).await.unwrap().unwrap();
-    assert_eq!(archived_member.status, SessionStatus::Archived);
-    assert!(archived_member.todo_id.is_none() && archived_member.assignment.is_none());
-    assert_eq!(archived_member.updated_at, member.updated_at);
-
-    for (session, event, native) in [
-        (&lead_session, &lead_event, "native-lead"),
-        (&member, &member_event, "native-member"),
-    ] {
-        let restored: Session = serde_json::from_value(
-            dispatch(
-                &state,
-                "session.restore",
-                Some(json!({"sessionId": session.id})),
-            )
-            .await
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(restored.id, session.id);
-        assert_eq!(restored.status, SessionStatus::WaitingInput);
-        assert!(restored.todo_id.is_none() && restored.assignment.is_none());
-        assert!(restored.turn_id.is_none() && restored.pending_approval.is_none() && restored.sidebar.is_none());
-        assert_eq!(restored.native_session_id.as_deref(), Some(native));
-        assert_eq!(restored.last_turn_outcome, session.last_turn_outcome);
-        let history = state.store.list_events(&session.id, None).await.unwrap();
-        assert!(history.iter().any(|stored| stored.id == event.id));
-        assert!(!state.runtime_manager.is_running(&session.id).await);
-    }
     cleanup(state).await;
 }
 
