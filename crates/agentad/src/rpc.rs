@@ -4473,26 +4473,48 @@ async fn handle_todo_delete(state: &AppState, params: Option<Value>) -> Result<V
     }
     let mut sessions = state.store.sessions_for_todo(&params.id).await.map_err(internal)?;
     for session in &mut sessions {
-        let _ = state.runtime_manager.stop(&session.id).await;
+        let active = matches!(
+            session.status,
+            SessionStatus::Starting | SessionStatus::Running | SessionStatus::WaitingApproval
+        );
+        // Retire the runtime before committing the archive so queued events
+        // cannot project back into the session after the Todo is gone.
+        state
+            .runtime_manager
+            .stop_for_history(&session.id)
+            .await
+            .map_err(internal)?;
         crate::conversation_checkpoints::discard(&session.id);
         conversation_queue::pause_stopped(state, &session.id).await.map_err(internal)?;
         network_recovery::cancel_pending(state, session, None, "todoDeleted").await?;
-        if cleanup_session_worktree(state, session).await.unwrap_or(false) {
-            session.worktree_path = None;
-            session.branch = None;
-        }
+        // Keep the worktree and history so the archived session can be restored.
         session.todo_id = None;
         session.assignment = None;
-        if matches!(session.status, SessionStatus::Starting | SessionStatus::Running | SessionStatus::WaitingApproval) {
-            session.status = SessionStatus::Interrupted;
-            session.turn_id = None;
-            session.pending_approval = None;
-            session.updated_at = Utc::now();
+        session.pending_approval = None;
+        session.sidebar = None;
+        session.turn_id = None;
+        if session.status != SessionStatus::Archived {
+            session.status = SessionStatus::Archived;
+            // Inactive archives keep their original timestamp and last result;
+            // only an active turn changes state at deletion time.
+            if active {
+                session.updated_at = Utc::now();
+            }
         }
     }
     let children = state.store.delete_todo_and_detach(&params.id, &sessions).await.map_err(internal)?;
-    for session in sessions {
-        state.broadcast(ServerEvent::SessionUpserted { session });
+    for session in &sessions {
+        state.broadcast(ServerEvent::SessionUpserted {
+            session: session.clone(),
+        });
+    }
+    for session in &sessions {
+        crate::agent_tools::expire_for_session(
+            state,
+            &session.id,
+            "会话已归档，待批准动作已失效",
+        )
+        .await;
     }
     for todo in children {
         state.broadcast(ServerEvent::TodoUpserted { todo });
