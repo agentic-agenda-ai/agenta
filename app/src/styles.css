@@ -5597,7 +5597,7 @@ label.field-label {
   white-space: nowrap;
 }
 
-/* Quiet hours: a window, not a switch, so it reads as two times. */
+/* Quiet hours: one compact card; the window appears only while enabled. */
 .settings-toggle {
   display: flex;
   align-items: center;
@@ -5609,15 +5609,125 @@ label.field-label {
 .settings-toggle input {
   accent-color: var(--accent);
 }
-.quiet-hours-times {
+.quiet-hours-header {
   display: flex;
   align-items: center;
-  gap: 8px;
-  color: var(--muted);
-  font-size: 12px;
+  justify-content: space-between;
+  gap: 12px 16px;
+  padding-block: 12px;
 }
-.quiet-hours-times .text-input {
-  width: 96px;
+.quiet-hours-heading {
+  display: flex;
+  flex: 1;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+.quiet-hours-icon {
+  display: inline-flex;
+  flex: none;
+  margin-top: 2px;
+  color: var(--muted);
+}
+.quiet-hours-copy {
+  min-width: 0;
+}
+.quiet-hours-title {
+  margin: 0;
+  color: var(--text);
+  font-size: 1.04rem;
+  font-weight: 550;
+  line-height: 1.35;
+}
+.quiet-hours-copy p {
+  margin: 3px 0 0;
+  color: var(--muted);
+  font-size: 0.94rem;
+  line-height: 1.5;
+}
+.quiet-hours-body {
+  display: grid;
+  gap: 8px;
+  padding-block: 10px 12px;
+  border-top: 1px solid var(--border);
+}
+.quiet-hours-times {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  color: var(--muted);
+  font-size: 0.92rem;
+}
+.quiet-hours-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.quiet-hours-field label {
+  color: var(--muted);
+  font-size: 0.92rem;
+  white-space: nowrap;
+}
+.quiet-hours-field .text-input {
+  width: 108px;
+  min-width: 0;
+  padding: 5px 8px;
+  font-size: 0.92rem;
+  font-variant-numeric: tabular-nums;
+}
+.quiet-hours-field .text-input[aria-invalid="true"] {
+  border-color: var(--text-danger);
+}
+.quiet-hours-separator {
+  flex: none;
+  color: var(--dim);
+}
+.quiet-hours-next-day {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--panel-3);
+  color: var(--muted);
+  font-size: 0.8rem;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.quiet-hours-error {
+  margin: 0;
+  color: var(--text-danger);
+  font-size: 0.88rem;
+  line-height: 1.4;
+}
+.quiet-hours-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.quiet-hours-actions :is(.primary-button, .ghost-button) {
+  min-height: 26px;
+  padding: 3px 10px;
+  font-size: 0.88rem;
+}
+@media (max-width: 480px) {
+  .quiet-hours-times {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .quiet-hours-separator {
+    display: none;
+  }
+  .quiet-hours-field {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px;
+  }
+  .quiet-hours-field .text-input {
+    width: 100%;
+  }
 }
 
 .environment-frame {

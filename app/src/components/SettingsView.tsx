@@ -1,7 +1,7 @@
 import { t } from "../lib/i18n";
-import { useEffect, useState } from "react";
+import { Moon } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import type {
-  Bootstrap,
   RouterRole,
   RouterRule,
   SessionCheckoutMode,
@@ -12,8 +12,7 @@ import { sourceKindLabel } from "../lib/format";
 import { interfaceLanguage } from "../lib/preferences";
 import { useAddWorkspace } from "../lib/useAddWorkspace";
 import { AddDirectoryIcon, AgentBadge, GroupBadge, UnsetIcon, WorkspaceBadge } from "./choiceIcons";
-import { ChoiceSelect } from "./ChoiceControls";
-import { Modal } from "./ui";
+import { ChoiceSelect, ToggleSwitch } from "./ChoiceControls";
 import { InterfaceLanguageSetting } from "./InterfaceSettings";
 import { formatRuleMatch, RouterRuleEditor } from "./RouterRuleEditor";
 import { SettingsDisclosure, SettingsPage, SettingsStatus } from "./SettingsPage";
@@ -80,91 +79,189 @@ function ChiefReviewSetting() {
   );
 }
 
+const QUIET_HOURS_DEFAULT_START = "22:00";
+const QUIET_HOURS_DEFAULT_END = "08:00";
+
+function quietHoursParams(
+  quietHours: { start: string; end: string } | null,
+  clearQuietHours: boolean,
+): UpdateSettingsParams {
+  return {
+    defaultAgentId: null,
+    defaultGroupId: null,
+    routerAgentId: null,
+    defaultWorkspaceId: null,
+    clearDefaultWorkspace: null,
+    theme: null,
+    captureShortcut: null,
+    quietHours,
+    clearQuietHours,
+    weeklyReview: null,
+    chiefReview: null,
+  };
+}
+
+function quietHoursProblem(start: string, end: string) {
+  if (!start || !end) return t("请填写开始和结束时间");
+  if (start === end) return t("开始和结束时间不能相同");
+  return null;
+}
+
 function QuietHoursSetting() {
   const { bootstrap, rpc, refresh, toast } = useApp();
   const saved = bootstrap?.settings.quietHours ?? null;
-  const [enabled, setEnabled] = useState(Boolean(saved));
-  const [start, setStart] = useState(saved?.start ?? "22:00");
-  const [end, setEnd] = useState(saved?.end ?? "08:00");
-  const [saving, setSaving] = useState(false);
+  const savedStart = saved?.start ?? QUIET_HOURS_DEFAULT_START;
+  const savedEnd = saved?.end ?? QUIET_HOURS_DEFAULT_END;
+  const savedEnabled = Boolean(saved);
+
+  // Keep an in-progress edit local until it is saved or cancelled so a
+  // background refresh cannot replace the user's draft.
+  const [draft, setDraft] = useState<{ start: string; end: string } | null>(null);
+  const [enabledOverride, setEnabledOverride] = useState<boolean | null>(null);
+  const [savingToggle, setSavingToggle] = useState(false);
+  const [savingTimes, setSavingTimes] = useState(false);
+  const busyRef = useRef(false);
+
+  const enabled = enabledOverride ?? savedEnabled;
+  const start = draft?.start ?? savedStart;
+  const end = draft?.end ?? savedEnd;
+  const dirty = draft !== null && (draft.start !== savedStart || draft.end !== savedEnd);
+  const problem = dirty ? quietHoursProblem(start, end) : null;
+  const crossesMidnight = Boolean(start && end && end < start);
+  const busy = savingToggle || savingTimes;
 
   useEffect(() => {
-    setEnabled(Boolean(saved));
-    setStart(saved?.start ?? "22:00");
-    setEnd(saved?.end ?? "08:00");
-  }, [saved?.start, saved?.end]);
+    if (enabledOverride !== null && savedEnabled === enabledOverride) setEnabledOverride(null);
+  }, [enabledOverride, savedEnabled]);
 
-  async function save() {
-    setSaving(true);
+  async function persist(params: UpdateSettingsParams) {
     try {
-      const params: UpdateSettingsParams = {
-        defaultAgentId: null,
-        defaultGroupId: null,
-        routerAgentId: null,
-        defaultWorkspaceId: null,
-        clearDefaultWorkspace: null,
-        theme: null,
-        captureShortcut: null,
-        quietHours: enabled ? { start, end } : null,
-        clearQuietHours: !enabled,
-        weeklyReview: null,
-        chiefReview: null,
-      };
       await rpc("settings.update", params);
-      await refresh();
-      toast(t("设置已保存"), "success");
     } catch {
-      // handled by rpc
-    } finally {
-      setSaving(false);
+      return false;
     }
+    try {
+      await refresh();
+    } catch {
+      // The settings were saved; the app shell reports a failed refresh.
+    }
+    return true;
+  }
+
+  async function toggle(next: boolean) {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setSavingToggle(true);
+    setEnabledOverride(next);
+    const window = next ? (draft ?? { start: savedStart, end: savedEnd }) : null;
+    const ok = await persist(quietHoursParams(window, !next));
+    if (!ok) {
+      setEnabledOverride(null);
+    } else {
+      setDraft(null);
+      toast(t("设置已保存"), "success");
+    }
+    setSavingToggle(false);
+    busyRef.current = false;
+  }
+
+  async function saveTimes() {
+    if (busyRef.current || !draft || problem) return;
+    busyRef.current = true;
+    setSavingTimes(true);
+    const ok = await persist(quietHoursParams({ start, end }, false));
+    if (ok) {
+      setDraft(null);
+      toast(t("设置已保存"), "success");
+    }
+    setSavingTimes(false);
+    busyRef.current = false;
+  }
+
+  function updateStart(next: string) {
+    if (busyRef.current) return;
+    setDraft({ start: next, end });
+  }
+
+  function updateEnd(next: string) {
+    if (busyRef.current) return;
+    setDraft({ start, end: next });
+  }
+
+  function cancelTimes() {
+    if (busyRef.current) return;
+    setDraft(null);
   }
 
   return (
     <section aria-labelledby="general-quiet-title">
-      <h2 className="settings-section-title" id="general-quiet-title">{t("免打扰")}</h2>
-      <div className="settings-panel">
-        <div className="setting-choice-row">
-          <div className="setting-copy">
-            <div className="field-label">{t("安静时段")}</div>
-            <p>{t("这段时间里的桌面通知先攒着，到点合成一条摘要；飞书回复这类你刚批准的动作不受影响。")}</p>
+      <div className="settings-panel quiet-hours-card">
+        <div className="quiet-hours-header">
+          <div className="quiet-hours-heading">
+            <span className="quiet-hours-icon" aria-hidden="true">
+              <Moon size={16} strokeWidth={1.8} />
+            </span>
+            <div className="quiet-hours-copy">
+              <h2 className="quiet-hours-title" id="general-quiet-title">{t("定时免打扰")}</h2>
+              <p id="general-quiet-description">{t("只暂停桌面通知，结束后合并推送摘要，已批准动作照常执行")}</p>
+            </div>
           </div>
-          <label className="settings-toggle">
-            <input
-              type="checkbox"
-              checked={enabled}
-              onChange={(event) => setEnabled(event.target.checked)}
-            />
-            <span>{enabled ? t("已开启") : t("已关闭")}</span>
-          </label>
+          <ToggleSwitch
+            id="general-quiet-enabled"
+            aria-labelledby="general-quiet-title"
+            aria-describedby="general-quiet-description"
+            checked={enabled}
+            disabled={busy}
+            onChange={(next) => void toggle(next)}
+          />
         </div>
-        <div className="setting-choice-row">
-          <div className="setting-copy">
-            <div className="field-label">{t("从")}</div>
+        {enabled ? (
+          <div className="quiet-hours-body">
+            <div className="quiet-hours-times">
+              <div className="quiet-hours-field">
+                <label htmlFor="general-quiet-start">{t("开始")}</label>
+                <input
+                  id="general-quiet-start"
+                  className="text-input"
+                  type="time"
+                  aria-label={t("开始时间")}
+                  value={start}
+                  disabled={busy}
+                  aria-invalid={problem ? true : undefined}
+                  aria-describedby={problem ? "general-quiet-error" : undefined}
+                  onChange={(event) => updateStart(event.currentTarget.value)}
+                />
+              </div>
+              <span className="quiet-hours-separator" aria-hidden="true">→</span>
+              <div className="quiet-hours-field">
+                <label htmlFor="general-quiet-end">{t("结束")}</label>
+                <input
+                  id="general-quiet-end"
+                  className="text-input"
+                  type="time"
+                  aria-label={t("结束时间")}
+                  value={end}
+                  disabled={busy}
+                  aria-invalid={problem ? true : undefined}
+                  aria-describedby={problem ? "general-quiet-error" : undefined}
+                  onChange={(event) => updateEnd(event.currentTarget.value)}
+                />
+                {crossesMidnight ? <span className="quiet-hours-next-day">{t("次日")}</span> : null}
+              </div>
+            </div>
+            {problem ? <p className="quiet-hours-error" id="general-quiet-error" role="alert">{problem}</p> : null}
+            {dirty ? (
+              <div className="quiet-hours-actions">
+                <button type="button" className="ghost-button" disabled={savingTimes} onClick={cancelTimes}>
+                  {t("取消")}
+                </button>
+                <button type="button" className="primary-button" disabled={savingTimes} onClick={() => void saveTimes()}>
+                  {t("保存")}
+                </button>
+              </div>
+            ) : null}
           </div>
-          <div className="quiet-hours-times">
-            <input
-              className="text-input"
-              type="time"
-              value={start}
-              disabled={!enabled}
-              onChange={(event) => setStart(event.target.value)}
-            />
-            <span>{t("到")}</span>
-            <input
-              className="text-input"
-              type="time"
-              value={end}
-              disabled={!enabled}
-              onChange={(event) => setEnd(event.target.value)}
-            />
-          </div>
-        </div>
-        <div className="settings-actions settings-form-actions">
-          <button className="primary-button" disabled={saving} onClick={() => void save()}>
-            {saving ? t("保存中…") : t("保存免打扰")}
-          </button>
-        </div>
+        ) : null}
       </div>
     </section>
   );
@@ -197,7 +294,6 @@ export function SettingsView({ section }: { section: SettingsSection }) {
   const [saving, setSaving] = useState(false);
   const [savingRule, setSavingRule] = useState(false);
   const [editingRuleId, setEditingRuleId] = useState<string | null>();
-  const [confirmReset, setConfirmReset] = useState(false);
 
   const rules = [...(bootstrap?.router?.rules ?? [])].sort((a, b) =>
     Number(isFallbackRule(a)) - Number(isFallbackRule(b)) || a.priority - b.priority);
@@ -251,27 +347,6 @@ export function SettingsView({ section }: { section: SettingsSection }) {
       // rpc shows the error. Keep any open draft for a retry.
     } finally {
       setSavingRule(false);
-    }
-  }
-
-  async function seedDemo() {
-    try {
-      await rpc("app.seedDemo", {});
-      await refresh();
-      toast(t("演示数据已载入"), "success");
-    } catch {
-      // handled by rpc
-    }
-  }
-
-  async function reset() {
-    try {
-      await rpc("app.reset", { confirm: true });
-      setConfirmReset(false);
-      await refresh();
-      toast(t("本地数据已重置"), "success");
-    } catch {
-      // handled by rpc
     }
   }
 
@@ -384,31 +459,6 @@ export function SettingsView({ section }: { section: SettingsSection }) {
 
             <ChiefReviewSetting />
             <QuietHoursSetting />
-            <div className="settings-panel">
-              <SettingsDisclosure label={<strong>{t(window.agenta?.remoteId ? "远端数据" : "本地数据")}</strong>} summary={bootstrap?.appVersion}>
-                <dl className="settings-data">
-                  <dt>{t("数据目录")}</dt>
-                  <dd className="settings-data-path">
-                    <code>{bootstrap?.home}</code>
-                    {window.agenta?.openPath && (
-                      <button className="ghost-button" onClick={() => bootstrap && window.agenta?.openPath?.(bootstrap.home)}>
-                        {t("打开")}
-                      </button>
-                    )}
-                  </dd>
-                  <dt>{t("版本")}</dt>
-                  <dd>{bootstrap?.appVersion}</dd>
-                  <dt>{t("连接")}</dt>
-                  <dd>{window.agenta?.remoteId ? "agentad · SSH" : "agentad · 127.0.0.1"}</dd>
-                </dl>
-                <div className="settings-actions">
-                  <button className="ghost-button" onClick={() => void seedDemo()}>{t("载入演示数据")}</button>
-                  <button className="ghost-button danger" onClick={() => setConfirmReset(true)}>
-                    {t("重置本地数据…")}
-                  </button>
-                </div>
-              </SettingsDisclosure>
-            </div>
           </>
         ) : null}
 
@@ -530,26 +580,6 @@ export function SettingsView({ section }: { section: SettingsSection }) {
         ) : null}
       </SettingsPage>
 
-      {section === "general" && confirmReset ? (
-        <Modal
-          title={t("重置本地数据")}
-          onClose={() => setConfirmReset(false)}
-          footer={
-            <>
-              <button className="ghost-button" onClick={() => setConfirmReset(false)}>
-                {t("取消")}
-              </button>
-              <button className="primary-button" onClick={() => void reset()}>
-                {t("确认重置")}
-              </button>
-            </>
-          }
-        >
-          <div style={{ lineHeight: 1.65 }}>
-            {t("会清空 Agent、小组、Todo、会话和收件箱，并重新进入 onboarding。worktree 目录不会自动删除。")}
-          </div>
-        </Modal>
-      ) : null}
     </>
   );
 }

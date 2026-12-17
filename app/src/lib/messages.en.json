@@ -2582,5 +2582,13 @@
   "确认操作": "Confirm action",
   "当前权限未记录，请选择权限。": "The current permission was not recorded. Choose a permission.",
   "本会话允许此命令": "Allow this command for this session",
-  "本会话允许此文件范围": "Allow this file range for this session"
+  "本会话允许此文件范围": "Allow this file range for this session",
+  "定时免打扰": "Scheduled quiet hours",
+  "只暂停桌面通知，结束后合并推送摘要，已批准动作照常执行": "Pauses desktop notifications only. When the window ends, a combined summary is delivered. Approved actions continue as usual.",
+  "结束": "End",
+  "次日": "Next day",
+  "开始时间": "Start time",
+  "结束时间": "End time",
+  "请填写开始和结束时间": "Enter a start and end time.",
+  "开始和结束时间不能相同": "Start and end times must be different."
 }
