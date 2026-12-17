@@ -409,7 +409,7 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
           <p className="agent-permission-note settings-row-meta">{t("已保存的默认审批模式不受当前运行时支持，请重新选择。")}</p>
         ) : null}
         {supportsNativeFullAccess ? (
-          <p className="agent-permission-note settings-row-meta">{t("完全访问仅在新建对话时选择，不能热切换，也不作为 Agent 默认值。")}</p>
+          <p className="agent-permission-note settings-row-meta">{t("原生完全访问可在空闲会话底栏切换，不作为 Agent 默认值。")}</p>
         ) : null}
       </div>
       {agent.systemPrompt ? (
@@ -938,7 +938,7 @@ export function AgentFormModal({
           </>
         ) : null}
         {(runtime === "antigravity" || runtime === "dsh") && supportsNativeFullAccess ? (
-          <p className="agent-form-help">{t("完全访问仅在新建对话时选择，不能热切换，也不作为 Agent 默认值。")}</p>
+          <p className="agent-form-help">{t("原生完全访问可在空闲会话底栏切换，不作为 Agent 默认值。")}</p>
         ) : null}
       </div>
       <div className="agent-form-permissions">

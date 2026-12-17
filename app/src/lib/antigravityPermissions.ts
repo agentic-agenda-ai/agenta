@@ -1,8 +1,9 @@
-import type { AgentPermissions, GroupPermissions } from "../protocol";
+import type { AgentPermissions, GroupPermissions, Session } from "../protocol";
 import { t } from "./i18n";
 
-// Startup-only Antigravity flag reported by a new-conversation catalog. It is
-// never a per-session hot switch and never an Agent default.
+// Launch-time Antigravity flag reported by the catalog. It is never a per-session
+// hot switch and never an Agent default; idle sessions toggle it by reconnecting
+// the original native conversation.
 export const NATIVE_FULL_ACCESS = "native-full-access";
 
 export type NativeModeChoice = {
@@ -39,8 +40,8 @@ export function nativeModeDescription(
 ): string {
   if (choice.value === NATIVE_FULL_ACCESS) {
     return options.existingSession
-      ? t("使用跳过权限确认的参数启动，需新建会话，不能热切换。")
-      : t("需新建会话；启动后不能热切换，也不会从旧设置自动提升。");
+      ? t("跳过权限确认运行。")
+      : t("以跳过权限确认的参数启动。");
   }
   const description = choice.description?.trim();
   if (description) return t(description);
@@ -67,6 +68,23 @@ export function nativeModeDescription(
 
 export function isElevatedMode(value: string | undefined): boolean {
   return value === "full-access" || value === NATIVE_FULL_ACCESS;
+}
+
+// Both the footer and the slash menu use the same gate for launch-time changes.
+export function nativeReconnectBlockedReason(
+  session: Pick<Session, "id" | "status" | "nativeSessionId" | "pendingApproval"> | undefined,
+  hasPendingQuestion: boolean,
+  modeSelectorReady: boolean,
+): string | undefined {
+  if (!session) return undefined;
+  if (session.pendingApproval || hasPendingQuestion || session.status === "waiting_approval") {
+    return t("请先处理当前审批或提问");
+  }
+  if (session.status === "starting" || session.status === "running") return t("请先结束回合");
+  if (session.id.endsWith("-space-worker")) return t("共享会话不能重连原会话");
+  if (!session.nativeSessionId?.trim()) return t("原会话缺少可恢复的运行时标识");
+  if (!["waiting_input", "interrupted", "failed"].includes(session.status)) return t("会话状态不支持重连原会话");
+  if (!modeSelectorReady) return t("权限模式选择器尚未就绪");
 }
 
 export function effectivePermissions(

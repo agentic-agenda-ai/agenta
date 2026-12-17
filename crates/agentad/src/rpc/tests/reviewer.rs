@@ -438,7 +438,7 @@ async fn switched_stopped_antigravity_session_without_reported_mode_rejects_choi
     )
     .await
     .unwrap_err();
-    assert!(launch_only.message.contains("新建会话"));
+    assert!(launch_only.message.contains("没有可恢复的原生会话"));
     let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
     assert!(saved.acp_options.is_none());
     cleanup(state).await;
@@ -898,7 +898,7 @@ async fn native_full_access_is_launch_only_and_not_inherited() {
     )
     .await
     .unwrap_err();
-    assert!(enter.message.contains("新建会话"));
+    assert!(enter.message.contains("只能通过 mode"));
     let exit = dispatch(
         &state,
         "session.configureAcpOption",
@@ -1415,7 +1415,7 @@ for line in sys.stdin:
     )
     .await
     .unwrap_err();
-    assert!(launch_only.message.contains("新建会话"));
+    assert!(launch_only.message.contains("只能通过 mode"));
 
     consumer.abort();
     cleanup(state).await;
@@ -1479,4 +1479,416 @@ async fn latest_reported_composer_mode_choices_win_over_older_events() {
         selection.config_id == "tool-mode" && selection.value == "plan"
     }));
     cleanup(state).await;
+}
+
+#[cfg(unix)]
+mod native_antigravity {
+    use super::*;
+    use agenta_protocol::RuntimeInfo;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    const NATIVE_ID: &str = "ag-native-reconnect";
+
+    struct Fixture {
+        agent_id: String,
+        group_id: String,
+        dir: PathBuf,
+        log: PathBuf,
+    }
+
+    impl Fixture {
+        fn marker(&self, name: &str) -> PathBuf {
+            self.dir.join(name)
+        }
+    }
+
+    async fn setup() -> (AppState, Fixture, tokio::task::JoinHandle<()>) {
+        let (state, events) = fixture_with_events().await;
+        let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+        let dir = state.home.join("native-antigravity");
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let (bin, log) = (dir.join("antigravity"), dir.join("events.jsonl"));
+        let script = r#"#!/usr/bin/env python3
+import json, os, sys
+BASE = os.path.dirname(os.path.abspath(__file__))
+LOG = os.path.join(BASE, "events.jsonl")
+NATIVE_ID = "__NATIVE_ID__"
+MODES, EFFORTS = ("default", "accept-edits", "auto", "plan"), ("low", "high")
+model, effort, mode = "gemini-4-neon", "high", "default"
+def log(event, **fields):
+    with open(LOG, "a") as f:
+        f.write(json.dumps({"event": event, "pid": os.getpid(), **fields}) + "\n")
+def send(value):
+    print(json.dumps(value), flush=True)
+def marker(name):
+    return os.path.exists(os.path.join(BASE, name))
+def options():
+    rows = [("mode", mode, MODES), ("thought_level", effort, EFFORTS),
+            ("model", model, ("gemini-4-neon",))]
+    return [{"id": cid, "category": cid, "type": "select", "currentValue": cur,
+             "options": [{"value": v, "name": v} for v in vals]} for cid, cur, vals in rows]
+args = sys.argv[1:]
+if "--help" in args:
+    flag = not marker("no-flag")
+    print("  --dangerously-skip-permissions    Skip prompts" if flag else "Usage: antigravity acp")
+    log("help", args=args, supported=flag)
+    sys.exit(0)
+log("start", args=args)
+for line in sys.stdin:
+    if not line.strip(): continue
+    req = json.loads(line)
+    method, rid, params = req.get("method"), req.get("id"), req.get("params", {})
+    log("request", method=method, **{k: params[k] for k in ("sessionId", "configId", "value") if k in params})
+    if method == "initialize":
+        caps = {"sessionCapabilities": {"resume": {}}} if not marker("no-resume") else {}
+        result = {"protocolVersion": 1, "agentCapabilities": caps}
+    elif method in ("session/new", "session/resume"):
+        if method == "session/resume" and marker("fail-resume"):
+            send({"id": rid, "error": {"code": -32000, "message": "resume failed"}})
+            sys.exit(0)
+        result = {"sessionId": params.get("sessionId", NATIVE_ID), "configOptions": options()}
+    elif method == "session/set_config_option":
+        cid, val = params["configId"], params["value"]
+        if cid == "mode" and val in MODES: mode = val
+        elif cid == "thought_level" and val in EFFORTS: effort = val
+        elif cid == "model" and val == "gemini-4-neon": model = val
+        else:
+            send({"id": rid, "error": {"code": -32602, "message": "unsupported option"}})
+            continue
+        result = {"configOptions": options()}
+    elif method == "session/prompt":
+        result = {"stopReason": "end_turn"}
+    elif method == "session/close":
+        break
+    else:
+        send({"id": rid, "error": {"code": -32601, "message": "method not found"}})
+        continue
+    send({"id": rid, "result": result})
+"#
+        .replace("__NATIVE_ID__", NATIVE_ID);
+        tokio::fs::write(&bin, script).await.unwrap();
+        tokio::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).await.unwrap();
+        let patch = json!({"runtimeConfig": {"antigravity": {"binaryPath": bin}}});
+        dispatch(&state, "settings.update", Some(patch)).await.unwrap();
+        let info: RuntimeInfo = serde_json::from_value(json!({
+            "checkedAt": chrono::Utc::now(), "kind": "antigravity", "name": "Antigravity",
+            "available": true, "loggedIn": true, "authStatus": "authenticated",
+            "adapterReady": true, "path": bin, "detail": "",
+            "models": [{"id": "gemini-4-neon", "name": "Gemini 4 Neon", "description": "",
+                        "isDefault": true, "efforts": ["low", "high"], "defaultEffort": "high"}],
+            "capabilities": {"streaming": true, "approvals": true, "interrupt": true,
+                             "resume": false, "plan": true, "mcp": true, "images": false}
+        }))
+        .unwrap();
+        *state.runtimes.write().await = vec![info];
+        let mut agent = service::default_agent(RuntimeKind::Antigravity, "gemini-4-neon", Effort::High, "AG");
+        agent.permissions.can_network = true;
+        state.store.save_agent(&agent).await.unwrap();
+        let group = service::default_group(&agent.id);
+        state.store.save_group(&group).await.unwrap();
+        state.store.save_membership(&service::default_membership(&agent.id, &group.id)).await.unwrap();
+        // Seed the legacy Gemini directory so the native launcher never reads real ~/.gemini.
+        let legacy = state.home.join("runtimes/antigravity").join(&agent.id);
+        for dir in ["config", "skills", "antigravity-cli/skills", "antigravity/skills"] {
+            tokio::fs::create_dir_all(legacy.join(dir)).await.unwrap();
+        }
+        for file in ["settings.json", "antigravity-cli/settings.json"] {
+            tokio::fs::write(legacy.join(file), "{}").await.unwrap();
+        }
+        for root in ["antigravity-cli", "antigravity"] {
+            for file in ["antigravity_state.pbtxt", "jetski_state.pbtxt", "installation_id"] {
+                tokio::fs::write(legacy.join(root).join(file), "").await.unwrap();
+            }
+        }
+        (state, Fixture { agent_id: agent.id, group_id: group.id, dir, log }, consumer)
+    }
+
+    async fn stored(state: &AppState, id: &str) -> Session {
+        state.store.get_session(id).await.unwrap().unwrap()
+    }
+
+    async fn launch_native_session(state: &AppState, fixture: &Fixture, full_access: bool,
+        updates: &mut broadcast::Receiver<ServerEvent>) -> Session {
+        let mut acp_options = vec![json!({"configId": "thought_level", "value": "high"})];
+        if full_access { acp_options.push(json!({"configId": "mode", "value": "native-full-access"})); }
+        let params = json!({
+            "agentId": fixture.agent_id, "groupId": fixture.group_id,
+            "temporaryWorkspace": true, "initialPrompt": "hello", "acpOptions": acp_options,
+        });
+        let created = launch(state, params).await.unwrap();
+        let ready = wait_for_input(updates, &created.id).await;
+        assert_eq!(ready.native_session_id.as_deref(), Some(NATIVE_ID));
+        ready
+    }
+
+    async fn configure_mode(state: &AppState, id: &str, config_id: &str, value: &str) -> Result<Session, RpcError> {
+        let params = json!({"sessionId": id, "configId": config_id, "value": value});
+        let updated = dispatch(state, "session.configureAcpOption", Some(params)).await?;
+        Ok(serde_json::from_value(updated).unwrap())
+    }
+
+    async fn reject(state: &AppState, id: &str, value: &str) -> RpcError {
+        configure_mode(state, id, "mode", value).await.unwrap_err()
+    }
+
+    async fn switch(state: &AppState, updates: &mut broadcast::Receiver<ServerEvent>,
+        session: &Session, value: &str) -> Session {
+        let updated = configure_mode(state, &session.id, "mode", value).await.unwrap();
+        assert_eq!(updated.native_session_id.as_deref(), Some(NATIVE_ID));
+        assert_mode(&updated, value);
+        let ready = wait_for_native_session_event(updates, &session.id).await;
+        assert_eq!(ready.status, SessionStatus::WaitingInput);
+        assert_mode(&ready, value);
+        assert!(state.runtime_manager.is_running(&session.id).await);
+        ready
+    }
+
+    async fn wait_for_native_session_event(updates: &mut broadcast::Receiver<ServerEvent>, id: &str) -> Session {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut saw = false;
+            loop {
+                match updates.recv().await {
+                    Ok(ServerEvent::SessionEvent { event }) if event.session_id == id
+                        && event.data.as_ref().and_then(|d| d.get("nativeSessionId")).and_then(Value::as_str) == Some(NATIVE_ID) => saw = true,
+                    Ok(ServerEvent::SessionUpserted { session }) if saw && session.id == id => return session,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => panic!("broadcast closed"),
+                }
+            }
+        }).await.unwrap()
+    }
+
+    async fn read_log(log: &Path) -> Vec<Value> {
+        let text = tokio::fs::read_to_string(log).await.unwrap_or_default();
+        text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
+    }
+
+    fn starts(entries: &[Value]) -> Vec<&Value> {
+        entries.iter().filter(|entry| entry["event"].as_str() == Some("start")).collect()
+    }
+
+    fn has_flag(start: &Value) -> bool {
+        start["args"].as_array().is_some_and(|args| {
+            args.iter().any(|arg| arg.as_str() == Some("--dangerously-skip-permissions"))
+        })
+    }
+
+    fn requests_for<'a>(entries: &'a [Value], start: &Value) -> Vec<&'a Value> {
+        let pid = start["pid"].as_u64().unwrap();
+        entries.iter().filter(|entry| entry["event"].as_str() == Some("request") && entry["pid"].as_u64() == Some(pid)).collect()
+    }
+
+    fn prompt_count(entries: &[Value]) -> usize {
+        entries.iter().filter(|entry| entry["method"].as_str() == Some("session/prompt")).count()
+    }
+
+    fn assert_reconnect(log: &[Value], index: usize, flag: bool, mode: Option<&str>) {
+        let starts = starts(log);
+        let start = starts.get(index).unwrap_or_else(|| panic!("missing reconnect: {log:?}"));
+        assert_eq!(has_flag(start), flag, "{start}");
+        let requests = requests_for(log, start);
+        assert!(requests.iter().any(|r| r["method"].as_str() == Some("session/resume")
+            && r["sessionId"].as_str() == Some(NATIVE_ID)), "{requests:?}");
+        assert!(requests.iter().all(|r| !matches!(r["method"].as_str(), Some("session/new" | "session/prompt"))), "{requests:?}");
+        if let Some(mode) = mode {
+            assert!(requests.iter().any(|r| r["method"].as_str() == Some("session/set_config_option")
+                && r["configId"].as_str() == Some("mode") && r["value"].as_str() == Some(mode)), "{requests:?}");
+        }
+    }
+
+    fn assert_mode(session: &Session, expected: &str) {
+        let options = session.acp_options.as_ref().expect("ACP options missing");
+        assert!(options.iter().any(|s| s.config_id == "mode" && s.value == expected), "{options:?}");
+        assert!(options.iter().any(|s| s.config_id == "thought_level" && s.value == "high"), "{options:?}");
+        let launch = options.iter().filter(|s| s.value == "native-full-access").count();
+        assert_eq!(launch, usize::from(expected == "native-full-access"));
+    }
+
+    async fn mark_state(state: &AppState, id: &str, status: SessionStatus, turn: Option<&str>, pending: bool) {
+        let mut session = stored(state, id).await;
+        session.status = status;
+        session.turn_id = turn.map(str::to_owned);
+        session.pending_approval = pending.then(|| Box::new(ApprovalRequest {
+            id: "pending-approval".into(), session_id: id.to_owned(), kind: ApprovalKind::Other,
+            title: "Pending tool".into(), detail: String::new(), command: None, cwd: None,
+            options: vec![], elicitation: None, created_at: Utc::now(),
+        }));
+        state.store.save_session(&session).await.unwrap();
+    }
+
+    async fn assert_rejected(state: &AppState, fixture: &Fixture, id: &str, value: &str,
+        needle: &str, options: &Option<Vec<AcpOptionSelection>>, start_count: usize) {
+        let rejected = reject(state, id, value).await;
+        assert_eq!(rejected.code, -32009);
+        assert!(rejected.message.contains(needle), "{}", rejected.message);
+        assert!(state.runtime_manager.is_running(id).await);
+        assert_eq!(&stored(state, id).await.acp_options, options);
+        assert_eq!(starts(&read_log(&fixture.log).await).len(), start_count);
+    }
+
+    async fn assert_blocked(state: &AppState, fixture: &Fixture, id: &str, value: &str,
+        options: &Option<Vec<AcpOptionSelection>>, start_count: usize) {
+        for (status, turn, pending) in [
+            (SessionStatus::Running, Some("active-turn"), false),
+            (SessionStatus::WaitingApproval, Some("active-turn"), true),
+        ] {
+            mark_state(state, id, status, turn, pending).await;
+            assert_rejected(state, fixture, id, value, "", options, start_count).await;
+            let saved = stored(state, id).await;
+            assert_eq!(saved.status, status);
+            assert_eq!(saved.turn_id.as_deref(), turn);
+            assert_eq!(saved.pending_approval.is_some(), pending);
+        }
+    }
+
+    async fn set_group_network(state: &AppState, group_id: &str, allowed: bool) {
+        let mut group = state.store.get_group(group_id).await.unwrap().unwrap();
+        group.permissions.can_network = allowed;
+        state.store.save_group(&group).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn antigravity_native_full_access_switches_in_place() {
+        let (state, fixture, consumer) = setup().await;
+        let mut updates = state.broadcast_tx.subscribe();
+        let session = launch_native_session(&state, &fixture, false, &mut updates).await;
+        assert_mode(&session, "default");
+        let mut switches = state.broadcast_tx.subscribe();
+        for (index, (value, flag, mode)) in [
+            (1, ("native-full-access", true, None)),
+            (2, ("default", false, Some("default"))),
+            (3, ("native-full-access", true, None)),
+            (4, ("auto", false, Some("auto"))),
+        ] {
+            switch(&state, &mut switches, &session, value).await;
+            assert_reconnect(&read_log(&fixture.log).await, index, flag, mode);
+        }
+        let log = read_log(&fixture.log).await;
+        assert_eq!(starts(&log).len(), 5);
+        assert_eq!(prompt_count(&log), 1);
+        let saved = stored(&state, &session.id).await;
+        assert_eq!(saved.native_session_id.as_deref(), Some(NATIVE_ID));
+        assert_mode(&saved, "auto");
+        consumer.abort();
+        cleanup(state).await;
+    }
+
+    #[tokio::test]
+    async fn antigravity_native_full_access_switch_does_not_stop_busy_or_pending_session() {
+        let (state, fixture, consumer) = setup().await;
+        let mut updates = state.broadcast_tx.subscribe();
+        let session = launch_native_session(&state, &fixture, false, &mut updates).await;
+        let mut switches = state.broadcast_tx.subscribe();
+        let original = stored(&state, &session.id).await.acp_options;
+        assert_blocked(&state, &fixture, &session.id, "native-full-access", &original, 1).await;
+        mark_state(&state, &session.id, SessionStatus::WaitingInput, None, false).await;
+        switch(&state, &mut switches, &session, "native-full-access").await;
+        let launch = stored(&state, &session.id).await.acp_options;
+        assert_blocked(&state, &fixture, &session.id, "default", &launch, 2).await;
+        mark_state(&state, &session.id, SessionStatus::WaitingInput, None, false).await;
+        switch(&state, &mut switches, &session, "default").await;
+        consumer.abort();
+        cleanup(state).await;
+    }
+
+    #[tokio::test]
+    async fn antigravity_native_full_access_reconnect_failure_preserves_saved_mode() {
+        for (initial, target, flag) in [(false, "native-full-access", true), (true, "default", false)] {
+            let (state, fixture, consumer) = setup().await;
+            let mut updates = state.broadcast_tx.subscribe();
+            let session = launch_native_session(&state, &fixture, initial, &mut updates).await;
+            let before = stored(&state, &session.id).await;
+            assert_mode(&before, if initial { "native-full-access" } else { "default" });
+            tokio::fs::write(fixture.marker("fail-resume"), b"1").await.unwrap();
+            let rejected = reject(&state, &session.id, target).await;
+            assert_eq!(rejected.code, -32009);
+            assert!(rejected.message.contains("切换权限模式失败"), "{}", rejected.message);
+            let saved = stored(&state, &session.id).await;
+            assert_eq!((saved.acp_options, saved.status, saved.native_session_id),
+                (before.acp_options, before.status, before.native_session_id));
+            let log = read_log(&fixture.log).await;
+            assert_reconnect(&log, 1, flag, None);
+            assert_eq!(starts(&log).len(), 2);
+            assert_eq!(prompt_count(&log), 1);
+            consumer.abort();
+            cleanup(state).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn antigravity_native_full_access_switch_rejects_unsupported_or_unrestricted() {
+        let (state, fixture, consumer) = setup().await;
+        let mut updates = state.broadcast_tx.subscribe();
+        let session = launch_native_session(&state, &fixture, false, &mut updates).await;
+        let mut switches = state.broadcast_tx.subscribe();
+        let before = stored(&state, &session.id).await;
+
+        let mut missing = before.clone();
+        missing.native_session_id = None;
+        state.store.save_session(&missing).await.unwrap();
+        assert_rejected(&state, &fixture, &session.id, "native-full-access", "可恢复的原生会话", &before.acp_options, 1).await;
+        state.store.save_session(&before).await.unwrap();
+
+        tokio::fs::write(fixture.marker("no-flag"), b"1").await.unwrap();
+        assert_rejected(&state, &fixture, &session.id, "native-full-access", "不支持", &before.acp_options, 1).await;
+        tokio::fs::remove_file(fixture.marker("no-flag")).await.unwrap();
+
+        set_group_network(&state, &fixture.group_id, false).await;
+        assert_rejected(&state, &fixture, &session.id, "native-full-access", "权限", &before.acp_options, 1).await;
+        set_group_network(&state, &fixture.group_id, true).await;
+        switch(&state, &mut switches, &session, "native-full-access").await;
+
+        let launch = stored(&state, &session.id).await.acp_options;
+        set_group_network(&state, &fixture.group_id, false).await;
+        assert_rejected(&state, &fixture, &session.id, "auto", "权限", &launch, 2).await;
+        switch(&state, &mut switches, &session, "default").await;
+        assert_reconnect(&read_log(&fixture.log).await, 2, false, Some("default"));
+
+        set_group_network(&state, &fixture.group_id, true).await;
+        tokio::fs::write(fixture.marker("no-resume"), b"1").await.unwrap();
+        let rejected = reject(&state, &session.id, "native-full-access").await;
+        assert_eq!(rejected.code, -32009);
+        assert!(rejected.message.contains("恢复能力"), "{}", rejected.message);
+        let saved = stored(&state, &session.id).await;
+        assert_eq!((saved.acp_options, saved.status, saved.native_session_id),
+            (before.acp_options, before.status, before.native_session_id));
+        let log = read_log(&fixture.log).await;
+        let starts = starts(&log);
+        assert_eq!(starts.len(), 4);
+        assert!(has_flag(starts[3]), "{}", starts[3]);
+        assert!(requests_for(&log, starts[3]).iter().all(|r| !matches!(r["method"].as_str(), Some("session/new" | "session/prompt"))));
+        assert_eq!(prompt_count(&log), 1);
+        consumer.abort();
+        cleanup(state).await;
+    }
+
+    #[tokio::test]
+    async fn dsh_cannot_spoof_antigravity_native_full_access() {
+        let state = fixture().await;
+        let (group, member) = team(&state, "DSH", Vec::new()).await;
+        let mut session = launch(&state, json!({
+            "agentId": member.agent_id, "groupId": group.id, "temporaryWorkspace": true,
+        })).await.unwrap();
+        assert!(state.runtime_manager.is_running(&session.id).await);
+        let default = Some(vec![AcpOptionSelection { config_id: "mode".into(), value: "default".into() }]);
+        session.runtime = RuntimeKind::Dsh;
+        session.status = SessionStatus::WaitingInput;
+        session.native_session_id = Some("dsh-native".into());
+        session.acp_options = default.clone();
+        state.store.save_session(&session).await.unwrap();
+        append_composer(&state, &session.id, json!({
+            "permissionMode": "default", "permissionModeConfigId": "mode",
+            "options": [{"id": "mode", "category": "mode", "currentValue": "default",
+                         "choices": [{"value": "default"}, {"value": "native-full-access"}]}],
+        })).await;
+        let rejected = reject(&state, &session.id, "native-full-access").await;
+        assert_eq!(rejected.code, -32009);
+        assert!(rejected.message.contains("仅适用于 Antigravity"), "{}", rejected.message);
+        assert!(state.runtime_manager.is_running(&session.id).await);
+        let saved = stored(&state, &session.id).await;
+        assert_eq!((saved.runtime, saved.native_session_id.as_deref(), saved.acp_options),
+            (RuntimeKind::Dsh, Some("dsh-native"), default));
+        cleanup(state).await;
+    }
 }

@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { AcpOptionSelection, Agent, ConversationCatalogParams, RuntimeKind, Session, SessionEvent } from "../protocol";
-import { isElevatedMode, NATIVE_FULL_ACCESS } from "../lib/antigravityPermissions";
+import { nativeReconnectBlockedReason, isElevatedMode, NATIVE_FULL_ACCESS } from "../lib/antigravityPermissions";
 import { useApp } from "../state";
 
 export type NativeCommand = { name: string; description: string; inputHint?: string };
@@ -65,7 +65,7 @@ function hasAuthorizedLaunchMode(options: readonly AcpOptionSelection[] | null |
 export function useAcpConversation(
   session: Session | undefined, agent: Agent | undefined, events: SessionEvent[] | undefined,
   workspaceId: string | undefined, todoId: string | undefined, groupId: string | undefined, connected: boolean,
-  preferAgentPreset: boolean, runtimeOverride?: RuntimeKind,
+  preferAgentPreset: boolean, runtimeOverride?: RuntimeKind, hasPendingQuestion = false,
 ) {
   const { rpc } = useApp();
   const agentId = session?.agentId ?? agent?.id;
@@ -75,7 +75,9 @@ export function useAcpConversation(
   const projectKey = `agenta.acp.default:${runtime}:${agentId}:${workspaceId}`;
   const [response, setResponse] = useState<{ key: string; catalog: NativeCatalog }>();
   const [draft, setDraft] = useState<{ key: string; choices: Preferences }>();
-  const [pending, setPending] = useState(false);
+  const [pendingSessionId, setPendingSessionId] = useState<string>();
+  const pendingRef = useRef<string | null>(null);
+  const pending = Boolean(session && pendingSessionId === session.id);
   const catalog = response?.key === key ? response.catalog : undefined;
   const reportedOptions = useMemo(() => {
     if (!session || !events?.length) return undefined;
@@ -97,13 +99,22 @@ export function useAcpConversation(
     }
   }, [events, session?.id, runtime]);
   const hasReportedOptions = Boolean(session && reportedOptions?.length);
-  const sessionLaunchFullAccess = useMemo(
-    () => hasAuthorizedLaunchMode(session?.acpOptions),
-    [session?.id, session?.acpOptions],
+  const sessionLaunchFullAccess = hasAuthorizedLaunchMode(session?.acpOptions);
+  // Reconnecting launch-time full access requires the live session to have
+  // reported its own real `mode` selector, not just a catalog probe.
+  const reportedModeSelectorReady = Boolean(
+    session && reportedOptions?.some(
+      (entry) => entry.category === "mode" && entry.id === "mode"
+        && Array.isArray(entry.choices) && entry.choices.length > 0,
+    ),
   );
+  const reconnectBlockedReason = runtime === "antigravity"
+    ? nativeReconnectBlockedReason(session, hasPendingQuestion, reportedModeSelectorReady)
+    : undefined;
   const nativeOptions = useMemo(() => {
     const rawOptions = (hasReportedOptions ? reportedOptions : undefined) ?? catalog?.options ?? [];
     if (runtime !== "antigravity" && runtime !== "dsh") return rawOptions;
+    const catalogMode = catalog?.options?.find((entry) => entry.category === "mode");
     return rawOptions.map((option) => {
       if (option.category !== "mode") return option;
       let choices = option.choices.map((choice) => ({ ...choice }));
@@ -119,46 +130,38 @@ export function useAcpConversation(
         }
         return option;
       }
-      const launchFullAccess = sessionLaunchFullAccess
+      const sessionSelectedMode = session.acpOptions?.find((selection) => selection.configId === option.id)?.value;
+      // Only a confirmed launch or a matching live selector and catalog may
+      // expose the reserved flag. Prefer the provider's own full-access mode.
+      const launched = runtime === "antigravity" && (sessionLaunchFullAccess
         || reportedPermissionMode === NATIVE_FULL_ACCESS
-        || (!reportedPermissionMode && option.currentValue === NATIVE_FULL_ACCESS);
-      if (!hasReportedOptions) {
-        // A catalog describes a new conversation. An existing session may only
-        // report startup-only full access as its own current mode.
-        if (launchFullAccess) {
-          if (!choices.some((choice) => choice.value === NATIVE_FULL_ACCESS)) {
-            choices = [...choices, { value: NATIVE_FULL_ACCESS, name: "完全访问" }];
-          }
-          choices = choices.map((choice) => choice.value === NATIVE_FULL_ACCESS
-            ? choice : { ...choice, disabled: true });
-          return { ...option, currentValue: NATIVE_FULL_ACCESS, choices };
-        }
-        return {
-          ...option,
-          currentValue: undefined,
-          choices: choices.filter((choice) => choice.value !== NATIVE_FULL_ACCESS),
-        };
+        || (!reportedPermissionMode && hasReportedOptions && option.currentValue === NATIVE_FULL_ACCESS));
+      const launchAvailable = runtime === "antigravity" && reportedModeSelectorReady
+        && option.id === "mode" && catalogMode?.id === "mode"
+        && catalogMode.choices.some((choice) => choice.value === NATIVE_FULL_ACCESS)
+        && ![...choices, ...catalogMode.choices].some((choice) => choice.value === "full-access");
+      choices = choices.filter((choice) => choice.value !== NATIVE_FULL_ACCESS);
+      if (launched || launchAvailable) {
+        choices.push({ value: NATIVE_FULL_ACCESS, name: "完全访问" });
       }
-      if (launchFullAccess) {
-        if (!choices.some((choice) => choice.value === NATIVE_FULL_ACCESS)) {
-          choices = [...choices, { value: NATIVE_FULL_ACCESS, name: "完全访问" }];
-        }
-        choices = choices.map((choice) => choice.value === NATIVE_FULL_ACCESS
-          ? choice : { ...choice, disabled: true });
-        return { ...option, currentValue: NATIVE_FULL_ACCESS, choices };
-      }
-      const validValue = (value: string | undefined) => Boolean(value && choices.some((choice) => choice.value === value));
-      const reportedCurrent = validValue(reportedPermissionMode) ? reportedPermissionMode : undefined;
-      const nativeCurrent = validValue(option.currentValue) ? option.currentValue : undefined;
-      const effectiveCurrent = reportedCurrent ?? nativeCurrent
+
+      const validChoice = (value: string | undefined) => Boolean(value && choices.some((choice) => choice.value === value));
+      const reportedCurrent = validChoice(reportedPermissionMode) ? reportedPermissionMode : undefined;
+      const reportedOptionCurrent = hasReportedOptions && validChoice(option.currentValue) ? option.currentValue : undefined;
+      const sessionCurrent = validChoice(sessionSelectedMode) ? sessionSelectedMode : undefined;
+      const currentValue = (launched ? NATIVE_FULL_ACCESS : undefined)
+        ?? reportedCurrent
+        ?? reportedOptionCurrent
+        ?? sessionCurrent
         ?? (choices.length === 1 && choices[0].value === NATIVE_FULL_ACCESS ? NATIVE_FULL_ACCESS : undefined);
-      choices = effectiveCurrent === NATIVE_FULL_ACCESS
-        ? choices.map((choice) => choice.value === NATIVE_FULL_ACCESS ? choice : { ...choice, disabled: true })
-        : choices.map((choice) => choice.value === NATIVE_FULL_ACCESS ? { ...choice, disabled: true } : choice);
-      return { ...option, currentValue: effectiveCurrent, choices };
+      if (reconnectBlockedReason) {
+        choices = choices.map((choice) => (choice.value === NATIVE_FULL_ACCESS) !== launched
+          ? { ...choice, disabled: true } : choice);
+      }
+      return { ...option, currentValue, choices };
     });
-  }, [reportedOptions, hasReportedOptions, catalog?.options, runtime, session, sessionLaunchFullAccess, reportedPermissionMode,
-    agent?.antigravityPermissionMode, agent?.dshPermissionMode]);
+  }, [reportedOptions, hasReportedOptions, catalog?.options, runtime, session, reportedPermissionMode, reconnectBlockedReason,
+    sessionLaunchFullAccess, reportedModeSelectorReady, agent?.antigravityPermissionMode, agent?.dshPermissionMode]);
   const remembered = useMemo(() => {
     return supported && workspaceId && !preferAgentPreset
       ? readChoicePreferences<Preferences>(projectKey) ?? {} : {};
@@ -176,14 +179,22 @@ export function useAcpConversation(
     return option.choices.some((entry) => entry.value === value && !entry.disabled);
   });
   const mode = nativeOptions.find((option) => option.category === "mode");
-  if (mode && reportedPermissionMode && mode.choices.some((choice) => choice.value === reportedPermissionMode)) {
+  const reportedModeOverrides = Boolean(
+    mode && reportedPermissionMode
+    && (!sessionLaunchFullAccess || reportedPermissionMode === NATIVE_FULL_ACCESS)
+    && mode.choices.some((choice) => choice.value === reportedPermissionMode),
+  );
+  if (mode && reportedModeOverrides && reportedPermissionMode) {
     const index = choices.findIndex((choice) => choice.configId === mode.id);
     const selection = { configId: mode.id, value: reportedPermissionMode };
     if (index < 0) choices.push(selection);
     else choices[index] = selection;
   }
 
-  const shouldFetchCatalog = supported && (!session || (events !== undefined && !reportedOptions?.length));
+  // Existing Antigravity sessions also need the catalog's real choices to know
+  // whether the runtime can reconnect the original conversation with launch-time
+  // full access. DSH keeps its existing lazy fetch.
+  const shouldFetchCatalog = supported && (!session || runtime === "antigravity" || (events !== undefined && !reportedOptions?.length));
   useEffect(() => {
     if (!shouldFetchCatalog || !agentId || !connected) return;
     let active = true;
@@ -199,36 +210,56 @@ export function useAcpConversation(
   }, [shouldFetchCatalog, agent?.runtime, runtime, agentId, connected, key, workspaceId, groupId, todoId, rpc]);
 
   async function chooseModel(modelId: string) {
-    if (pending) return;
+    if (session && pendingRef.current === session.id) return;
     if (!session) {
       setDraft({ key, choices: { model: modelId, options: choices } });
     } else {
-      setPending(true);
+      const targetSessionId = session.id;
+      pendingRef.current = targetSessionId;
+      setPendingSessionId(targetSessionId);
       try {
         const option = nativeOptions.find((option) => option.category === "model" &&
           option.choices.some((entry) => entry.value === modelId));
         if (option) {
-          await rpc("session.configureAcpOption", { sessionId: session.id, configId: option.id, value: modelId });
+          await rpc("session.configureAcpOption", { sessionId: targetSessionId, configId: option.id, value: modelId });
         } else {
-          await rpc("session.configureAcpModel", { sessionId: session.id, modelId });
+          await rpc("session.configureAcpModel", { sessionId: targetSessionId, modelId });
         }
       } catch { /* The RPC client displays the error. */ }
-      finally { setPending(false); }
+      finally {
+        if (pendingRef.current === targetSessionId) {
+          pendingRef.current = null;
+          setPendingSessionId(undefined);
+        }
+      }
     }
   }
 
   async function chooseOption(configId: string, value: string) {
-    if (pending || !nativeOptions.some((option) =>
-      option.id === configId && option.choices.some((choice) => choice.value === value && !choice.disabled))) return;
+    if (session && pendingRef.current === session.id) return false;
+    const option = nativeOptions.find((entry) => entry.id === configId);
+    if (!option || option.category === "model"
+      || !option.choices.some((choice) => choice.value === value && !choice.disabled)) return false;
+    if (session && choices.some((choice) => choice.configId === configId && choice.value === value)) return true;
     const next = [...choices.filter((choice) => choice.configId !== configId), { configId, value }];
     if (!session) {
       setDraft({ key, choices: { model, options: next } });
-    } else {
-      setPending(true);
-      try {
-        await rpc("session.configureAcpOption", { sessionId: session.id, configId, value });
-      } catch { /* The RPC client displays the error. */ }
-      finally { setPending(false); }
+      return true;
+    }
+    if (!connected) return false;
+    const targetSessionId = session.id;
+    pendingRef.current = targetSessionId;
+    setPendingSessionId(targetSessionId);
+    try {
+      await rpc("session.configureAcpOption", { sessionId: targetSessionId, configId, value });
+      return true;
+    } catch { /* The RPC client displays the error. */
+      return false;
+    } finally {
+      if (pendingRef.current === targetSessionId) {
+        pendingRef.current = null;
+        setPendingSessionId(undefined);
+      }
     }
   }
 
@@ -240,7 +271,7 @@ export function useAcpConversation(
   }
 
   return {
-    catalog, model, choices, nativeOptions, pending, chooseModel, chooseOption,
+    catalog, model, choices, nativeOptions, pending, reconnectBlockedReason, chooseModel, chooseOption,
     resetDraft: () => setDraft(undefined),
     saveProjectDefault: (modelId: string | undefined) => writeChoicePreferences(projectKey, {
       model: modelId, options: safeDefaultOptions(),

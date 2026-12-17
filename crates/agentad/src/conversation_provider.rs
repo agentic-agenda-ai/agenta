@@ -23,6 +23,7 @@ use tokio::sync::Mutex;
 const CATALOG_TTL: Duration = Duration::from_secs(45);
 const UNAVAILABLE_TTL: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(18);
+const PERMISSION_SWITCH_TIMEOUT: Duration = Duration::from_secs(40);
 
 #[derive(Default)]
 pub(crate) struct SessionScopeParams<'a> {
@@ -718,7 +719,7 @@ pub(crate) fn validate_initial_acp_options(
         return Ok(());
     }
     if agent.runtime != RuntimeKind::Antigravity || shared {
-        return Err(invalid_params("原生完全访问仅适用于新建的 Antigravity 会话"));
+        return Err(invalid_params("原生完全访问仅适用于个人 Antigravity 会话"));
     }
     if launch_selections.len() != 1
         || launch_selections[0].config_id != "mode"
@@ -926,6 +927,294 @@ fn apply_stopped_mode_selection(
     selections
 }
 
+fn has_any_launch_mode(options: Option<&[AcpOptionSelection]>) -> bool {
+    options.is_some_and(|options| {
+        options
+            .iter()
+            .any(|selection| selection.value == NATIVE_FULL_ACCESS)
+    })
+}
+
+fn real_native_session_id(session: &Session) -> Option<&str> {
+    session
+        .native_session_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+}
+
+fn mode_selector_offers_ordinary_full_access(option: &Value) -> bool {
+    let is_full_access = |value: &Value| {
+        value
+            .as_str()
+            .is_some_and(|value| normalized_mode_value(value) == "fullaccess")
+    };
+    is_full_access(&option["currentValue"])
+        || option["choices"]
+            .as_array()
+            .is_some_and(|choices| choices.iter().any(|choice| is_full_access(&choice["value"])))
+}
+
+fn reported_mode_selector(snapshot: &AcpComposerSnapshot) -> Result<&Value, RpcError> {
+    if snapshot
+        .permission_mode_config_id
+        .as_deref()
+        .is_some_and(|config_id| config_id != "mode")
+    {
+        return Err(conflict(
+            "当前会话的权限模式选择器不是 mode，无法切换启动权限",
+        ));
+    }
+    if snapshot.options.iter().any(|option| {
+        option["category"].as_str() == Some("mode") && option["id"].as_str() != Some("mode")
+    }) {
+        return Err(conflict(
+            "当前会话的权限模式选择器不是 mode，无法切换启动权限",
+        ));
+    }
+    let option = snapshot
+        .options
+        .iter()
+        .find(|option| option["id"].as_str() == Some("mode"))
+        .ok_or_else(|| conflict("会话尚未报告真实的 mode 权限模式选择器，无法切换启动权限"))?;
+    if option["category"].as_str() != Some("mode") {
+        return Err(conflict("mode 不是权限模式选择器，无法切换启动权限"));
+    }
+    if !option["choices"].is_array() {
+        return Err(conflict(
+            "会话尚未报告真实的 mode 权限模式选择器，无法切换启动权限",
+        ));
+    }
+    Ok(option)
+}
+
+fn launch_switch_options(
+    previous: Option<&[AcpOptionSelection]>,
+    target_mode: &str,
+) -> Vec<AcpOptionSelection> {
+    // Native launch-time full access must be the only mode-like selection;
+    // keep the session's other composer options intact.
+    let mut options = Vec::new();
+    for selection in previous.unwrap_or_default() {
+        if selection.config_id == "mode"
+            || selection.value == NATIVE_FULL_ACCESS
+            || looks_like_other_mode(selection)
+        {
+            continue;
+        }
+        push_unique_selection(&mut options, selection);
+    }
+    options.push(AcpOptionSelection {
+        config_id: "mode".into(),
+        value: target_mode.to_owned(),
+    });
+    options
+}
+
+async fn permission_switch_context(
+    state: &AppState,
+    session: &Session,
+    native_id: &str,
+    options: Vec<AcpOptionSelection>,
+) -> Result<RuntimeContext, RpcError> {
+    let mut ctx = crate::rpc::runtime_recovery_context(state, session).await?;
+    // A permission switch only attaches the original native conversation and
+    // must never replay a user, Todo, or memory prompt.
+    ctx.resume_session_id = Some(native_id.to_owned());
+    ctx.send_initial_prompt = false;
+    ctx.initial_prompt = None;
+    ctx.initial_attachments.clear();
+    ctx.require_acp_model = false;
+    ctx.context_notes = None;
+    ctx.history_context = None;
+    ctx.acp_options = options;
+    Ok(ctx)
+}
+
+async fn validate_antigravity_switch_state(
+    state: &AppState,
+    session: &Session,
+    native_id: &str,
+    entering: bool,
+    target_mode: &str,
+) -> Result<(), RpcError> {
+    if session.status == SessionStatus::Archived {
+        return Err(conflict("会话已归档"));
+    }
+    if session.runtime != RuntimeKind::Antigravity {
+        return Err(conflict("原生完全访问切换仅适用于 Antigravity 会话"));
+    }
+    if crate::space_worker::is_shared_session(&session.id) {
+        return Err(conflict("共享会话不支持切换原生完全访问"));
+    }
+    if real_native_session_id(session) != Some(native_id) {
+        return Err(conflict("原生会话已变更，请重试"));
+    }
+    if !matches!(
+        session.status,
+        SessionStatus::WaitingInput | SessionStatus::Interrupted | SessionStatus::Failed
+    ) {
+        return Err(conflict(
+            "请先结束当前回合并处理待审批或提问后再切换权限模式",
+        ));
+    }
+    if session.pending_approval.is_some()
+        || state
+            .runtime_manager
+            .has_pending_approval(&session.id)
+            .await
+        || state.runtime_manager.awaits_user_input(&session.id).await
+    {
+        return Err(conflict("请先处理当前审批或提问后再切换权限模式"));
+    }
+    crate::conversation_queue::ensure_no_delivery(state, &session.id).await?;
+    let permissions = effective_acp_permissions(state, session).await?;
+    if entering {
+        if !(permissions.can_write && permissions.can_run_commands && permissions.can_network) {
+            return Err(conflict("当前 Agent 或小组权限不允许原生完全访问"));
+        }
+        if has_authorized_launch_mode(session.acp_options.as_deref()) {
+            return Err(conflict("当前会话已处于原生完全访问"));
+        }
+        if has_any_launch_mode(session.acp_options.as_deref()) {
+            return Err(conflict(
+                "会话的启动型完全访问记录无效，无法通过会话配置修改",
+            ));
+        }
+    } else {
+        if !has_authorized_launch_mode(session.acp_options.as_deref()) {
+            return Err(conflict("当前会话没有合法的启动型完全访问，无法退出"));
+        }
+        if !acp_mode_allowed(target_mode, &permissions) {
+            return Err(conflict("当前 Agent 或小组权限不允许所选权限模式"));
+        }
+    }
+    Ok(())
+}
+
+async fn validate_antigravity_switch_locked(
+    state: &AppState,
+    session: &Session,
+    native_id: &str,
+    entering: bool,
+    target_mode: &str,
+) -> Result<(), RpcError> {
+    validate_antigravity_switch_state(state, session, native_id, entering, target_mode).await?;
+    // Both checks read the full session history; run them once under the lock
+    // instead of repeating them during precheck and commit.
+    if crate::conversation_interaction::find_unresolved_prompt_question(&state.store, &session.id)
+        .await
+        .map_err(internal)?
+        .is_some()
+    {
+        return Err(conflict("请先回答当前提问后再切换权限模式"));
+    }
+    let snapshot = latest_acp_composer_snapshot(state, &session.id).await?;
+    let mode_option = reported_mode_selector(&snapshot)?;
+    if entering {
+        if mode_selector_offers_ordinary_full_access(mode_option) {
+            return Err(conflict(
+                "当前会话的 mode 选择器已提供普通 full-access，不支持切换启动型完全访问",
+            ));
+        }
+    } else if !option_has_choice(mode_option, target_mode) {
+        return Err(conflict("此会话不支持所选权限模式"));
+    }
+    Ok(())
+}
+
+async fn configure_antigravity_permission_switch(
+    state: &AppState,
+    previous: Session,
+    entering: bool,
+    target_mode: String,
+) -> Result<Session, RpcError> {
+    // A switch starts a fresh runtime on the original native conversation.
+    // Hold acp_model_updates across the wait, release session_updates while
+    // the provider attaches, then commit the saved mode and startup events.
+    let native_id = match real_native_session_id(&previous) {
+        Some(id) => id.to_owned(),
+        None => return Err(conflict("当前会话没有可恢复的原生会话，无法切换原生完全访问")),
+    };
+    if entering {
+        validate_antigravity_switch_state(state, &previous, &native_id, entering, &target_mode)
+            .await?;
+        let options = launch_switch_options(previous.acp_options.as_deref(), &target_mode);
+        if !has_authorized_launch_mode(Some(&options)) {
+            return Err(conflict("无法构建原生完全访问启动配置"));
+        }
+        // Probe provider support before taking session_updates; the manager
+        // wait below can take tens of seconds.
+        let ctx = permission_switch_context(state, &previous, &native_id, options).await?;
+        if !agenta_runtime::acp::antigravity_launch_access_supported(&ctx).await {
+            return Err(conflict(
+                "当前 Antigravity 运行时不支持原生完全访问启动参数，无法切换",
+            ));
+        }
+    }
+
+    let update = state.session_updates.lock().await;
+    let session = state
+        .store
+        .get_session(&previous.id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| not_found("会话不存在"))?;
+    validate_antigravity_switch_locked(state, &session, &native_id, entering, &target_mode).await?;
+    let options = launch_switch_options(session.acp_options.as_deref(), &target_mode);
+    if entering && !has_authorized_launch_mode(Some(&options)) {
+        return Err(conflict("无法构建原生完全访问启动配置"));
+    }
+    let ctx = permission_switch_context(state, &session, &native_id, options).await?;
+    if state.runtime_manager.is_running(&session.id).await
+        && !state
+            .runtime_manager
+            .hibernate_if_idle(&session.id, Some(native_id.clone()))
+            .await
+    {
+        return Err(conflict("会话正忙，无法切换权限模式"));
+    }
+    let mut switch = state
+        .runtime_manager
+        .start_permission_switch(ctx, target_mode.clone())
+        .await
+        .map_err(conflict)?;
+    drop(update);
+
+    match tokio::time::timeout(PERMISSION_SWITCH_TIMEOUT, switch.wait()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return Err(conflict(format!("切换权限模式失败：{error:#}"))),
+        Err(_) => return Err(conflict("切换权限模式超时，请稍后重试")),
+    }
+
+    let _update = state.session_updates.lock().await;
+    let mut session = state
+        .store
+        .get_session(&previous.id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| not_found("会话不存在"))?;
+    validate_antigravity_switch_state(state, &session, &native_id, entering, &target_mode).await?;
+    switch.ensure_current().map_err(conflict)?;
+    let options = launch_switch_options(session.acp_options.as_deref(), &target_mode);
+    if entering && !has_authorized_launch_mode(Some(&options)) {
+        return Err(conflict("无法构建原生完全访问启动配置"));
+    }
+    let before_switch = session.clone();
+    session.acp_options = Some(options);
+    session.updated_at = Utc::now();
+    state.store.save_session(&session).await.map_err(internal)?;
+    // The provider can exit during the database write. Restore the last
+    // confirmed selection before releasing session_updates or notifying the UI.
+    if let Err(error) = switch.commit() {
+        state.store.save_session(&before_switch).await.map_err(internal)?;
+        return Err(conflict(error));
+    }
+    state.broadcast(ServerEvent::SessionUpserted {
+        session: session.clone(),
+    });
+    Ok(session)
+}
+
 pub(crate) async fn configure_acp_option(
     state: &AppState,
     params: ConfigureAcpOptionParams,
@@ -946,8 +1235,37 @@ pub(crate) async fn configure_acp_option(
         if previous.status == SessionStatus::Archived {
             return Err(conflict("会话已归档"));
         }
-        if params.value == NATIVE_FULL_ACCESS {
-            return Err(conflict("原生完全访问只能在新建会话时选择"));
+        if previous.runtime == RuntimeKind::Antigravity {
+            if params.value == NATIVE_FULL_ACCESS {
+                if params.config_id != "mode" {
+                    return Err(conflict("原生完全访问只能通过 mode 选项切换"));
+                }
+                return configure_antigravity_permission_switch(
+                    &state,
+                    previous,
+                    true,
+                    NATIVE_FULL_ACCESS.to_owned(),
+                )
+                .await;
+            }
+            if params.config_id == "mode" {
+                if has_authorized_launch_mode(previous.acp_options.as_deref()) {
+                    return configure_antigravity_permission_switch(
+                        &state,
+                        previous,
+                        false,
+                        params.value,
+                    )
+                    .await;
+                }
+                if has_any_launch_mode(previous.acp_options.as_deref()) {
+                    return Err(conflict(
+                        "会话的启动型完全访问记录无效，无法通过会话配置修改",
+                    ));
+                }
+            }
+        } else if params.value == NATIVE_FULL_ACCESS {
+            return Err(conflict("原生完全访问仅适用于 Antigravity 会话"));
         }
         let snapshot = latest_acp_composer_snapshot(&state, &previous.id).await?;
         let classification = classify_acp_option(&snapshot, &params.config_id);

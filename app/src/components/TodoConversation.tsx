@@ -680,6 +680,10 @@ function SessionComposer(props: ConversationComposerProps) {
   const recovery = useMemo(() => session && conversationRecovery(session, events), [session, events]);
   const stopping = displayBusy && (stopRequested || recovery?.kind === "stopping");
   const { identity, metadata, modelId } = useConversationDetails({ session, draftAgent: effectiveAgent, events });
+  const pendingQuestion = useMemo(
+    () => (session && events ? findPendingQuestion(events, session) : undefined),
+    [events, session],
+  );
   const question = activeQuestion(events, session);
   const textOnlyQuestion = Boolean(question && isTextOnlyQuestion(question));
   const allowedWorkspaceId = session?.workspaceId ?? reviewWorkspaceId;
@@ -754,7 +758,7 @@ function SessionComposer(props: ConversationComposerProps) {
     reported: session?.status === "interrupted" || session?.status === "failed" ? undefined : metadata.permissionPresets,
     reportedModes: metadata.permissionModes,
   });
-  const acpSetup = useAcpConversation(session, effectiveAgent, events, reviewWorkspaceId, todoId, groupId, connected, preferAgentPreset, effectiveRuntime);
+  const acpSetup = useAcpConversation(session, effectiveAgent, events, reviewWorkspaceId, todoId, groupId, connected, preferAgentPreset, effectiveRuntime, Boolean(pendingQuestion));
   const { options: settings } = codexSetup;
   // The per-session override lives outside the session snapshot, so ask the
   // daemon once per session instead of trusting a stale value.
@@ -1223,6 +1227,21 @@ function SessionComposer(props: ConversationComposerProps) {
   const activePermissionValue = activeTurnKnown
     ? activeTurnPermission.kind === "preset" ? activeTurnPermission.preset : "default"
     : basePermissionValue;
+  const acpReconnectBlockedReason = acpSetup.reconnectBlockedReason;
+  const acpReconnectBlocked = (choiceValue: string) => Boolean(acpReconnectBlockedReason)
+    && (choiceValue === NATIVE_FULL_ACCESS) !== (activePermissionValue === NATIVE_FULL_ACCESS);
+  const acpNativeChoiceDisabledReason = (
+    option: { id: string; category: string; currentValue?: string },
+    choice: { value: string },
+  ) => {
+    if (option.category !== "mode") return undefined;
+    const active = selectOptionValue(option.id, option.currentValue);
+    const restricted = !acpModeAllowedByPermissions(choice.value, effectivePermissionLimits);
+    return [
+      acpReconnectBlocked(choice.value) ? acpReconnectBlockedReason : "",
+      restricted && active !== choice.value ? t("受 Agent 或小组权限限制。") : "",
+    ].filter(Boolean).join(" ") || undefined;
+  };
   const permissionOptions: PermissionOptionItem[] = hasCodexNativePermissions
     ? orderedNativePermissions.map((preset) => ({
         value: preset,
@@ -1244,9 +1263,13 @@ function SessionComposer(props: ConversationComposerProps) {
       : acpPermissionMode
         ? acpPermissionMode.choices.map((choice) => {
             const restricted = !acpModeAllowedByPermissions(choice.value, effectivePermissionLimits);
-            const disabled = Boolean(choice.disabled) || (restricted && choice.value !== activePermissionValue);
+            const reconnectBlocked = acpReconnectBlocked(choice.value);
+            const disabled = Boolean(choice.disabled)
+              || reconnectBlocked
+              || (restricted && choice.value !== activePermissionValue);
             const description = [
               nativeModeDescription(choice, { existingSession: Boolean(session) }),
+              reconnectBlocked ? acpReconnectBlockedReason : "",
               restricted ? t("受 Agent 或小组权限限制。") : "",
             ].filter(Boolean).join(" ");
             return {
@@ -1275,17 +1298,14 @@ function SessionComposer(props: ConversationComposerProps) {
   const permissionDisabled = busy || !connected || permissionBlocked || (!codex && Boolean(acpModeDisabled));
   const permissionDisabledTitle = codex
     ? offline ?? (codexSetup.saving ? t("正在切换权限…") : permissionBlocked ? t("请先处理当前审批或提问") : undefined)
-    : acpModeDisabled;
+    : offline ?? (acpSetup.pending ? t("正在切换权限…") : undefined);
   const acpPermissionHint = !codex && acpPermissionMode
     ? (() => {
         const choices = acpPermissionMode.choices;
-        if (session && choices.length === 1 && choices[0]?.value === NATIVE_FULL_ACCESS) {
-          return t("当前会话已完全访问，需新建会话才能更改。");
-        }
-        if (choices.some((choice) => choice.value === NATIVE_FULL_ACCESS)) {
-          return t(session ? "完全访问需新建会话，不能热切换。" : "完全访问将在新建会话时生效，启动后不能热切换。");
-        }
-        return undefined;
+        if (!choices.some((choice) => choice.value === NATIVE_FULL_ACCESS)) return undefined;
+        if (!session) return t("进入会话后可在空闲时切换。");
+        if (acpReconnectBlockedReason) return acpReconnectBlockedReason;
+        return t("空闲时切换会自动重连原会话。");
       })()
     : undefined;
   const permissionHint = canAutoRestart ? t("切换权限会中断当前工具并自动继续。") : acpPermissionHint;
@@ -1294,6 +1314,22 @@ function SessionComposer(props: ConversationComposerProps) {
     ? permissionOptions.length > 1
     : Boolean(acpPermissionMode && permissionOptions.length > 0));
 
+  async function handleSelectAcpOption(configId: string, value: string) {
+    if (!session) return acpSetup.chooseOption(configId, value);
+    if (permissionSwitchLock.current?.sessionId === session.id) return false;
+    const token = ++permissionSwitchSeq.current;
+    permissionSwitchLock.current = { sessionId: session.id, token };
+    try {
+      if (targetFlushPromiseRef.current) {
+        await targetFlushPromiseRef.current.catch(() => undefined);
+        if (!mounted.current || liveSessionIdRef.current !== session.id) return false;
+      }
+      return await acpSetup.chooseOption(configId, value);
+    } finally {
+      if (permissionSwitchLock.current?.token === token) permissionSwitchLock.current = undefined;
+    }
+  }
+
   async function handleSelectUnifiedPermission(value: string) {
     const selectedOption = permissionOptions.find((option) => option.value === value);
     if (permissionDisabled || (permissionSwitchLock.current && permissionSwitchLock.current.sessionId === sessionId)
@@ -1301,11 +1337,7 @@ function SessionComposer(props: ConversationComposerProps) {
     if (value === activePermissionValue) return true;
     if (selectedOption.disabled) return false;
     if (!codex) {
-      if (session && targetFlushPromiseRef.current) {
-        await targetFlushPromiseRef.current.catch(() => undefined);
-        if (!mounted.current || liveSessionIdRef.current !== sessionId) return false;
-      }
-      return acpPermissionMode ? acpSetup.chooseOption(acpPermissionMode.id, value) : false;
+      return acpPermissionMode ? handleSelectAcpOption(acpPermissionMode.id, value) : false;
     }
     const token = ++permissionSwitchSeq.current;
     permissionSwitchLock.current = { sessionId, token };
@@ -1503,12 +1535,23 @@ function SessionComposer(props: ConversationComposerProps) {
         return choice ? nativeChoiceLabel(option, choice) : undefined;
       })(),
     })) },
-    nativeValues: { title: chosenOption === acpMode ? acpModeTitle : t(chosenOption?.name ?? "运行时选项"), items: (chosenOption?.choices ?? []).map((choice) => ({
-      id: choice.value, title: chosenOption ? nativeChoiceLabel(chosenOption, choice) : t(choice.name),
-      description: chosenOption ? nativeChoiceDescription(chosenOption, choice) : undefined, icon: "plan",
-      checked: chosenOption && selectOptionValue(chosenOption.id, chosenOption.currentValue) === choice.value,
-      disabled: Boolean(choice.disabled),
-    })) },
+    nativeValues: { title: chosenOption === acpMode ? acpModeTitle : t(chosenOption?.name ?? "运行时选项"), items: (chosenOption?.choices ?? []).map((choice) => {
+      const active = chosenOption ? selectOptionValue(chosenOption.id, chosenOption.currentValue) : undefined;
+      const restricted = Boolean(chosenOption?.category === "mode"
+        && active !== choice.value && !acpModeAllowedByPermissions(choice.value, effectivePermissionLimits));
+      const reconnectBlocked = Boolean(chosenOption?.category === "mode" && acpReconnectBlocked(choice.value));
+      const disabled = Boolean(choice.disabled) || restricted || reconnectBlocked;
+      const description = chosenOption ? nativeChoiceDescription(chosenOption, choice) : undefined;
+      const disabledReason = chosenOption ? acpNativeChoiceDisabledReason(chosenOption, choice) : undefined;
+      return {
+        id: choice.value, title: chosenOption ? nativeChoiceLabel(chosenOption, choice) : t(choice.name),
+        description,
+        disabledReason: disabled ? (disabledReason ?? description) : undefined,
+        icon: "plan" as const,
+        checked: Boolean(chosenOption && active === choice.value),
+        disabled,
+      };
+    }) },
   };
   const menu = panel ? panels[panel] : null;
   const promptWidth = standalone && popoverAnchor.current === promptElement() &&
@@ -1710,6 +1753,7 @@ function SessionComposer(props: ConversationComposerProps) {
       ? Boolean(overrideDraft.text.trim() || overrideDraft.files.length || overrideDraft.context.length) && canCompose
       : canSend;
     if (busy || stopping || sendingNow.current || !connected || !canSubmit || submitBlock) return;
+    if (session && permissionSwitchLock.current?.sessionId === session.id) return;
     if (startFromTodo ? !canStartTodo : direct ? runtimeBusy : !canSendEffective) return;
     if (direct && !session && (pending.files.length || draft.context.length || (typed && !commandPrefix.test(text)))) {
       setAttachmentError(t("请先发送或清空当前草稿，再运行指令。"));
@@ -2531,7 +2575,8 @@ function SessionComposer(props: ConversationComposerProps) {
             />
           ) : null}
           {session && queue ? <ConversationQueuePanel session={session} queue={queue} request={queueRequest}
-            online={connected} steerTurnId={steerTurnId} stopping={stopping || Boolean(question && isBlockingQuestion(question))}
+            online={connected} steerTurnId={steerTurnId}
+            stopping={stopping || Boolean(question && isBlockingQuestion(question)) || acpSetup.pending}
             recoverEdit={(edit) => {
               if (draftReady && !hasConversationDraft(getConversationDraft(draftKey))) {
                 setDraft({ text: edit });

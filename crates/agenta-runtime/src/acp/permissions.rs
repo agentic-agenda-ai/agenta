@@ -8,7 +8,7 @@ pub(super) const NATIVE_FULL_ACCESS: &str = "native-full-access";
 pub(super) const NATIVE_FULL_ACCESS_FLAG: &str = "--dangerously-skip-permissions";
 pub(super) const NATIVE_FULL_ACCESS_NAME: &str = "完全访问";
 pub(super) const NATIVE_FULL_ACCESS_DESCRIPTION: &str =
-    "以 --dangerously-skip-permissions 启动，仅限新会话";
+    "以 --dangerously-skip-permissions 启动，会话空闲时可重连原会话切换";
 
 pub(super) fn all_permissions_granted(permissions: &AgentPermissions) -> bool {
     permissions.can_write && permissions.can_network && permissions.can_run_commands

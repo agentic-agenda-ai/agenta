@@ -50,7 +50,13 @@ for line in sys.stdin:
     if method == 'initialize':
         result = {'protocolVersion': 1, 'agentCapabilities': {'sessionCapabilities': {'resume': {}}}}
     elif method in ['session/new', 'session/resume']:
-        result = {'sessionId': 'native', 'configOptions': options()}
+        if fixture.get('require_resume'):
+            assert method == 'session/resume', method
+        if fixture.get('require_resume_mcp'):
+            assert request['params'].get('sessionId') == 'native', request
+            assert request['params'].get('mcpServers'), request
+        result = {'sessionId': fixture.get('resume_session_id', 'native'),
+                  'configOptions': options()}
         if 'reported_mode' in fixture:
             result['currentModeId'] = fixture['reported_mode']
     elif method == 'session/set_config_option':
@@ -341,15 +347,19 @@ struct RunningSession {
 }
 
 async fn start_session(ctx: RuntimeContext, fixture: Value) -> Result<RunningSession> {
+    Ok(start_provider(ctx, startup_provider(fixture)))
+}
+
+fn start_provider(ctx: RuntimeContext, launch: AcpLaunch) -> RunningSession {
     let (commands, receiver) = mpsc::channel(8);
     let (events, received) = crate::lifecycle::test_channel();
-    let task = tokio::spawn(run(ctx, receiver, events, startup_provider(fixture)));
-    Ok(RunningSession {
+    let task = tokio::spawn(run(ctx, receiver, events, launch));
+    RunningSession {
         commands,
         events: received,
         task,
         history: Vec::new(),
-    })
+    }
 }
 
 async fn next_event(session: &mut RunningSession) -> Result<SessionEvent> {
@@ -427,6 +437,61 @@ async fn stop_session(session: RunningSession) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("ACP 会话停止超时"))?;
     joined??;
     Ok(())
+}
+
+async fn wait_for_waiting_input(session: &mut RunningSession) -> Result<()> {
+    loop {
+        let event = next_event(session).await?;
+        if event.kind == SessionEventKind::Status
+            && event.status.as_deref() == Some("waiting_input")
+        {
+            return Ok(());
+        }
+    }
+}
+
+async fn send_prompt(session: &mut RunningSession, text: &str) -> Result<()> {
+    session
+        .commands
+        .send(RuntimeCommand::Send {
+            text: text.into(),
+            attachments: Vec::new(),
+            codex_options: None,
+            queue_id: None,
+            approval_reviewer: Default::default(),
+            event_data: None,
+            context_notes: None,
+        })
+        .await?;
+    Ok(())
+}
+
+fn native_antigravity_fixture(
+    dir: &std::path::Path,
+    name: &str,
+    advertises_flag: bool,
+    marker: &std::path::Path,
+) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(name);
+    let help = if advertises_flag {
+        "  --dangerously-skip-permissions    Auto-approve all tool permission requests"
+    } else {
+        "  --other-flag    No"
+    };
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"acp\" ] && [ \"$2\" = \"--help\" ]; then\n  echo 'Usage: antigravity acp'\n  echo '{help}'\n  exit 0\nfi\ntouch '{}'\nexit 1\n",
+            marker.display()
+        ),
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(path)
 }
 
 #[tokio::test]
@@ -708,7 +773,9 @@ async fn saved_full_access_falls_back_when_provider_does_not_offer_it() -> Resul
         let text = notices[0].text.as_deref().unwrap();
         assert!(text.contains(expected_state), "{text}");
         assert!(text.contains("旧版完全访问模式"), "{text}");
-        assert!(text.contains("新建会话"), "{text}");
+        assert!(!text.contains("新建会话"), "{text}");
+        assert!(text.contains("会话空闲时"), "{text}");
+        assert!(text.contains("重连原会话"), "{text}");
         assert!(text.contains("显式选择"), "{text}");
         assert!(text.contains("不会自动提权"), "{text}");
         assert!(events
@@ -794,6 +861,7 @@ async fn provider_offered_full_access_is_not_treated_as_legacy() -> Result<()> {
     let text = notice.text.as_deref().unwrap();
     assert!(!text.contains("旧版完全访问模式"), "{text}");
     assert!(!text.contains("新建会话"), "{text}");
+    assert!(!text.contains("重连原会话"), "{text}");
     assert_eq!(automatic_approvals(&events), 0);
     Ok(())
 }
@@ -823,6 +891,192 @@ async fn persisted_safe_mode_loads_without_repeating_the_fallback_notice() -> Re
         assert_eq!(composer_mode(&events), Some(("mode", mode)));
         assert!(fallback(&events).is_none());
         assert_eq!(automatic_approvals(&events), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn antigravity_launch_access_supported_checks_native_entry_help_and_permissions() -> Result<()>
+{
+    let root = std::env::temp_dir().join(format!("agenta-launch-access-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root)?;
+    let marker = root.join("unexpected-invocation");
+    let native = native_antigravity_fixture(&root, "antigravity", true, &marker)?;
+    let bridge =
+        native_antigravity_fixture(&root.join("bridge"), "antigravity-acp", true, &marker)?;
+    let no_flag = native_antigravity_fixture(&root.join("no-flag"), "antigravity", false, &marker)?;
+
+    let mut ctx = composer_context(root.clone());
+    ctx.agent.runtime = RuntimeKind::Antigravity;
+    ctx.agent.permissions = all_permissions();
+    ctx.runtime_env.insert(
+        crate::runtime_env::BINARY_OVERRIDE.into(),
+        native.to_string_lossy().into_owned(),
+    );
+    assert!(antigravity_launch_access_supported(&ctx).await);
+    assert!(
+        !marker.exists(),
+        "capability check must only run acp --help"
+    );
+    assert!(
+        !root.join("runtimes").exists(),
+        "capability check must not prepare session directories"
+    );
+
+    // Resume contexts reuse the same native launch capability.
+    ctx.resume_session_id = Some("native".into());
+    ctx.acp_options = vec![AcpOptionSelection {
+        config_id: "mode".into(),
+        value: permissions::NATIVE_FULL_ACCESS.into(),
+    }];
+    let mut launch = AcpLaunch {
+        program: native.to_string_lossy().into_owned(),
+        args: vec!["acp".into()],
+        env: Vec::new(),
+        label: "Antigravity ACP".into(),
+    };
+    assert!(apply_antigravity_native_full_access(&mut launch, true, true, &ctx).await);
+    assert!(launch
+        .args
+        .iter()
+        .any(|arg| arg == permissions::NATIVE_FULL_ACCESS_FLAG));
+    assert!(!marker.exists());
+
+    ctx.runtime_env.insert(
+        crate::runtime_env::BINARY_OVERRIDE.into(),
+        bridge.to_string_lossy().into_owned(),
+    );
+    assert!(!antigravity_launch_access_supported(&ctx).await);
+    assert!(!marker.exists(), "bridge must never be executed");
+
+    ctx.runtime_env.insert(
+        crate::runtime_env::BINARY_OVERRIDE.into(),
+        no_flag.to_string_lossy().into_owned(),
+    );
+    assert!(!antigravity_launch_access_supported(&ctx).await);
+
+    ctx.runtime_env.insert(
+        crate::runtime_env::BINARY_OVERRIDE.into(),
+        native.to_string_lossy().into_owned(),
+    );
+    ctx.agent.permissions.can_network = false;
+    assert!(!antigravity_launch_access_supported(&ctx).await);
+
+    ctx.agent.permissions = all_permissions();
+    ctx.agent.runtime = RuntimeKind::Dsh;
+    assert!(!antigravity_launch_access_supported(&ctx).await);
+
+    let _ = std::fs::remove_dir_all(root);
+    Ok(())
+}
+
+fn reconnect_context(mode: &str) -> RuntimeContext {
+    let mut ctx = composer_context(std::env::temp_dir());
+    ctx.agent.permissions = all_permissions();
+    ctx.resume_session_id = Some("native".into());
+    ctx.send_initial_prompt = false;
+    ctx.acp_options = vec![AcpOptionSelection {
+        config_id: "mode".into(),
+        value: mode.into(),
+    }];
+    ctx
+}
+
+#[tokio::test]
+async fn resumed_session_keeps_mcp_reports_effective_mode_and_forwards_approvals() -> Result<()> {
+    for mode in [permissions::NATIVE_FULL_ACCESS, "default"] {
+        let mut ctx = reconnect_context(mode);
+        ctx.mcp = Some(crate::manager::McpBridge {
+            command: "fixture".into(),
+            port: 0,
+        });
+        let full = mode == permissions::NATIVE_FULL_ACCESS;
+        let mut launch = startup_provider(json!({
+            "modes": ["default", "accept-edits", "auto", "plan", "full-access"],
+            "mode": "full-access",
+            "require_resume": true,
+            "require_resume_mcp": true,
+            "expected_config": if full { json!([]) } else { json!([["mode", "default"]]) },
+        }));
+        if full {
+            launch
+                .args
+                .push(permissions::NATIVE_FULL_ACCESS_FLAG.into());
+        }
+        let mut session = start_provider(ctx, launch);
+        wait_for_waiting_input(&mut session).await?;
+        assert_eq!(composer_mode(&session.history), Some(("mode", mode)));
+        assert!(fallback(&session.history).is_none());
+        assert!(!session.history.iter().any(|event| {
+            event
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("新建会话"))
+        }));
+
+        // The provider can still request a decision, even with the launch flag.
+        send_prompt(&mut session, "Run the command").await?;
+        let approval = await_approval(&mut session).await?;
+        let decision = fixture_allow_decision(&approval);
+        approve_request(&session.commands, &approval, &decision, None).await?;
+        collect_until_done(&mut session).await?;
+        assert_eq!(automatic_approvals(&session.history), 0);
+        assert_eq!(
+            turn_completed(&session.history).status.as_deref(),
+            Some("end_turn")
+        );
+        stop_session(session).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn resumed_native_full_access_rejects_a_replacement_session() -> Result<()> {
+    let ctx = reconnect_context(permissions::NATIVE_FULL_ACCESS);
+    let mut launch = startup_provider(json!({
+        "modes": ["default", "full-access"],
+        "require_resume": true,
+        "resume_session_id": "replacement",
+    }));
+    launch
+        .args
+        .push(permissions::NATIVE_FULL_ACCESS_FLAG.into());
+    let (_commands, receiver) = mpsc::channel(4);
+    let (events, _received) = crate::lifecycle::test_channel();
+    let error = tokio::time::timeout(Duration::from_secs(5), run(ctx, receiver, events, launch))
+        .await?
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("不同的会话"), "{error:#}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_full_access_runtime_switch_points_to_idle_reconnect() -> Result<()> {
+    let full = permissions::NATIVE_FULL_ACCESS;
+    for (current, target) in [("default", full), (full, "default")] {
+        let mut launch = startup_provider(json!({"modes": ["default", "full-access"]}));
+        if current == full {
+            launch
+                .args
+                .push(permissions::NATIVE_FULL_ACCESS_FLAG.into());
+        }
+        let mut session = start_provider(reconnect_context(current), launch);
+        wait_for_waiting_input(&mut session).await?;
+        let (reply, confirmed) = tokio::sync::oneshot::channel();
+        session
+            .commands
+            .send(RuntimeCommand::ConfigureAcpOption {
+                config_id: "mode".into(),
+                value: target.into(),
+                reply,
+            })
+            .await?;
+        let error = confirmed.await?.unwrap_err().to_string();
+        assert!(
+            error.contains("会话空闲") && error.contains("重连原会话"),
+            "{error}"
+        );
+        stop_session(session).await?;
     }
     Ok(())
 }

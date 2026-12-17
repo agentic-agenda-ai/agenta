@@ -2116,10 +2116,14 @@ impl AcpClient {
             if config_id == permissions::MODE_CONFIG_ID
                 && value == permissions::NATIVE_FULL_ACCESS
             {
-                anyhow::bail!("完全访问需要通过原生启动参数新建会话，已启动的会话无法动态切换。");
+                anyhow::bail!(
+                    "原生完全访问通过启动参数生效，请等待会话空闲后切换，Agenta 会重连原会话。"
+                );
             }
             if self.native_full_access {
-                anyhow::bail!("此会话以完全访问模式启动，需新建会话后才能切换权限模式。");
+                anyhow::bail!(
+                    "原生完全访问通过启动参数生效，请等待会话空闲后切换，Agenta 会重连原会话并应用新的权限模式。"
+                );
             }
             selector.ok_or_else(|| anyhow!("此会话未提供原生权限模式"))?;
             anyhow::ensure!(
@@ -3890,18 +3894,6 @@ async fn configure_session(
             );
         }
     }
-    if client.native_full_access {
-        let mut event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Notice);
-        event.text = Some(
-            "此会话已以 --dangerously-skip-permissions 启动，仅限新会话；需新建会话后才能切换权限模式。"
-                .into(),
-        );
-        event.data = Some(json!({
-            "permissionMode": permissions::NATIVE_FULL_ACCESS,
-            "requiresNewSession": true,
-        }));
-        emit(tx, event);
-    }
     Ok(())
 }
 
@@ -4022,7 +4014,7 @@ fn emit_permission_fallback_notice(
         && matches!(effective, Some("default" | "plan"));
     let text = if legacy_antigravity_full_access {
         format!(
-            "Antigravity 当前 ACP 未提供已保存的旧版完全访问模式 full-access，{state}。若需要原生完全访问，请在支持该能力的版本中新建会话并显式选择完全访问；本会话不会自动提权。"
+            "Antigravity 当前 ACP 未提供已保存的旧版完全访问模式 full-access，{state}。若需要原生完全访问，请在会话空闲时显式选择完全访问，Agenta 会重连原会话，本会话不会自动提权。"
         )
     } else {
         format!("{runtime_name} 无法应用{source} {requested}（{detail}），{state}。")
@@ -4539,6 +4531,40 @@ fn is_native_antigravity_program(program: &str) -> bool {
     is_native(path) || path.canonicalize().is_ok_and(|path| is_native(&path))
 }
 
+fn antigravity_native_launch(ctx: &RuntimeContext) -> Option<AcpLaunch> {
+    if ctx.agent.runtime != RuntimeKind::Antigravity {
+        return None;
+    }
+    let (mut launch, native) = antigravity_entry(&ctx.runtime_env)?;
+    if !native {
+        return None;
+    }
+    apply_runtime_env(&mut launch, RuntimeKind::Antigravity, &ctx.runtime_env);
+    Some(launch)
+}
+
+async fn antigravity_native_full_access_supported(
+    launch: &AcpLaunch,
+    native: bool,
+    ctx: &RuntimeContext,
+) -> bool {
+    ctx.agent.runtime == RuntimeKind::Antigravity
+        && native
+        && is_native_antigravity_program(&launch.program)
+        && permissions::mode_allowed(permissions::NATIVE_FULL_ACCESS, &ctx.agent.permissions)
+        && antigravity_help_advertises_native_full_access(launch).await
+}
+
+/// Whether the native Antigravity entry can launch with full access for this
+/// Agent. Runs only the native `acp --help` check, never creates or resumes a
+/// session, and never accepts a custom ACP bridge.
+pub async fn antigravity_launch_access_supported(ctx: &RuntimeContext) -> bool {
+    let Some(launch) = antigravity_native_launch(ctx) else {
+        return false;
+    };
+    antigravity_native_full_access_supported(&launch, true, ctx).await
+}
+
 async fn antigravity_help_advertises_native_full_access(launch: &AcpLaunch) -> bool {
     let mut command = Command::new(&launch.program);
     command
@@ -4570,18 +4596,15 @@ async fn apply_antigravity_native_full_access(
     allow: bool,
     ctx: &RuntimeContext,
 ) -> bool {
-    if !allow || !native || !is_native_antigravity_program(&launch.program) {
-        return false;
-    }
-    if !permissions::wants_native_full_access(&ctx.acp_options)
-        || !permissions::all_permissions_granted(&ctx.agent.permissions)
+    if !allow
+        || !permissions::wants_native_full_access(&ctx.acp_options)
+        || !antigravity_native_full_access_supported(launch, native, ctx).await
     {
         return false;
     }
-    let supported = antigravity_help_advertises_native_full_access(launch).await;
     if !permissions::should_launch_native_full_access(
         native,
-        supported,
+        true,
         &ctx.agent.permissions,
         &ctx.acp_options,
     ) {
@@ -4643,11 +4666,8 @@ pub async fn conversation_catalog(
     data.entry("modelChoiceId").or_insert(Value::Null);
     data.entry("options").or_insert_with(|| json!([]));
     data.entry("commands").or_insert(Value::Null);
-    let offer_native_full_access = runtime == RuntimeKind::Antigravity
-        && native
-        && permissions::all_permissions_granted(&ctx.agent.permissions)
-        && is_native_antigravity_program(&launch.program)
-        && antigravity_help_advertises_native_full_access(&launch).await;
+    let offer_native_full_access =
+        antigravity_native_full_access_supported(&launch, native, ctx).await;
     permissions::catalog_mode_choices(
         &mut data,
         runtime,

@@ -11,9 +11,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, oneshot, RwLock};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 
-use crate::{acp, codex, fake, subscription_quotas::SubscriptionQuotas, RuntimeEvent, RuntimeEvents};
+use crate::lifecycle::RuntimeEventStager;
+use crate::{
+    acp, codex, fake, subscription_quotas::SubscriptionQuotas, RuntimeEvent, RuntimeEvents,
+};
 
 /// One ordered section of session context passed from the daemon to a runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -264,6 +267,189 @@ impl RestartReadiness {
     }
 }
 
+/// A strict Antigravity resume that stages startup events until the caller
+/// confirms the requested permission mode and activates the runtime.
+pub struct PermissionSwitch {
+    inner: Option<PermissionSwitchInner>,
+}
+
+struct PermissionSwitchInner {
+    manager: RuntimeManager,
+    session_id: String,
+    events: RuntimeEvents,
+    abort: AbortHandle,
+    expected_native_id: String,
+    expected_mode: String,
+    validated: bool,
+}
+
+impl PermissionSwitch {
+    pub async fn wait(&mut self) -> Result<()> {
+        let inner = self
+            .inner
+            .as_mut()
+            .ok_or_else(|| anyhow!("权限切换句柄已失效"))?;
+        inner.validated = false;
+        inner.events.wait_for_resume().await?;
+        if inner.events.retired() {
+            return Err(anyhow!("权限切换已取消"));
+        }
+        if inner.abort.is_finished() {
+            return Err(anyhow!("权限切换启动进程已退出"));
+        }
+        let startup = inner
+            .events
+            .startup_events()
+            .ok_or_else(|| anyhow!("权限切换未确认启动事件"))?;
+        validate_permission_switch_startup(
+            &startup,
+            &inner.session_id,
+            &inner.expected_native_id,
+            &inner.expected_mode,
+        )?;
+        inner.validated = true;
+        if let Err(error) = ensure_permission_switch_current(inner) {
+            inner.validated = false;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Verify that the validated switch instance is still live before the
+    /// caller persists the target mode or commits the staged events.
+    pub fn ensure_current(&self) -> Result<()> {
+        let inner = self
+            .inner
+            .as_ref()
+            .ok_or_else(|| anyhow!("权限切换句柄已失效"))?;
+        ensure_permission_switch_current(inner)
+    }
+
+    pub fn commit(mut self) -> Result<()> {
+        self.ensure_current()?;
+        // Keep the drop guard armed until the provider is ready to accept input.
+        let inner = self.inner.as_ref().expect("validated switch");
+        anyhow::ensure!(inner.events.commit_staged(), "权限切换期间运行时状态已变化");
+        self.inner.take();
+        Ok(())
+    }
+}
+
+impl Drop for PermissionSwitch {
+    fn drop(&mut self) {
+        let Some(inner) = self.inner.take() else {
+            return;
+        };
+        cleanup_uncommitted_permission_switch(inner);
+    }
+}
+
+fn cleanup_uncommitted_permission_switch(inner: PermissionSwitchInner) {
+    inner.events.retire();
+    inner.abort.abort();
+    if let Ok(mut sessions) = inner.manager.sessions.try_write() {
+        let matches = sessions
+            .get(&inner.session_id)
+            .is_some_and(|handle| handle.events.same_instance(&inner.events));
+        if matches {
+            if let Some(handle) = sessions.remove(&inner.session_id) {
+                handle.events.retire();
+                handle.join.abort();
+            }
+        }
+    };
+}
+
+fn ensure_permission_switch_current(inner: &PermissionSwitchInner) -> Result<()> {
+    anyhow::ensure!(inner.validated, "权限切换尚未确认就绪");
+    anyhow::ensure!(!inner.events.retired(), "权限切换已取消");
+    anyhow::ensure!(!inner.abort.is_finished(), "权限切换启动进程已退出");
+    anyhow::ensure!(
+        !inner.events.pending_approval(),
+        "权限切换启动期间出现待审批请求"
+    );
+    if let Ok(sessions) = inner.manager.sessions.try_read() {
+        let current = sessions.get(&inner.session_id).is_some_and(|handle| {
+            handle.events.same_instance(&inner.events)
+                && !handle.events.retired()
+                && !handle.join.is_finished()
+        });
+        anyhow::ensure!(current, "权限切换实例已失效");
+    }
+    Ok(())
+}
+
+fn is_permission_switch_failure(event: &SessionEvent) -> bool {
+    event.kind == SessionEventKind::Error
+        || matches!(event.status.as_deref(), Some("failed" | "interrupted"))
+        || (event.kind == SessionEventKind::TurnCompleted
+            && matches!(event.status.as_deref(), Some("failed" | "cancelled")))
+}
+
+fn is_pending_approval_event(event: &SessionEvent) -> bool {
+    event.kind == SessionEventKind::ApprovalRequested
+        || event.status.as_deref() == Some("waiting_approval")
+}
+
+fn has_permission_fallback(event: &SessionEvent) -> bool {
+    event.data.as_ref().is_some_and(|data| {
+        ["acpPermissionFallback", "antigravityPermissionFallback"]
+            .iter()
+            .any(|key| data.get(*key).is_some_and(|value| !value.is_null()))
+    })
+}
+
+fn validate_permission_switch_startup(
+    events: &[SessionEvent],
+    expected_session_id: &str,
+    expected_native_id: &str,
+    expected_mode: &str,
+) -> Result<()> {
+    let mut native_confirmed = false;
+    let mut final_mode: Option<&str> = None;
+    for event in events {
+        if event.session_id != expected_session_id {
+            return Err(anyhow!("权限切换收到了其他会话的事件"));
+        }
+        if is_permission_switch_failure(event) {
+            let detail = event.text.as_deref().unwrap_or("运行时返回失败");
+            return Err(anyhow!("权限切换启动失败：{detail}"));
+        }
+        if is_pending_approval_event(event) {
+            return Err(anyhow!("权限切换启动期间出现待审批请求"));
+        }
+        if has_permission_fallback(event) {
+            return Err(anyhow!("权限切换启动期间发生权限回退"));
+        }
+        if let Some(native_id) = event
+            .data
+            .as_ref()
+            .and_then(|data| data.get("nativeSessionId"))
+        {
+            let native_id = native_id
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| anyhow!("权限切换未确认原会话的原生 ID"))?;
+            if native_id != expected_native_id {
+                return Err(anyhow!("权限切换恢复了不同的原生会话：{native_id}"));
+            }
+            native_confirmed = true;
+        }
+        if let Some(composer) = event.data.as_ref().and_then(|data| data.get("composer")) {
+            if let Some(mode) = composer.get("permissionMode") {
+                final_mode = mode.as_str();
+            }
+        }
+    }
+    anyhow::ensure!(native_confirmed, "权限切换未确认原会话的原生 ID");
+    anyhow::ensure!(
+        final_mode == Some(expected_mode),
+        "权限切换未确认目标权限模式：期望 {expected_mode}，实际 {}",
+        final_mode.unwrap_or("未报告")
+    );
+    Ok(())
+}
+
 fn setup_timeout(runtime: RuntimeKind, require_resume: bool, restart_only: bool) -> Duration {
     match (runtime, require_resume, restart_only) {
         // Loading an ACP conversation can replay a long transcript. Give the
@@ -353,12 +539,54 @@ impl RuntimeManager {
         Ok(RestartReadiness(self.start_runtime(ctx, true, true).await?))
     }
 
+    pub async fn start_permission_switch(
+        &self,
+        ctx: RuntimeContext,
+        expected_mode: String,
+    ) -> Result<PermissionSwitch> {
+        anyhow::ensure!(!expected_mode.trim().is_empty(), "权限切换需要目标权限模式");
+        let expected_native_id = ctx
+            .resume_session_id
+            .clone()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| anyhow!("权限切换需要原会话的原生 ID"))?;
+        let session_id = ctx.session_id.clone();
+        let stager = RuntimeEventStager::new(self.event_tx.clone());
+        let (events, abort) = self
+            .start_runtime_inner(ctx, true, true, Some(stager))
+            .await?;
+        Ok(PermissionSwitch {
+            inner: Some(PermissionSwitchInner {
+                manager: self.clone(),
+                session_id,
+                events,
+                abort,
+                expected_native_id,
+                expected_mode,
+                validated: false,
+            }),
+        })
+    }
+
     async fn start_runtime(
         &self,
         ctx: RuntimeContext,
         require_resume: bool,
         restart_only: bool,
     ) -> Result<RuntimeEvents> {
+        Ok(self
+            .start_runtime_inner(ctx, require_resume, restart_only, None)
+            .await?
+            .0)
+    }
+
+    async fn start_runtime_inner(
+        &self,
+        ctx: RuntimeContext,
+        require_resume: bool,
+        restart_only: bool,
+        switch_stager: Option<RuntimeEventStager>,
+    ) -> Result<(RuntimeEvents, AbortHandle)> {
         anyhow::ensure!(
             !require_resume
                 || (!ctx.send_initial_prompt
@@ -368,25 +596,46 @@ impl RuntimeManager {
                         .is_some_and(|id| !id.trim().is_empty())),
             "严格恢复需要原生会话 ID，且只能发送后续消息"
         );
+        let permission_switch = switch_stager.is_some();
         let mut sessions = self.sessions.write().await;
-        if sessions
-            .get(&ctx.session_id)
-            .is_some_and(|h| !h.events.retired() && !h.join.is_finished())
-        {
-            return Err(anyhow!("会话已在运行：{}", ctx.session_id));
+        if permission_switch {
+            let active = sessions
+                .get(&ctx.session_id)
+                .is_some_and(|h| !h.events.retired() && !h.join.is_finished());
+            if active {
+                return Err(anyhow!(
+                    "会话已有运行实例，无法切换权限：{}",
+                    ctx.session_id
+                ));
+            }
+            if let Some(previous) = sessions.remove(&ctx.session_id) {
+                previous.events.retire();
+                previous.join.abort();
+                let _ = previous.join.await;
+            }
+        } else {
+            if sessions
+                .get(&ctx.session_id)
+                .is_some_and(|h| !h.events.retired() && !h.join.is_finished())
+            {
+                return Err(anyhow!("会话已在运行：{}", ctx.session_id));
+            }
+            if let Some(previous) = sessions.remove(&ctx.session_id) {
+                previous.events.retire();
+                let _ = previous.join.await;
+            }
+            sessions.retain(|_, h| {
+                !h.join.is_finished() || !(h.events.retired() || h.events.settled())
+            });
         }
-        if let Some(previous) = sessions.remove(&ctx.session_id) {
-            previous.events.retire();
-            let _ = previous.join.await;
-        }
-        sessions
-            .retain(|_, h| !h.join.is_finished() || !(h.events.retired() || h.events.settled()));
 
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
         let wait_ready = require_resume
             || (!ctx.send_initial_prompt
                 && ctx.agent.runtime != agenta_protocol::RuntimeKind::Fake);
-        let events = if restart_only {
+        let events = if let Some(stager) = switch_stager {
+            RuntimeEvents::for_permission_switch(stager)
+        } else if restart_only {
             RuntimeEvents::for_restart(self.event_tx.clone())
         } else {
             RuntimeEvents::new_with_ready(
@@ -503,6 +752,7 @@ impl RuntimeManager {
             }
         });
 
+        let abort = join.abort_handle();
         sessions.insert(
             session_id,
             SessionHandle {
@@ -511,7 +761,7 @@ impl RuntimeManager {
                 events: events.clone(),
             },
         );
-        Ok(events)
+        Ok((events, abort))
     }
 
     pub async fn send(
@@ -2215,5 +2465,541 @@ done
         let _ = manager.stop(id).await;
         let _ = tokio::fs::remove_file(&trigger).await;
         let _ = tokio::fs::remove_file(&finish).await;
+    }
+
+    fn permission_switch_launch(scenario: &str) -> acp::AcpLaunch {
+        acp::AcpLaunch {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                r#"
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            if [ "$SCENARIO" = "slow-start" ]; then
+                exec sleep 10
+            fi
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native-new","configOptions":[]}}\n' "$id"
+            if [ "$SCENARIO" = "stale-finished" ]; then
+                exit 0
+            fi
+            ;;
+        *'"method":"session/load"'*)
+            case "$SCENARIO" in
+                identity-mismatch)
+                    printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native-other","configOptions":[{"id":"mode","category":"mode","name":"Mode","type":"select","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"accept-edits","name":"Accept edits"}]}]}}\n' "$id"
+                    ;;
+                pending-approval)
+                    printf '%s\n' '{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"native-1","toolCall":{"toolCallId":"tool-1","title":"Run","kind":"execute"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}'
+                    printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native-1","configOptions":[{"id":"mode","category":"mode","name":"Mode","type":"select","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"accept-edits","name":"Accept edits"}]}]}}\n' "$id"
+                    ;;
+                *)
+                    printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native-1","configOptions":[{"id":"mode","category":"mode","name":"Mode","type":"select","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"accept-edits","name":"Accept edits"}]}]}}\n' "$id"
+                    ;;
+            esac
+            ;;
+        *'"method":"session/set_config_option"'*)
+            current=accept-edits
+            if [ "$SCENARIO" = "mode-mismatch" ]; then
+                current=default
+            fi
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"id":"mode","category":"mode","name":"Mode","type":"select","currentValue":"%s","options":[{"value":"default","name":"Default"},{"value":"accept-edits","name":"Accept edits"}]}]}}\n' "$id" "$current"
+            ;;
+        *'"method":"session/prompt"'*)
+            printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}'
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 1 ;;
+    esac
+done
+"#
+                .into(),
+            ],
+            env: vec![("SCENARIO".into(), scenario.into())],
+            label: "ACP permission switch fixture".into(),
+        }
+    }
+
+    fn permission_switch_context(session_id: &str, selected_mode: Option<&str>) -> RuntimeContext {
+        let mut ctx = acp_context(session_id, None);
+        ctx.agent.runtime = RuntimeKind::Antigravity;
+        ctx.resume_session_id = Some("native-1".into());
+        ctx.send_initial_prompt = false;
+        ctx.acp_options = selected_mode
+            .map(|mode| {
+                vec![AcpOptionSelection {
+                    config_id: "mode".into(),
+                    value: mode.into(),
+                }]
+            })
+            .unwrap_or_default();
+        ctx
+    }
+
+    #[test]
+    fn permission_switch_startup_validation_rejects_bad_modes_identity_and_failures() {
+        let session = "session-switch";
+        let expected_native = "native-1";
+        let expected_mode = "accept-edits";
+        let valid = vec![
+            composer_event(session, serde_json::json!({"permissionMode": "default"})),
+            composer_event(
+                session,
+                serde_json::json!({"permissionMode": expected_mode}),
+            ),
+            native_session_event(session, expected_native),
+        ];
+        validate_permission_switch_startup(&valid, session, expected_native, expected_mode)
+            .unwrap();
+
+        let mut wrong_mode = valid.clone();
+        wrong_mode.push(composer_event(
+            session,
+            serde_json::json!({"permissionMode": "default"}),
+        ));
+        assert!(validate_permission_switch_startup(
+            &wrong_mode,
+            session,
+            expected_native,
+            expected_mode
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("目标权限模式"));
+
+        let mut wrong_native = valid.clone();
+        wrong_native[2] = native_session_event(session, "native-other");
+        assert!(validate_permission_switch_startup(
+            &wrong_native,
+            session,
+            expected_native,
+            expected_mode
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("不同的原生会话"));
+
+        let missing_native = valid[..2].to_vec();
+        assert!(validate_permission_switch_startup(
+            &missing_native,
+            session,
+            expected_native,
+            expected_mode
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("未确认原会话的原生 ID"));
+
+        let mut pending = valid.clone();
+        let mut approval = SessionEvent::new(session, 0, SessionEventKind::ApprovalRequested);
+        approval.data = Some(serde_json::json!({"id": "approval-1"}));
+        pending.push(approval);
+        assert!(validate_permission_switch_startup(
+            &pending,
+            session,
+            expected_native,
+            expected_mode
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("待审批"));
+
+        let mut failed = valid.clone();
+        failed.push(SessionEvent::new(session, 0, SessionEventKind::Error).text("boom"));
+        assert!(validate_permission_switch_startup(
+            &failed,
+            session,
+            expected_native,
+            expected_mode
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("启动失败"));
+
+        let mut fallback = valid.clone();
+        let mut notice = SessionEvent::new(session, 0, SessionEventKind::Notice);
+        notice.data = Some(serde_json::json!({
+            "acpPermissionFallback": {
+                "requestedMode": "full-access",
+                "effectiveMode": expected_mode
+            }
+        }));
+        fallback.push(notice);
+        assert!(validate_permission_switch_startup(
+            &fallback,
+            session,
+            expected_native,
+            expected_mode
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("权限回退"));
+    }
+
+    #[tokio::test]
+    async fn permission_switch_stages_startup_and_activates_only_after_commit() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let manager = RuntimeManager::new(tx, std::env::temp_dir())
+            .with_acp_launch(permission_switch_launch("success"));
+        let id = "permission-switch-success";
+        let ctx = permission_switch_context(id, Some("accept-edits"));
+        let mut switch = manager
+            .start_permission_switch(ctx, "accept-edits".into())
+            .await
+            .unwrap();
+
+        assert!(manager.reserve_send(id).await.is_err());
+        assert!(!manager.events_settled(id).await);
+        assert!(!manager.is_ready(id).await);
+        assert!(rx.try_recv().is_err());
+
+        tokio::time::timeout(Duration::from_secs(5), switch.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            rx.try_recv().is_err(),
+            "startup events must stay staged until commit"
+        );
+        assert!(manager.reserve_send(id).await.is_err());
+        assert!(!manager.events_settled(id).await);
+
+        switch.ensure_current().unwrap();
+        switch.commit().unwrap();
+
+        let mut startup = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let Some(delivery) = rx.recv().await else {
+                    panic!("event stream closed before native session confirmation");
+                };
+                let event = delivery.event.clone();
+                delivery.applied();
+                let done = event
+                    .data
+                    .as_ref()
+                    .is_some_and(|data| data.get("nativeSessionId").is_some());
+                startup.push(event);
+                if done {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let modes: Vec<_> = startup
+            .iter()
+            .filter_map(|event| {
+                event
+                    .data
+                    .as_ref()?
+                    .pointer("/composer/permissionMode")?
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .collect();
+        assert_eq!(modes, ["accept-edits"]);
+        assert_eq!(startup.len(), 2);
+        let composer = startup[0]
+            .data
+            .as_ref()
+            .and_then(|data| data.get("composer"))
+            .expect("merged composer");
+        assert_eq!(composer["permissionMode"], "accept-edits");
+        assert_eq!(composer["options"][0]["currentValue"], "accept-edits");
+        assert_eq!(composer["images"], false);
+        assert_eq!(composer["embeddedContext"], false);
+        assert!(composer.get("commands").is_some());
+        assert!(startup.iter().any(|event| {
+            event
+                .data
+                .as_ref()
+                .and_then(|data| data["nativeSessionId"].as_str())
+                == Some("native-1")
+        }));
+        assert!(rx.try_recv().is_err());
+        assert!(manager.is_ready(id).await);
+        assert!(manager.events_settled(id).await);
+
+        let reservation = manager.reserve_send(id).await.unwrap();
+        manager
+            .send_reserved_with_metadata(
+                id,
+                &reservation,
+                "follow-up".into(),
+                Vec::new(),
+                None,
+                None,
+                Default::default(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let Some(delivery) = rx.recv().await else {
+                    panic!("event stream closed before follow-up completed");
+                };
+                let event = delivery.event.clone();
+                delivery.applied();
+                if event.kind == SessionEventKind::TurnCompleted {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        manager.stop(id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn permission_switch_rejects_unconfirmed_startup_without_leaking_events() {
+        let cases: [(&str, Option<&str>, &str, &[&str]); 5] = [
+            (
+                "mode-mismatch",
+                Some("accept-edits"),
+                "accept-edits",
+                &["权限回退", "目标权限模式"],
+            ),
+            (
+                "success",
+                None,
+                "accept-edits",
+                &["目标权限模式"],
+            ),
+            (
+                "fallback",
+                Some("full-access"),
+                "default",
+                &["权限回退"],
+            ),
+            (
+                "pending-approval",
+                Some("accept-edits"),
+                "accept-edits",
+                &["待审批"],
+            ),
+            (
+                "identity-mismatch",
+                Some("accept-edits"),
+                "accept-edits",
+                &["不同的会话"],
+            ),
+        ];
+        for (scenario, selected_mode, expected_mode, expected_errors) in cases {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let manager = RuntimeManager::new(tx, std::env::temp_dir())
+                .with_acp_launch(permission_switch_launch(scenario));
+            let id = format!("permission-switch-{scenario}");
+            let ctx = permission_switch_context(&id, selected_mode);
+            let mut switch = manager
+                .start_permission_switch(ctx, expected_mode.into())
+                .await
+                .unwrap();
+            let error = tokio::time::timeout(Duration::from_secs(5), switch.wait())
+                .await
+                .unwrap()
+                .unwrap_err();
+            let error_text = format!("{error:#}");
+            assert!(
+                expected_errors
+                    .iter()
+                    .any(|expected| error_text.contains(expected)),
+                "{scenario}: {error_text}"
+            );
+            assert!(manager.reserve_send(&id).await.is_err(), "{scenario}");
+            assert!(!manager.events_settled(&id).await, "{scenario}");
+            assert!(rx.try_recv().is_err(), "{scenario} leaked startup events");
+            drop(switch);
+            assert!(!manager.is_running(&id).await, "{scenario}");
+            assert!(
+                rx.try_recv().is_err(),
+                "{scenario} leaked events after stop"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn permission_switch_does_not_replace_an_existing_session() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let manager = RuntimeManager::new(tx, std::env::temp_dir())
+            .with_acp_launch(permission_switch_launch("success"));
+        let id = "permission-switch-existing";
+        manager.start(acp_context(id, None)).await.unwrap();
+
+        let ctx = permission_switch_context(id, Some("accept-edits"));
+        let error = match manager
+            .start_permission_switch(ctx, "accept-edits".into())
+            .await
+        {
+            Ok(_) => panic!("existing session must not be replaced"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("已有运行实例"), "{error:#}");
+        assert!(manager.is_running(id).await);
+
+        manager.stop(id).await.unwrap();
+        assert!(!manager.is_running(id).await);
+        while let Ok(delivery) = rx.try_recv() {
+            delivery.applied();
+        }
+    }
+
+    #[tokio::test]
+    async fn permission_switch_timeout_drop_cleans_up_without_leaking_events() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let manager = RuntimeManager::new(tx, std::env::temp_dir())
+            .with_acp_launch(permission_switch_launch("slow-start"));
+        let id = "permission-switch-timeout";
+        let ctx = permission_switch_context(id, Some("accept-edits"));
+        let mut switch = manager
+            .start_permission_switch(ctx, "accept-edits".into())
+            .await
+            .unwrap();
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), switch.wait())
+                .await
+                .is_err()
+        );
+        assert!(manager.reserve_send(id).await.is_err());
+        assert!(!manager.events_settled(id).await);
+        assert!(rx.try_recv().is_err());
+
+        drop(switch);
+        assert!(!manager.is_running(id).await);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn permission_switch_reaps_finished_and_retired_handles_for_retry() {
+        for scenario in ["stale-finished", "success"] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let manager = RuntimeManager::new(tx, std::env::temp_dir())
+                .with_acp_launch(permission_switch_launch(scenario));
+            let id = format!("permission-switch-reap-{scenario}");
+            manager.start(acp_context(&id, None)).await.unwrap();
+
+            if scenario == "stale-finished" {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let finished = manager
+                            .sessions
+                            .read()
+                            .await
+                            .get(&id)
+                            .is_some_and(|handle| handle.join.is_finished());
+                        if finished {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            } else {
+                let sessions = manager.sessions.read().await;
+                let handle = sessions.get(&id).expect("existing handle");
+                assert!(!handle.join.is_finished());
+                handle.events.retire();
+            }
+            assert!(manager.sessions.read().await.contains_key(&id));
+
+            let ctx = permission_switch_context(&id, Some("accept-edits"));
+            let mut switch = manager
+                .start_permission_switch(ctx, "accept-edits".into())
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), switch.wait())
+                .await
+                .unwrap()
+                .unwrap();
+            switch.ensure_current().unwrap();
+            switch.commit().unwrap();
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let Some(delivery) = rx.recv().await else {
+                        panic!("event stream closed before switch confirmation");
+                    };
+                    let event = delivery.event.clone();
+                    delivery.applied();
+                    if event
+                        .data
+                        .as_ref()
+                        .and_then(|data| data["nativeSessionId"].as_str())
+                        == Some("native-1")
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(manager.events_settled(&id).await, "{scenario}");
+            manager.stop(&id).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn permission_switch_ensure_current_detects_changes_after_wait() {
+        for action in ["retire", "finish"] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let manager = RuntimeManager::new(tx, std::env::temp_dir())
+                .with_acp_launch(permission_switch_launch("success"));
+            let id = format!("permission-switch-current-{action}");
+            let ctx = permission_switch_context(&id, Some("accept-edits"));
+            let mut switch = manager
+                .start_permission_switch(ctx, "accept-edits".into())
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), switch.wait())
+                .await
+                .unwrap()
+                .unwrap();
+            switch.ensure_current().unwrap();
+
+            if action == "retire" {
+                manager.stop(&id).await.unwrap();
+            } else {
+                let abort = manager
+                    .sessions
+                    .read()
+                    .await
+                    .get(&id)
+                    .expect("switch handle")
+                    .join
+                    .abort_handle();
+                abort.abort();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let finished = manager
+                            .sessions
+                            .read()
+                            .await
+                            .get(&id)
+                            .is_none_or(|handle| handle.join.is_finished());
+                        if finished {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+
+            assert!(switch.ensure_current().is_err(), "{action}");
+            assert!(switch.commit().is_err(), "{action}");
+            assert!(rx.try_recv().is_err(), "{action} leaked staged events");
+            assert!(!manager.is_running(&id).await, "{action}");
+        }
     }
 }

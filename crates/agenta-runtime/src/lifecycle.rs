@@ -1,4 +1,5 @@
 use agenta_protocol::{SessionEvent, SessionEventKind};
+use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -29,6 +30,7 @@ fn running_command_item_id(event: &SessionEvent) -> Option<&str> {
 #[derive(Default)]
 struct Activity {
     retired: bool,
+    preparing: bool,
     emitted: u64,
     applied: u64,
     // Events through this sequence belong to the turn preceding an admitted send.
@@ -81,8 +83,243 @@ impl RuntimeEvent {
 }
 
 #[derive(Clone)]
+pub(crate) struct RuntimeEventStager {
+    inner: Arc<Mutex<StagedEvents>>,
+}
+
+struct StagedEvents {
+    target: mpsc::UnboundedSender<RuntimeEvent>,
+    events: Vec<RuntimeEvent>,
+    boundary: Option<usize>,
+    committed: bool,
+    discarded: bool,
+}
+
+impl RuntimeEventStager {
+    pub(crate) fn new(target: mpsc::UnboundedSender<RuntimeEvent>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(StagedEvents {
+                target,
+                events: Vec::new(),
+                boundary: None,
+                committed: false,
+                discarded: false,
+            })),
+        }
+    }
+
+    fn send(&self, event: RuntimeEvent) {
+        let mut state = self.inner.lock().unwrap();
+        if state.discarded {
+            return;
+        }
+        if state.committed {
+            let _ = state.target.send(event);
+        } else {
+            state.events.push(event);
+        }
+    }
+
+    fn mark_startup_boundary(&self) {
+        let mut state = self.inner.lock().unwrap();
+        if state.boundary.is_none() {
+            state.boundary = Some(state.events.len());
+        }
+    }
+
+    fn startup_events(&self) -> Option<Vec<SessionEvent>> {
+        let state = self.inner.lock().unwrap();
+        let end = state.boundary?;
+        Some(
+            state.events[..end.min(state.events.len())]
+                .iter()
+                .map(|delivery| delivery.event.clone())
+                .collect(),
+        )
+    }
+
+    fn commit(&self, activity: &mut Activity) {
+        let mut state = self.inner.lock().unwrap();
+        if state.committed || state.discarded {
+            return;
+        }
+        state.committed = true;
+        let startup_end = state
+            .boundary
+            .unwrap_or(state.events.len())
+            .min(state.events.len());
+        suppress_early_startup_modes(&mut state.events, startup_end);
+        // Dropping early composer events must not leave sequence gaps because
+        // the daemon advances `applied` only for contiguous event numbers.
+        let mut sequence = activity.applied;
+        for delivery in &mut state.events {
+            sequence += 1;
+            delivery.sequence = sequence;
+        }
+        activity.emitted = sequence;
+        let target = state.target.clone();
+        for delivery in state.events.drain(..) {
+            let _ = target.send(delivery);
+        }
+    }
+
+    fn discard(&self) {
+        let mut state = self.inner.lock().unwrap();
+        state.discarded = true;
+        state.events.clear();
+    }
+}
+
+fn startup_composer_mode(event: &SessionEvent) -> Option<&str> {
+    event
+        .data
+        .as_ref()?
+        .get("composer")?
+        .get("permissionMode")?
+        .as_str()
+        .filter(|mode| !mode.is_empty())
+}
+
+/// Startup can report the provider's old mode before the requested one is
+/// confirmed. Merge those composer deltas into the final mode event so the
+/// daemon never persists or renders a transitional mode.
+fn suppress_early_startup_modes(events: &mut Vec<RuntimeEvent>, startup_end: usize) {
+    let startup_end = startup_end.min(events.len());
+    let Some(last_mode_idx) = (0..startup_end)
+        .rev()
+        .find(|&idx| startup_composer_mode(&events[idx].event).is_some())
+    else {
+        return;
+    };
+
+    let mut merged = Map::new();
+    for idx in 0..=last_mode_idx {
+        if let Some(composer) = events[idx]
+            .event
+            .data
+            .as_ref()
+            .and_then(|data| data.get("composer"))
+            .and_then(Value::as_object)
+        {
+            for (key, value) in composer {
+                merged.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    if let Some(data) = events[last_mode_idx]
+        .event
+        .data
+        .as_mut()
+        .and_then(Value::as_object_mut)
+    {
+        data.insert("composer".into(), Value::Object(merged));
+    }
+
+    let mut keep = vec![true; events.len()];
+    for (idx, keep_event) in keep.iter_mut().enumerate().take(last_mode_idx) {
+        let mut removed_composer = false;
+        let mut empty_data = false;
+        if let Some(data) = events[idx]
+            .event
+            .data
+            .as_mut()
+            .and_then(Value::as_object_mut)
+        {
+            removed_composer = data.remove("composer").is_some();
+            empty_data = data.is_empty();
+        }
+        if !removed_composer || !empty_data {
+            continue;
+        }
+        events[idx].event.data = None;
+        let event = &events[idx].event;
+        if event.kind == SessionEventKind::Status
+            && event.status.is_none()
+            && event.title.is_none()
+            && event.text.is_none()
+            && event.tool.is_none()
+        {
+            *keep_event = false;
+        }
+    }
+    let mut idx = 0;
+    events.retain(|_| {
+        let keep_event = keep[idx];
+        idx += 1;
+        keep_event
+    });
+}
+
+#[derive(Clone)]
+enum EventSink {
+    Direct(mpsc::UnboundedSender<RuntimeEvent>),
+    Staged(RuntimeEventStager),
+}
+
+impl EventSink {
+    fn send(&self, event: RuntimeEvent) {
+        match self {
+            Self::Direct(tx) => {
+                let _ = tx.send(event);
+            }
+            Self::Staged(stager) => stager.send(event),
+        }
+    }
+
+    fn mark_startup_boundary(&self) {
+        if let Self::Staged(stager) = self {
+            stager.mark_startup_boundary();
+        }
+    }
+
+    fn startup_events(&self) -> Option<Vec<SessionEvent>> {
+        match self {
+            Self::Direct(_) => None,
+            Self::Staged(stager) => stager.startup_events(),
+        }
+    }
+
+    fn commit(&self, activity: &mut Activity) {
+        if let Self::Staged(stager) = self {
+            stager.commit(activity);
+        }
+    }
+
+    fn discard(&self) {
+        if let Self::Staged(stager) = self {
+            stager.discard();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StartBehavior {
+    Standard,
+    Restart,
+    PermissionSwitch,
+}
+
+struct RuntimeEventsConfig {
+    recovering: bool,
+    require_resume: bool,
+    wait_ready: bool,
+    behavior: StartBehavior,
+}
+
+impl RuntimeEventsConfig {
+    fn resume(behavior: StartBehavior) -> Self {
+        Self {
+            recovering: true,
+            require_resume: true,
+            wait_ready: true,
+            behavior,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct RuntimeEvents {
-    tx: mpsc::UnboundedSender<RuntimeEvent>,
+    sink: EventSink,
     activity: Arc<Mutex<Activity>>,
     resume: Option<watch::Sender<Option<Result<(), String>>>>,
     ready: Option<watch::Sender<Option<Result<(), String>>>>,
@@ -104,23 +341,60 @@ impl RuntimeEvents {
         require_resume: bool,
         wait_ready: bool,
     ) -> Self {
-        Self {
-            tx,
-            activity: Arc::new(Mutex::new(Activity {
+        Self::new_with_sink(
+            EventSink::Direct(tx),
+            RuntimeEventsConfig {
                 recovering,
+                require_resume,
+                wait_ready,
+                behavior: StartBehavior::Standard,
+            },
+        )
+    }
+
+    fn new_with_sink(sink: EventSink, config: RuntimeEventsConfig) -> Self {
+        Self {
+            sink,
+            activity: Arc::new(Mutex::new(Activity {
+                recovering: config.recovering,
+                preparing: matches!(config.behavior, StartBehavior::PermissionSwitch),
                 ..Activity::default()
             })),
-            resume: require_resume.then(|| watch::channel(None).0),
-            ready: wait_ready.then(|| watch::channel(None).0),
-            restart_only: false,
+            resume: config.require_resume.then(|| watch::channel(None).0),
+            ready: config.wait_ready.then(|| watch::channel(None).0),
+            restart_only: !matches!(config.behavior, StartBehavior::Standard),
         }
     }
 
+    fn resume_with(sink: EventSink, behavior: StartBehavior) -> Self {
+        Self::new_with_sink(sink, RuntimeEventsConfig::resume(behavior))
+    }
+
     pub(crate) fn for_restart(tx: mpsc::UnboundedSender<RuntimeEvent>) -> Self {
-        Self {
-            restart_only: true,
-            ..Self::new(tx, true, true)
+        Self::resume_with(EventSink::Direct(tx), StartBehavior::Restart)
+    }
+
+    pub(crate) fn for_permission_switch(stager: RuntimeEventStager) -> Self {
+        Self::resume_with(EventSink::Staged(stager), StartBehavior::PermissionSwitch)
+    }
+
+    pub(crate) fn startup_events(&self) -> Option<Vec<SessionEvent>> {
+        self.sink.startup_events()
+    }
+
+    pub(crate) fn commit_staged(&self) -> bool {
+        let mut activity = self.activity.lock().unwrap();
+        if activity.retired || activity.approval || activity.questions > 0 {
+            self.sink.discard();
+            return false;
         }
+        self.sink.commit(&mut activity);
+        activity.preparing = false;
+        true
+    }
+
+    pub(crate) fn same_instance(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.activity, &other.activity)
     }
 
     pub(crate) fn requires_resume(&self) -> bool {
@@ -128,7 +402,11 @@ impl RuntimeEvents {
     }
 
     pub(crate) fn is_ready(&self) -> bool {
-        if self.retired() {
+        let blocked = {
+            let activity = self.activity.lock().unwrap();
+            activity.retired || activity.preparing
+        };
+        if blocked {
             return false;
         }
         match self.resume.as_ref().or(self.ready.as_ref()) {
@@ -142,6 +420,9 @@ impl RuntimeEvents {
     }
 
     pub(crate) fn confirm_resume(&self, result: Result<(), String>) -> bool {
+        // Startup sends are synchronous before this point, so the boundary
+        // captures the complete startup event set even if more events follow.
+        self.sink.mark_startup_boundary();
         let mut updated = false;
         if let Some(tx) = &self.resume {
             updated |= tx.send_if_modified(|state| {
@@ -270,7 +551,7 @@ impl RuntimeEvents {
             return;
         }
         a.emitted += 1;
-        let _ = self.tx.send(RuntimeEvent {
+        self.sink.send(RuntimeEvent {
             event,
             activity: self.activity.clone(),
             sequence: a.emitted,
@@ -279,7 +560,12 @@ impl RuntimeEvents {
 
     pub(crate) fn reserve_send(&self) -> bool {
         let mut a = self.activity.lock().unwrap();
-        if a.retired || a.approval || a.queued_send || !(a.recovering || a.accepts_input) {
+        if a.retired
+            || a.preparing
+            || a.approval
+            || a.queued_send
+            || !(a.recovering || a.accepts_input)
+        {
             return false;
         }
         a.queued_send = true;
@@ -313,7 +599,7 @@ impl RuntimeEvents {
 
     pub(crate) fn settled(&self) -> bool {
         let a = self.activity.lock().unwrap();
-        !a.retired && !a.queued_send && a.applied == a.emitted
+        !a.retired && !a.preparing && !a.queued_send && a.applied == a.emitted
     }
 
     pub(crate) fn completed_turn(&self) -> bool {
@@ -322,7 +608,7 @@ impl RuntimeEvents {
 
     pub(crate) fn interruptible_turn(&self) -> Option<String> {
         let a = self.activity.lock().unwrap();
-        if a.retired || a.queued_send || a.accepts_input {
+        if a.retired || a.preparing || a.queued_send || a.accepts_input {
             return None;
         }
         a.turn_anchor.clone()
@@ -335,6 +621,7 @@ impl RuntimeEvents {
     pub(crate) fn quiet_turn(&self) -> Option<String> {
         let a = self.activity.lock().unwrap();
         if a.retired
+            || a.preparing
             || a.queued_send
             || a.accepts_input
             || a.approval
@@ -362,6 +649,7 @@ impl RuntimeEvents {
     pub(crate) fn hibernate(&self, reply: oneshot::Sender<()>) -> bool {
         let mut a = self.activity.lock().unwrap();
         if a.retired
+            || a.preparing
             || a.queued_send
             || a.approval
             || a.questions != 0
@@ -379,6 +667,7 @@ impl RuntimeEvents {
 
     pub(crate) fn retire(&self) {
         self.activity.lock().unwrap().retired = true;
+        self.sink.discard();
         self.confirm_resume(Err("运行时已关闭，消息尚未发送".into()));
     }
 
@@ -687,5 +976,99 @@ mod tests {
             plain(SessionEventKind::QuestionResolved),
         );
         assert_eq!(events.quiet_turn(), Some(anchor));
+    }
+
+    #[tokio::test]
+    async fn permission_switch_stages_events_until_commit_and_gates_send() {
+        let (target_tx, mut target_rx) = mpsc::unbounded_channel();
+        let stager = RuntimeEventStager::new(target_tx);
+        let events = RuntimeEvents::for_permission_switch(stager.clone());
+
+        assert!(!events.is_ready());
+        assert!(!events.settled());
+        assert!(!events.reserve_send());
+        events.send(status(SessionStatus::Starting));
+        events.send(status(SessionStatus::WaitingInput));
+        events.send(plain(SessionEventKind::Notice));
+        assert!(target_rx.try_recv().is_err());
+
+        events.confirm_resume(Ok(()));
+        assert!(!events.is_ready(), "readiness waits for activation");
+        let startup = events.startup_events().expect("startup boundary");
+        assert_eq!(startup.len(), 1);
+        assert_eq!(startup[0].kind, SessionEventKind::Notice);
+
+        events.send(plain(SessionEventKind::Notice));
+        assert!(events.commit_staged());
+        assert!(events.is_ready());
+
+        let first = target_rx.try_recv().expect("first staged event");
+        assert_eq!(first.sequence, 1);
+        first.applied();
+        assert!(!events.settled());
+        let second = target_rx.try_recv().expect("second staged event");
+        assert_eq!(second.sequence, 2);
+        second.applied();
+        assert!(target_rx.try_recv().is_err());
+        assert!(events.settled());
+        assert!(events.reserve_send());
+    }
+
+    #[tokio::test]
+    async fn permission_switch_commit_merges_early_composer_and_renumbers_events() {
+        let (target_tx, mut target_rx) = mpsc::unbounded_channel();
+        let stager = RuntimeEventStager::new(target_tx);
+        let events = RuntimeEvents::for_permission_switch(stager);
+
+        let mut early = SessionEvent::new("session", 0, SessionEventKind::Status);
+        early.data = Some(serde_json::json!({"composer": {
+            "model": "gemini",
+            "commands": [{"name": "help", "description": "Help"}],
+            "options": [{
+                "id": "mode", "category": "mode", "currentValue": "default"
+            }],
+            "permissionMode": "default",
+            "permissionModeConfigId": "mode"
+        }}));
+        events.send(early);
+        events.send(plain(SessionEventKind::Notice));
+        let mut final_mode = SessionEvent::new("session", 0, SessionEventKind::Status);
+        final_mode.data = Some(serde_json::json!({"composer": {
+            "options": [{
+                "id": "mode", "category": "mode", "currentValue": "accept-edits"
+            }],
+            "permissionMode": "accept-edits",
+            "permissionModeConfigId": "mode"
+        }}));
+        events.send(final_mode);
+        events.send(crate::manager::native_session_event("session", "native-1"));
+        events.confirm_resume(Ok(()));
+        assert!(!events.is_ready());
+
+        assert!(events.commit_staged());
+        assert!(events.is_ready());
+
+        let first = target_rx.try_recv().expect("notice");
+        assert_eq!(first.sequence, 1);
+        assert_eq!(first.event.kind, SessionEventKind::Notice);
+        first.applied();
+        let second = target_rx.try_recv().expect("merged composer");
+        assert_eq!(second.sequence, 2);
+        let composer = second
+            .event
+            .data
+            .as_ref()
+            .and_then(|data| data.get("composer"))
+            .unwrap();
+        assert_eq!(composer["permissionMode"], "accept-edits");
+        assert_eq!(composer["model"], "gemini");
+        assert_eq!(composer["commands"][0]["name"], "help");
+        assert_eq!(composer["options"][0]["currentValue"], "accept-edits");
+        second.applied();
+        let third = target_rx.try_recv().expect("native id");
+        assert_eq!(third.sequence, 3);
+        third.applied();
+        assert!(target_rx.try_recv().is_err());
+        assert!(events.settled());
     }
 }

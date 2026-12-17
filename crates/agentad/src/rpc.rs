@@ -3993,7 +3993,7 @@ pub(crate) async fn ensure_runtime_started_with_resume(
         .map_err(internal)
 }
 
-async fn runtime_recovery_context(
+pub(crate) async fn runtime_recovery_context(
     state: &AppState,
     session: &Session,
 ) -> Result<RuntimeContext, RpcError> {

@@ -3059,6 +3059,159 @@ async function run() {
       sessionId: "project", approvalId: "elicit-unsupported", decision: "decline",
     });
     log("CONV-ELICITATION");
+
+    // CONV-ANTIGRAVITY-EXISTING-FULL-ACCESS: the bottom-bar mode menu reconnects an
+    // idle existing Antigravity session into and out of native-full-access.
+    await click("nav button", "project");
+    const existingAgModes = [
+      { value: "default", name: "Default" },
+      { value: "accept-edits", name: "Accept edits" },
+      { value: "auto", name: "Auto" },
+    ];
+    const existingAgOptions = (mode, modes = existingAgModes) => [
+      { id: "thought_level", category: "thought_level", name: "Thinking Level", currentValue: "high",
+        choices: [{ value: "low", name: "Low" }, { value: "high", name: "High" }] },
+      { id: "mode", category: "mode", name: "Mode", currentValue: mode, choices: modes },
+    ];
+    const nativeFullAccessChoice = { value: "native-full-access", name: "完全访问" };
+    const setExistingAgSession = (changes, modes = existingAgModes) => page((changes, options) => {
+      window.fixture.update({
+        runtime: "antigravity", model: "gemini-4-neon", effort: "high", reasoningEffort: "high",
+        agentId: "antigravity-agent", groupId: "antigravity-team", codexOptions: null,
+        nativeSessionId: "native-ag-existing", status: "waiting_input", turnId: null, pendingApproval: null,
+        acpOptions: [{ configId: "mode", value: "default" }], ...changes,
+      });
+      window.fixture.event("status", { composer: {
+        options, permissionMode: "default", permissionModeConfigId: "mode",
+      } });
+    }, changes, existingAgOptions("default", modes));
+    const reportExistingAgMode = (mode, modes = existingAgModes) => page((options, mode) => {
+      window.fixture.event("status", { composer: {
+        options, permissionMode: mode, permissionModeConfigId: "mode",
+      } });
+    }, existingAgOptions(mode, modes), mode);
+    const mountExistingAgSession = async () => {
+      const catalogBefore = await count("runtime.conversationCatalog");
+      await click("nav button", "other");
+      await click("nav button", "project");
+      await exists('.composer-footer-permission[data-mode="default"]:enabled');
+      await until((n) => window.fixture.calls.filter((call) => call.method === "runtime.conversationCatalog").length > n,
+        catalogBefore);
+      await settleUi();
+    };
+    const permissionUsable = async (label) => {
+      const disabled = await page(() => document.querySelector(".composer-footer-permission")?.disabled ?? true);
+      if (disabled) return false;
+      await click(".composer-footer-permission");
+      await exists("[data-composer-permissions] [role=menuitemradio]");
+      const usable = await page((label) => {
+        const item = [...document.querySelectorAll("[data-composer-permissions] [role=menuitemradio]")]
+          .find((entry) => entry.getAttribute("aria-label") === label);
+        return Boolean(item && item.getAttribute("aria-disabled") !== "true" && !item.hasAttribute("data-disabled"));
+      }, label);
+      await press("Escape");
+      await until(() => !document.querySelector("[data-composer-permissions]"));
+      return usable;
+    };
+    const choosePermission = async (label, previousConfigure) => {
+      await click(".composer-footer-permission");
+      await until((label) => {
+        const item = [...document.querySelectorAll("[data-composer-permissions] [role=menuitemradio]")]
+          .find((entry) => entry.getAttribute("aria-label") === label);
+        if (!item || item.getAttribute("aria-disabled") === "true" || item.hasAttribute("data-disabled")) return false;
+        item.click();
+        return true;
+      }, label);
+      await until((n) => window.fixture.calls.filter((call) => call.method === "session.configureAcpOption").length > n,
+        previousConfigure);
+    };
+
+    await setAcpModeChoices([...existingAgModes, nativeFullAccessChoice]);
+    await setExistingAgSession({});
+    await mountExistingAgSession();
+    const existingSwitchBefore = {
+      send: await count("session.send"), create: await count("session.create"),
+      configure: await count("session.configureAcpOption"),
+    };
+    assert.equal(await permissionUsable("完全访问"), true,
+      "catalog capability enables native-full-access for an idle existing session");
+    await page(() => window.fixture.update({ status: "running", turnId: "ag-existing-busy" }));
+    await settleUi();
+    assert.equal(await permissionUsable("完全访问"), false,
+      "a running session cannot reconnect into native-full-access");
+    await page(() => window.fixture.update({ status: "waiting_input", turnId: null }));
+    await settleUi();
+    await choosePermission("完全访问", existingSwitchBefore.configure);
+    assert.deepEqual(await lastCall("session.configureAcpOption"), {
+      sessionId: "project", configId: "mode", value: "native-full-access",
+    });
+    await reportExistingAgMode("native-full-access", [...existingAgModes, nativeFullAccessChoice]);
+    await shows('.composer-footer-permission[data-mode="native-full-access"]:enabled', "完全访问");
+    assert.equal(await count("session.send"), existingSwitchBefore.send);
+    assert.equal(await count("session.create"), existingSwitchBefore.create);
+
+    await page(() => window.fixture.update({ status: "running", turnId: "ag-existing-busy-native" }));
+    await settleUi();
+    assert.equal(await permissionUsable("需审批"), false,
+      "a running native-full-access session cannot reconnect to leave it");
+    await page(() => window.fixture.update({
+      status: "waiting_approval", turnId: "ag-existing-approval",
+      pendingApproval: {
+        id: "ag-existing-approval", sessionId: "project", kind: "command", title: "需要批准：执行命令",
+        detail: "Fixture permission", command: "echo fixture", cwd: "/fixture",
+        options: [{ id: "accept", label: "允许", tone: "primary" }, { id: "decline", label: "拒绝", tone: "danger" }],
+        createdAt: "2026-12-04T08:00:00Z",
+      },
+    }));
+    await shows(".approval-card", "Fixture permission");
+    await settleUi();
+    assert.equal(await permissionUsable("需审批"), false,
+      "a pending approval blocks reconnecting to leave native-full-access");
+    assert.equal(await count("session.configureAcpOption"), existingSwitchBefore.configure + 1);
+
+    await page(() => window.fixture.update({ status: "waiting_input", turnId: null, pendingApproval: null }));
+    await settleUi();
+    await choosePermission("需审批", existingSwitchBefore.configure + 1);
+    assert.deepEqual(await lastCall("session.configureAcpOption"), {
+      sessionId: "project", configId: "mode", value: "default",
+    });
+    assert.equal(await count("session.configureAcpOption"), existingSwitchBefore.configure + 2);
+    await reportExistingAgMode("default");
+    await shows('.composer-footer-permission[data-mode="default"]:enabled', "需审批");
+    assert.equal(await count("session.send"), existingSwitchBefore.send);
+    assert.equal(await count("session.create"), existingSwitchBefore.create);
+
+    await setAcpModeChoices(existingAgModes);
+    await setExistingAgSession({});
+    await mountExistingAgSession();
+    assert.equal(await permissionUsable("完全访问"), false,
+      "without the catalog mode choice, native-full-access is unavailable");
+    await setAcpModeChoices([...existingAgModes, nativeFullAccessChoice]);
+    await setExistingAgSession({ nativeSessionId: null });
+    await mountExistingAgSession();
+    assert.equal(await permissionUsable("完全访问"), false,
+      "without a native session ID, native-full-access is unavailable");
+
+    const providerFullAccessModes = [
+      ...existingAgModes,
+      { value: "full-access", name: "Full access" },
+    ];
+    await setAcpModeChoices(providerFullAccessModes);
+    await setExistingAgSession({ status: "running", turnId: "ag-provider-full-access" }, providerFullAccessModes);
+    await mountExistingAgSession();
+    const providerSwitchBefore = await count("session.configureAcpOption");
+    assert.equal(await permissionUsable("完全访问"), true,
+      "the provider's own full-access mode stays available while the session is busy");
+    await choosePermission("完全访问", providerSwitchBefore);
+    assert.deepEqual(await lastCall("session.configureAcpOption"), {
+      sessionId: "project", configId: "mode", value: "full-access",
+    });
+    assert.equal(await count("session.configureAcpOption"), providerSwitchBefore + 1);
+    await reportExistingAgMode("full-access", providerFullAccessModes);
+    await shows('.composer-footer-permission[data-mode="full-access"]:enabled', "完全访问");
+    assert.equal(await count("session.send"), existingSwitchBefore.send);
+    assert.equal(await count("session.create"), existingSwitchBefore.create);
+    log("CONV-ANTIGRAVITY-EXISTING-FULL-ACCESS");
   } finally {
     win.destroy();
   }
