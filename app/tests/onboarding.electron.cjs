@@ -207,6 +207,14 @@ function installFixture(scenario) {
             updatedAt: "2026-12-15T00:00:00Z",
           });
         case "settings.update": {
+          if (params.clearQuietHours || params.quietHours) {
+            if (fixture.rejectQuietHours) {
+              fixture.rejectQuietHours = false;
+              return emit({ jsonrpc: "2.0", id, error: { code: -32000, message: "Save failed" } });
+            }
+            snapshot.settings.quietHours = params.clearQuietHours ? null : params.quietHours;
+            fixture.emit({ type: "settingsUpdated", settings: snapshot.settings });
+          }
           if (params.runtimeEnv) {
             for (const [runtime, vars] of Object.entries(params.runtimeEnv)) {
               if (!vars || Object.keys(vars).length === 0) delete snapshot.settings.runtimeEnv[runtime];
@@ -457,6 +465,55 @@ async function run() {
     const main = await open("main");
     await find(main, ".side-settings");
     await click(main, ".side-settings");
+    await click(main, ".settings-nav-item", "通用");
+    const quiet = 'section[aria-labelledby="general-quiet-title"]';
+    const toggle = quiet + ' input[type="checkbox"]';
+    const times = quiet + ' input[type="time"]';
+    const buttons = quiet + " button";
+    const quietState = () => page(main, (times) => ({
+      saved: window.onboardingFixture.snapshot.settings.quietHours,
+      inputs: [...document.querySelectorAll(times)].map((input) => input.value),
+    }), times);
+    await find(main, toggle);
+    assert.doesNotMatch(await page(main, () => document.body.textContent), /本地数据|载入演示数据|重置本地数据/);
+    assert.deepEqual(await quietState(), { saved: null, inputs: [] });
+    await click(main, toggle);
+    await find(main, times + ":enabled");
+    await find(main, quiet, "次日");
+    const overnight = { start: "22:00", end: "08:00" };
+    assert.deepEqual(await quietState(), { saved: overnight, inputs: ["22:00", "08:00"] });
+    assert.equal(await page(main, (buttons) => document.querySelectorAll(buttons).length, buttons), 0);
+    await fill(main, times, "08:00");
+    await find(main, buttons + ":disabled", "保存");
+    await find(main, quiet + " [role=alert]", "不能相同");
+    await fill(main, times, "");
+    await find(main, buttons + ":disabled", "保存");
+    await fill(main, times, "07:00");
+    await click(main, buttons, "取消");
+    assert.deepEqual(await quietState(), { saved: overnight, inputs: ["22:00", "08:00"] });
+    await fill(main, times, "07:00");
+    assert.doesNotMatch(await page(main, (q) => document.querySelector(q).innerText, quiet), /次日/);
+    await page(main, () => { window.onboardingFixture.rejectQuietHours = true; });
+    await click(main, buttons, "保存");
+    await find(main, buttons + ":enabled", "保存");
+    assert.deepEqual(await quietState(), { saved: overnight, inputs: ["07:00", "08:00"] });
+    await click(main, buttons, "保存");
+    await find(main, toggle + ":enabled");
+    const daytime = { start: "07:00", end: "08:00" };
+    assert.deepEqual(await quietState(), { saved: daytime, inputs: ["07:00", "08:00"] });
+    await page(main, () => { window.onboardingFixture.rejectQuietHours = true; });
+    await click(main, toggle);
+    await find(main, toggle + ":checked:enabled");
+    assert.deepEqual(await quietState(), { saved: daytime, inputs: ["07:00", "08:00"] });
+    await click(main, toggle);
+    await find(main, toggle + ":not(:checked):enabled");
+    assert.deepEqual(await quietState(), { saved: null, inputs: [] });
+    await click(main, toggle);
+    await find(main, times + ":enabled");
+    assert.deepEqual(await quietState(), { saved: daytime, inputs: ["07:00", "08:00"] });
+    assert.deepEqual((await calls(main, "settings.update")).map((params) =>
+      params.clearQuietHours ? null : params.quietHours), [overnight, daytime, daytime, null, null, daytime]);
+    console.log("General settings: compact quiet hours, validation, save, cancel and rollback passed");
     await click(main, ".settings-nav-item", "运行时与账号");
     await find(main, ".settings-heading h1", "运行时与账号");
     const runtimeList = await page(main, () => document.querySelector(".settings-entity-list")?.innerText ?? "");

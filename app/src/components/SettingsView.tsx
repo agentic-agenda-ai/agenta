@@ -1,7 +1,8 @@
 import { t } from "../lib/i18n";
 import { Moon } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import type {
+  QuietHours,
   RouterRole,
   RouterRule,
   SessionCheckoutMode,
@@ -79,118 +80,47 @@ function ChiefReviewSetting() {
   );
 }
 
-const QUIET_HOURS_DEFAULT_START = "22:00";
-const QUIET_HOURS_DEFAULT_END = "08:00";
-
-function quietHoursParams(
-  quietHours: { start: string; end: string } | null,
-  clearQuietHours: boolean,
-): UpdateSettingsParams {
-  return {
-    defaultAgentId: null,
-    defaultGroupId: null,
-    routerAgentId: null,
-    defaultWorkspaceId: null,
-    clearDefaultWorkspace: null,
-    theme: null,
-    captureShortcut: null,
-    quietHours,
-    clearQuietHours,
-    weeklyReview: null,
-    chiefReview: null,
-  };
-}
-
-function quietHoursProblem(start: string, end: string) {
-  if (!start || !end) return t("请填写开始和结束时间");
-  if (start === end) return t("开始和结束时间不能相同");
-  return null;
-}
-
 function QuietHoursSetting() {
-  const { bootstrap, rpc, refresh, toast } = useApp();
+  const { bootstrap, rpc } = useApp();
   const saved = bootstrap?.settings.quietHours ?? null;
-  const savedStart = saved?.start ?? QUIET_HOURS_DEFAULT_START;
-  const savedEnd = saved?.end ?? QUIET_HOURS_DEFAULT_END;
-  const savedEnabled = Boolean(saved);
+  // The daemon stores null while disabled. Keep the last saved range for
+  // re-enabling on this page, without applying an unsaved edit.
+  const [previous, setPrevious] = useState<QuietHours>({ start: "22:00", end: "08:00" });
+  const [draft, setDraft] = useState<QuietHours | null>(null);
+  const [pending, setPending] = useState<QuietHours | null>();
+  const busy = pending !== undefined;
+  const enabled = Boolean(busy ? pending : saved);
+  const range = saved ?? previous;
+  const { start, end } = draft ?? range;
+  const dirty = start !== range.start || end !== range.end;
+  const problem = !start || !end ? t("请填写开始和结束时间")
+    : start === end ? t("开始和结束时间不能相同") : null;
+  const crossesMidnight = !problem && end < start;
 
-  // Keep an in-progress edit local until it is saved or cancelled so a
-  // background refresh cannot replace the user's draft.
-  const [draft, setDraft] = useState<{ start: string; end: string } | null>(null);
-  const [enabledOverride, setEnabledOverride] = useState<boolean | null>(null);
-  const [savingToggle, setSavingToggle] = useState(false);
-  const [savingTimes, setSavingTimes] = useState(false);
-  const busyRef = useRef(false);
-
-  const enabled = enabledOverride ?? savedEnabled;
-  const start = draft?.start ?? savedStart;
-  const end = draft?.end ?? savedEnd;
-  const dirty = draft !== null && (draft.start !== savedStart || draft.end !== savedEnd);
-  const problem = dirty ? quietHoursProblem(start, end) : null;
-  const crossesMidnight = Boolean(start && end && end < start);
-  const busy = savingToggle || savingTimes;
-
-  useEffect(() => {
-    if (enabledOverride !== null && savedEnabled === enabledOverride) setEnabledOverride(null);
-  }, [enabledOverride, savedEnabled]);
-
-  async function persist(params: UpdateSettingsParams) {
+  async function save(next: QuietHours | null) {
+    if (busy || (next && problem)) return;
+    setPending(next);
     try {
+      const params: UpdateSettingsParams = {
+        defaultAgentId: null,
+        defaultGroupId: null,
+        routerAgentId: null,
+        defaultWorkspaceId: null,
+        theme: null,
+        captureShortcut: null,
+        weeklyReview: null,
+        quietHours: next,
+        clearQuietHours: next === null,
+      };
+      // settingsUpdated supplies the canonical value without reloading the app.
       await rpc("settings.update", params);
-    } catch {
-      return false;
-    }
-    try {
-      await refresh();
-    } catch {
-      // The settings were saved; the app shell reports a failed refresh.
-    }
-    return true;
-  }
-
-  async function toggle(next: boolean) {
-    if (busyRef.current) return;
-    busyRef.current = true;
-    setSavingToggle(true);
-    setEnabledOverride(next);
-    const window = next ? (draft ?? { start: savedStart, end: savedEnd }) : null;
-    const ok = await persist(quietHoursParams(window, !next));
-    if (!ok) {
-      setEnabledOverride(null);
-    } else {
+      setPrevious(next ?? range);
       setDraft(null);
-      toast(t("设置已保存"), "success");
+    } catch {
+      // rpc reports the error. Keep any edited times available for retry.
+    } finally {
+      setPending(undefined);
     }
-    setSavingToggle(false);
-    busyRef.current = false;
-  }
-
-  async function saveTimes() {
-    if (busyRef.current || !draft || problem) return;
-    busyRef.current = true;
-    setSavingTimes(true);
-    const ok = await persist(quietHoursParams({ start, end }, false));
-    if (ok) {
-      setDraft(null);
-      toast(t("设置已保存"), "success");
-    }
-    setSavingTimes(false);
-    busyRef.current = false;
-  }
-
-  function updateStart(next: string) {
-    if (busyRef.current) return;
-    setDraft({ start: next, end });
-  }
-
-  function updateEnd(next: string) {
-    if (busyRef.current) return;
-    setDraft({ start, end: next });
-  }
-
-  function cancelTimes() {
-    if (busyRef.current) return;
-    setDraft(null);
   }
 
   return (
@@ -203,7 +133,7 @@ function QuietHoursSetting() {
             </span>
             <div className="quiet-hours-copy">
               <h2 className="quiet-hours-title" id="general-quiet-title">{t("定时免打扰")}</h2>
-              <p id="general-quiet-description">{t("只暂停桌面通知，结束后合并推送摘要，已批准动作照常执行")}</p>
+              <p id="general-quiet-description">{t("桌面通知在时段结束后汇总发送。已批准的操作照常执行。")}</p>
             </div>
           </div>
           <ToggleSwitch
@@ -212,7 +142,7 @@ function QuietHoursSetting() {
             aria-describedby="general-quiet-description"
             checked={enabled}
             disabled={busy}
-            onChange={(next) => void toggle(next)}
+            onChange={(next) => void save(next ? range : null)}
           />
         </div>
         {enabled ? (
@@ -229,7 +159,7 @@ function QuietHoursSetting() {
                   disabled={busy}
                   aria-invalid={problem ? true : undefined}
                   aria-describedby={problem ? "general-quiet-error" : undefined}
-                  onChange={(event) => updateStart(event.currentTarget.value)}
+                  onChange={(event) => setDraft({ start: event.currentTarget.value, end })}
                 />
               </div>
               <span className="quiet-hours-separator" aria-hidden="true">→</span>
@@ -243,19 +173,19 @@ function QuietHoursSetting() {
                   value={end}
                   disabled={busy}
                   aria-invalid={problem ? true : undefined}
-                  aria-describedby={problem ? "general-quiet-error" : undefined}
-                  onChange={(event) => updateEnd(event.currentTarget.value)}
+                  aria-describedby={problem ? "general-quiet-error" : crossesMidnight ? "general-quiet-next-day" : undefined}
+                  onChange={(event) => setDraft({ start, end: event.currentTarget.value })}
                 />
-                {crossesMidnight ? <span className="quiet-hours-next-day">{t("次日")}</span> : null}
+                {crossesMidnight ? <span className="quiet-hours-next-day" id="general-quiet-next-day">{t("次日")}</span> : null}
               </div>
             </div>
             {problem ? <p className="quiet-hours-error" id="general-quiet-error" role="alert">{problem}</p> : null}
             {dirty ? (
               <div className="quiet-hours-actions">
-                <button type="button" className="ghost-button" disabled={savingTimes} onClick={cancelTimes}>
+                <button type="button" className="ghost-button" disabled={busy} onClick={() => setDraft(null)}>
                   {t("取消")}
                 </button>
-                <button type="button" className="primary-button" disabled={savingTimes} onClick={() => void saveTimes()}>
+                <button type="button" className="primary-button" disabled={busy || Boolean(problem)} onClick={() => void save({ start, end })}>
                   {t("保存")}
                 </button>
               </div>
@@ -579,7 +509,6 @@ export function SettingsView({ section }: { section: SettingsSection }) {
           </div>
         ) : null}
       </SettingsPage>
-
     </>
   );
 }

@@ -5042,13 +5042,6 @@ label.field-label {
   margin-top: 14px;
 }
 
-.settings-data-path {
-  display: flex;
-  align-items: flex-start;
-  flex-wrap: wrap;
-  gap: 6px 10px;
-}
-
 .settings-entity-panel {
   display: grid;
   grid-template-columns: minmax(228px, 272px) minmax(0, 1fr);
@@ -5597,7 +5590,6 @@ label.field-label {
   white-space: nowrap;
 }
 
-/* Quiet hours: one compact card; the window appears only while enabled. */
 .settings-toggle {
   display: flex;
   align-items: center;
@@ -5608,6 +5600,9 @@ label.field-label {
 }
 .settings-toggle input {
   accent-color: var(--accent);
+}
+.quiet-hours-card {
+  container-type: inline-size;
 }
 .quiet-hours-header {
   display: flex;
@@ -5646,8 +5641,10 @@ label.field-label {
   line-height: 1.5;
 }
 .quiet-hours-body {
-  display: grid;
-  gap: 8px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
   padding-block: 10px 12px;
   border-top: 1px solid var(--border);
 }
@@ -5695,12 +5692,15 @@ label.field-label {
   white-space: nowrap;
 }
 .quiet-hours-error {
+  order: 1;
+  flex-basis: 100%;
   margin: 0;
   color: var(--text-danger);
   font-size: 0.88rem;
   line-height: 1.4;
 }
 .quiet-hours-actions {
+  margin-inline-start: auto;
   display: flex;
   justify-content: flex-end;
   gap: 6px;
@@ -5710,10 +5710,11 @@ label.field-label {
   padding: 3px 10px;
   font-size: 0.88rem;
 }
-@media (max-width: 480px) {
+@container (max-width: 372px) {
   .quiet-hours-times {
+    width: 100%;
     display: grid;
-    grid-template-columns: minmax(0, 1fr);
+    grid-template-columns: auto minmax(0, 1fr) auto;
     gap: 8px;
   }
   .quiet-hours-separator {
@@ -5721,7 +5722,8 @@ label.field-label {
   }
   .quiet-hours-field {
     display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-column: 1 / -1;
+    grid-template-columns: subgrid;
     align-items: center;
     gap: 8px;
   }
