@@ -7768,7 +7768,7 @@ while IFS= read -r request; do
             printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native"}}\n' "$id"
             ;;
         *'"method":"session/prompt"'*)
-            printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"Media attachments can\x27t answer the agent\x27s pending question; reply in text"}}\n' "$id"
+            printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"Media attachments can\047t answer the agent\047s pending question; reply in text"}}\n' "$id"
             ;;
         *'"method":"session/close"'*) exit 0 ;;
         *) exit 1 ;;
