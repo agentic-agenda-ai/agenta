@@ -36,6 +36,26 @@ Read the design doc before changing product behavior. The short version:
 
 ## Build and test
 
+### Remote builds for configured checkouts
+
+Before building, check `git config --local --get agenta.devboxBuild`. When set,
+these instructions take precedence over the local commands below for both
+lead and delegated sessions. Include this rule in each delegation.
+
+- From the worktree under test, run `"$(git config --local --get agenta.devboxBuild)" test`.
+  Use `build` for Rust binaries, `test` for Rust tests and smoke, `web` for the
+  frontend build and unit tests, or `all` for both suites.
+- Do not run Cargo locally, including through scripts, unless the user
+  explicitly re-enables it. If remote execution is blocked, report the blocker.
+- The launcher builds committed sources at the calling worktree's HEAD.
+  Check for uncommitted and untracked changes before claiming coverage.
+  Coordinate with the lead for uncommitted work. Avoid duplicate builds.
+- Linux binaries cannot be bundled into the Mac app. Keep Electron UI checks
+  and macOS packaging on macOS, using existing compatible binaries while
+  local Cargo is paused.
+
+### Local commands for other checkouts
+
 ```bash
 cargo check --workspace
 cargo test --workspace
