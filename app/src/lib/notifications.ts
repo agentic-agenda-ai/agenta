@@ -1,4 +1,4 @@
-import { useEffect, useRef, type RefObject } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import type { Bootstrap, Delivery, MarkTodoCompletionReadParams, ServerEvent, Session, Todo } from "../protocol";
 import { t } from "./i18n";
 import { summarizeTodoTitle } from "./todos";
@@ -15,7 +15,6 @@ type Rpc = <T>(method: string, params?: unknown, options?: RpcOptions) => Promis
 type CompletionOptions = {
   bootstrap: Bootstrap | null;
   onEvent: (listener: (event: ServerEvent) => void) => () => void;
-  toast: (message: string, level?: "info" | "success" | "warning" | "error") => void;
 };
 
 /** How often the renderer asks whether held notifications are released. */
@@ -111,8 +110,12 @@ export function useDesktopNotifications(
   const drainRef = useRef<(() => Promise<void>) | undefined>(undefined);
   const bootstrapRef = useRef(completion?.bootstrap ?? null);
   bootstrapRef.current = completion?.bootstrap ?? null;
-  const toastRef = useRef(completion?.toast);
-  toastRef.current = completion?.toast;
+  const [reply, setReply] = useState<{ sessionId: string; label: string } | null>(null);
+  useEffect(() => {
+    if (!reply) return;
+    const timer = window.setTimeout(() => setReply(null), 4200);
+    return () => window.clearTimeout(timer);
+  }, [reply]);
   const approvalKey = approvals.map((approval) => approval.id).join(",");
 
   useEffect(() => {
@@ -183,10 +186,7 @@ export function useDesktopNotifications(
           .then(() => drainRef.current?.())
           .catch(() => {});
       } else {
-        toastRef.current?.(
-          t(todo ? "「{0}」已有新回复" : "会话「{0}」已有新回复", label),
-          "info",
-        );
+        setReply({ sessionId: session.id, label });
       }
     });
   }, [onEvent]);
@@ -239,4 +239,6 @@ export function useDesktopNotifications(
       clearInterval(timer);
     };
   }, []);
+
+  return { reply, dismissReply: () => setReply(null) };
 }

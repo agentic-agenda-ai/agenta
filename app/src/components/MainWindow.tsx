@@ -999,7 +999,7 @@ export function MainWindow() {
     });
   }, [activeSessions, approvals, bootstrap, inboxCount, needsMeCount]);
 
-  useDesktopNotifications(approvals, rpc, { bootstrap, onEvent, toast });
+  const { reply, dismissReply } = useDesktopNotifications(approvals, rpc, { bootstrap, onEvent });
 
   const handleTodoCreated = useEffectEvent((todoId: string) => {
     setCapturedTodoId(todoId);
@@ -1657,7 +1657,12 @@ export function MainWindow() {
     </button>
   ) : null;
   const workActivity = activity.results.length > 0 || activity.followup.length > 0 ? (
-    <WorkActivity entries={activity} onSelect={openWorkActivity} />
+    <WorkActivity
+      entries={activity}
+      onSelect={openWorkActivity}
+      replyLabel={reply && activeSessions.some((s) => s.id === reply.sessionId && s.unread) ? reply.label : undefined}
+      onDismissReply={dismissReply}
+    />
   ) : null;
 
   const boardLayoutActive = Boolean(todoView && view === "all" && layout === "board");

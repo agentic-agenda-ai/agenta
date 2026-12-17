@@ -143,6 +143,13 @@ function installFixture() {
               turnId: status === "running" || pendingApproval ? "fixture-turn" : null, updatedAt: new Date().toISOString() });
             emit({ type: "sessionUpserted", session: entry });
           };
+          window.agendaFixture.notifyReply = (sessionId) => {
+            emit({ type: "sessionEvent", event: {
+              id: "reply-" + sessionId, sessionId, seq: 1, kind: "turn_completed",
+              status: "completed", createdAt: new Date().toISOString(),
+            } });
+            window.agendaFixture.setSessionUnread(sessionId, true);
+          };
           window.agendaFixture.setSessionUnread = (sessionId, unread) => {
             const entry = sessions.find((item) => item.id === sessionId);
             Object.assign(entry, { unread, updatedAt: new Date().toISOString() });
@@ -888,7 +895,7 @@ async function run() {
 
     await view("inbox");
     await page(() => {
-      window.agendaFixture.setSessionUnread("beta-unread", true);
+      window.agendaFixture.notifyReply("beta-unread");
       window.agendaFixture.addBetaDelegation();
       window.agendaFixture.setSessionStatus("follow-origin", "running");
       window.agendaFixture.setSessionStatus("follow-other", "running");
@@ -899,6 +906,9 @@ async function run() {
       });
     });
     await settled();
+    const hint = activityTrigger + " .work-activity-reply";
+    assert.match(await textOf(hint), /Beta.*有新回复/, "Todo replies appear beside the bell");
+    assert.doesNotMatch(await textOf(".toasts"), /已有新回复/);
     await expectResults(1, "Completion, reply, and delegation share one result for the Todo anchor");
     await view("attention");
     assert.ok(await exists(`.list-pane ${standaloneRow}`), "The active approval appears in Needs Me");
@@ -906,7 +916,7 @@ async function run() {
 
     await view("inbox");
     await page(() => {
-      window.agendaFixture.setSessionUnread("agenda-standalone", true);
+      window.agendaFixture.notifyReply("agenda-standalone");
       window.agendaFixture.setSessionStatus("agenda-standalone", "running");
     });
     await settled();
@@ -914,7 +924,12 @@ async function run() {
       "The title bar combines Todo anchors and independent conversations");
     assert.equal(await page(() => document.querySelectorAll(".environment-actions button[data-activity-trigger]").length), 1,
       "All active categories collapse into one right-aligned icon trigger");
-    await click(activityTrigger);
+    assert.match(await textOf(hint), /Independent reply.*有新回复/, "Only the latest reply is previewed");
+    const bellX = () => page(() => document.querySelector(".work-activity-icon-wrap").getBoundingClientRect().left);
+    const beforeOpen = await bellX();
+    await click(hint);
+    assert.equal(await exists(hint), false, "Opening the activity list clears the preview");
+    assert.equal(await bellX(), beforeOpen, "The bell stays in place when the preview disappears");
     const openSections = await page(() => [...document.querySelectorAll("[data-activity-panel][class='work-activity-section']")]
       .map((section) => section.dataset.activityPanel).sort());
     assert.deepEqual(openSections, ["followup", "results", "running"], "All three activity sections render inside the unified popup");

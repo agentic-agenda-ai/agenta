@@ -49,6 +49,45 @@
   color: currentColor;
 }
 
+/* Grow leftward inside the same hit target so the bell stays put. */
+.work-activity-reply {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-inline-end: 2px;
+  color: var(--text-accent);
+  font-weight: 500;
+}
+
+.work-activity-reply > span {
+  max-width: min(22vw, 240px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text);
+}
+
+.work-activity-trigger[data-popup-open] .work-activity-reply,
+.environment-bar:has(.environment-status) .work-activity-reply > span {
+  display: none;
+}
+
+@media (max-width: 720px) {
+  .work-activity-reply > span { display: none; }
+}
+
+@media (max-width: 520px) {
+  .work-activity-reply { display: none; }
+  .work-activity-trigger:has(.work-activity-reply) { background: var(--panel-3); }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .work-activity-reply { animation: activity-reply-in 160ms ease-out; }
+}
+
+@keyframes activity-reply-in {
+  from { opacity: 0; transform: translateX(4px); }
+}
+
 .work-activity-trigger svg,
 .work-activity-spinner,
 .work-activity-dot,

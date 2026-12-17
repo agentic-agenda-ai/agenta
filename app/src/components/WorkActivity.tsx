@@ -82,7 +82,9 @@ function ActivityIndicator({ kind, className, sync = false }: {
   return <Clock3Icon className={className} size={13} strokeWidth={1.9} aria-hidden="true" />;
 }
 
-export function WorkActivity({ entries, onSelect }: {
+export function WorkActivity({ entries, onSelect, replyLabel, onDismissReply }: {
+  replyLabel?: string;
+  onDismissReply: () => void;
   entries: Record<WorkActivityKind, WorkActivityItem[]>;
   onSelect: (item: WorkActivityItem, kind: WorkActivityKind) => void;
 }) {
@@ -119,7 +121,7 @@ export function WorkActivity({ entries, onSelect }: {
 
   return (
     <div className="work-activity" role="group" aria-label={t("工作活动")}>
-      <Menu modal={false}>
+      <Menu modal={false} onOpenChange={() => onDismissReply()}>
         <MenuTrigger
           type="button"
           className="work-activity-trigger"
@@ -132,6 +134,12 @@ export function WorkActivity({ entries, onSelect }: {
           aria-label={ariaLabel}
           title={tooltip}
         >
+          {replyLabel && resultsCount > 0 && (
+            <span className="work-activity-reply" role="status" aria-atomic="true">
+              <span dir="auto">{replyLabel}</span>
+              {t("有新回复")}
+            </span>
+          )}
           <TriggerIndicator kind={primaryKind} />
           <span className="work-activity-count">{countLabel}</span>
         </MenuTrigger>
