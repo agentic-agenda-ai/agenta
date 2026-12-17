@@ -6,8 +6,8 @@ use agenta_core::{
     service::{LEGACY_RESTART_NEEDS_ME_REASON, RESTART_NEEDS_ME_REASON},
 };
 use agenta_protocol::{
-    BackgroundLaunchWindow, BackgroundLimits, CreateSessionParams, RuntimeKind, SendMessageParams,
-    ServerEvent, SessionStatus, TodoStatus,
+    ApprovalAction, BackgroundLaunchWindow, BackgroundLimits, CreateSessionParams, RuntimeKind,
+    SendMessageParams, ServerEvent, SessionStatus, TodoStatus,
 };
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Duration, Utc};
@@ -216,19 +216,13 @@ async fn defer_until(state: &AppState, event: &Event, until: DateTime<Utc>, reas
 // the lead may already have accepted them while this receipt was queued.
 async fn needs_team_review(
     state: &AppState,
-    event: &Event,
     todo: &agenta_protocol::Todo,
     lead: &agenta_protocol::Session,
     sessions: &[agenta_protocol::Session],
 ) -> Result<bool> {
     use agenta_protocol::SessionTurnOutcome;
-    let Some(after) = event.payload["leadMessageSeq"].as_i64() else {
-        return Ok(false);
-    };
-    if lead.assignment.is_some()
-        || lead.status != SessionStatus::WaitingInput
+    if lead.status != SessionStatus::WaitingInput
         || lead.last_turn_outcome != Some(SessionTurnOutcome::Completed)
-        || !agenta_core::delegation::lead_turn_unchanged(&state.store, &lead.id, after).await?
     {
         return Ok(false);
     }
@@ -346,6 +340,18 @@ async fn start(state: &AppState, event: &Event) -> Result<()> {
         )
         .await;
     }
+    // Drop superseded receipts before the busy/approval checks. This runs
+    // under session_updates, so the lead cannot change between here and send.
+    if member_reply {
+        let (Some(lead), Some(after)) = (previous, event.payload["leadMessageSeq"].as_i64()) else {
+            return finish(state, event, None, false).await;
+        };
+        if lead.assignment.is_some()
+            || !agenta_core::delegation::lead_turn_unchanged(&state.store, &lead.id, after).await?
+        {
+            return finish(state, event, None, false).await;
+        }
+    }
     if !request.followup && !sessions.is_empty() {
         // A person already started this Todo while its launch was queued.
         return finish(state, event, None, false).await;
@@ -388,6 +394,15 @@ async fn start(state: &AppState, event: &Event) -> Result<()> {
     } else {
         Vec::new()
     };
+    // A previous delivery awaiting acceptance does not require a decision
+    // before the lead can review new work. All other holds remain in force.
+    let review_only = member_reply
+        && pending.iter().any(|action| {
+            todo.needs_me_reason.as_deref() == Some(actions::pending_reason(action).as_str())
+        })
+        && pending
+            .iter()
+            .all(|action| matches!(action.action, ApprovalAction::TodoComplete));
     let other_wait = targeted
         && user_response
         && todo.needs_me_reason.as_ref().is_some_and(|reason| {
@@ -403,7 +418,7 @@ async fn start(state: &AppState, event: &Event) -> Result<()> {
                         || (s.status == SessionStatus::WaitingApproval && reason == "等待审批")
                 })
         });
-    if todo.status == TodoStatus::NeedsMe && !other_wait {
+    if todo.status == TodoStatus::NeedsMe && !other_wait && !review_only {
         let reason = todo.needs_me_reason.as_deref();
         let restart_hold = matches!(reason, Some(RESTART_NEEDS_ME_REASON | LEGACY_RESTART_NEEDS_ME_REASON));
         if !(restart_followup && restart_hold) {
@@ -423,9 +438,10 @@ async fn start(state: &AppState, event: &Event) -> Result<()> {
         }
     }
     if todo.status == TodoStatus::NeedsMe || restart_followup {
-        if pending
-            .iter()
-            .any(|a| !targeted || addressed_session == Some(&a.session_id))
+        if !review_only
+            && pending
+                .iter()
+                .any(|a| !targeted || addressed_session == Some(&a.session_id))
         {
             return defer(state, event, "等待处理审批").await;
         }
@@ -440,7 +456,7 @@ async fn start(state: &AppState, event: &Event) -> Result<()> {
         }
     }
     if let Some(s) = previous {
-        if member_reply && !needs_team_review(state, event, &todo, s, &sessions).await? {
+        if member_reply && !needs_team_review(state, &todo, s, &sessions).await? {
             return finish(state, event, None, false).await;
         }
         let live = state.runtime_manager.is_running(&s.id).await;

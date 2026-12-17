@@ -130,6 +130,9 @@ pub(crate) async fn enqueue_at_on(
     Ok(())
 }
 
+// Deferred review callbacks can leave unclaimed chief reviews behind them.
+// Let member receipts reach the scheduler, which rechecks the live approvals.
+// Leased work and older receipts for this Todo always stay ordered.
 pub async fn claim(store: &Store, now: DateTime<Utc>) -> Result<Option<Event>> {
     let lease = Uuid::new_v4().to_string();
     let row = sqlx::query(
@@ -139,10 +142,16 @@ pub async fn claim(store: &Store, now: DateTime<Utc>) -> Result<Option<Event>> {
             AND NOT EXISTS (SELECT 1 FROM kv WHERE key='background.paused:' || q.target AND value='true')
             AND NOT EXISTS (SELECT 1 FROM event_queue prior WHERE prior.target=q.target
               AND prior.rowid<q.rowid AND prior.state IN ('ready','leased','dispatching')
-              AND NOT (prior.state='ready' AND prior.wait_reason IS NOT NULL
-                AND (q.key GLOB 'approval:*' OR q.key GLOB 'question:*' OR q.key GLOB 'retry:approval:*' OR q.key GLOB 'retry:question:*')
-                AND prior.key NOT GLOB 'approval:*' AND prior.key NOT GLOB 'question:*'
-                AND prior.key NOT GLOB 'retry:approval:*' AND prior.key NOT GLOB 'retry:question:*'))
+              AND NOT (prior.state='ready' AND (
+                (prior.wait_reason IS NOT NULL
+                  AND (q.key GLOB 'approval:*' OR q.key GLOB 'question:*' OR q.key GLOB 'retry:approval:*' OR q.key GLOB 'retry:question:*')
+                  AND prior.key NOT GLOB 'approval:*' AND prior.key NOT GLOB 'question:*'
+                  AND prior.key NOT GLOB 'retry:approval:*' AND prior.key NOT GLOB 'retry:question:*')
+                OR ((q.key GLOB 'delegation:*' OR q.key GLOB 'retry:delegation:*')
+                  AND (prior.kind='chief_review' OR prior.key GLOB 'approval:*' OR prior.key GLOB 'retry:approval:*')
+                  AND EXISTS (SELECT 1 FROM event_queue head WHERE head.target=q.target
+                    AND head.rowid<=prior.rowid AND head.state='ready' AND head.wait_reason IS NOT NULL
+                    AND (head.key GLOB 'approval:*' OR head.key GLOB 'retry:approval:*'))))))
           ORDER BY q.rowid LIMIT 1)
          RETURNING key, target, kind, payload, attempts",
     )
@@ -484,6 +493,45 @@ mod tests {
         assert_eq!(launch_blocked_until(&store, a, now, &limit(None, Some(1))).await.unwrap(), Some(a_ready));
         assert_eq!(launch_blocked_until(&store, a, now, &limit(Some(4), Some(2))).await.unwrap(), None);
         assert_eq!(launch_blocked_until(&store, a, a_ready, &limit(Some(3), Some(1))).await.unwrap(), None);
+        store.pool().close().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn member_receipts_can_pass_a_deferred_review_but_other_work_stays_ordered() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let store = Store::open(&dir.join("db")).await.unwrap();
+        let now = Utc::now();
+        let target = "todo:team";
+        for (key, kind) in [
+            ("approval:old", "start"),
+            ("delegation:a", "start"),
+            ("chief_review:b", "chief_review"),
+            ("delegation:c", "start"),
+            ("routine:timer", "start"),
+            ("delegation:d", "start"),
+        ] {
+            enqueue(&store, key, target, kind, &json!({})).await.unwrap();
+        }
+        let head = claim(&store, now).await.unwrap().unwrap();
+        assert_eq!(head.key, "approval:old");
+        assert!(claim(&store, now).await.unwrap().is_none());
+        defer_with_reason(&store, &head, now + Duration::seconds(5), None, Some("waiting"))
+            .await
+            .unwrap();
+        for expected in ["delegation:a", "delegation:c"] {
+            let event = claim(&store, now).await.unwrap().unwrap();
+            assert_eq!(event.key, expected);
+            assert!(claim(&store, now).await.unwrap().is_none());
+            let mut conn = store.pool().acquire().await.unwrap();
+            assert!(finish_on(&mut conn, &event, None).await.unwrap());
+        }
+        assert!(claim(&store, now).await.unwrap().is_none());
+        let retry = claim(&store, now + Duration::seconds(6))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry.key, head.key);
         store.pool().close().await;
         std::fs::remove_dir_all(dir).unwrap();
     }
