@@ -1,4 +1,6 @@
 {
+  "对话轮次": "Conversation turns",
+  "第 {0} / {1} 轮": "Turn {0} of {1}",
   "补充说明已保存，队列暂停中。请打开成员会话继续发送。": "Instruction saved. Open the member conversation to resume its paused queue.",
   "正在发送补充说明": "Sending instruction",
   "补充说明已排队": "Instruction queued",

@@ -227,6 +227,13 @@ function installFixture() {
               { label: "Trace", description: "Use the trace sample" }, { label: "Summary", description: "Use the summary" },
             ] }] } }]);
       };
+      fixture.memberResult = (id, unread) => {
+        const session = snapshot.sessions.find((s) => s.id === id);
+        fixture.pushEvent({ type: "sessionUpserted", session: {
+          ...session, unread, updatedAt: new Date(Date.parse(session.updatedAt) + 1000).toISOString(),
+          assignment: { ...session.assignment, acceptedAt: null, note: null },
+        } });
+      };
       fixture.seedAssignmentHistory = () => {
         const target = snapshot.sessions.find((entry) => entry.id === "shared-review");
         if (!target) return false;
@@ -3123,6 +3130,11 @@ async function run() {
     await click(".team-back", "组长");
     await until(() => !document.querySelector(".team-back"));
     await shows(".session-conversation", "Lead coordination");
+    const memberTab = '.conversation-navigator-tabs .conversation-reader-tab[data-session-id="many-member-15"]';
+    const leadTab = '.conversation-navigator-tabs .conversation-reader-tab[data-session-id="many-lead"]';
+    assert.equal(await page((selector) => Boolean(document.querySelector(selector)), memberTab), true,
+      "Returning to the lead keeps a manually opened member tab");
+    assert.equal(await page((selector) => Boolean(document.querySelector(selector + " .conversation-tab-close")), leadTab), false);
     await openNavigator();
     await waitAssignmentsCollapsed();
     await expandAssignments();
@@ -3210,6 +3222,34 @@ async function run() {
     assert.equal(await page(() => [...document.querySelectorAll(".conversation-artifact-preview")]
       .some((preview) => preview.getClientRects().length && preview.innerText.includes("Member 15 report"))), false,
       "A manually closed artifact must not reappear after switching Todos");
+
+    await click(leadTab + ' button[role="tab"]');
+    await shows(".session-conversation", "Lead coordination");
+    await openTodoFromList("Editable fixture");
+    await openTodoFromList("Many assignments fixture");
+    await until((selector) => Boolean(document.querySelector(selector)), memberTab);
+    await click(memberTab + " .conversation-tab-close");
+    await until((selector) => !document.querySelector(selector), memberTab);
+    await openTodoFromList("Editable fixture");
+    await openTodoFromList("Many assignments fixture");
+    await until((selector) => Boolean(document.querySelector(selector)), leadTab);
+    assert.equal(await page((selector) => Boolean(document.querySelector(selector)), memberTab), false,
+      "An explicitly closed member stays folded after returning to the Todo");
+
+    const autoMember = memberTab.replace("many-member-15", "many-member-16");
+    const updateUnread = (unread) => page((value) => window.todoDetailFixture.memberResult("many-member-16", value), unread);
+    await updateUnread(true);
+    await until((selector) => Boolean(document.querySelector(selector)), autoMember);
+    await updateUnread(false);
+    await until((selector) => !document.querySelector(selector), autoMember);
+    await updateUnread(true);
+    await click(autoMember + ' button[role="tab"]');
+    await shows(".session-conversation", "Member 16");
+    await updateUnread(false);
+    await click(leadTab + ' button[role="tab"]');
+    await shows(".session-conversation", "Lead coordination");
+    assert.equal(await page((selector) => Boolean(document.querySelector(selector)), autoMember), true,
+      "Clicking an unread tab makes it persistent after the unread flag clears");
 
     assert.deepEqual(errors, []);
     console.log("PASS: TASK-001–017, multi-session side-by-side drafts, chief review evidence, and existing Todo flows");

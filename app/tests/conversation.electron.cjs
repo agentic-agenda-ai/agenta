@@ -135,10 +135,10 @@ function installFixture() {
         emit({ type: "sessionUpserted", session: project });
       };
       fixture.resyncHistory = () => emit({ type: "toast", message: "事件积压，刷新会话", level: "warning" });
-      fixture.event = (kind, data, extra, publish = true) => {
+      fixture.event = (kind, data, extra, publish = true, sessionId = project.id) => {
         const seq = ++fixture.lastSequence;
-        const event = { kind, data, sessionId: project.id, id: `event-${seq}`, seq, createdAt: at, ...extra };
-        events.project.push(event);
+        const event = { kind, data, sessionId, id: `event-${seq}`, seq, createdAt: at, ...extra };
+        events[sessionId].push(event);
         if (publish) emit({ type: "sessionEvent", event });
         return event;
       };
@@ -3212,6 +3212,120 @@ async function run() {
     assert.equal(await count("session.send"), existingSwitchBefore.send);
     assert.equal(await count("session.create"), existingSwitchBefore.create);
     log("CONV-ANTIGRAVITY-EXISTING-FULL-ACCESS");
+
+    // CONV-TURN-NAVIGATOR: markers map to turns; previews, jumps, reading position and isolation.
+    await click("nav button", "other");
+    await shows(".transcript-rows", "Other prompt");
+    const longPath = "/Users/bytedance/Documents/agenta/app/src/components/chat/fixtures/nested/TurnNavigatorLongPathFixture.tsx";
+    const turns = await page((longPath) => ["First", "Second", "Middle", "Long", "Fifth", "Sixth"].map((label, index) => {
+      const prompt = index === 3 ? "Inspect the long path " + longPath : label + " turn question";
+      const reply = index === 3 ? "Checked the long path " + longPath : label + " turn reply with enough detail to wrap across the transcript.";
+      const user = window.fixture.event("user_message", {}, { text: prompt }, true, "other");
+      window.fixture.event("assistant_message", { turnId: "turn-nav-" + user.seq }, { text: reply }, true, "other");
+      return { seq: user.seq, prompt, reply };
+    }), longPath);
+    await shows(".transcript-rows", turns.at(-1).reply);
+    const waitMapped = (count, excluded) => until((count, excluded) => {
+      const buttons = [...document.querySelectorAll(".turn-navigator button[data-turn-seq]")], rows = [...document.querySelectorAll(".transcript-rows .event.user[data-message-seq]")];
+      return buttons.length > 0 && buttons.length === rows.length && (count == null || buttons.length === count) &&
+        buttons.every((button, index) => button.dataset.turnSeq === rows[index].dataset.messageSeq) &&
+        buttons.filter((button) => button.getAttribute("aria-current") === "true").length === 1 &&
+        (excluded == null || !buttons.some((button) => button.dataset.turnSeq === String(excluded)));
+    }, count, excluded);
+    const navState = () => page(() => ({
+      top: document.querySelector(".event-log")?.scrollTop ?? -1,
+      active: Number(document.querySelector('.turn-navigator button[aria-current="true"]')?.dataset.turnSeq),
+      seqs: [...document.querySelectorAll(".turn-navigator button[data-turn-seq]")].map((button) => Number(button.dataset.turnSeq)),
+    }));
+    const waitActive = (seq) => until((seq) => document.querySelector(`.turn-navigator button[data-turn-seq="${seq}"]`)?.getAttribute("aria-current") === "true", seq);
+    await waitMapped(turns.length + 1, null);
+    await waitActive(turns.at(-1).seq);
+    const previewState = (texts) => until((texts) => {
+      const el = document.querySelector(".turn-navigator-preview"), shown = Boolean(el?.getClientRects().length);
+      return texts.length ? shown && texts.every((text) => (el.textContent ?? "").includes(text)) : !shown;
+    }, texts);
+    // Keep keyboard focus inside the hidden fixture without focusing the desktop.
+    win.webContents.debugger.attach("1.3");
+    await win.webContents.debugger.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
+    const beforeHover = await navState();
+    const hoverSeq = await page((seq) => {
+      const button = document.querySelector(`.turn-navigator button[data-turn-seq="${seq}"]`);
+      const r = button.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      hit?.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      return hit?.closest("[data-turn-seq]")?.dataset.turnSeq;
+    }, turns[3].seq);
+    assert.equal(hoverSeq, String(turns[3].seq));
+    await previewState([turns[3].prompt, turns[3].reply]);
+    const afterHover = await navState();
+    assert.deepEqual({ top: afterHover.top, active: afterHover.active }, { top: beforeHover.top, active: turns.at(-1).seq }, "hover must not navigate");
+    await page(() => document.querySelector(".turn-navigator-turn.is-previewed")
+      .dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: document.body })));
+    await previewState([]);
+    await page((selector) => document.querySelector(selector)?.focus({ preventScroll: true }), `.turn-navigator button[data-turn-seq="${turns[1].seq}"]`);
+    await previewState([turns[1].prompt, turns[1].reply]);
+    assert.equal((await navState()).top, beforeHover.top, "focus must not jump");
+    await page(() => document.activeElement?.blur());
+    const clickTurn = (seq) => page((selector) => document.querySelector(selector)?.click(), `.turn-navigator button[data-turn-seq="${seq}"]`);
+    const located = (seq) => until((seq) => {
+      const log = document.querySelector(".event-log"), row = log?.querySelector(`article.transcript-message[data-message-seq="${seq}"]`);
+      const active = document.querySelector('.turn-navigator button[aria-current="true"]');
+      if (!log || !row || active?.dataset.turnSeq !== String(seq)) return false;
+      const lr = log.getBoundingClientRect(), rr = row.getBoundingClientRect();
+      return rr.top >= lr.top - 2 && rr.top <= lr.top + lr.height * 0.55 && rr.bottom > lr.top + 20;
+    }, seq);
+    await clickTurn(turns[0].seq); await located(turns[0].seq);
+    const firstTop = (await navState()).top;
+    await clickTurn(turns[2].seq); await located(turns[2].seq);
+    const middleTop = (await navState()).top;
+    assert.ok(middleTop > firstTop + 40, `middle turn should move down: ${firstTop} -> ${middleTop}`);
+    const appended = await page(() => {
+      const user = window.fixture.event("user_message", {}, { text: "Appended turn question" }, true, "other");
+      window.fixture.event("assistant_message", {}, { text: "Appended turn reply" }, true, "other");
+      return user.seq;
+    });
+    await shows(".transcript-rows", "Appended turn reply");
+    await page(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const afterAppend = await navState();
+    assert.ok(Math.abs(afterAppend.top - middleTop) <= 2, "appended messages must not steal reading position");
+    assert.equal(afterAppend.active, turns[2].seq, "appended turn must not replace the current turn");
+    // Simulate a composer growing before the restored scroll event is delivered.
+    await page(() => {
+      const view = document.querySelector("main");
+      document.querySelector(".transcript-jump").click();
+      view.style.height = (view.clientHeight - 60) + "px";
+    });
+    await until(() => { const log = document.querySelector(".event-log");
+      return Boolean(log && log.scrollHeight - log.scrollTop - log.clientHeight < 4); });
+    await waitActive(appended);
+    await page(() => { document.querySelector("main").style.height = "92vh"; });
+    await click("nav button", "project");
+    await waitMapped(undefined, appended);
+    const projectOnlySeq = (await navState()).seqs.at(-1);
+    await click("nav button", "other");
+    await waitMapped(undefined, projectOnlySeq);
+    await waitActive(appended);
+    // Long histories scroll within the rail. Navigating the rail itself must not move the log.
+    await page(() => {
+      for (let i = 1; i <= 40; i++) window.fixture.event("user_message", {}, { text: "More question " + i }, true, "other");
+    });
+    await shows(".transcript-rows", "More question 40");
+    await waitMapped(turns.length + 42, null);
+    const last = (await navState()).seqs.at(-1);
+    await waitActive(last);
+    const bottom = (await navState()).top;
+    await page(() => {
+      const marker = document.querySelector('.turn-navigator button[aria-current="true"]');
+      marker.focus({ preventScroll: true });
+      marker.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true, cancelable: true }));
+    });
+    await previewState(["Other prompt"]);
+    assert.equal((await navState()).top, bottom);
+    await page(() => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })));
+    await waitActive((await navState()).seqs[0]);
+    assert.ok((await navState()).top < 80);
+    win.webContents.debugger.detach();
+    log("CONV-TURN-NAVIGATOR");
   } finally {
     win.destroy();
   }

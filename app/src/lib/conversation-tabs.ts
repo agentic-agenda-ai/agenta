@@ -28,28 +28,46 @@ function tabStorage(): Pick<Storage, "getItem" | "setItem" | "removeItem"> | und
   }
 }
 
-export function readClosedSessionTabs(
-  todoId: string,
+const openedMemberTabsKey = (todoId: string) => `agenta:opened-member-tabs:v1:${todoId}`;
+
+export function readClosedSessionTabs(todoId: string, storage?: Pick<Storage, "getItem">) {
+  return readTabIds(closedSessionTabsKey(todoId), storage);
+}
+
+export function writeClosedSessionTabs(todoId: string, ids: ReadonlySet<string>, storage?: Pick<Storage, "setItem" | "removeItem">) {
+  writeTabIds(closedSessionTabsKey(todoId), ids, storage);
+}
+
+export function readOpenedMemberTabs(todoId: string) {
+  return readTabIds(openedMemberTabsKey(todoId));
+}
+
+export function writeOpenedMemberTabs(todoId: string, ids: ReadonlySet<string>) {
+  writeTabIds(openedMemberTabsKey(todoId), ids);
+}
+
+function readTabIds(
+  key: string,
   storage: Pick<Storage, "getItem"> | undefined = tabStorage(),
 ): Set<string> {
   if (!storage) return new Set();
   try {
-    const parsed: unknown = JSON.parse(storage.getItem(closedSessionTabsKey(todoId)) ?? "[]");
+    const parsed: unknown = JSON.parse(storage.getItem(key) ?? "[]");
     return new Set(Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === "string") : []);
   } catch {
     return new Set();
   }
 }
 
-export function writeClosedSessionTabs(
-  todoId: string,
+function writeTabIds(
+  key: string,
   sessionIds: ReadonlySet<string>,
   storage: Pick<Storage, "setItem" | "removeItem"> | undefined = tabStorage(),
 ): void {
   if (!storage) return;
   try {
-    if (!sessionIds.size) storage.removeItem(closedSessionTabsKey(todoId));
-    else storage.setItem(closedSessionTabsKey(todoId), JSON.stringify([...sessionIds]));
+    if (!sessionIds.size) storage.removeItem(key);
+    else storage.setItem(key, JSON.stringify([...sessionIds]));
   } catch {
     // A full or disabled localStorage must not break tab navigation.
   }

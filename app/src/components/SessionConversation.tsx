@@ -27,11 +27,13 @@ import {
   useState,
   type ReactNode,
   type Ref,
+  type RefObject,
   type UIEventHandler,
 } from "react";
 import type { Session, SessionEvent } from "../protocol";
 import { copyTextWithFeedback } from "../lib/clipboard";
 import { conversationRecovery } from "../lib/conversationRecovery";
+import { conversationTurns, type ConversationTurn } from "../lib/conversationTurns";
 import type { SkillLinks } from "./ConversationSkillLink";
 import { useSkillInspector } from "./ConversationSkillDialog";
 import { useConversationSkills } from "./useConversationSkills";
@@ -85,6 +87,8 @@ import { useConversationWorkspace } from "./ConversationArtifacts";
 import { Markdown } from "./Markdown";
 import { SessionTranscriptAttachment } from "./SessionTranscriptAttachment";
 import { ProposedPlanCard } from "./chat/ProposedPlanCard";
+import { TurnNavigator } from "./chat/TurnNavigator";
+import { useActiveTurn } from "./chat/useActiveTurn";
 import {
   WorkLogGroupState, WorkLogToolContext, WorkLogToolInput, WorkLogToolOutcome, WorkLogToolOutput,
   WorkLogToolRow, toolStatusLabels, workToolIcon,
@@ -216,6 +220,20 @@ function collapsedMessageAnchors(entries: readonly InlineEntry[]): ReactNode {
   ));
 }
 
+type SessionTurnNavigatorProps = {
+  turns: readonly ConversationTurn[];
+  scrollRef: RefObject<HTMLDivElement | null>;
+  contentRef: RefObject<HTMLDivElement | null>;
+  latestToken: number;
+  onJump: (log: HTMLElement) => void;
+};
+
+const SessionTurnNavigator = memo(function SessionTurnNavigator(props: SessionTurnNavigatorProps) {
+  const { activeSeq, jumpToTurn } = useActiveTurn(props);
+  const { turns } = props;
+  return <TurnNavigator turns={turns} activeSeq={activeSeq} onJump={jumpToTurn} />;
+});
+
 const ConversationLog = memo(function ConversationLog({
   sessionId,
   session: selectedSession,
@@ -235,9 +253,13 @@ const ConversationLog = memo(function ConversationLog({
   const { inlineActivity, showExecution, showMessages, finding } = workspace ?? {};
   const view: TimelineView = showExecution ? "execution" : preview || inlineActivity ? "inline" : "conversation";
   const [showJump, setShowJump] = useState(false);
+  const [latestJumpToken, setLatestJumpToken] = useState(0);
   const scrollRef = useRef<HTMLDivElement>(null);
   const rowsRef = useRef<HTMLDivElement>(null);
   const followLatest = useRef(true);
+  const followedTop = useRef<number | null>(null);
+  // A turn jump pauses follow so streaming appends cannot pull the reader away.
+  const pausedScrollTop = useRef<number | null>(null);
   const scrollKey = `${preview ? "preview:" : ""}${sessionId}:${view}`;
   const restoredScrollKey = useRef<string | undefined>(undefined);
   const saveScrollFrame = useRef(0);
@@ -262,6 +284,12 @@ const ConversationLog = memo(function ConversationLog({
     () => buildTimeline(transcriptEvents, view, sessionStatus, !preview && connection === "online"),
     [transcriptEvents, view, language, sessionStatus, connection, preview],
   );
+  const turnNavAvailable = !preview && view !== "execution";
+  const turns = useMemo(
+    () => (turnNavAvailable ? conversationTurns(timeline) : []),
+    [timeline, turnNavAvailable],
+  );
+  const showTurnNav = turnNavAvailable && turns.length >= 2;
   const rows = useMemo(
     () => (view === "inline" ? compactInlineActivity(timeline, transcriptEvents, sessionStatus) : timeline),
     [transcriptEvents, timeline, view, sessionStatus],
@@ -323,13 +351,27 @@ const ConversationLog = memo(function ConversationLog({
       if (!hydrated) return;
       const previous = getConversationScrollPosition(scrollKey);
       restoredScrollKey.current = scrollKey;
+      pausedScrollTop.current = null;
       followLatest.current = previous?.following ?? true;
-      if (previous) restoreConversationScroll(log, previous);
+      if (previous) {
+        restoreConversationScroll(log, previous);
+        if (!previous.following) pausedScrollTop.current = log.scrollTop;
+      }
     }
-    if (followLatest.current) log.scrollTop = log.scrollHeight;
-    followLatest.current = isNearLatest(log);
+    if (followLatest.current) {
+      log.scrollTop = log.scrollHeight;
+      followedTop.current = log.scrollTop;
+    }
+    if (pausedScrollTop.current === null) followLatest.current = isNearLatest(log);
     setShowJump(!followLatest.current);
   }, [hydrated, scrollKey]);
+
+  const handleTurnJump = useCallback((log: HTMLElement) => {
+    pausedScrollTop.current = log.scrollTop;
+    followLatest.current = false;
+    setShowJump(true);
+    saveConversationScrollPosition(scrollKey, captureConversationScroll(log, false));
+  }, [scrollKey]);
 
   useLayoutEffect(syncLatest, [syncLatest, displayRows, unmatchedOptimistic, work]);
   useLayoutEffect(() => {
@@ -344,7 +386,7 @@ const ConversationLog = memo(function ConversationLog({
       cancelAnimationFrame(saveScrollFrame.current);
       // A tab switch can unmount the log before the browser dispatches scroll.
       if (log?.clientHeight && restoredScrollKey.current === scrollKey) {
-        saveConversationScrollPosition(scrollKey, captureConversationScroll(log, isNearLatest(log)));
+        saveConversationScrollPosition(scrollKey, captureConversationScroll(log, pausedScrollTop.current === null && isNearLatest(log)));
       }
     };
   }, [scrollKey]);
@@ -373,8 +415,10 @@ const ConversationLog = memo(function ConversationLog({
   }, [anchorSeq, targetSeq, targetRequest, showMessages]);
 
   function jumpToLatest() {
+    pausedScrollTop.current = null;
     followLatest.current = true;
     syncLatest();
+    setLatestJumpToken((value) => value + 1);
     scrollRef.current?.focus({ preventScroll: true });
   }
 
@@ -510,7 +554,8 @@ const ConversationLog = memo(function ConversationLog({
 
   return (
     <div className={preview ? "session-conversation t3-chat-scope" : "session-conversation"}
-      data-inline={view === "inline" ? "" : undefined} data-preview={preview ? "" : undefined}>
+      data-inline={view === "inline" ? "" : undefined} data-preview={preview ? "" : undefined}
+      data-turn-nav={showTurnNav ? "" : undefined}>
       <div
         className="event-log"
         onClickCapture={(event) => {
@@ -527,7 +572,13 @@ const ConversationLog = memo(function ConversationLog({
         tabIndex={0}
         onScroll={(event) => {
           const log = event.currentTarget;
-          followLatest.current = isNearLatest(log);
+          const pausedAt = pausedScrollTop.current;
+          if (pausedAt !== null && Math.abs(log.scrollTop - pausedAt) > 1) pausedScrollTop.current = null;
+          // The composer can resize before the scroll event from restoring the bottom
+          // arrives. Keep following if the scroll position itself hasn't changed.
+          const restoredBottom = followLatest.current && followedTop.current === log.scrollTop;
+          followLatest.current = pausedScrollTop.current === null && (restoredBottom || isNearLatest(log));
+          followedTop.current = followLatest.current ? log.scrollTop : null;
           setShowJump(!followLatest.current);
           cancelAnimationFrame(saveScrollFrame.current);
           if (restoredScrollKey.current === scrollKey && log.clientHeight) {
@@ -548,6 +599,16 @@ const ConversationLog = memo(function ConversationLog({
           ) : null}
         </div>
       </div>
+      {showTurnNav ? (
+        <SessionTurnNavigator
+          key={scrollKey}
+          turns={turns}
+          scrollRef={scrollRef}
+          contentRef={rowsRef}
+          latestToken={latestJumpToken}
+          onJump={handleTurnJump}
+        />
+      ) : null}
       {skillDialog}
       {showJump ? (
         <button type="button" className="transcript-jump" onClick={jumpToLatest}>

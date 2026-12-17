@@ -55,8 +55,10 @@ import {
   conversationTabKey,
   readActiveDraftId,
   readClosedSessionTabs,
+  readOpenedMemberTabs,
   writeActiveDraftId,
   writeClosedSessionTabs,
+  writeOpenedMemberTabs,
   type ConversationTab,
 } from "../lib/conversation-tabs";
 import { latestRestartRecoveryPhase } from "../lib/conversationRecovery";
@@ -448,6 +450,13 @@ export function TodoDetail({
   const [closedSessionIds, setClosedSessionIds] = useState<ReadonlySet<string>>(
     () => readClosedSessionTabs(todo.id),
   );
+  const [openedMemberIds, setOpenedMemberIds] = useState<ReadonlySet<string>>(
+    () => readOpenedMemberTabs(todo.id),
+  );
+  const leadIds = useMemo(() => new Set(currentSessions.flatMap((session) => {
+    const lead = assignmentOrigin(session, currentSessions);
+    return lead ? [lead.id] : [];
+  })), [currentSessions]);
   const restoredUtilityApplied = useRef(false);
   const [utilityRestoreSettled, setUtilityRestoreSettled] = useState(false);
   const explicitSessionTarget = Boolean(
@@ -471,11 +480,11 @@ export function TodoDetail({
     : (tab === "sessions" ? activeTabSession ?? activeSession : activeSession);
   const displayedSession = evidenceSession ?? historySession ?? currentConversation ?? (archived ? sortedAllSessions[0] : undefined);
   const displayedSessionId = displayedSession?.id;
-  // Normal assignments stay in the team entry unless they need attention or are being viewed.
+  // An automatic attention tab can disappear on read. An explicitly opened tab stays until closed.
   const collapsedSessionIds = useMemo(() => {
     const ids = new Set<string>();
     for (const session of sessions) {
-      if (session.id === displayedSessionId || !assignmentOrigin(session, sessions)) continue;
+      if (session.id === displayedSessionId || openedMemberIds.has(session.id) || !assignmentOrigin(session, sessions)) continue;
       if (session.pendingApproval || session.status === "waiting_approval" || attentionSessionIds.has(session.id)) continue;
       if (draftKeys.has(conversationDraftKey("session", session.id))) continue;
       if (!session.assignment?.acceptedAt) {
@@ -485,7 +494,7 @@ export function TodoDetail({
       ids.add(session.id);
     }
     return ids;
-  }, [attentionSessionIds, displayedSessionId, draftKeys, sessions]);
+  }, [attentionSessionIds, displayedSessionId, draftKeys, openedMemberIds, sessions]);
   const sessionPendingQuestions = useMemo(
     () =>
       displayedSession
@@ -780,15 +789,19 @@ export function TodoDetail({
     writeClosedSessionTabs(todo.id, closedSessionIds);
   }, [closedSessionIds, todo.id]);
 
+  useEffect(() => {
+    writeOpenedMemberTabs(todo.id, openedMemberIds);
+  }, [openedMemberIds, todo.id]);
+
   const reopenSessionIds = useMemo(() => {
-    const ids = new Set<string>();
+    const ids = new Set(leadIds);
     for (const session of currentSessions) {
       if (session.status === "archived") continue;
       if (session.pendingApproval || session.status === "starting" || session.status === "running" ||
           session.unread || attentionSessionIds.has(session.id)) ids.add(session.id);
     }
     return ids;
-  }, [attentionSessionIds, currentSessions]);
+  }, [attentionSessionIds, currentSessions, leadIds]);
 
   useEffect(() => {
     if (!reopenSessionIds.size) return;
@@ -848,7 +861,7 @@ export function TodoDetail({
     if (selectedSessionId) {
       settleDraftRestore();
       forgetRememberedDraft();
-      reopenSessionTab(selectedSessionId);
+      reopenSessionTab(selectedSessionId, !followNextStep && !requestedTab);
       sessionTabs.open({ kind: "session", sessionId: selectedSessionId });
     }
   });
@@ -888,12 +901,12 @@ export function TodoDetail({
     setWorktreeError(undefined);
   }, [displayedSessionId]);
 
-  function showCurrentConversation(sessionId?: string, focus = false) {
+  function showCurrentConversation(sessionId?: string, focus = false, explicit = true) {
     settleDraftRestore();
     if (sessionId) {
       forgetRememberedDraft();
       setSelectedSessionId(sessionId);
-      reopenSessionTab(sessionId);
+      reopenSessionTab(sessionId, explicit);
       sessionTabs.open({ kind: "session", sessionId });
     } else {
       if (selectedSessionId === historySession?.id) setSelectedSessionId(activeSessionId ?? null);
@@ -913,7 +926,19 @@ export function TodoDetail({
     if (focus) requestAnimationFrame(() => composeRef.current?.focus());
   }
 
-  function reopenSessionTab(sessionId: string) {
+  function forgetOpenedMember(sessionId: string) {
+    setOpenedMemberIds((previous) => {
+      if (!previous.has(sessionId)) return previous;
+      const next = new Set(previous);
+      next.delete(sessionId);
+      return next;
+    });
+  }
+
+  function reopenSessionTab(sessionId: string, explicit = false) {
+    if (explicit && sessions.some((entry) => entry.id === sessionId && entry.assignment)) {
+      setOpenedMemberIds((previous) => previous.has(sessionId) ? previous : new Set(previous).add(sessionId));
+    }
     setClosedSessionIds((previous) => {
       if (!previous.has(sessionId)) return previous;
       const next = new Set(previous);
@@ -979,7 +1004,7 @@ export function TodoDetail({
 
   function openNextStep() {
     if (stageTab === "sessions") {
-      showCurrentConversation(targetSessionId, nextStep?.kind === "continue" || nextStep?.kind === "interrupted" || nextStep?.kind === "failed");
+      showCurrentConversation(targetSessionId, nextStep?.kind === "continue" || nextStep?.kind === "interrupted" || nextStep?.kind === "failed", false);
     } else {
       setTab(stageTab);
       if (stageAction) focusEvidence(todoActionCardId(stageAction.id));
@@ -1122,6 +1147,7 @@ export function TodoDetail({
       const updated = await rpc<Session>("session.archive", { sessionId: session.id });
       setRecentSessions((prev) => [...prev.filter((entry) => entry.id !== updated.id), updated]);
       setSelectedSessionId((current) => (current === session.id ? null : current));
+      forgetOpenedMember(session.id);
       toast(t("会话已归档"), "success");
       await refresh().catch(() => {});
     } catch {
@@ -1150,6 +1176,7 @@ export function TodoDetail({
     if (!window.confirm(t("永久删除会话「{0}」？对话记录将一并移除，且无法恢复。", label))) return;
     try {
       await rpc("session.delete", { sessionId: session.id });
+      forgetOpenedMember(session.id);
       setDeletedSessionIds((prev) => (prev.includes(session.id) ? prev : [...prev, session.id]));
       setRecentSessions((prev) => prev.filter((entry) => entry.id !== session.id));
       sessionTabs.close(conversationTabKey({ kind: "session", sessionId: session.id }));
@@ -1487,6 +1514,7 @@ export function TodoDetail({
               changes: tabChangesPanel,
               onNewDraft: !archived && !startBlock && !readOnly ? handleNewDraft : undefined,
               canCloseTab: (tab) => {
+                if (tab.kind === "session" && leadIds.has(tab.sessionId)) return false;
                 if (tab.kind === "draft" && (!draftIndexReady || todoDraftIds.includes(tab.draftId))) return false;
                 return sessionTabs.tabs.length > 1;
               },
@@ -1498,11 +1526,12 @@ export function TodoDetail({
                 }
                 if (entry.kind !== "session") return;
                 forgetRememberedDraft();
-                reopenSessionTab(entry.sessionId);
+                reopenSessionTab(entry.sessionId, true);
                 setSelectedSessionId(entry.sessionId);
               },
               onCloseTab: (entry) => {
                 if (entry.kind === "session") {
+                  forgetOpenedMember(entry.sessionId);
                   setClosedSessionIds((previous) => new Set(previous).add(entry.sessionId));
                   if (entry.sessionId === selectedSessionId) {
                     // Closing the active tab must move selection with the strip, otherwise the
