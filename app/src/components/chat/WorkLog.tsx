@@ -21,7 +21,10 @@ import {
 import { cn } from "../../lib/cn";
 import { t } from "../../lib/i18n";
 import { interfaceLanguage } from "../../lib/preferences";
-import { agentaOutcomeLabels, formatWorkElapsed, isCommandTool, isReadTool, type FileChange, type ToolEntry } from "../../lib/timeline";
+import {
+  agentaOutcomeLabels, formatWorkElapsed, isCommandTool, isReadTool, longRunningCommandLabel,
+  type FileChange, type ToolEntry,
+} from "../../lib/timeline";
 import { useWorkClock } from "./WorkLogToolClock";
 
 const GroupedRows = createContext(false);
@@ -183,11 +186,12 @@ export const toolStatusLabels: Record<ToolEntry["status"], string> = {
 };
 
 export function WorkLogGroupState({
-  states, turnInterrupted, showRunning,
+  states, turnInterrupted, showRunning, runningCommand,
 }: {
   states: ReadonlySet<ToolEntry["status"]>;
   turnInterrupted?: boolean;
   showRunning?: boolean;
+  runningCommand?: string;
 }) {
   if (turnInterrupted) return null;
   const status = states.has("failed") ? "failed"
@@ -195,11 +199,18 @@ export function WorkLogGroupState({
     : showRunning && states.has("running") ? "running"
     : states.has("interrupted") ? "interrupted"
     : undefined;
-  if (!status) return null;
+  const command = runningCommand ? (
+    <span className="transcript-milestone-state tabular-nums" data-state="running">{runningCommand}</span>
+  ) : null;
+  if (!status) return command;
+  if (status === "running" && command) return command;
   return (
-    <span className="transcript-milestone-state" data-state={status}>
-      {t(status === "failed" ? "工具调用失败" : toolStatusLabels[status])}
-    </span>
+    <>
+      <span className="transcript-milestone-state" data-state={status}>
+        {t(status === "failed" ? "工具调用失败" : toolStatusLabels[status])}
+      </span>
+      {command}
+    </>
   );
 }
 
@@ -232,13 +243,21 @@ export function WorkLogToolOutcome({ entry, liveStrip, showAction = true }: {
     : entry.agenta && entry.status === "completed" ? t("调用完成") : t(toolStatusLabels[entry.status]);
   const exitCode = entry.exitCode !== undefined && entry.exitCode !== 0
     ? t("退出码 {0}", entry.exitCode) : undefined;
-  const startedAt = active && entry.status === "running" ? Date.parse(entry.at) : NaN;
-  const now = useWorkClock(Number.isFinite(startedAt) ? startedAt : undefined);
-  const duration = entry.durationMs !== undefined ? formatToolDuration(entry.durationMs)
-    : startedAt <= now ? formatWorkElapsed(startedAt, now) : undefined;
+  // Historical rows keep their original display. Only a live command past the
+  // watchdog window replaces the generic running state with its duration.
+  const runningCommand = entry.status === "running" && isCommandTool(entry.name);
+  const entryStartedAt = entry.status === "running" ? Date.parse(entry.at) : NaN;
+  const liveStartedAt = active && Number.isFinite(entryStartedAt) ? entryStartedAt : NaN;
+  const now = useWorkClock(Number.isFinite(liveStartedAt) ? liveStartedAt : undefined);
+  const longRunning = active && runningCommand && Number.isFinite(entryStartedAt)
+    ? longRunningCommandLabel(entry, now) : undefined;
+  const duration = longRunning ?? (entry.durationMs !== undefined ? formatToolDuration(entry.durationMs)
+    : liveStartedAt <= now ? formatWorkElapsed(liveStartedAt, now) : undefined);
   // The execution log renders the raw MCP name separately from this outcome.
   const action = showAction && entry.agenta && t(entry.agenta.label);
-  const label = [action, status, exitCode, duration].filter(Boolean).join(" · ");
+  const label = longRunning
+    ? [action, longRunning, exitCode].filter(Boolean).join(" · ")
+    : [action, status, exitCode, duration].filter(Boolean).join(" · ");
   return label ? <span className="transcript-milestone-state tabular-nums" data-state={outcome ?? entry.status}>{label}</span> : null;
 }
 

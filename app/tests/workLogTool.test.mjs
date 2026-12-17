@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createElement } from "react";
@@ -6,7 +7,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 
 const stubs = {
-  preferences: 'export const interfaceLanguage = () => "zh-CN"',
+  preferences: 'export const interfaceLanguage = () => globalThis.__agentaTestLanguage ?? "zh-CN"',
   state: 'export const useApp = () => ({ connection: "online" })',
   ConversationArtifacts: "export const useConversationWorkspace = () => ({ inlineActivity: true })",
   optimisticSend: `
@@ -35,7 +36,7 @@ const vite = await createServer({
 });
 const [
   { SessionConversation },
-  { WorkLogToolContext, WorkLogToolInput, WorkLogToolOutcome, WorkLogToolOutput },
+  { WorkLogGroupState, WorkLogToolContext, WorkLogToolInput, WorkLogToolOutcome, WorkLogToolOutput },
   { buildTimeline },
 ] = await Promise.all([
   vite.ssrLoadModule("/src/components/SessionConversation.tsx"),
@@ -404,6 +405,7 @@ test("current tool has a live elapsed time and parallel work retains a visible c
   assert.match(html, /2 项正在执行/);
   assert.match(html, /transcript-live-status[\s\S]*?verify[\s\S]*?运行中 · \d+ 秒/);
   assert.doesNotMatch(html, /已运行|退出码/);
+  assert.doesNotMatch(html, /transcript-group-states/);
 });
 
 test("a collapsed trace exposes failed, declined and interrupted calls without claiming the whole turn failed", () => {
@@ -458,4 +460,218 @@ test("member preview keeps quotes and persisted failures but no composer or edit
   assert.match(html, /引用消息/);
   assert.match(html, /回合失败/);
   assert.doesNotMatch(html, /Local only|Unsent draft|放回输入框|重试|编辑消息|从此消息分叉|transcript-working/);
+});
+
+const NOW = Date.parse("2026-12-17T12:00:00Z");
+const ago = (minutes) => new Date(NOW - minutes * 60_000).toISOString();
+
+function atTime(now, render) {
+  const original = Date.now;
+  Date.now = () => now;
+  try {
+    return render();
+  } finally {
+    Date.now = original;
+  }
+}
+
+function renderAt(now, events, status, props = {}) {
+  return atTime(now, () => transcript(events, status, props));
+}
+
+test("a long-running command shows actual running time and updates with the clock", () => {
+  const events = [
+    { kind: "user_message", text: "Run build", createdAt: ago(36) },
+    { kind: "turn_started", createdAt: ago(36) },
+    { kind: "tool_started", tool: "bash", data: { itemId: "build", command: "make build" }, createdAt: ago(35) },
+  ];
+  const html = renderAt(NOW, events, "running");
+  assert.match(html, /命令已运行 35 分钟/);
+  assert.doesNotMatch(html, /运行中 · 35 分/);
+  assert.equal((html.match(/命令已运行 35 分钟/g) ?? []).length, 1);
+
+  const later = renderAt(NOW + 5 * 60_000, events, "running");
+  assert.match(later, /命令已运行 40 分钟/);
+
+  const fresh = renderAt(NOW, [
+    { ...events[0], createdAt: ago(31) },
+    { ...events[1], createdAt: ago(31) },
+    { ...events[2], createdAt: ago(29) },
+  ], "running");
+  assert.match(fresh, /运行中 · 29 分 0 秒/);
+  assert.doesNotMatch(fresh, /命令已运行/);
+});
+
+test("parallel commands keep each duration visible and surface the longest when folded", () => {
+  const events = [
+    { kind: "user_message", text: "Run checks", createdAt: ago(41) },
+    { kind: "turn_started", createdAt: ago(41) },
+    { kind: "tool_started", tool: "bash", data: { itemId: "old", command: "old-command" }, createdAt: ago(35) },
+    { kind: "tool_started", tool: "bash", data: { itemId: "new", command: "new-command" }, createdAt: ago(2) },
+  ];
+  const html = renderAt(NOW, events, "running");
+  assert.match(html, /2 项正在执行/);
+  assert.match(html, /命令已运行 35 分钟/);
+  assert.match(html, /transcript-live-status[\s\S]*?new-command[\s\S]*?运行中 · 2 分 0 秒/);
+  assert.doesNotMatch(html, /old-command/);
+
+  const both = events.map((event, index) => index === 3 ? { ...event, createdAt: ago(32) } : event);
+  const bothHtml = renderAt(NOW, both, "running");
+  assert.match(bothHtml, /命令已运行 35 分钟/);
+  assert.match(bothHtml, /transcript-live-status[\s\S]*?new-command[\s\S]*?命令已运行 32 分钟/);
+});
+
+test("folded action groups keep long-running command time and real failures together", () => {
+  const running = renderToStaticMarkup(createElement(WorkLogGroupState, {
+    states: new Set(["running"]), showRunning: true, runningCommand: "命令已运行 35 分钟",
+  }));
+  assert.match(running, /命令已运行 35 分钟/);
+  assert.doesNotMatch(running, /运行中/);
+
+  const failed = renderToStaticMarkup(createElement(WorkLogGroupState, {
+    states: new Set(["failed", "running"]), showRunning: true, runningCommand: "命令已运行 35 分钟",
+  }));
+  assert.match(failed, /工具调用失败/);
+  assert.match(failed, /命令已运行 35 分钟/);
+});
+
+test("terminal command outcomes replace the running duration and keep real failures", () => {
+  const base = [
+    { kind: "user_message", text: "Run", createdAt: ago(41) },
+    { kind: "turn_started", createdAt: ago(40) },
+    { kind: "tool_started", tool: "bash", data: { itemId: "build", command: "make test" }, createdAt: ago(35) },
+  ];
+  const failed = renderAt(NOW, [
+    ...base,
+    { kind: "tool_completed", tool: "bash", status: "failed", data: { itemId: "build", exitCode: 2, durationMs: 35 * 60_000 }, createdAt: new Date(NOW).toISOString() },
+    { kind: "turn_completed", status: "failed", createdAt: new Date(NOW).toISOString() },
+  ], "failed");
+  assert.match(failed, /失败 · 退出码 2 · 35 分 0 秒/);
+  assert.doesNotMatch(failed, /命令已运行|回合失败/);
+
+  const completed = renderAt(NOW, [
+    { kind: "user_message", text: "Run", createdAt: ago(41) },
+    { kind: "tool_started", tool: "bash", data: { itemId: "build", command: "make test" }, createdAt: ago(35) },
+    { kind: "tool_completed", tool: "bash", data: { itemId: "build", exitCode: 0, durationMs: 35 * 60_000 }, createdAt: new Date(NOW).toISOString() },
+    { kind: "assistant_message", text: "Done", createdAt: new Date(NOW).toISOString() },
+  ], "waiting_input");
+  assert.match(completed, /已完成 · 35 分 0 秒/);
+  assert.doesNotMatch(completed, /命令已运行|失败|回合失败/);
+
+  const interrupted = renderAt(NOW, [
+    ...base,
+    { kind: "turn_completed", status: "interrupted", createdAt: new Date(NOW).toISOString() },
+  ], "interrupted");
+  assert.match(interrupted, /已打断/);
+  assert.doesNotMatch(interrupted, /命令已运行/);
+});
+
+test("historical watchdog notices render recovered only after real progress and keep command failures", () => {
+  const events = [
+    { kind: "user_message", text: "Run", createdAt: ago(41) },
+    { kind: "turn_started", createdAt: ago(40) },
+    { kind: "tool_started", tool: "bash", data: { itemId: "build", command: "make test" }, createdAt: ago(35) },
+    { kind: "notice", text: "会话长时间没有新进展，请检查运行状态", createdAt: ago(30) },
+    { kind: "tool_completed", tool: "bash", status: "failed", data: { itemId: "build", exitCode: 2, durationMs: 35 * 60_000 }, createdAt: new Date(NOW).toISOString() },
+    { kind: "turn_completed", status: "failed", createdAt: new Date(NOW).toISOString() },
+  ];
+  const html = renderAt(NOW, events, "failed");
+  assert.match(html, /会话长时间没有新进展，请检查运行状态/);
+  assert.match(html, /data-state="completed">已恢复/);
+  assert.match(html, /失败 · 退出码 2 · 35 分 0 秒/);
+  assert.doesNotMatch(html, /回合失败/);
+
+  const statusOnly = renderAt(NOW, [
+    { kind: "notice", text: "会话长时间没有新进展，请检查运行状态", createdAt: ago(31) },
+    { kind: "status", status: "running", createdAt: ago(30) },
+    { kind: "status", status: "waiting_input", createdAt: new Date(NOW).toISOString() },
+  ], "waiting_input");
+  assert.match(statusOnly, /会话长时间没有新进展，请检查运行状态/);
+  assert.doesNotMatch(statusOnly, /已恢复/);
+});
+
+test("long-running command and watchdog messages have English translations", () => {
+  const en = JSON.parse(readFileSync(new URL("../src/lib/messages.en.json", import.meta.url), "utf8"));
+  for (const key of [
+    "会话长时间没有新进展，请检查运行状态",
+    "已恢复",
+    "命令已运行 {0} 分钟",
+    "命令已运行 {0} 小时 {1} 分钟",
+    "命令已运行 {0} 小时",
+  ]) {
+    assert.ok(en[key], `missing English translation for ${key}`);
+  }
+
+  globalThis.__agentaTestLanguage = "en";
+  try {
+    const html = renderAt(NOW, [
+      { kind: "user_message", text: "Run", createdAt: ago(41) },
+      { kind: "turn_started", createdAt: ago(40) },
+      { kind: "tool_started", tool: "bash", data: { itemId: "build", command: "make test" }, createdAt: ago(35) },
+      { kind: "notice", text: "会话长时间没有新进展，请检查运行状态", createdAt: ago(30) },
+      { kind: "tool_output_delta", text: "still building", data: { itemId: "build" }, createdAt: new Date(NOW).toISOString() },
+    ], "running");
+    assert.match(html, /No progress for a while\. Check the run status\./);
+    assert.match(html, /Recovered/);
+    assert.match(html, /Command running · 35 min/);
+  } finally {
+    delete globalThis.__agentaTestLanguage;
+  }
+});
+
+test("user supplements and failed or interrupted turns do not recover old watchdog notices", () => {
+  const pending = renderAt(NOW, [
+    { kind: "user_message", text: "Run", createdAt: ago(41) },
+    { kind: "turn_started", createdAt: ago(40) },
+    { kind: "tool_started", tool: "bash", data: { itemId: "build", command: "make test" }, createdAt: ago(35) },
+    { kind: "notice", text: "会话长时间没有新进展，请检查运行状态", createdAt: ago(30) },
+    { kind: "user_message", text: "补充说明", createdAt: new Date(NOW).toISOString() },
+  ], "running");
+  assert.match(pending, /会话长时间没有新进展，请检查运行状态/);
+  assert.doesNotMatch(pending, /已恢复/);
+
+  for (const ending of [
+    { kind: "turn_completed", status: "failed" },
+    { kind: "turn_completed", status: "interrupted" },
+  ]) {
+    const html = renderAt(NOW, [
+      { kind: "turn_started", createdAt: ago(40) },
+      { kind: "notice", text: "会话长时间没有新进展，请检查运行状态", createdAt: ago(35) },
+      { kind: "user_message", text: "补充说明", createdAt: ago(30) },
+      { ...ending, createdAt: ago(29) },
+      { kind: "turn_started", createdAt: ago(5) },
+      { kind: "assistant_message", text: "下一轮完成", createdAt: new Date(NOW).toISOString() },
+    ], "waiting_input");
+    assert.match(html, /会话长时间没有新进展，请检查运行状态/);
+    assert.doesNotMatch(html, /已恢复/, `${ending.kind}:${ending.status}`);
+  }
+});
+
+test("historical running tools under 30 minutes keep their original display", () => {
+  const [fresh] = buildTimeline([
+    { kind: "tool_started", tool: "bash", data: { itemId: "cmd", command: "sleep 600" }, createdAt: ago(10) },
+  ], "inline");
+  const inactive = atTime(NOW, () => renderToStaticMarkup(createElement(WorkLogToolOutcome, { entry: fresh })));
+  assert.match(inactive, />运行中</);
+  assert.doesNotMatch(inactive, /分|秒|命令已运行/);
+
+  const active = atTime(NOW, () => renderToStaticMarkup(createElement(WorkLogToolContext,
+    { value: { copy() {}, active: true } },
+    createElement(WorkLogToolOutcome, { entry: fresh }),
+  )));
+  assert.match(active, /运行中 · 10 分 0 秒/);
+  assert.doesNotMatch(active, /命令已运行/);
+
+  const [old] = buildTimeline([
+    { kind: "tool_started", tool: "bash", data: { itemId: "old", command: "sleep 3600" }, createdAt: ago(35) },
+  ], "inline");
+  const oldInactive = atTime(NOW, () => renderToStaticMarkup(createElement(WorkLogToolOutcome, { entry: old })));
+  assert.match(oldInactive, />运行中</);
+  assert.doesNotMatch(oldInactive, /命令已运行/);
+
+  const oldActive = atTime(NOW, () => renderToStaticMarkup(createElement(WorkLogToolContext,
+    { value: { copy() {}, active: true } },
+    createElement(WorkLogToolOutcome, { entry: old }),
+  )));
+  assert.match(oldActive, /命令已运行 35 分钟/);
 });

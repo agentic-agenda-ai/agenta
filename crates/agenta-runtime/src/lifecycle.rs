@@ -1,6 +1,30 @@
 use agenta_protocol::{SessionEvent, SessionEventKind};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot, watch};
+
+/// Item id that starts or finishes a tracked command in the current turn.
+///
+/// Codex and ACP only emit command progress at start/completion, so a long
+/// command can legitimately stay silent for more than the watchdog window.
+/// A start must name a command tool, which keeps non-command tools out. A
+/// completion matches by item id alone because some providers omit the tool
+/// name on sparse updates; a leaked item id would suppress reminders until the
+/// turn ends.
+fn running_command_item_id(event: &SessionEvent) -> Option<&str> {
+    let item_id = event
+        .data
+        .as_ref()
+        .and_then(|data| data["itemId"].as_str())
+        .filter(|id| !id.is_empty())?;
+    match event.kind {
+        SessionEventKind::ToolStarted => {
+            matches!(event.tool.as_deref(), Some("bash" | "command" | "exec")).then_some(item_id)
+        }
+        SessionEventKind::ToolCompleted => Some(item_id),
+        _ => None,
+    }
+}
 
 #[derive(Default)]
 struct Activity {
@@ -18,6 +42,9 @@ struct Activity {
     // Stable across approval/resume and steer, reset only between turns.
     turn_anchor: Option<String>,
     turn_id: Option<String>,
+    // Tracked per turn so interleaved commands clear independently and a
+    // command that never reports completion cannot leak into the next turn.
+    running_commands: HashSet<String>,
 }
 
 /// Local delivery envelope. Neither process identity nor admission sequence is
@@ -158,6 +185,7 @@ impl RuntimeEvents {
                     a.approval = false;
                     a.turn_anchor = None;
                     a.turn_id = None;
+                    a.running_commands.clear();
                 }
                 Some("waiting_approval") => {
                     a.approval = true;
@@ -170,7 +198,10 @@ impl RuntimeEvents {
                         a.turn_id = Some(id.to_owned());
                     }
                 }
-                Some("starting") => a.accepts_input = false,
+                Some("starting") => {
+                    a.accepts_input = false;
+                    a.running_commands.clear();
+                }
                 _ => {}
             },
             SessionEventKind::ApprovalRequested => a.approval = true,
@@ -190,6 +221,7 @@ impl RuntimeEvents {
                 if let Some(id) = event.data.as_ref().and_then(|data| data["turn"]["id"].as_str()) {
                     a.turn_id = Some(id.to_owned());
                 }
+                a.running_commands.clear();
             }
             SessionEventKind::TurnCompleted => {
                 // Codex also forwards late completions for the audit log.
@@ -201,7 +233,27 @@ impl RuntimeEvents {
                     a.turn_anchor = None;
                     // An ACP steer already owns the replacement turn.
                     a.accepts_input = !data.is_some_and(|data| data["superseded"] == true);
+                    a.running_commands.clear();
                 }
+            }
+            SessionEventKind::ToolStarted => {
+                if let Some(id) = running_command_item_id(&event) {
+                    a.running_commands.insert(id.to_owned());
+                }
+            }
+            SessionEventKind::ToolCompleted => {
+                if let Some(id) = running_command_item_id(&event) {
+                    a.running_commands.remove(id);
+                }
+            }
+            SessionEventKind::Error
+                if event
+                    .data
+                    .as_ref()
+                    .is_some_and(|data| data["willRetry"].as_bool() == Some(true)) =>
+            {
+                // A retried attempt abandons whatever tool was running before it failed.
+                a.running_commands.clear();
             }
             _ => {}
         }
@@ -245,6 +297,7 @@ impl RuntimeEvents {
         a.accepts_input = false;
         a.turn_anchor = None;
         a.turn_id = None;
+        a.running_commands.clear();
     }
 
     pub(crate) fn reject_send(&self) {
@@ -286,6 +339,7 @@ impl RuntimeEvents {
             || a.accepts_input
             || a.approval
             || a.questions != 0
+            || !a.running_commands.is_empty()
             || a.applied != a.emitted
         {
             return None;
@@ -360,6 +414,49 @@ impl TestEvents {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agenta_protocol::SessionStatus;
+
+    fn send(events: &RuntimeEvents, receiver: &mut TestEvents, event: SessionEvent) {
+        events.send(event);
+        while receiver.try_recv().is_ok() {}
+    }
+
+    fn status(status: SessionStatus) -> SessionEvent {
+        crate::status_event("session", status)
+    }
+
+    fn plain(kind: SessionEventKind) -> SessionEvent {
+        SessionEvent::new("session", 0, kind)
+    }
+
+    fn turn(kind: SessionEventKind, turn_id: &str) -> SessionEvent {
+        let mut event = plain(kind);
+        event.data = Some(serde_json::json!({"turn": {"id": turn_id}}));
+        event
+    }
+
+    fn tool_event(
+        kind: SessionEventKind,
+        tool: Option<&str>,
+        item_id: Option<&str>,
+    ) -> SessionEvent {
+        let mut event = plain(kind);
+        event.tool = tool.map(str::to_owned);
+        let mut data = serde_json::Map::new();
+        if let Some(id) = item_id {
+            data.insert("itemId".into(), serde_json::json!(id));
+        }
+        event.data = Some(serde_json::Value::Object(data));
+        event
+    }
+
+    fn running_turn(events: &RuntimeEvents, receiver: &mut TestEvents, turn_id: &str) -> String {
+        send(events, receiver, turn(SessionEventKind::TurnStarted, turn_id));
+        let mut running = status(SessionStatus::Running);
+        running.data = Some(serde_json::json!({"turnId": turn_id}));
+        send(events, receiver, running);
+        events.quiet_turn().expect("turn should be quiet")
+    }
 
     #[test]
     fn late_completion_does_not_disable_interrupts_or_admit_another_send() {
@@ -418,5 +515,177 @@ mod tests {
         assert!(!events.permits_interrupt(Some(&original)));
         assert!(events.permits_interrupt(Some(&next_id)));
         assert!(events.permits_interrupt(None));
+    }
+
+    #[test]
+    fn non_command_and_itemless_tools_do_not_suppress_stall() {
+        let (events, mut receiver) = test_channel();
+        let anchor = running_turn(&events, &mut receiver, "turn-1");
+
+        for name in [
+            "read",
+            "edit",
+            "search",
+            "web_search",
+            "agenta/delegate",
+            "mcp/tool",
+            "Codex",
+        ] {
+            send(
+                &events,
+                &mut receiver,
+                tool_event(SessionEventKind::ToolStarted, Some(name), Some("other")),
+            );
+            assert_eq!(
+                events.quiet_turn(),
+                Some(anchor.clone()),
+                "{name} must not suppress"
+            );
+        }
+
+        // Fake/legacy bash without an item id and output deltas cannot be tracked.
+        send(
+            &events,
+            &mut receiver,
+            tool_event(SessionEventKind::ToolStarted, Some("bash"), None),
+        );
+        send(
+            &events,
+            &mut receiver,
+            tool_event(SessionEventKind::ToolStarted, Some("bash"), Some("")),
+        );
+        send(
+            &events,
+            &mut receiver,
+            tool_event(SessionEventKind::ToolOutputDelta, None, Some("cmd-a")),
+        );
+        assert_eq!(events.quiet_turn(), Some(anchor));
+    }
+
+    #[test]
+    fn completion_matches_by_item_id_without_a_tool_name() {
+        let (events, mut receiver) = test_channel();
+        let anchor = running_turn(&events, &mut receiver, "turn-1");
+
+        send(
+            &events,
+            &mut receiver,
+            tool_event(SessionEventKind::ToolStarted, Some("bash"), Some("cmd-a")),
+        );
+        send(
+            &events,
+            &mut receiver,
+            tool_event(SessionEventKind::ToolStarted, Some("bash"), Some("cmd-b")),
+        );
+        assert_eq!(events.quiet_turn(), None);
+
+        // Sparse completions may omit the tool name; the item id still releases it.
+        send(
+            &events,
+            &mut receiver,
+            tool_event(SessionEventKind::ToolCompleted, None, Some("cmd-a")),
+        );
+        assert_eq!(events.quiet_turn(), None);
+        send(
+            &events,
+            &mut receiver,
+            tool_event(SessionEventKind::ToolCompleted, Some("tool"), Some("cmd-b")),
+        );
+        assert_eq!(events.quiet_turn(), Some(anchor));
+    }
+
+    #[test]
+    fn turn_failures_and_retries_clear_running_commands() {
+        let (events, mut receiver) = test_channel();
+        let first = running_turn(&events, &mut receiver, "turn-1");
+        send(
+            &events,
+            &mut receiver,
+            tool_event(SessionEventKind::ToolStarted, Some("bash"), Some("cmd-a")),
+        );
+        assert_eq!(events.quiet_turn(), None);
+
+        // A late completion from an older turn must not clear the active turn.
+        send(
+            &events,
+            &mut receiver,
+            turn(SessionEventKind::TurnCompleted, "turn-0"),
+        );
+        assert_eq!(events.quiet_turn(), None);
+        assert!(events.permits_interrupt(Some(&first)));
+
+        // A retried attempt drops the tool it abandoned.
+        let mut retry = plain(SessionEventKind::Error);
+        retry.data = Some(serde_json::json!({"willRetry": true}));
+        send(&events, &mut receiver, retry);
+        assert_eq!(events.quiet_turn(), Some(first.clone()));
+
+        // Terminal status clears the active command and the next turn starts clean.
+        send(
+            &events,
+            &mut receiver,
+            tool_event(SessionEventKind::ToolStarted, Some("bash"), Some("cmd-b")),
+        );
+        send(&events, &mut receiver, status(SessionStatus::Failed));
+        let second = running_turn(&events, &mut receiver, "turn-2");
+        assert_ne!(first, second);
+        assert_eq!(events.quiet_turn(), Some(second));
+    }
+
+    #[test]
+    fn approval_and_question_suppression_survives_commands() {
+        let (events, mut receiver) = test_channel();
+        let anchor = running_turn(&events, &mut receiver, "turn-1");
+
+        send(
+            &events,
+            &mut receiver,
+            tool_event(SessionEventKind::ToolStarted, Some("bash"), Some("cmd-a")),
+        );
+        send(
+            &events,
+            &mut receiver,
+            plain(SessionEventKind::ApprovalRequested),
+        );
+        send(
+            &events,
+            &mut receiver,
+            status(SessionStatus::WaitingApproval),
+        );
+        let mut resolved = plain(SessionEventKind::ApprovalResolved);
+        resolved.data = Some(serde_json::json!({"remaining": 0}));
+        send(&events, &mut receiver, resolved);
+        send(&events, &mut receiver, status(SessionStatus::Running));
+        assert_eq!(events.quiet_turn(), None);
+        send(
+            &events,
+            &mut receiver,
+            tool_event(SessionEventKind::ToolCompleted, Some("bash"), Some("cmd-a")),
+        );
+        assert_eq!(events.quiet_turn(), Some(anchor.clone()));
+
+        // A question keeps suppressing even after its command completes.
+        send(
+            &events,
+            &mut receiver,
+            tool_event(SessionEventKind::ToolStarted, Some("bash"), Some("cmd-b")),
+        );
+        send(
+            &events,
+            &mut receiver,
+            plain(SessionEventKind::QuestionRequested),
+        );
+        send(
+            &events,
+            &mut receiver,
+            tool_event(SessionEventKind::ToolCompleted, Some("bash"), Some("cmd-b")),
+        );
+        assert_eq!(events.quiet_turn(), None);
+        send(
+            &events,
+            &mut receiver,
+            plain(SessionEventKind::QuestionResolved),
+        );
+        assert_eq!(events.quiet_turn(), Some(anchor));
     }
 }

@@ -65,6 +65,7 @@ type FeedbackEntry = TimelineSource & {
   scheduledFollowup?: boolean;
   turnInterrupted?: boolean;
   noticeTone?: "warning" | "success" | "info";
+  watchdog?: "active" | "recovered";
 };
 type ModelHandoff = { from: string; to: string };
 type ApprovalReceipt = TimelineSource & { kind: "approvalReceipt"; text: string; title?: string };
@@ -126,6 +127,43 @@ const daemonRestartOutcomes = new Map([
   ["ended", "Agenta 后台服务已重启，上轮执行已结束。"],
   ["unknown", "Agenta 后台服务已重启，上轮执行没有结束记录。"],
 ]);
+const stalledNoticeText = "会话长时间没有新进展，请检查运行状态";
+const stalledNoticePattern = /^会话长时间没有新进展，请检查运行状态[。.!！]?$/;
+const watchdogMarker = "stalled_turn";
+
+function isWatchdogNotice(event: SessionEvent, data: Record<string, unknown>) {
+  if (event.kind !== "notice") return false;
+  if (data.watchdog === watchdogMarker) return true;
+  return stalledNoticePattern.test(event.text?.trim() ?? "");
+}
+
+// Status, lifecycle, user messages and auto-resume only describe the turn.
+// Recovery requires assistant or tool output so an old reminder is not cleared
+// before actual progress.
+function isWatchdogProgress(event: SessionEvent, data: Record<string, unknown>) {
+  if (isWatchdogNotice(event, data)) return false;
+  switch (event.kind) {
+    case "assistant_delta":
+    case "assistant_message":
+    case "reasoning":
+    case "reasoning_delta":
+      return Boolean(event.text?.trim());
+    case "tool_started":
+      return true;
+    case "tool_completed":
+      return event.status !== "declined" && !isInterrupted(event.status);
+    case "tool_output_delta":
+      return Boolean(event.text);
+    case "file_change":
+      return (Array.isArray(data.changes) && data.changes.length > 0) || Boolean(event.text?.trim());
+    case "plan":
+      return Boolean(event.text?.trim()) ||
+        (Array.isArray(data.steps) && data.steps.length > 0) ||
+        (Array.isArray(data.plan) && data.plan.length > 0);
+    default:
+      return false;
+  }
+}
 
 export type TimelineEntry =
   | TimelineMessage
@@ -272,6 +310,44 @@ export function formatWorkElapsed(startedAt: number, now: number) {
   if (hours) return t("{0} 小时 {1} 分 {2} 秒", hours, minutes, elapsed % 60);
   if (minutes) return t("{0} 分 {1} 秒", minutes, elapsed % 60);
   return t("{0} 秒", elapsed);
+}
+
+export const LONG_RUNNING_COMMAND_MS = 30 * 60_000;
+
+export function formatCommandRunningElapsed(startedAt: number, now: number) {
+  const minutes = Math.max(0, Math.floor((now - startedAt) / 60_000));
+  if (minutes < 60) return t("命令已运行 {0} 分钟", minutes);
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return rest
+    ? t("命令已运行 {0} 小时 {1} 分钟", hours, rest)
+    : t("命令已运行 {0} 小时", hours);
+}
+
+export function longRunningCommandLabel(entry: ToolEntry, now: number): string | undefined {
+  if (entry.status !== "running" || !isCommandTool(entry.name)) return undefined;
+  const startedAt = Date.parse(entry.at);
+  if (!Number.isFinite(startedAt) || now - startedAt < LONG_RUNNING_COMMAND_MS) return undefined;
+  return formatCommandRunningElapsed(startedAt, now);
+}
+
+export function oldestRunningCommand(entries: readonly (InlineEntry | ActionEntry)[]): ToolEntry | undefined {
+  let oldest: ToolEntry | undefined;
+  let oldestAt = Infinity;
+  const visit = (entry: InlineEntry | ActionEntry) => {
+    if (entry.kind === "actions") {
+      for (const inner of entry.entries) visit(inner);
+      return;
+    }
+    if (entry.kind !== "tool" || entry.status !== "running" || !isCommandTool(entry.name)) return;
+    const startedAt = Date.parse(entry.at);
+    if (Number.isFinite(startedAt) && startedAt < oldestAt) {
+      oldest = entry;
+      oldestAt = startedAt;
+    }
+  };
+  for (const entry of entries) visit(entry);
+  return oldest;
 }
 
 export function summarizeActions(entries: readonly ActionEntry[]) {
@@ -1081,6 +1157,7 @@ export function buildTimeline(
   let lastAcpThoughtSeq = 0;
   let earlierAssistantText = "";
   let lastModelHandoff: ModelHandoff | undefined;
+  const pendingWatchdogNotices: FeedbackEntry[] = [];
 
   function finishUnreportedTools(turnStatus?: string | null) {
     const cleanEnd = turnStatus === "end_turn" || turnStatus === "completed";
@@ -1124,6 +1201,21 @@ export function buildTimeline(
     const itemId = typeof data.itemId === "string" && data.itemId ? data.itemId : undefined;
     if (inline && event.kind === "turn_started") activeTurnId = turnIdOf(event);
     if (inline && event.kind === "turn_completed" && isForAnotherTurn(event, activeTurnId)) continue;
+    if (pendingWatchdogNotices.length && !isForAnotherTurn(event, activeTurnId)) {
+      const startsTurn = event.kind === "turn_started" ||
+        (event.kind === "status" && event.status === "starting");
+      if (startsTurn || closesWork(event)) {
+        // A reminder from a turn that failed or stopped without progress must
+        // not be recovered by the next turn's output.
+        pendingWatchdogNotices.length = 0;
+      } else if (isWatchdogProgress(event, data)) {
+        for (const notice of pendingWatchdogNotices) {
+          notice.watchdog = "recovered";
+          notice.noticeTone = "success";
+        }
+        pendingWatchdogNotices.length = 0;
+      }
+    }
     if (inline && event.kind === "reasoning_delta" && data.source === acpThoughtSource && itemId &&
         event.text?.trim() && !isForAnotherTurn(event, activeTurnId)) {
       lastAcpThoughtSeq = event.seq;
@@ -1487,6 +1579,20 @@ function parseQuestionAnswer(
         }
         break;
       case "notice": {
+        if (isWatchdogNotice(event, data)) {
+          if (inline || view === "execution") {
+            const notice: FeedbackEntry = {
+              kind: "notice",
+              text: t(stalledNoticeText),
+              noticeTone: "warning",
+              watchdog: "active",
+              ...source,
+            };
+            entries.push(notice);
+            pendingWatchdogNotices.push(notice);
+          }
+          break;
+        }
         const memoryContext = parseMemoryContext(data.memoryContext);
         if (memoryContext) {
           entries.push({ kind: "notice", text: event.text ?? "", memoryContext, ...source });

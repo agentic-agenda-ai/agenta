@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import {
   memo,
+  use,
   useCallback,
   useEffect,
   useId,
@@ -61,7 +62,9 @@ import {
   groupTurnWork,
   isTimelineMessage,
   isWorkIssue,
+  longRunningCommandLabel,
   messageTimeMarkers,
+  oldestRunningCommand,
   sessionWorkProgress,
   summarizeActions,
   summarizeWorkEntries,
@@ -887,6 +890,8 @@ const TurnWorkRow = memo(function TurnWorkRow({
       setRollupOpen(true);
     }
   }, [forceOpen]);
+  const runningCommand = oldestRunningCommand(entry.entries);
+  const runningCommandStartedAt = runningCommand ? Date.parse(runningCommand.at) : undefined;
 
   const summaryText = formatWorkSummary(entry.summary, english);
   const expanded = rollupOpen || forceOpen;
@@ -918,6 +923,14 @@ const TurnWorkRow = memo(function TurnWorkRow({
     : undefined;
   const pinnedAction = !expanded || currentBatch ? featuredAction : undefined;
   const pinnedIssues = expanded ? [] : issues;
+  // Keep a folded long-running command visible unless the pinned row already shows it.
+  const needsRollupClock = Boolean(entry.live && runningCommand && !expanded && pinnedAction !== runningCommand);
+  const clockNow = useWorkClock(needsRollupClock && Number.isFinite(runningCommandStartedAt)
+    ? runningCommandStartedAt : undefined);
+  const rollupRunningCommand = needsRollupClock && runningCommand && Number.isFinite(runningCommandStartedAt)
+    ? longRunningCommandLabel(runningCommand, clockNow)
+    : undefined;
+  const showRunningCount = entry.live && runningTools > 1;
 
   return (
     <div className="transcript-turn-work" data-live={entry.live ? "" : undefined}>
@@ -932,7 +945,14 @@ const TurnWorkRow = memo(function TurnWorkRow({
           <summary>
             <span className="transcript-milestone-icon">{workToolIcon("rollup")}</span>
             <span className="transcript-milestone-label" title={summaryText}>{summaryText || t("执行过程")}</span>
-            {entry.live && runningTools > 1 ? (
+            {rollupRunningCommand ? (
+              <span className="transcript-group-states">
+                {showRunningCount ? (
+                  <span className="transcript-milestone-state" data-state="running">{t("{0} 项正在执行", runningTools)}</span>
+                ) : null}
+                <span className="transcript-milestone-state tabular-nums" data-state="running">{rollupRunningCommand}</span>
+              </span>
+            ) : showRunningCount ? (
               <span className="transcript-milestone-state" data-state="running">{t("{0} 项正在执行", runningTools)}</span>
             ) : null}
             <ChevronRightIcon className="transcript-milestone-chevron size-3.5" aria-hidden="true" />
@@ -1171,6 +1191,14 @@ function ActionRows({ group, onOpenFile }: { group: ActionGroup; onOpenFile?: Op
 const ActionGroupRow = memo(function ActionGroupRow({ group, onOpenFile }: { group: ActionGroup; onOpenFile?: OpenFile }) {
   const { commands, files, searches, approvals, other, states, currentTool, lastSearch } =
     summarizeActions(group.entries);
+  // The group summary stays visible while its command rows are folded.
+  const active = use(WorkLogToolContext)?.active;
+  const runningCommand = active ? oldestRunningCommand(group.entries) : undefined;
+  const runningCommandStartedAt = runningCommand ? Date.parse(runningCommand.at) : undefined;
+  const clockNow = useWorkClock(Number.isFinite(runningCommandStartedAt) ? runningCommandStartedAt : undefined);
+  const runningCommandLabel = runningCommand && Number.isFinite(runningCommandStartedAt)
+    ? longRunningCommandLabel(runningCommand, clockNow)
+    : undefined;
   const searching = currentTool?.name === "web_search";
   const searchLabel = searching ? t("正在联网搜索…") : t("联网搜索 {0} 次", searches);
   const completed = states.size === 1 && states.has("completed");
@@ -1195,7 +1223,8 @@ const ActionGroupRow = memo(function ActionGroupRow({ group, onOpenFile }: { gro
       view="inline"
       live={Boolean(states.has("running"))}
       state={
-        <WorkLogGroupState states={states} turnInterrupted={group.turnInterrupted} showRunning={!searching} />
+        <WorkLogGroupState states={states} turnInterrupted={group.turnInterrupted} showRunning={!searching}
+          runningCommand={runningCommandLabel} />
       }
       renderBody={() => <ActionRows group={group} onOpenFile={onOpenFile} />}
     />
@@ -1477,6 +1506,9 @@ const TimelineRow = memo(function TimelineRow({
     const text = entry.text.trim();
     const label = text.split("\n", 1)[0];
     const hasBody = text !== label || label.length > 90;
+    const watchdogState = entry.kind === "notice" && entry.watchdog === "recovered"
+      ? <span className="transcript-milestone-state" data-state="completed">{t("已恢复")}</span>
+      : undefined;
     const noticeTone = entry.kind === "notice"
       ? (entry.turnInterrupted ? "warning" : (entry.noticeTone ?? "info"))
       : undefined;
@@ -1494,6 +1526,7 @@ const TimelineRow = memo(function TimelineRow({
         tone={entry.kind}
         noticeTone={noticeTone}
         view={view}
+        state={watchdogState}
         renderBody={hasBody ? () => <ActivityOutput text={text} label={label} /> : undefined}
       />
     );
@@ -1502,6 +1535,7 @@ const TimelineRow = memo(function TimelineRow({
     <div className={`event ${entry.kind === "status" ? "dim" : entry.kind}`}>
       <span className="event-time">{clockTime(entry.at)}</span>
       {entry.text}
+      {entry.kind === "notice" && entry.watchdog === "recovered" ? ` · ${t("已恢复")}` : null}
     </div>
   );
 });

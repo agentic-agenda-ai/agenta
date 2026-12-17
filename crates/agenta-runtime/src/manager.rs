@@ -2111,4 +2111,109 @@ done
         assert_eq!(errors, 1);
         let _ = manager.stop("session-wake-auth-fail").await;
     }
+
+    #[tokio::test]
+    async fn running_acp_command_suppresses_quiet_turn_until_completion() {
+        let unique = uuid::Uuid::new_v4();
+        let trigger = std::env::temp_dir().join(format!("agenta-acp-command-{unique}.go"));
+        let finish = std::env::temp_dir().join(format!("agenta-acp-command-{unique}.done"));
+        let launch = acp::AcpLaunch {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                r#"
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native-1"}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*)
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-1","update":{"sessionUpdate":"tool_call","toolCallId":"cmd-1","title":"sleep 600","kind":"execute","status":"in_progress","rawInput":{"command":"sleep 600"}}}}\n'
+            while [ ! -f "$TRIGGER" ]; do sleep 0.02; done
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"cmd-1","status":"completed"}}}\n'
+            while [ ! -f "$FINISH" ]; do sleep 0.02; done
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 1 ;;
+    esac
+done
+"#
+                .into(),
+            ],
+            env: vec![
+                ("TRIGGER".into(), trigger.to_string_lossy().into_owned()),
+                ("FINISH".into(), finish.to_string_lossy().into_owned()),
+            ],
+            label: "ACP running command fixture".into(),
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let manager = RuntimeManager::new(tx, std::env::temp_dir()).with_acp_launch(launch);
+        let id = "acp-running-command";
+        manager
+            .start(acp_context(id, Some("run a long command")))
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(delivery) = rx.recv().await {
+                let event = delivery.event.clone();
+                delivery.applied();
+                if event.kind == SessionEventKind::ToolStarted {
+                    assert_eq!(event.tool.as_deref(), Some("bash"));
+                    assert_eq!(event.data.as_ref().unwrap()["itemId"], "cmd-1");
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            manager.quiet_turn(id).await,
+            None,
+            "a running native command must keep the turn out of stalled_turn"
+        );
+
+        tokio::fs::write(&trigger, b"go").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(delivery) = rx.recv().await {
+                let event = delivery.event.clone();
+                delivery.applied();
+                if event.kind == SessionEventKind::ToolCompleted {
+                    assert_eq!(event.tool.as_deref(), Some("bash"));
+                    assert_eq!(event.data.as_ref().unwrap()["itemId"], "cmd-1");
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        // The fixture holds the prompt open, so the turn is still running and
+        // only the command tracker can decide whether it is quiet.
+        assert!(
+            manager.quiet_turn(id).await.is_some(),
+            "completing the last command must restore quiet turn detection"
+        );
+
+        tokio::fs::write(&finish, b"done").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(delivery) = rx.recv().await {
+                let event = delivery.event.clone();
+                delivery.applied();
+                if event.kind == SessionEventKind::TurnCompleted {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let _ = manager.stop(id).await;
+        let _ = tokio::fs::remove_file(&trigger).await;
+        let _ = tokio::fs::remove_file(&finish).await;
+    }
 }
