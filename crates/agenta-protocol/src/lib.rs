@@ -3211,6 +3211,12 @@ pub struct SessionEventsParams {
     pub session_id: Id,
     #[ts(type = "number")]
     pub after_seq: Option<i64>,
+    /// Exclusive upper bound for reading the preceding history window.
+    #[ts(optional, type = "number")]
+    pub before_seq: Option<i64>,
+    /// Omit for the original complete audit replay.
+    #[ts(optional)]
+    pub page_size: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
