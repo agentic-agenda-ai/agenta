@@ -1,7 +1,7 @@
 import { t } from "../lib/i18n";
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
-  Archive, ChevronLeft, CircleAlert, Clock3, Ellipsis, MessageSquare, Pencil, Pin, PinOff, Plus, RotateCcw,
+  Archive, ChevronLeft, CircleAlert, Clock3, MessageSquare, Pencil, Pin, PinOff, Plus, RotateCcw,
   Search, ShieldCheck, Trash2,
 } from "lucide-react";
 import {
@@ -414,14 +414,6 @@ function ConversationList({
                   aria-label={t("归档")} data-tooltip={t("归档会话")} disabled={sessionActionsDisabled}
                   onClick={(event) => onSessionAction(session, "archive", event.currentTarget)}>
                   <Archive size={13} aria-hidden="true" />
-                </button>
-                <button type="button" className="conversation-row-action" data-action="more"
-                  aria-label={t("更多操作")} data-tooltip={t("更多操作")} disabled={sessionActionsDisabled}
-                  onClick={(event) => {
-                    const { right, bottom } = event.currentTarget.getBoundingClientRect();
-                    onSessionMenu?.({ sessionId: session.id, origin: event.currentTarget, left: right, top: bottom });
-                  }}>
-                  <Ellipsis size={13} aria-hidden="true" />
                 </button>
               </>
             )}

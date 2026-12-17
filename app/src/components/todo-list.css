@@ -100,7 +100,8 @@
   border: 0;
 }
 
-.todo-rows .todo-row.todo-item:not(:last-child):not(.selected):not(:hover):not(:has(+ .todo-row:is(.selected, :hover)))::after {
+/* Unwrapped conversation-search rows sit directly under their group; wrapped rows use the rule below. */
+.todo-rows > div > .todo-row.todo-item:not(:last-child):not(.selected):not(:hover):not(:has(+ .todo-row:is(.selected, :hover)))::after {
   content: "";
   position: absolute;
   left: 10px;
@@ -111,10 +112,11 @@
   pointer-events: none;
 }
 
-.board-card > .todo-item {
+.board-card .todo-row.todo-item {
+  width: 100%;
+  margin: 0;
   gap: 3px;
   min-width: 0;
-  margin-block: 1px;
   padding: 7px 10px;
   border-radius: 7px;
   border: 0;
@@ -302,16 +304,24 @@
 .todo-meta-end > .todo-item-due { margin-inline-start: 0; }
 .todo-item .todo-progress-line { max-width: 100%; }
 
-/* Standalone conversation rows wrap the button so hover actions can sit beside it. */
-.conversation-row-wrap {
+/* Row wrappers host hover actions beside the row button. */
+:is(.conversation-row-wrap, .todo-row-wrap) {
   position: relative;
   min-width: 0;
 }
 
 /* The wrapper replaces the button as the list child, so keep the row rhythm. */
 .todo-rows > .conversation-row-wrap { margin-top: 0; }
+.todo-rows .todo-row-wrap {
+  width: calc(100% - 12px);
+  margin: 2px 6px;
+}
+.todo-rows .todo-row-wrap > .todo-row.todo-item {
+  width: 100%;
+  margin: 0;
+}
 
-.todo-rows .conversation-row-wrap:not(:last-child):not(:has(> .todo-item:is(.selected, :hover))):not(:has(+ .conversation-row-wrap > .todo-item:is(.selected, :hover))) > .todo-row.todo-item:not(.selected):not(:hover)::after {
+.todo-rows :is(.conversation-row-wrap, .todo-row-wrap):not(:last-child):not(:has(> .todo-item:is(.selected, :hover))):not(:has(+ :is(.conversation-row-wrap, .todo-row-wrap) > .todo-item:is(.selected, :hover))) > .todo-row.todo-item:not(.selected):not(:hover)::after {
   content: "";
   position: absolute;
   left: 10px;
@@ -322,11 +332,17 @@
   pointer-events: none;
 }
 
-.conversation-row-wrap:hover > .todo-row.todo-item:not(.selected) {
+:is(.conversation-row-wrap, .todo-row-wrap):hover > .todo-row.todo-item:not(.selected) {
   background: var(--row-hover);
 }
 
-.conversation-row-actions {
+/* Reserve the quick-action footprint in the meta row so actions never cover the heading or status. */
+.todo-row-wrap:has(> .todo-row-actions) > .todo-row.todo-item .todo-meta-end {
+  min-width: 45px;
+  justify-content: flex-end;
+}
+
+:is(.conversation-row-actions, .todo-row-actions) {
   position: absolute;
   inset-block-end: 3px;
   inset-inline-end: 8px;
@@ -342,16 +358,22 @@
   transition: opacity 100ms ease;
 }
 
-.conversation-row-wrap:is(:hover, :focus-within) .conversation-row-actions {
+.todo-row-actions {
+  inset-block-end: 1px;
+  padding: 0;
+}
+
+:is(.conversation-row-wrap, .todo-row-wrap):is(:hover, :focus-within) :is(.conversation-row-actions, .todo-row-actions) {
   opacity: 1;
   pointer-events: auto;
 }
 
-.conversation-row-wrap:is(:hover, :focus-within) .todo-meta-end > .todo-item-due {
+.conversation-row-wrap:is(:hover, :focus-within) .todo-meta-end > .todo-item-due,
+.todo-row-wrap:has(> .todo-row-actions):is(:hover, :focus-within) .todo-meta-end {
   visibility: hidden;
 }
 
-.conversation-row-action {
+:is(.conversation-row-action, .todo-row-action) {
   display: grid;
   place-items: center;
   width: 22px;
@@ -364,13 +386,18 @@
   cursor: pointer;
 }
 
-.conversation-row-action:hover:not(:disabled) {
+:is(.conversation-row-action, .todo-row-action):hover:not(:disabled) {
   background: var(--row-hover);
   color: var(--text);
 }
 
-.conversation-row-action.is-destructive:hover:not(:disabled) { color: var(--red); }
-.conversation-row-action:disabled { opacity: 0.4; cursor: default; }
+:is(.conversation-row-action, .todo-row-action):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+:is(.conversation-row-action, .todo-row-action).is-destructive:hover:not(:disabled) { color: var(--red); }
+:is(.conversation-row-action, .todo-row-action):disabled { opacity: 0.4; cursor: default; }
 
 .agenda-stage-cards { grid-template-columns: minmax(0, 1fr); }
 .agenda-stage-cards .board-card {
@@ -379,7 +406,6 @@
   border-radius: 10px;
 }
 .agenda-stage-cards .board-card:has(.todo-item.selected) { border-color: var(--row-selected-ring); }
-.agenda-stage-cards .board-card > .todo-item { padding-inline: 10px; }
 .agenda-stage-cards .board-edit { padding-bottom: 6px; }
 .agenda-stage-cards .board-edit .choice-select { max-width: 100%; }
 .agenda-board-lane .todo-group-title { padding-top: 0; }

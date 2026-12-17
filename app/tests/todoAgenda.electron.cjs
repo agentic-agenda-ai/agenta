@@ -79,7 +79,7 @@ function installFixture() {
   };
   const quotaRequests = [];
   const quotaReplies = new Map();
-  window.agendaFixture = { calls, readCalls, quotaRequests, deadline: day(1, 19), followup,
+  window.agendaFixture = { calls, readCalls, todoCalls: [], quotaRequests, deadline: day(1, 19), followup,
     finishQuota: (runtime) => quotaReplies.get(runtime)?.() };
   window.WebSocket = class {
     static CONNECTING = 0;
@@ -243,6 +243,21 @@ function installFixture() {
           entry.unread = false;
           emit({ type: "sessionUpserted", session: entry });
           return reply({ ok: true });
+        }
+        case "todo.update": {
+          window.agendaFixture.todoCalls.push({ method, params });
+          const entry = todos.find((item) => item.id === params?.id);
+          entry.status = params.status;
+          entry.updatedAt = new Date().toISOString();
+          emit({ type: "todoUpserted", todo: entry });
+          return reply(entry);
+        }
+        case "todo.complete": {
+          window.agendaFixture.todoCalls.push({ method, params });
+          const entry = todos.find((item) => item.id === params?.id);
+          Object.assign(entry, { status: "ready", progress: 0, completedAt: null, updatedAt: new Date().toISOString() });
+          emit({ type: "todoUpserted", todo: entry });
+          return reply(entry);
         }
         case "session.events": return reply({ session: sessions.find((item) => item.id === params.sessionId), events: [] });
         case "session.queue": return reply({ messages: [], paused: false, sendingId: null, error: null });
@@ -619,7 +634,7 @@ async function run() {
 
     await click('.side-item[title="今日"]');
     assert.deepEqual(await ids(), ["beta", "alpha"]);
-    assert.equal(await page(() => document.querySelector('[data-todo-id="alpha"]').parentElement
+    assert.equal(await page(() => document.querySelector('[data-todo-id="alpha"]').closest('[role="group"]:has(.list-group-title)')
       .querySelector(".list-group-title").textContent), "错过计划开始 · 1", "PLAN-10");
     await click('.side-item[title="接下来"]');
     assert.deepEqual(await ids(), ["follow", "tomorrow"]);
@@ -756,7 +771,7 @@ async function run() {
         const todoRow = document.querySelector(selector);
         const tab = document.querySelector('.conversation-reader-tab[data-session-id="continued-session"][data-active]');
         return {
-          phase: todoRow?.parentElement.querySelector(".list-group-title")?.textContent.split(" · ")[0],
+          phase: todoRow?.closest('[role="group"]:has(.list-group-title)')?.querySelector(".list-group-title")?.textContent.split(" · ")[0],
           sessionState: tab?.getAttribute("data-session-state"),
           rowRunning: Boolean(todoRow?.querySelector(".todo-running-line")),
           rowFollowup: Boolean(todoRow?.querySelector(".todo-followup-line")),
@@ -1403,6 +1418,124 @@ async function run() {
     });
     await settled();
     assert.deepEqual(await sidebarSignals("空项目"), [], "Clearing draft clears sidebar draft signal");
+
+    // Todo rows expose quick actions and a right-click / Shift+F10 menu.
+    await loadAgenda();
+    await settled();
+    await view("tasks");
+    await click(layout("列表"));
+    await click(row("alpha"));
+    await waitFor(`${row("alpha")}.selected`);
+
+    const todoWrap = (id) => `.list-pane .todo-row-wrap:has(> button.todo-row.todo-item[data-todo-id="${id}"])`;
+    const todoMenu = '.todo-row-menu[role="menu"]';
+    const hoverCdp = window.webContents.debugger;
+    hoverCdp.attach("1.3");
+    const hoverTodoRow = async (id) => {
+      const point = await page((selector) => {
+        const button = document.querySelector(selector);
+        button.scrollIntoView({ block: "center" });
+        const { x, y, width, height } = button.getBoundingClientRect();
+        return { x: Math.floor(x + width / 2), y: Math.floor(y + height / 2) };
+      }, row(id));
+      await hoverCdp.sendCommand("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
+      await settled();
+    };
+    const openTodoMenu = async (id, keyboard = false) => {
+      await focus(row(id));
+      if (keyboard) {
+        await press("F10", { shiftKey: true });
+      } else {
+        await page((selector) => {
+          const button = document.querySelector(selector);
+          const rect = button.getBoundingClientRect();
+          button.dispatchEvent(new MouseEvent("contextmenu", {
+            bubbles: true, cancelable: true, button: 2,
+            clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
+          }));
+        }, row(id));
+        await settled();
+      }
+      await waitFor(todoMenu);
+    };
+    const selectedAlpha = () => exists(`${row("alpha")}.selected`);
+    const todoCalls = () => page(() => window.agendaFixture.todoCalls);
+
+    await hoverTodoRow("tomorrow");
+    assert.deepEqual(await page((wrap, id) => {
+      const wrapper = document.querySelector(wrap);
+      const button = wrapper?.querySelector(`:scope > button.todo-row.todo-item[data-todo-id="${id}"]`);
+      const actions = wrapper?.querySelector(":scope > .todo-row-actions");
+      return {
+        wrapped: Boolean(button && actions),
+        visible: actions ? getComputedStyle(actions).pointerEvents === "auto" : false,
+        actionNames: [...(actions?.querySelectorAll(".todo-row-action") ?? [])].map((action) => action.dataset.action).sort(),
+      };
+    }, todoWrap("tomorrow"), "tomorrow"), { wrapped: true, visible: true, actionNames: ["archive", "edit"] },
+      "Hovering a non-selected Todo row reveals its edit and archive quick actions");
+
+    await click(`${todoWrap("tomorrow")} .todo-row-action[data-action="edit"]`);
+    await waitFor("#edit-todo-title");
+    assert.equal(await page(() => document.querySelector("#edit-todo-title").value), "Midnight deadline",
+      "Quick edit targets the hovered non-selected Todo");
+    assert.equal(await selectedAlpha(), true, "Quick edit keeps the selected Todo unchanged");
+    await press("Escape");
+    assert.equal(await exists(".modal"), false, "Escape closes the Todo edit modal");
+
+    await openTodoMenu("tomorrow");
+    assert.deepEqual(await page((menu) => [...document.querySelectorAll(`${menu} button[data-item]`)].map((item) => item.dataset.item),
+      todoMenu), ["edit", "complete", "archive", "delete"], "Right-click opens the Todo row menu");
+    await press("Escape");
+    assert.equal(await exists(todoMenu), false, "Escape closes the Todo row menu");
+    assert.equal(await exists(`${row("tomorrow")}:focus`), true, "Escape returns focus to the Todo row");
+
+    await openTodoMenu("tomorrow", true);
+    await click(`${todoMenu} button[data-item="edit"]`);
+    await waitFor("#edit-todo-title");
+    assert.equal(await page(() => document.querySelector("#edit-todo-title").value), "Midnight deadline",
+      "Shift+F10 menu edit targets the focused non-selected Todo");
+    await press("Escape");
+    assert.equal(await exists(".modal"), false, "Escape closes the menu edit modal");
+
+    await hoverTodoRow("tomorrow");
+    await click(`${todoWrap("tomorrow")} .todo-row-action[data-action="archive"]`);
+    assert.equal(await exists(row("tomorrow")), false, "Quick archive removes the hovered Todo");
+    assert.deepEqual((await todoCalls()).at(-1), { method: "todo.update", params: { id: "tomorrow", status: "archived" } },
+      "Quick archive targets the hovered non-selected Todo");
+    assert.equal(await selectedAlpha(), true, "Archiving another Todo keeps the selected Todo unchanged");
+
+    await click('.side-item[title="已归档 Todo"]');
+    await waitFor(`${todoWrap("tomorrow")} .todo-row-action[data-action="restore"]`);
+    await hoverTodoRow("tomorrow");
+    await click(`${todoWrap("tomorrow")} .todo-row-action[data-action="restore"]`);
+    assert.equal(await exists(row("tomorrow")), false, "Quick restore removes the Todo from the archive list");
+    assert.deepEqual((await todoCalls()).at(-1), { method: "todo.complete", params: { id: "tomorrow", done: false } },
+      "Quick restore targets the archived Todo");
+    await click(allTodoLink);
+    await waitFor(row("tomorrow"));
+
+    await page(() => window.agendaFixture.setSessionStatus("follow-origin", "running"));
+    await settled();
+    for (const [id, reason] of [["follow", /当前回合结束后可用/], ["paused", /请先处理待审批或待验收的请求/]]) {
+      await hoverTodoRow(id);
+      const archive = await page((wrap) => {
+        const action = document.querySelector(`${wrap} .todo-row-action[data-action="archive"]`);
+        return {
+          disabled: Boolean(action?.disabled),
+          reason: [action?.getAttribute("aria-description"), action?.getAttribute("data-tooltip")].filter(Boolean).join(" "),
+        };
+      }, todoWrap(id));
+      assert.equal(archive.disabled, true, `${id} Todo disables its archive quick action`);
+      assert.match(archive.reason, reason, `${id} Todo exposes its archive block reason`);
+      await openTodoMenu(id, true);
+      assert.equal(await page((menu) => document.querySelector(`${menu} button[data-item="archive"]`)?.disabled, todoMenu), true,
+        `${id} Todo disables the archive menu item`);
+      await press("Escape");
+      assert.equal(await exists(todoMenu), false);
+    }
+    assert.deepEqual((await todoCalls()).map((call) => call.params.id), ["tomorrow", "tomorrow"],
+      "Blocked archive actions send no Todo mutations");
+    hoverCdp.detach();
 
     assert.deepEqual(errors, []);
     console.log("PASS: Todo agenda search, keyboard, filters, dates, archive, tags, status alignment, scheduled follow-ups, completed Todo continuations, sidebar preferences, title bar activity, context menus and subscription quota hover");

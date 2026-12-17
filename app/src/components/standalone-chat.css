@@ -147,15 +147,15 @@
   white-space: nowrap;
 }
 
-.conversation-row-menu button[data-destructive] { color: var(--red); }
-.conversation-row-menu button:disabled { opacity: 0.5; background: transparent; }
+:is(.conversation-row-menu, .todo-row-menu) button[data-destructive] { color: var(--red); }
+:is(.conversation-row-menu, .todo-row-menu) button:disabled { opacity: 0.5; background: transparent; }
 
-.conversation-row-menu button[data-separator] {
+:is(.conversation-row-menu, .todo-row-menu) button[data-separator] {
   position: relative;
   margin-block-start: 7px;
 }
 
-.conversation-row-menu button[data-separator]::before {
+:is(.conversation-row-menu, .todo-row-menu) button[data-separator]::before {
   position: absolute;
   inset: -4px 3px auto;
   border-top: 1px solid var(--border);

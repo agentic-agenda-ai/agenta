@@ -3497,7 +3497,7 @@ label.field-label {
   background: var(--panel-2);
 }
 
-.board-card > .todo-row {
+.board-card .todo-row {
   width: 100%;
   margin: 0;
 }

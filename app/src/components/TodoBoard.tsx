@@ -8,6 +8,7 @@ import { priorityToQuadrant, quadrantToPriority, summarizeTodoTitle, todoStages 
 import { useApp } from "../state";
 import { ChoiceSelect } from "./ChoiceControls";
 import { navigateRows, TodoGroupTitle, TodoRow, TodoStageIcon } from "./TodoList";
+import { useTodoRowActions, type TodoRowActionsController } from "./TodoRowActions";
 import { EmptyState } from "./ui";
 
 const quadrantOrder: Quadrant[] = [
@@ -32,6 +33,7 @@ function Card({
   selected,
   onSelect,
   onUpdate,
+  rowActions,
 }: {
   todo: Todo;
   layout: "quadrant" | "board";
@@ -43,6 +45,7 @@ function Card({
   selected: boolean;
   onSelect: (todo: Todo) => void;
   onUpdate: (todo: Todo, patch: BoardPatch) => Promise<void>;
+  rowActions: TodoRowActionsController;
 }) {
   const [saving, setSaving] = useState(false);
   const title = summarizeTodoTitle(todo.title);
@@ -60,7 +63,8 @@ function Card({
 
   return (
     <div className="board-card">
-      <TodoRow todo={todo} step={nextStep} context={context} result={result} hasDraft={hasDraft} layout={layout} selected={selected} onSelect={onSelect} />
+      <TodoRow todo={todo} step={nextStep} context={context} result={result} hasDraft={hasDraft} layout={layout}
+        selected={selected} onSelect={onSelect} rowActions={rowActions} />
       <div className="board-edit" title={closeHint}>
         {layout === "board" ? (
           <ChoiceSelect
@@ -110,6 +114,7 @@ export function TodoBoard({
 }) {
   const { rpc, bootstrap } = useApp();
   const context = useMemo(() => bootstrap && todoRowContext(bootstrap), [bootstrap]);
+  const rowActions = useTodoRowActions();
 
   async function update(todo: Todo, patch: BoardPatch) {
     try {
@@ -123,50 +128,59 @@ export function TodoBoard({
     return context && <Card key={todo.id} todo={todo} layout={layout} context={context} nextStep={nextSteps.get(todo.id)}
       closureBlock={closureBlocks.get(todo.id)} result={unreadTodoResults.get(todo.id)}
       hasDraft={draftTodoIds?.has(todo.id)}
-      selected={selectedTodoId === todo.id} onSelect={onSelect} onUpdate={update} />;
+      selected={selectedTodoId === todo.id} onSelect={onSelect} onUpdate={update} rowActions={rowActions} />;
   }
 
   if (todos.length === 0) {
-    return <div className="list-scroll todo-list-empty">{empty ?? <EmptyState icon="tasks" title={t("没有匹配的 Todo")} />}</div>;
+    return <>
+      <div className="list-scroll todo-list-empty">{empty ?? <EmptyState icon="tasks" title={t("没有匹配的 Todo")} />}</div>
+      {rowActions.overlays}
+    </>;
   }
 
   if (layout === "quadrant") {
     return (
-      <div className="list-scroll" onKeyDown={navigateRows}>
-        {quadrantOrder.map((quadrant) => {
-          const items = todos.filter((todo) => priorityToQuadrant(todo.priority) === quadrant);
-          return (
-            <div key={quadrant} className="agenda-quadrant">
-              <TodoGroupTitle id={quadrant} label={t(quadrantLabel[quadrant])} count={items.length} />
-              <div className="agenda-stage-cards">
-                {items.map(card)}
-                {items.length === 0 ? (
-                  <div className="agenda-quadrant-empty">{t("空")}</div>
-                ) : null}
+      <>
+        <div className="list-scroll" onKeyDown={navigateRows}>
+          {quadrantOrder.map((quadrant) => {
+            const items = todos.filter((todo) => priorityToQuadrant(todo.priority) === quadrant);
+            return (
+              <div key={quadrant} className="agenda-quadrant">
+                <TodoGroupTitle id={quadrant} label={t(quadrantLabel[quadrant])} count={items.length} />
+                <div className="agenda-stage-cards">
+                  {items.map(card)}
+                  {items.length === 0 ? (
+                    <div className="agenda-quadrant-empty">{t("空")}</div>
+                  ) : null}
+                </div>
               </div>
-            </div>
-          );
-        })}
-      </div>
+            );
+          })}
+        </div>
+        {rowActions.overlays}
+      </>
     );
   }
 
   return (
-    <div className="list-scroll agenda-board-scroll" onKeyDown={navigateRows}>
-      <div className="agenda-board-lanes">
-        {boardStatuses.map((status) => {
-          const items = todos.filter((todo) => todo.status === status);
-          if (items.length === 0) return null;
-          return (
-            <div key={status} className="agenda-board-lane">
-              <TodoGroupTitle id={status} label={t(todoStatusLabel[status])} count={items.length} />
-              <div className="agenda-stage-cards">
-                {items.map(card)}
+    <>
+      <div className="list-scroll agenda-board-scroll" onKeyDown={navigateRows}>
+        <div className="agenda-board-lanes">
+          {boardStatuses.map((status) => {
+            const items = todos.filter((todo) => todo.status === status);
+            if (items.length === 0) return null;
+            return (
+              <div key={status} className="agenda-board-lane">
+                <TodoGroupTitle id={status} label={t(todoStatusLabel[status])} count={items.length} />
+                <div className="agenda-stage-cards">
+                  {items.map(card)}
+                </div>
               </div>
-            </div>
-          );
-        })}
+            );
+          })}
+        </div>
       </div>
-    </div>
+      {rowActions.overlays}
+    </>
   );
 }

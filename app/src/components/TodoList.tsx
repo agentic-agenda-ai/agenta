@@ -15,6 +15,7 @@ import { isTurnOutcome, todoAttention, todoStepLabel, turnOutcomeLabel, type Tod
 import { todoRowContext } from "../lib/todoPresentation";
 import { syncElementAnimations } from "../lib/visibleAnimation";
 import type { TodayBucket, TodayEntry } from "../lib/todoAgenda";
+import { TodoRowInlineActions, useTodoRowActions, type TodoRowActionsController } from "./TodoRowActions";
 import { EmptyState } from "./ui";
 import "./todo-list.css";
 
@@ -129,7 +130,7 @@ function TodoTagChips({ tags, limit }: { tags: string[]; limit: number }) {
 }
 
 export function TodoRow({
-  todo, step, context, result, hasDraft, selected, onSelect, entry, upcoming, needsMe, layout = "list",
+  todo, step, context, result, hasDraft, selected, onSelect, entry, upcoming, needsMe, layout = "list", rowActions,
 }: {
   todo: Todo;
   step?: TodoNextStep;
@@ -138,6 +139,7 @@ export function TodoRow({
   hasDraft?: boolean;
   selected: boolean;
   onSelect: (todo: Todo) => void;
+  rowActions: TodoRowActionsController;
   entry?: TodayEntry;
   upcoming?: boolean;
   needsMe?: boolean;
@@ -221,17 +223,43 @@ export function TodoRow({
   ) : null;
 
   return (
-    <button
-      type="button"
-      data-todo-id={todo.id}
-      data-closed={closed ? "" : undefined}
-      className={`todo-row todo-item${selected ? " selected" : ""}${activelyRunning || hasConcurrentRunning ? " is-running" : ""}${step?.kind === "unread" || result ? " is-unread" : ""}`}
-      aria-current={selected || undefined}
-      onClick={(event) => {
-        event.currentTarget.focus({ preventScroll: true });
-        onSelect(todo);
+    <div
+      className="todo-row-wrap"
+      onContextMenu={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const origin = event.currentTarget.querySelector<HTMLButtonElement>(":scope > button.todo-row");
+        if (!origin) return;
+        const keyboard = event.button === -1 || (event.clientX === 0 && event.clientY === 0);
+        const rect = origin.getBoundingClientRect();
+        rowActions.openMenu(todo, origin,
+          keyboard ? rect.left : event.clientX,
+          keyboard ? rect.bottom + 4 : event.clientY);
       }}
     >
+      <button
+        type="button"
+        data-todo-id={todo.id}
+        data-closed={closed ? "" : undefined}
+        className={`todo-row todo-item${selected ? " selected" : ""}${activelyRunning || hasConcurrentRunning ? " is-running" : ""}${step?.kind === "unread" || result ? " is-unread" : ""}`}
+        aria-current={selected || undefined}
+        aria-haspopup="menu"
+        aria-controls={rowActions.menuId}
+        aria-expanded={rowActions.menuOpenTodoId === todo.id}
+        aria-keyshortcuts="Shift+F10 ContextMenu"
+        onKeyDown={(event) => {
+          if (event.altKey || event.ctrlKey || event.metaKey) return;
+          if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+          event.preventDefault();
+          event.stopPropagation();
+          const rect = event.currentTarget.getBoundingClientRect();
+          rowActions.openMenu(todo, event.currentTarget, rect.left, rect.bottom + 4);
+        }}
+        onClick={(event) => {
+          event.currentTarget.focus({ preventScroll: true });
+          onSelect(todo);
+        }}
+      >
       <span className="todo-item-heading">
         <span className="todo-title" title={title}>{title}</span>
         {headingStatus}
@@ -276,7 +304,9 @@ export function TodoRow({
           ) : null}
         </span>
       </span>
-    </button>
+      </button>
+      <TodoRowInlineActions todo={todo} actions={rowActions} />
+    </div>
   );
 }
 
@@ -308,6 +338,7 @@ export function TodoList({
   onSelect: (todo: Todo) => void;
 }) {
   const context = useMemo(() => todoRowContext(bootstrap), [bootstrap]);
+  const rowActions = useTodoRowActions();
   const attentionKinds = ["approval", "review", "attention"] as const;
   let groups: { id: string; label: string; items: Todo[] }[];
   if (upcomingView) {
@@ -333,22 +364,28 @@ export function TodoList({
   groups = groups.filter((group) => group.items.length > 0);
 
   if (groups.length === 0) {
-    return <div className="list-scroll todo-list-empty">{empty ?? <EmptyState icon="tasks" title={t("没有匹配的 Todo")} />}</div>;
+    return <>
+      <div className="list-scroll todo-list-empty">{empty ?? <EmptyState icon="tasks" title={t("没有匹配的 Todo")} />}</div>
+      {rowActions.overlays}
+    </>;
   }
 
   return (
-    <div className="list-scroll todo-rows" onKeyDown={navigateRows}>
-      {groups.map((group) => (
-        <div key={group.id} role="group" aria-label={group.label}>
-          <TodoGroupTitle id={group.id} label={group.label} count={group.items.length} />
-          {group.items.map((todo) => (
-            <TodoRow key={todo.id} todo={todo} step={nextSteps.get(todo.id)} context={context}
-              result={unreadTodoResults.get(todo.id)} hasDraft={draftTodoIds?.has(todo.id)}
-              selected={selectedTodoId === todo.id} onSelect={onSelect}
-              entry={agendaBuckets?.get(todo.id)} upcoming={upcomingView} needsMe={needsMeView} />
-          ))}
-        </div>
-      ))}
-    </div>
+    <>
+      <div className="list-scroll todo-rows" onKeyDown={navigateRows}>
+        {groups.map((group) => (
+          <div key={group.id} role="group" aria-label={group.label}>
+            <TodoGroupTitle id={group.id} label={group.label} count={group.items.length} />
+            {group.items.map((todo) => (
+              <TodoRow key={todo.id} todo={todo} step={nextSteps.get(todo.id)} context={context}
+                result={unreadTodoResults.get(todo.id)} hasDraft={draftTodoIds?.has(todo.id)}
+                selected={selectedTodoId === todo.id} onSelect={onSelect} rowActions={rowActions}
+                entry={agendaBuckets?.get(todo.id)} upcoming={upcomingView} needsMe={needsMeView} />
+            ))}
+          </div>
+        ))}
+      </div>
+      {rowActions.overlays}
+    </>
   );
 }

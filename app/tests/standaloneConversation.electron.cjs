@@ -405,30 +405,41 @@ async function run() {
     await click(`${dialog} button[type="submit"]`, "保存");
     await shows(chatRow, chatTitle);
 
-    // Hover actions replace the context menu for the common row operations.
+    // Hover actions keep only pin and archive; the full menu stays on right-click and Shift+F10.
     await hoverRow(chatRow);
     await until((wrap) => getComputedStyle(document.querySelector(`${wrap} .conversation-row-actions`)).opacity === "1", chatWrap);
     assert.equal(await page((wrap) => getComputedStyle(document.querySelector(`${wrap} .todo-meta-end > .todo-item-due`)).visibility, chatWrap), "hidden",
       "Hover hides the trailing time so the actions do not overlap it");
     assert.deepEqual(await page((wrap) => [...document.querySelectorAll(`${wrap} .conversation-row-action`)].map((button) => button.dataset.action), chatWrap),
-      ["pin", "archive", "more"]);
+      ["pin", "archive"], "Conversation hover actions keep only pin and archive");
+    assert.equal(await page((wrap) => Boolean(document.querySelector(`${wrap} .conversation-row-action[data-action="more"]`)), chatWrap), false,
+      "The hover more button is removed");
     await click(`${chatWrap} .conversation-row-action[data-action="pin"]`);
     await shows(`${chatRow}[data-conversation-bucket="pinned"]`, chatTitle);
     assert.deepEqual((await calls("session.updateSidebar")).at(-1), {
       sessionId: "standalone", action: { type: "pin" },
     });
     await hoverRow(`${chatRow}[data-conversation-bucket="pinned"]`);
+    assert.deepEqual(await page((wrap) => [...document.querySelectorAll(`${wrap} .conversation-row-action`)].map((button) => button.dataset.action), chatWrap),
+      ["unpin", "archive"], "Pinned conversation hover actions keep only unpin and archive");
     await click(`${chatWrap} .conversation-row-action[data-action="unpin"]`);
     await shows(`${chatRow}[data-conversation-bucket="active"]`, chatTitle);
     assert.deepEqual((await calls("session.updateSidebar")).at(-1), {
       sessionId: "standalone", action: { type: "unpin" },
     });
-    await hoverRow(chatRow);
-    await click(`${chatWrap} .conversation-row-action[data-action="more"]`);
-    await until((menu) => Boolean(document.querySelector(menu)), menu);
+    await openMenu(chatRow);
+    assert.deepEqual(await menuLabels(), conversationMenuLabels, "Right-click opens the full conversation menu");
     await menuKey("Escape");
-    await until((menu) => !document.querySelector(menu), menu);
-    console.log("Hover quick actions pin, unpin, and open the more menu");
+    await absent(menu);
+    assert.equal(await page((row) => document.activeElement.matches(row), chatRow), true,
+      "Escape closes the context menu and returns focus to the conversation row");
+    await openMenu(chatRow, true);
+    assert.deepEqual(await menuLabels(), conversationMenuLabels, "Shift+F10 opens the full conversation menu");
+    await menuKey("Escape");
+    await absent(menu);
+    assert.equal(await page((row) => document.activeElement.matches(row), chatRow), true,
+      "Escape closes the keyboard-opened menu and returns focus");
+    console.log("Hover quick actions pin and unpin; right-click and Shift+F10 open the full conversation menu");
 
     await openMenu(chatRow, true);
     await click(menuItem("pin"));

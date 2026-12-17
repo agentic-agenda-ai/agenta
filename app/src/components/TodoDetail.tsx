@@ -2370,7 +2370,7 @@ export function TodoDetail({
   );
 }
 
-function EditTodoModal({
+export function EditTodoModal({
   todo,
   hasSessions,
   closureBlock,
