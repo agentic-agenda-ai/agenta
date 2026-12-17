@@ -8,8 +8,12 @@ on:
       tag:
         description: "Release tag to publish (for example v0.1.0)"
         required: true
-        default: "v0.1.0"
         type: string
+      runner:
+        description: macOS build host (always produces an arm64 app)
+        type: choice
+        default: macos-15-intel
+        options: [macos-15-intel, macos-26]
 
 permissions:
   contents: write
@@ -21,7 +25,7 @@ concurrency:
 jobs:
   macos-release:
     name: Build macOS arm64 release
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
     steps:
@@ -48,6 +52,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
 
       - name: Install Node.js
         uses: actions/setup-node@v4
@@ -73,20 +79,17 @@ jobs:
           echo "TAG=$TAG" >> "$GITHUB_ENV"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
-      - name: Verify Apple Silicon runner
+      - name: Install app dependencies and arm64 Electron
         run: |
-          set -euo pipefail
-          ARCH="$(uname -m)"
-          if [[ "$ARCH" != "arm64" ]]; then
-            echo "::error::This release workflow must run on Apple Silicon (arm64); got '$ARCH'."
-            exit 1
-          fi
-
-      - name: Install app dependencies
-        run: npm --prefix app ci
+          npm --prefix app ci --registry=https://registry.npmjs.org --replace-registry-host=always
+          ELECTRON_INSTALL_ARCH=arm64 node app/node_modules/electron/install.js
 
       - name: Package macOS app
-        run: AGENTA_CODESIGN_IDENTITY="-" env -u ELECTRON_RUN_AS_NODE ./scripts/package-mac.sh
+        env:
+          CARGO_BUILD_TARGET: aarch64-apple-darwin
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+          AGENTA_CODESIGN_IDENTITY: "-"
+        run: env -u ELECTRON_RUN_AS_NODE ./scripts/package-mac.sh
 
       - name: Verify DMG and write checksum
         run: |

@@ -37,7 +37,11 @@ fi
 "$ROOT/scripts/build-mac-app.sh" "${BUILD_ARGS[@]}"
 
 VERSION="$(/usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT/app/package.json")"
-ARCH="$(uname -m)"
+# The build host may be Intel even for an Apple Silicon release.
+ARCH="$(lipo -archs "$APP_PATH/Contents/MacOS/Agenta")"
+for binary in agentad agenta-mcp; do
+  lipo "$APP_PATH/Contents/Resources/$binary" -verify_arch "$ARCH"
+done
 DMG_PATH="$ROOT/dist-mac/Agenta-${VERSION}-${ARCH}.dmg"
 
 DMG_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/agenta-dmg.XXXXXX")"

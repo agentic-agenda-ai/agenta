@@ -79,8 +79,9 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
   npm --prefix "$ROOT/app" run build
 fi
 
-AGENTAD_BIN="$ROOT/target/$PROFILE/agentad"
-MCP_BIN="$ROOT/target/$PROFILE/agenta-mcp"
+BIN_DIR="$ROOT/target/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}$PROFILE"
+AGENTAD_BIN="$BIN_DIR/agentad"
+MCP_BIN="$BIN_DIR/agenta-mcp"
 DIST_INDEX="$ROOT/app/dist/index.html"
 ICON_FILE="$ROOT/app/assets/brand/AppIcon.icns"
 
