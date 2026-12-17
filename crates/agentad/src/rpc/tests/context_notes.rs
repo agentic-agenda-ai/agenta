@@ -226,6 +226,7 @@ async fn first_turn_context_notes_separate_trusted_rules_from_editable_data() {
     );
     assert!(entry(&notes, "agenta_permissions").text.contains("只读模式，禁止修改文件"));
     assert!(entry(&notes, "agenta_artifacts").text.contains("Markdown 链接"));
+    assert!(entry(&notes, "agenta_todo").text.contains("以本轮用户消息为准"));
     let markers = [
         ("agenta_persona", "INJECT_PERSONA_1f2a"),
         ("agenta_group", "INJECT_GROUP_9f3a"),

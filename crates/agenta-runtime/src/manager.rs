@@ -54,17 +54,15 @@ impl ContextNotes {
         });
     }
 
-    /// Flatten entries in order for runtimes that only accept a prompt string
-    /// (ACP). Empty sections are skipped.
-    pub fn render(&self) -> String {
-        self.entries
-            .iter()
-            .filter_map(|entry| {
-                let text = entry.text.trim();
-                (!text.is_empty()).then_some(text)
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n")
+    /// An update may arrive while the first turn is deferred by a native command.
+    pub(crate) fn merge_pending(&mut self, update: Self) {
+        for entry in update.entries {
+            if let Some(current) = self.entries.iter_mut().find(|old| old.key == entry.key) {
+                *current = entry;
+            } else {
+                self.entries.push(entry);
+            }
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1614,10 +1612,12 @@ mod tests {
         assert!(notes.entries[1].trusted);
         assert_eq!(notes.entries[3].key, "agenta_permissions");
         assert!(notes.entries[3].trusted);
-        assert_eq!(
-            notes.render(),
-            "Fix reconnect\n\nFollow the group workflow\n\nRead only"
-        );
+        let rendered = notes.render();
+        assert!(rendered.contains(concat!(
+            "<agenta_todo kind=\"background\">\nFix reconnect\n</agenta_todo>\n",
+            "<agenta_tools kind=\"application\">\nFollow the group workflow\n</agenta_tools>\n",
+            "<agenta_permissions kind=\"application\">\nRead only\n</agenta_permissions>"
+        )));
 
         let mut blank = ContextNotes::default();
         blank.push_untrusted("agenta_group", " \n ");

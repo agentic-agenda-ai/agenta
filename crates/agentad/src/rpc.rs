@@ -3821,7 +3821,7 @@ async fn build_session_context_notes_with_memories(
             TodoStatus::Archived => "已归档",
         };
         let mut todo_lines = vec![
-            "关联 Todo 背景：".to_string(),
+            "关联 Todo 仅作背景，若目标不同，以本轮用户消息为准。".to_string(),
             format!("- 标题：{}", todo.title),
             format!("- 状态：{status_label}"),
         ];

@@ -3,7 +3,7 @@ use crate::ContextNotes;
 
 fn provider() -> AcpLaunch {
     let script = r#"
-import json, os, sys
+import json, os, sys, xml.etree.ElementTree as ET
 
 def send(**fields):
     print(json.dumps(fields), flush=True)
@@ -39,8 +39,13 @@ for line in sys.stdin:
         if expected_retry is not None:
             assert params == expected_retry
             expected_retry = None
-        elif text.endswith("retry"):
-            assert text == "Group rules\n\nSaved history\n\nretry"
+        elif text.startswith("<agenta_context>"):
+            assert len(params["prompt"]) == 2
+            root = ET.fromstring(text)
+            assert [(e.tag, e.get("kind"), e.text.strip()) for e in root] == [
+                ("agenta_group", "background", "Group rules"),
+                ("agenta_history", "background", "Saved history")]
+            assert params["prompt"][1] == {"type": "text", "text": "<user_message>\nretry\n</user_message>"}
             expected_retry = params
             fail(rid, "503 Service Unavailable")
             continue
@@ -266,7 +271,7 @@ async fn provider_eof_completes_the_active_initial_turn_once() -> Result<()> {
 }
 
 #[tokio::test]
-async fn send_command_context_notes_prefixes_acp_prompt_without_polluting_user_event() -> Result<()> {
+async fn slash_defers_group_update_without_polluting_user_events() -> Result<()> {
     let prompt_log = std::env::temp_dir().join(format!("agenta-acp-send-notes-{}.jsonl", uuid::Uuid::new_v4()));
     let mut launch = AcpLaunch::shell(
         "ACP send context_notes fixture",
@@ -298,6 +303,9 @@ done
     ));
     let mut ctx = composer_context(std::env::temp_dir());
     ctx.send_initial_prompt = false;
+    let mut initial = ContextNotes::default();
+    initial.push_untrusted("agenta_group", "Outdated team");
+    ctx.context_notes = Some(initial);
     let (cmd_tx, cmd_rx) = mpsc::channel(4);
     let (sink, mut events) = crate::lifecycle::test_channel();
     let task = tokio::spawn(run(ctx, cmd_rx, sink.clone(), launch));
@@ -313,13 +321,26 @@ done
         notes.push_application("agenta_tools", "Follow group rules");
         cmd_tx
             .send(RuntimeCommand::Send {
-                text: "Please delegate to Worker".into(),
+                text: "/review HEAD".into(),
                 attachments: vec![],
                 codex_options: None,
                 queue_id: None,
                 approval_reviewer: Default::default(),
                 event_data: None,
                 context_notes: Some(notes),
+            })
+            .await?;
+        while events.recv().await.unwrap().status.as_deref() != Some("waiting_input") {}
+        assert!(sink.reserve_send());
+        cmd_tx
+            .send(RuntimeCommand::Send {
+                text: "Please delegate to Worker".into(),
+                attachments: vec![],
+                codex_options: None,
+                queue_id: None,
+                approval_reviewer: Default::default(),
+                event_data: None,
+                context_notes: None,
             })
             .await?;
         let mut user_event = None;
@@ -350,11 +371,15 @@ done
 
     let logged = tokio::fs::read_to_string(&prompt_log).await?;
     let _ = std::fs::remove_file(&prompt_log);
-    let parsed: Value = serde_json::from_str(logged.lines().next().unwrap())?;
-    let sent_text = parsed["params"]["prompt"][0]["text"].as_str().unwrap();
-    assert_eq!(
-        sent_text,
-        "--- 小组更新 ---\n所在小组：agenta开发\n\nFollow group rules\n\nPlease delegate to Worker"
-    );
+    let requests = logged.lines().map(serde_json::from_str::<Value>).collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["params"]["prompt"], json!([{"type":"text","text":"/review HEAD"}]));
+    let blocks = requests[1]["params"]["prompt"].as_array().unwrap();
+    assert_eq!(blocks.len(), 2);
+    let background = blocks[0]["text"].as_str().unwrap();
+    assert!(!background.contains("Outdated team"));
+    assert!(background.contains("--- 小组更新 ---\n所在小组：agenta开发"));
+    assert!(background.contains("Follow group rules"));
+    assert_eq!(blocks[1]["text"], "<user_message>\nPlease delegate to Worker\n</user_message>");
     Ok(())
 }
