@@ -1,3 +1,4 @@
+mod assets;
 use crate::state::AppState;
 use crate::{attachments::MAX_REQUEST_BYTES, rpc};
 use agenta_protocol::{RpcError, RpcRequest, RpcResponse, ServerEvent};
@@ -20,6 +21,7 @@ const MAX_INFLIGHT_RPC_REQUESTS: usize = 64;
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/artifacts/{session_id}/{source}/{*path}", get(assets::read))
         .route(
             "/rpc",
             post(rpc_http).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
@@ -98,18 +100,24 @@ async fn handle_request(state: &AppState, request: RpcRequest) -> RpcResponse {
 }
 
 async fn ws_handler(
-    ws: WebSocketUpgrade,
     State(state): State<AppState>,
     Query(query): Query<HashMap<String, String>>,
-    headers: HeaderMap,
+    request: Request,
 ) -> Response {
+    let headers = request.headers();
     let query_ok = query
         .get("token")
         .is_some_and(|token| token == &state.auth_token);
-    let header_ok = bearer_token(&headers).is_some_and(|token| token == state.auth_token);
-    if !(query_ok || header_ok) || !origin_allowed(&headers) {
+    let header_ok = bearer_token(headers).is_some_and(|token| token == state.auth_token);
+    if !(query_ok || header_ok) || !origin_allowed(headers) {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
+    use axum::extract::FromRequestParts;
+    let (mut parts, _) = request.into_parts();
+    let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
+        Ok(ws) => ws,
+        Err(error) => return error.into_response(),
+    };
     ws.max_message_size(MAX_REQUEST_BYTES)
         .max_frame_size(MAX_REQUEST_BYTES)
         .on_upgrade(move |socket| handle_socket(socket, state))

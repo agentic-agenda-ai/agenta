@@ -1,9 +1,11 @@
 // Behavior adapted from T3 Code (MIT, docs/licenses/t3code.txt) at 4b2f05abc3b7ba6f5d3e291af7f7707ff2dfe73a.
 // apps/web/src/components/ChatMarkdown.tsx, chat/MarkdownCodeBlock*.ts*, and hooks/useCopyToClipboard.ts.
+import { DocumentSession, MarkdownImage, type MarkdownDocumentContext } from "./MarkdownImage";
+export type { MarkdownDocumentContext } from "./MarkdownImage";
 import { astToMarkdown } from "markdown-to-jsx/markdown";
 import { astToJSX, parser, RuleType, type MarkdownToJSX } from "markdown-to-jsx/react";
 import { CheckIcon, CopyIcon, WrapTextIcon } from "lucide-react";
-import { Fragment, lazy, memo, Suspense, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, lazy, memo, Suspense, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { conversationFileTarget, externalConversationUrl, inlineCodeConversationUrl, proseConversationFiles } from "../lib/conversation-links";
 import { parseConversationMarkdown } from "../lib/conversation-markdown";
 import { t } from "../lib/i18n";
@@ -253,7 +255,7 @@ function unfinishedCode(ast: readonly MarkdownNode[], text: string) {
   return tail.node;
 }
 
-function renderMarkdown(ast: MarkdownNode[], scope: string, onOpenFile: OpenFile | undefined, stream?: string, skillLinks?: SkillLinks) {
+function renderMarkdown(ast: MarkdownNode[], scope: string, onOpenFile: OpenFile | undefined, doc: MarkdownDocumentContext, stream?: string, skillLinks?: SkillLinks) {
   function linkedFile(target: string | undefined, label: ReactNode) {
     if (!target) return label;
     // conversationFileTarget keeps file URLs encoded for the desktop bridge.
@@ -337,12 +339,8 @@ function renderMarkdown(ast: MarkdownNode[], scope: string, onOpenFile: OpenFile
             ? <Fragment key={key}>{linkedFile(file, children)}</Fragment>
             : <span key={key}>{children}</span>;
         }
-        case RuleType.image: {
-          const file = onOpenFile && !state.inAnchor && node.target && conversationFileTarget(node.target, true);
-          return file && onOpenFile
-            ? <FileLink key={key} target={file} open={onOpenFile}>{node.alt || node.target}</FileLink>
-            : <span key={key}>{node.alt}</span>;
-        }
+        case RuleType.image:
+          return <MarkdownImage key={key} doc={doc} linked={state.inAnchor} src={node.target ?? ""} alt={node.alt ?? ""} title={node.title} />;
         case RuleType.text: {
           if ((!onOpenFile && !skillLinks) || state.inAnchor) return next();
           const files = onOpenFile || (skillLinks?.byPath.size && node.text.includes("SKILL.md"))
@@ -394,7 +392,13 @@ function renderMarkdown(ast: MarkdownNode[], scope: string, onOpenFile: OpenFile
           );
         }
         case RuleType.htmlBlock:
-        case RuleType.htmlSelfClosing:
+        case RuleType.htmlSelfClosing: {
+          if (node.tag === "img" && typeof node.attrs?.src === "string") {
+            return <MarkdownImage key={key} doc={doc} src={node.attrs.src} alt={String(node.attrs.alt ?? "")}
+              width={Number(node.attrs.width) || undefined} height={Number(node.attrs.height) || undefined} linked={state.inAnchor} />;
+          }
+          return null;
+        }
         case RuleType.htmlComment:
           return null;
         default:
@@ -445,24 +449,29 @@ function renderMarkdown(ast: MarkdownNode[], scope: string, onOpenFile: OpenFile
 
 export const Markdown = memo(function Markdown({
   text,
+  documentContext,
   onOpenFile,
   skillLinks,
   streaming,
 }: {
   text: string;
+  documentContext?: MarkdownDocumentContext;
   onOpenFile?: OpenFile;
   skillLinks?: SkillLinks;
   streaming?: boolean;
 }) {
   const scope = useId();
+  const sessionId = useContext(DocumentSession);
+  const doc = useMemo<MarkdownDocumentContext>(() => ({ mode: "chat", sessionId, onOpenFile, ...documentContext }),
+    [documentContext, sessionId, onOpenFile]);
   // Keep the full AST so a definition streamed later can resolve earlier references.
   const ast = useMemo(
-    () => parseConversationMarkdown(text, { ...parserOptions, optimizeForStreaming: streaming }),
-    [text, streaming],
+    () => parseConversationMarkdown(text, { ...parserOptions, disableParsingRawHTML: doc.mode !== "artifact", optimizeForStreaming: streaming }),
+    [text, streaming, doc.mode],
   );
   const rendered = useMemo(
-    () => renderMarkdown(ast, scope, onOpenFile, streaming ? text : undefined, skillLinks),
-    [ast, onOpenFile, scope, streaming, text, skillLinks],
+    () => renderMarkdown(ast, scope, doc.onOpenFile, doc, streaming ? text : undefined, skillLinks),
+    [ast, doc, scope, streaming, text, skillLinks],
   );
 
   return (

@@ -927,3 +927,123 @@ async fn session_start_persists_memory_context_notice_when_injected() {
     event_task.abort();
     cleanup(state).await;
 }
+
+#[tokio::test]
+async fn artifact_read_capability_is_not_an_rpc_or_socket_credential() {
+    use axum::{
+        body::{to_bytes, Body},
+        http::{header, Request, StatusCode},
+    };
+    use tower::ServiceExt;
+    let state = fixture().await;
+    let session = temporary_session(&state).await;
+    let token = state.bootstrap().await.unwrap().asset_token.unwrap();
+    assert_ne!(token, state.auth_token);
+    let router = crate::ws::router(state.clone());
+    let send = |request: Request<Body>| router.clone().oneshot(request);
+    let get = |url: &str| Request::get(url).header(header::ORIGIN, "null");
+    for request in [
+        Request::post("/rpc").header(header::AUTHORIZATION, format!("Bearer {token}")),
+        get(&format!("/ws?token={token}")),
+        get("/ws").header(header::AUTHORIZATION, format!("Bearer {token}")),
+    ] {
+        assert_eq!(
+            send(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let root = PathBuf::from(session.worktree_path.as_ref().unwrap());
+    let dir = root.join("docs/diagrams");
+    fs::create_dir_all(&dir).await.unwrap();
+    fs::write(dir.join("plot.svg"), "<svg><script>alert(1)</script></svg>")
+        .await
+        .unwrap();
+    let url = |file: &str, secret: &str| {
+        format!(
+            "/artifacts/{}/workspace/{file}?token={secret}&basePath=docs%2FREPORT.md",
+            session.id
+        )
+    };
+    for secret in ["", &state.auth_token] {
+        let request = get(&url("diagrams/plot.svg", secret))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            send(request).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let asset = url("diagrams/plot.svg", &token);
+    let res = send(get(&asset).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let h = res.headers();
+    assert_eq!(h[header::CONTENT_TYPE], "image/svg+xml");
+    assert_eq!(
+        h[header::CONTENT_SECURITY_POLICY],
+        "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+    );
+    assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert_eq!(h[header::ACCESS_CONTROL_ALLOW_ORIGIN], "null");
+    assert_eq!(h["cross-origin-resource-policy"], "same-site");
+    assert_eq!(h[header::REFERRER_POLICY], "no-referrer");
+    assert_eq!(h[header::CACHE_CONTROL], "no-cache");
+    let cached = get(&asset)
+        .header(header::IF_NONE_MATCH, &h[header::ETAG])
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        send(cached).await.unwrap().status(),
+        StatusCode::NOT_MODIFIED
+    );
+    fs::write(dir.join("plot.svg"), "<svg/>").await.unwrap();
+    let changed = send(get(&asset).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_ne!(changed.headers()[header::ETAG], h[header::ETAG]);
+
+    let outside = state.home.join("outside.png");
+    fs::write(&outside, "private").await.unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, dir.join("escape.png")).unwrap();
+    fs::write(dir.join("private.json"), "{}").await.unwrap();
+    for path in [
+        "..%2F..%2Fetc%2Fpasswd",
+        "file%3A%2F%2F%2Fetc%2Fpasswd",
+        "diagrams/escape.png",
+        "diagrams/private.json",
+    ] {
+        let res = send(get(&url(path, &token)).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert!(
+            matches!(res.status(), StatusCode::NOT_FOUND | StatusCode::FORBIDDEN),
+            "{path}"
+        );
+    }
+    let large = dir.join("large.png");
+    let size = 6 * 1024 * 1024;
+    fs::write(&large, vec![7; size]).await.unwrap();
+    let request = || {
+        get(&url("diagrams/large.png", &token))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let res = send(request()).await.unwrap();
+    assert_eq!(to_bytes(res.into_body(), size).await.unwrap().len(), size);
+    fs::File::create(&large)
+        .await
+        .unwrap()
+        .set_len(20 * 1024 * 1024 + 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        send(request()).await.unwrap().status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    cleanup(state).await;
+}

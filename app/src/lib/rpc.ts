@@ -32,6 +32,8 @@ export class RpcClient {
   private started = false;
   private closed = false;
 
+  get assetPort() { return this.port; }
+
   async start(): Promise<void> {
     if (this.started) return;
     this.started = true;

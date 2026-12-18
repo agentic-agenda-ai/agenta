@@ -350,3 +350,14 @@
 
 .md-code .hljs-deletion,
 .artifact-code .hljs-deletion { color: var(--text-danger); }
+
+.md-figure { display: block; max-width: 100%; margin: .65em auto; text-align: center; }
+.md-image-view { background: transparent; padding: 0; border: 0; cursor: zoom-in; max-width: 100%; }
+.md-inline-image { display: block; height: auto; max-width: 100%; margin-inline: auto; border-radius: 6px; }
+.md-image-caption { display: block; margin-top: .4em; font-size: .9em; color: var(--muted); }
+.md-image-notice { display: inline-flex; flex-wrap: wrap; gap: 8px; align-items: center; max-width: 100%;
+  padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px; color: var(--muted); overflow-wrap: anywhere; }
+.md-image-notice button { color: var(--accent); background: none; padding: 0; border: 0; cursor: pointer; }
+.md-image-zoom { padding: 0; background: transparent; border: 0; cursor: zoom-out; max-width: 96vw; max-height: 96vh; }
+.md-image-zoom img { max-width: 95vw; max-height: 94vh; }
+.md-image-zoom::backdrop { background: rgb(0 0 0 / 70%); }

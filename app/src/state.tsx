@@ -1,3 +1,4 @@
+import { AssetEndpoint } from "./components/MarkdownImage";
 import { t } from "./lib/i18n";
 import {
   createContext,
@@ -478,7 +479,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
     dismissToast,
   };
 
-  return <AppContext.Provider value={value}>{children}</AppContext.Provider>;
+  const port = clientRef.current?.assetPort;
+  const token = visibleBootstrap?.assetToken;
+  const endpoint = useMemo(() => port && token ? { port, token } : undefined, [port, token]);
+  return <AppContext.Provider value={value}><AssetEndpoint.Provider value={endpoint}>
+    {children}
+  </AssetEndpoint.Provider></AppContext.Provider>;
 }
 
 export function useApp(): AppContextValue {

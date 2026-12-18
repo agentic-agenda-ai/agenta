@@ -1,3 +1,4 @@
+import { DocumentSession } from "./MarkdownImage";
 import {
   ArrowDownIcon,
   ArrowRightLeftIcon,
@@ -152,12 +153,12 @@ function isNearLatest(log: HTMLDivElement) {
 }
 
 export const SessionConversation = memo(function SessionConversation(props: SessionConversationProps) {
-  if (props.preview) {
-    // A member preview may sit inside a different session's workspace or outside one entirely.
-    return <ConversationLog key={props.sessionId} {...props}
-      pendingSendAt={undefined} onEditMessage={undefined} onForkMessage={undefined} />;
-  }
-  return <WorkspaceConversation {...props} />;
+  // A member preview can be nested inside a different session's workspace.
+  return <DocumentSession.Provider value={props.sessionId}>
+    {props.preview ? <ConversationLog key={props.sessionId} {...props}
+      pendingSendAt={undefined} onEditMessage={undefined} onForkMessage={undefined} />
+      : <WorkspaceConversation {...props} />}
+  </DocumentSession.Provider>;
 });
 
 function WorkspaceConversation(props: SessionConversationProps) {

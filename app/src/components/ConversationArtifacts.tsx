@@ -1,3 +1,4 @@
+import { AssetEndpoint, MarkdownImage } from "./MarkdownImage";
 import {
   createContext,
   lazy,
@@ -259,13 +260,14 @@ export function useOpenConversationFile(
     requests.current = { pending: new Set() };
   }, [activeTab, sessionId]);
   const openFile = useCallback(
-    async (path: string) => {
+    async (path: string, base?: ConversationArtifact) => {
       if (!sessionId) return;
       const scope = requests.current;
       scope.latestPath = path;
       if (scope.pending.has(path)) return;
       scope.pending.add(path);
-      const params: ResolveSessionFileParams = { sessionId, path };
+      const params: ResolveSessionFileParams = { sessionId, path,
+        ...(base && { basePath: base.path, baseSource: base.source }) };
       try {
         const artifact = await rpc<ConversationArtifact>("session.resolveFile", params, {
           quiet: true,
@@ -1534,6 +1536,7 @@ function TabbedConversationWorkspace({
                 <ArtifactPreview
                   key={artifact.updatedAt}
                   artifact={artifact}
+                  onOpenFile={openFile}
                   sessionId={tab.sessionId}
                   active={key === tabs.activeKey}
                 />
@@ -1737,6 +1740,7 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
                 <ArtifactPreview
                   key={artifact.updatedAt}
                   artifact={artifact}
+                  onOpenFile={openFile}
                   sessionId={sessionId}
                   active={key === activeArtifact}
                 />
@@ -1858,10 +1862,12 @@ function HtmlArtifactFrame({ content, title, visible }: { content: string; title
 
 export function ArtifactPreview({
   artifact,
+  onOpenFile,
   sessionId,
   active,
 }: {
   artifact: ConversationArtifact;
+  onOpenFile?: (path: string, base: ConversationArtifact) => void;
   sessionId: string;
   active: boolean;
 }) {
@@ -1875,6 +1881,12 @@ export function ArtifactPreview({
   const copyTimer = useRef<number | undefined>(undefined);
   const pathCopyTimer = useRef<number | undefined>(undefined);
   const { format, path, source, line, column } = artifact;
+  const endpoint = useContext(AssetEndpoint);
+  const streamedImage = format === "image" && Boolean(endpoint);
+  const documentContext = useMemo(() => ({
+    mode: "artifact" as const, sessionId, source, documentPath: path,
+    onOpenFile: onOpenFile ? (target: string) => onOpenFile(target, artifact) : undefined,
+  }), [sessionId, source, path, artifact, onOpenFile]);
   const html = isHtmlArtifact(artifact);
   const [sourceView, setSourceView] = useState(Boolean(line));
   useLayoutEffect(() => setSourceView(Boolean(line)), [path, line, column]);
@@ -1890,7 +1902,7 @@ export function ArtifactPreview({
   }, []);
 
   useEffect(() => {
-    if (format === "file" || connection !== "online" || preview) return;
+    if (streamedImage || format === "file" || connection !== "online" || preview) return;
     let active = true;
     setError(false);
     const params: ReadSessionArtifactParams = { sessionId, path, source };
@@ -1904,7 +1916,7 @@ export function ArtifactPreview({
     return () => {
       active = false;
     };
-  }, [connection, format, path, preview, retry, rpc, sessionId, source]);
+  }, [connection, format, path, preview, retry, rpc, sessionId, source, streamedImage]);
 
   async function copyContent() {
     if (!preview?.content) return;
@@ -1993,7 +2005,7 @@ export function ArtifactPreview({
       ) : (
         <div
           className="conversation-artifact-content"
-          aria-busy={!preview && !error && connection === "online"}
+          aria-busy={!streamedImage && !preview && !error && connection === "online"}
         >
           {html && preview && !preview.truncated ? (
             <HtmlArtifactFrame content={preview.content} title={artifact.title} visible={active && showPage} />
@@ -2001,7 +2013,9 @@ export function ArtifactPreview({
           {html && preview?.truncated ? (
             <p role="status">{t("HTML 文件过大，仅显示部分源码。")}</p>
           ) : null}
-          {preview ? (
+          {streamedImage ? (
+            <MarkdownImage standalone doc={{ mode: "artifact", sessionId, source }} src={path} alt={artifact.title} />
+          ) : preview ? (
             <>
               {showPage ? null : format === "image" ? (
                 /^data:image\/(png|jpeg|gif|webp);base64,/.test(preview.content) ? (
@@ -2014,7 +2028,7 @@ export function ArtifactPreview({
                   <p role="status">{t("无法预览产物")}</p>
                 )
               ) : format === "markdown" && !line ? (
-                <Markdown text={preview.content} />
+                <Markdown text={preview.content} documentContext={documentContext} />
               ) : (
                 <ArtifactSource
                   content={preview.content}

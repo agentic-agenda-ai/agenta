@@ -343,7 +343,7 @@ mod tests {
         mcp_bin: None,
             store,
             asset_token: "test-asset".into(),
-        auth_token: "test-token".to_string(),
+            auth_token: "test-token".to_string(),
             codex_source_home: home.join("codex-source"),
             runtimes: Default::default(),
             machines: Vec::new(),
