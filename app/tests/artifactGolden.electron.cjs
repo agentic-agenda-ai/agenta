@@ -840,10 +840,9 @@ async function run() {
         await until(() => (document.querySelector(".conversation-artifact-preview .md")?.textContent || "")
           .trim().length > 0);
         for (const assetInfo of expected) {
-          await until((rel) => {
+          await until((rel, prefix) => {
             const imgs = [...document.querySelectorAll(".conversation-artifact-preview img")];
             return imgs.some((img) => {
-              const prefix = "/artifacts/" + SESSION_ID + "/workspace/";
               let decoded;
               try {
                 decoded = decodeURIComponent(new URL(img.src).pathname);
@@ -851,11 +850,21 @@ async function run() {
                 return false;
               }
               if (!decoded.startsWith(prefix)) return false;
-              if (posix.normalize(decoded.slice(prefix.length)) !== rel) return false;
+              const parts = [];
+              for (const segment of decoded.slice(prefix.length).split("/")) {
+                if (!segment || segment === ".") continue;
+                if (segment === "..") {
+                  if (!parts.length) return false;
+                  parts.pop();
+                } else {
+                  parts.push(segment);
+                }
+              }
+              if (parts.join("/") !== rel) return false;
               img.scrollIntoView({ block: "center" });
               return img.complete && img.naturalWidth > 0;
             });
-          }, assetInfo.rel);
+          }, assetInfo.rel, "/artifacts/" + SESSION_ID + "/workspace/");
         }
         const requests = asset.log.slice(logStart);
         for (const assetInfo of expected) {
