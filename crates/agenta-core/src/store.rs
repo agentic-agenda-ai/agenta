@@ -130,6 +130,18 @@ impl Store {
                 UNIQUE(session_id, seq)
             )",
             "CREATE INDEX IF NOT EXISTS idx_session_events ON session_events(session_id, seq)",
+            "CREATE TABLE IF NOT EXISTS session_artifacts (
+                session_id TEXT NOT NULL, todo_id TEXT, source TEXT NOT NULL, path TEXT NOT NULL,
+                role TEXT NOT NULL, title TEXT, pinned INTEGER NOT NULL DEFAULT 0,
+                first_seen_seq INTEGER NOT NULL DEFAULT 0, last_seen_seq INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                PRIMARY KEY(session_id,source,path)
+            )",
+            "CREATE INDEX IF NOT EXISTS idx_session_artifacts_todo
+                ON session_artifacts(todo_id,pinned DESC,updated_at DESC)",
+            "CREATE TABLE IF NOT EXISTS session_artifact_index_state (
+                session_id TEXT PRIMARY KEY, indexed_seq INTEGER NOT NULL DEFAULT 0
+            )",
             "CREATE TABLE IF NOT EXISTS kv (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL,
@@ -1004,6 +1016,10 @@ impl Store {
             .bind(session_approval_reviewer_key(id))
             .execute(&mut *conn)
             .await?;
+        sqlx::query("DELETE FROM session_artifacts WHERE session_id = ?")
+            .bind(id).execute(&mut *conn).await?;
+        sqlx::query("DELETE FROM session_artifact_index_state WHERE session_id = ?")
+            .bind(id).execute(&mut *conn).await?;
         sqlx::query("DELETE FROM session_events WHERE session_id = ?")
             .bind(id)
             .execute(conn)
@@ -1316,6 +1332,8 @@ impl Store {
             "DELETE FROM todo_review_publications",
             "DELETE FROM todo_shares",
             "DELETE FROM lark_result_starts",
+            "DELETE FROM session_artifacts",
+            "DELETE FROM session_artifact_index_state",
             "DELETE FROM session_events",
             "DELETE FROM entities",
             "DELETE FROM kv",
@@ -1335,6 +1353,8 @@ impl Store {
         sessions: &[Session],
     ) -> Result<Vec<Todo>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("UPDATE session_artifacts SET todo_id=NULL WHERE todo_id=?")
+            .bind(todo_id).execute(&mut *tx).await?;
         for session in sessions {
             sqlx::query(
                 "UPDATE entities SET data=?, updated_at=CASE

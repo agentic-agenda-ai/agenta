@@ -49,33 +49,8 @@ impl fmt::Display for AssetError {
 
 impl std::error::Error for AssetError {}
 
-pub(crate) async fn list(
-    state: &AppState,
-    params: ListSessionArtifactsParams,
-) -> Result<Vec<ConversationArtifact>, RpcError> {
-    let session = load_session(state, &params.session_id).await?;
-    let home = state.home.clone();
-    tokio::task::spawn_blocking(move || {
-        let mut artifacts = Vec::new();
-        if let Some(root) = workspace_root(&session) {
-            artifacts.extend(workspace_artifacts(
-                &root,
-                params.workspace_files.unwrap_or_default(),
-            ));
-        }
-        if let Some(root) = native_root(&home, &session) {
-            artifacts.extend(native_artifacts(&root));
-        }
-        artifacts.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
-                .then_with(|| a.path.cmp(&b.path))
-        });
-        artifacts
-    })
-    .await
-    .map_err(internal)
-}
+mod registry;
+pub(crate) use registry::{index_after_event, list, list_todo, pin, register, register_report_links};
 
 pub(crate) async fn resolve_file(
     state: &AppState,
@@ -100,7 +75,10 @@ pub(crate) async fn resolve_file(
             base_source,
             None,
         ) {
-            Ok(artifact) => Ok(artifact),
+            Ok(mut artifact) => {
+                artifact.session_id = Some(session.id.clone());
+                Ok(artifact)
+            },
             Err(AssetError::OutsideScope) => Err(not_found(OUTSIDE_WORKSPACE_MESSAGE)),
             Err(_) => Err(not_found("文件不可用")),
         }
@@ -560,6 +538,13 @@ fn artifact_from_document(document: ResolvedDocument) -> Option<ConversationArti
         ArtifactSource::Workspace => {
             workspace_relative(&document.root, &document.file)?;
             Some(ConversationArtifact {
+                session_id: None,
+                agent_name: None,
+                session_title: None,
+                role: agenta_protocol::ArtifactRole::Referenced,
+                pinned: false,
+                exists: true,
+                created_at: None,
                 source: ArtifactSource::Workspace,
                 format: preview_format(&document.file),
                 path,
@@ -577,6 +562,13 @@ fn artifact_from_document(document: ResolvedDocument) -> Option<ConversationArti
             }
             image_mime_type(&document.file)?;
             Some(ConversationArtifact {
+                session_id: None,
+                agent_name: None,
+                session_title: None,
+                role: agenta_protocol::ArtifactRole::Referenced,
+                pinned: false,
+                exists: true,
+                created_at: None,
                 source: ArtifactSource::Antigravity,
                 format: ArtifactFormat::Image,
                 path,
@@ -694,6 +686,13 @@ fn workspace_artifacts(
                 return None;
             }
             Some(ConversationArtifact {
+                session_id: None,
+                agent_name: None,
+                session_title: None,
+                role: agenta_protocol::ArtifactRole::Referenced,
+                pinned: false,
+                exists: true,
+                created_at: None,
                 source: ArtifactSource::Workspace,
                 format: preview_format(&file),
                 path,
@@ -748,6 +747,13 @@ fn native_artifact(root: &Path, name: &str) -> Option<ConversationArtifact> {
         .or_else(|| Some(root.join(name).metadata().ok()?.modified().ok()?.into()))?;
     let title = Path::new(name).file_stem()?.to_str()?.replace('_', " ");
     Some(ConversationArtifact {
+        session_id: None,
+        agent_name: None,
+        session_title: None,
+        role: agenta_protocol::ArtifactRole::Referenced,
+        pinned: false,
+        exists: true,
+        created_at: None,
         source: ArtifactSource::Antigravity,
         format: ArtifactFormat::Markdown,
         path: name.to_owned(),

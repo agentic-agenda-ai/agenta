@@ -172,6 +172,7 @@ where
         return Err(error);
     }
 
+    crate::conversation_artifacts::index_after_event(state, &session);
     state.broadcast(ServerEvent::SessionEvent { event: marker });
     state.broadcast(ServerEvent::SessionUpserted {
         session: session.clone(),

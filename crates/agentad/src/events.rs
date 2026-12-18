@@ -409,6 +409,9 @@ pub(crate) async fn record_locked(
                 tracing::warn!(%error, session_id = event.session_id, "could not compact turn deltas");
             }
         }
+        if matches!(event.kind, SessionEventKind::AssistantMessage | SessionEventKind::FileChange) {
+            crate::conversation_artifacts::index_after_event(state, &session);
+        }
         state.broadcast(ServerEvent::SessionEvent {
             event: event.clone(),
         });

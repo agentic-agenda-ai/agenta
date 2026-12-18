@@ -970,6 +970,13 @@ async fn dispatch_inner(
             let file = conversation_queue::attachment(state, &params.session_id, &params.id, params.index).await?;
             Ok(json!({ "name": file.name, "mimeType": file.mime_type, "dataBase64": file.data }))
         }
+        "todo.artifacts" => {
+            to_value(crate::conversation_artifacts::list_todo(state, parse(params)?).await?)
+        }
+        "session.pinArtifact" => {
+            crate::conversation_artifacts::pin(state, parse(params)?).await?;
+            Ok(Value::Null)
+        }
         "session.artifacts" => {
             to_value(crate::conversation_artifacts::list(state, parse(params)?).await?)
         }

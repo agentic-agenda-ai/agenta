@@ -1,4 +1,5 @@
 pub mod actions;
+pub mod artifacts;
 mod event_storage;
 mod collaboration;
 pub mod spaces;

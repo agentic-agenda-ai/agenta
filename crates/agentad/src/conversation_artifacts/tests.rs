@@ -951,3 +951,136 @@ async fn session_file_rpc_uses_document_base_path_and_base_source() {
     state.runtime_manager.stop_all().await;
     state.store.pool().close().await;
 }
+
+#[tokio::test]
+async fn registry_backfills_long_history_and_preserves_pins_across_restart() {
+    use crate::rpc::{dispatch, tests::fixture_with_events};
+    use agenta_protocol::{Effort, SessionEvent, SessionEventKind as Kind, SessionStatus};
+    use serde_json::json;
+    let (mut state, _events) = fixture_with_events().await;
+    let fixture = Fixture(state.home.canonicalize().unwrap());
+    let agent =
+        agenta_core::service::default_agent(RuntimeKind::Fake, "fake", Effort::Medium, "Owner");
+    state.store.save_agent(&agent).await.unwrap();
+    let mut s: Session = serde_json::from_value(
+        dispatch(
+            &state,
+            "session.create",
+            Some(json!({
+                "agentId":agent.id,"temporaryWorkspace":true
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    s.todo_id = Some("multi".into());
+    s.created_at = at(10);
+    state.store.save_session(&s).await.unwrap();
+    let root = workspace_root(&s).unwrap();
+    for name in ["REPORT.md", "old file.md", "written.md", "gone.html"] {
+        let path = root.join(name);
+        fs::write(&path, name).unwrap();
+        if name != "REPORT.md" {
+            File::open(path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
+        }
+    }
+    let mut msg = SessionEvent::new(&s.id, 0, Kind::AssistantMessage);
+    msg.text = Some(
+        "[report](REPORT.md) [ref](old%20file.md#L5) `written.md` [bad](../../escape.md)".into(),
+    );
+    state.store.append_event(&mut msg).await.unwrap();
+    let mut change = SessionEvent::new(&s.id, 0, Kind::FileChange);
+    change.data = Some(json!({"changes":[{"path":"written.md","kind":{"type":"update"}}]}));
+    state.store.append_event(&mut change).await.unwrap();
+    let last = state.store.artifact_range(&s.id).await.unwrap().1;
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (SELECT ?1+1 UNION ALL SELECT i+1 FROM n WHERE i<28511)
+        INSERT INTO session_events(id,session_id,seq,created_at,data)
+        SELECT 'delta'||i,?2,i,'2026-12-18',json_object('kind','assistant_delta','seq',i) FROM n",
+    )
+    .bind(last)
+    .bind(&s.id)
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+    let params = json!({"sessionId":s.id});
+    let list = |state: AppState| {
+        let p = params.clone();
+        async move {
+            dispatch(&state, "session.artifacts", Some(p))
+                .await
+                .unwrap()
+        }
+    };
+    let (a, b) = tokio::join!(list(state.clone()), list(state.clone()));
+    assert_eq!(a, b);
+    assert_eq!(a.as_array().unwrap().len(), 3);
+    let role = |items: &serde_json::Value, path: &str| {
+        items
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["path"] == path)
+            .unwrap()["role"]
+            .clone()
+    };
+    assert_eq!(role(&a, "REPORT.md"), "produced");
+    assert_eq!(role(&a, "old file.md"), "referenced");
+    assert_eq!(role(&a, "written.md"), "produced");
+    assert_eq!(
+        state.store.artifact_range(&s.id).await.unwrap(),
+        (28511, 28511)
+    );
+    let mut later = SessionEvent::new(&s.id, 0, Kind::AssistantMessage);
+    later.text = Some("`written.md` [gone](gone.html)".into());
+    state.store.append_event(&mut later).await.unwrap();
+    assert_eq!(role(&list(state.clone()).await, "written.md"), "produced");
+    register(&state, &s.id, "REPORT.md", Some("交付".into()))
+        .await
+        .unwrap();
+    assert!(register(&state, &s.id, "../agenta.db", None).await.is_err());
+    dispatch(
+        &state,
+        "session.pinArtifact",
+        Some(json!({"sessionId":s.id,"source":"workspace","path":"REPORT.md","pinned":true})),
+    )
+    .await
+    .unwrap();
+    let mut marker = SessionEvent::new(&s.id, 0, Kind::Notice);
+    marker.data = Some(json!({"historyRewind":{"afterSeq":28511,"beforeSeq":later.seq}}));
+    state.store.append_event(&mut marker).await.unwrap();
+    let mut deletion = SessionEvent::new(&s.id, 0, Kind::FileChange);
+    deletion.data = Some(
+        json!({"changes":[{"path":"written.md","kind":"delete"},{"path":"REPORT.md","kind":{"type":"delete"}}]}),
+    );
+    state.store.append_event(&mut deletion).await.unwrap();
+    fs::remove_file(root.join("REPORT.md")).unwrap();
+    state.store.pool().close().await;
+    state.store = agenta_core::Store::open(&fixture.0.join("agenta.db"))
+        .await
+        .unwrap();
+    let items = list(state.clone()).await;
+    assert_eq!(items.as_array().unwrap().len(), 2);
+    assert_eq!(items[0]["title"], "交付");
+    assert_eq!(items[0]["pinned"], true);
+    assert_eq!(items[0]["exists"], false);
+    assert_eq!(items[0]["role"], "deliverable");
+    let mut second = s.clone();
+    second.id = "second".into();
+    state.store.save_session(&second).await.unwrap();
+    register(&state, &second.id, "old file.md", None)
+        .await
+        .unwrap();
+    let todo = || dispatch(&state, "todo.artifacts", Some(json!({"todoId":"multi"})));
+    let all = todo().await.unwrap();
+    assert_eq!(all.as_array().unwrap().len(), 3);
+    assert_eq!(all[1]["sessionId"], "second");
+    assert_eq!(all[1]["agentName"], agent.name);
+    second.status = SessionStatus::Archived;
+    state.store.save_session(&second).await.unwrap();
+    assert_eq!(todo().await.unwrap().as_array().unwrap().len(), 2);
+}

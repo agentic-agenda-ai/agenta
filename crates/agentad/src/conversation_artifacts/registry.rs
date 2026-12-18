@@ -1,0 +1,425 @@
+use super::*;
+use agenta_core::artifacts::{ArtifactChange, IndexedArtifact};
+use agenta_protocol::{
+    ArtifactRole, ListTodoArtifactsParams, PinArtifactParams, ServerEvent, SessionEvent,
+    SessionEventKind, SessionStatus,
+};
+use pulldown_cmark::{Event, Parser, Tag};
+use std::collections::HashMap;
+
+fn target(raw: &str, encoded: bool) -> Option<String> {
+    let raw = raw.trim();
+    let uri = raw.starts_with("file://") || raw.starts_with("sandbox:/");
+    let raw = if encoded || uri {
+        raw.split(['#', '?']).next()?
+    } else {
+        raw.split_once("#L")
+            .filter(|(_, n)| n.starts_with(|c: char| c.is_ascii_digit()))
+            .map_or(raw, |(p, _)| p)
+    };
+    let path = if raw.starts_with("file://") {
+        link_path(raw)?.to_str()?.to_owned()
+    } else if encoded || uri {
+        percent_encoding::percent_decode_str(raw.strip_prefix("sandbox:").unwrap_or(raw))
+            .decode_utf8()
+            .ok()?
+            .into_owned()
+    } else {
+        raw.to_owned()
+    };
+    let path = link_locator(&path).map_or(path.as_str(), |(p, _, _)| p);
+    if path.starts_with("//")
+        || path.contains("://")
+        || path.contains('\\')
+        || path.chars().any(char::is_control)
+    {
+        return None;
+    }
+    indexed_format(Path::new(path))?;
+    Some(path.to_owned())
+}
+
+// Parse destinations, not link captions, fenced examples or arbitrary command output.
+fn links(text: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    Parser::new(text)
+        .filter_map(|event| match event {
+            Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
+                target(&dest_url, true)
+            }
+            Event::Code(code) => target(&code, false),
+            _ => None,
+        })
+        .filter(|path| seen.insert(path.clone()))
+        .collect()
+}
+
+fn changes_for(
+    root: &Path,
+    start: DateTime<Utc>,
+    events: Vec<SessionEvent>,
+) -> Vec<ArtifactChange> {
+    let mut changes = Vec::new();
+    for event in events {
+        let data = event.data.as_ref().unwrap_or(&serde_json::Value::Null);
+        let mut add = |raw: &str, written: bool| {
+            let file = workspace_file(root, raw)?;
+            indexed_format(&file)?;
+            let modified: DateTime<Utc> = file.metadata().ok()?.modified().ok()?.into();
+            changes.push(ArtifactChange::Seen(
+                event.seq,
+                IndexedArtifact {
+                    source: ArtifactSource::Workspace,
+                    path: file.strip_prefix(root).ok()?.to_str()?.into(),
+                    role: if written || modified >= start {
+                        ArtifactRole::Produced
+                    } else {
+                        ArtifactRole::Referenced
+                    },
+                    title: None,
+                    pinned: false,
+                    created_at: event.created_at,
+                    updated_at: event.created_at,
+                },
+            ));
+            Some(())
+        };
+        match event.kind {
+            SessionEventKind::AssistantMessage => {
+                for path in links(event.text.as_deref().unwrap_or_default()) {
+                    add(&path, false);
+                }
+            }
+            SessionEventKind::FileChange
+                if matches!(event.status.as_deref(), None | Some("completed")) =>
+            {
+                let mut deleted = Vec::new();
+                for change in data["changes"].as_array().into_iter().flatten() {
+                    let Some(raw) = change["path"].as_str() else {
+                        continue;
+                    };
+                    let kind = change["kind"]
+                        .as_str()
+                        .or_else(|| change["kind"]["type"].as_str());
+                    if kind == Some("delete") {
+                        // A deleted leaf cannot be canonicalized. Normalize only within the root.
+                        let path = Path::new(raw);
+                        let rel = path.strip_prefix(root).unwrap_or(path);
+                        if let Some(candidate) = lexical_candidate(root, root, rel) {
+                            if let Some(path) =
+                                workspace_relative(root, &candidate).and_then(Path::to_str)
+                            {
+                                deleted.push(ArtifactChange::Deleted(path.to_owned()));
+                            }
+                        }
+                    } else {
+                        add(raw, true);
+                    }
+                }
+                changes.extend(deleted);
+            }
+            SessionEventKind::Notice => {
+                if let Some(after) = data["historyRewind"]["afterSeq"].as_i64() {
+                    changes.push(ArtifactChange::Rewind(after));
+                }
+            }
+            _ => {}
+        }
+    }
+    changes
+}
+
+async fn catch_up(state: &AppState, session: &Session) -> anyhow::Result<()> {
+    let id = &session.id;
+    // Bound the scan to the snapshot observed by this caller, even for a streaming session.
+    let (mut from, end) = state.store.artifact_range(id).await?;
+    if from >= end {
+        return Ok(());
+    }
+    let Some(root) = workspace_root(session) else {
+        return Ok(());
+    };
+    let start = session.created_at;
+    while from < end {
+        let events = state.store.artifact_events(id, from, end).await?;
+        let dir = root.clone();
+        let changes = tokio::task::spawn_blocking(move || changes_for(&dir, start, events)).await?;
+        if state
+            .store
+            .apply_artifacts(id, Some((from, end)), &changes)
+            .await?
+        {
+            if !changes.is_empty() {
+                state.broadcast(ServerEvent::ArtifactsChanged {
+                    session_id: id.clone(),
+                });
+            }
+            break;
+        }
+        from = state.store.artifact_range(id).await?.0;
+    }
+    Ok(())
+}
+
+pub(crate) fn index_after_event(state: &AppState, session: &Session) {
+    // Never hold session_updates while replaying an old session or doing file IO.
+    let state = state.clone();
+    let session = session.clone();
+    tokio::spawn(async move {
+        if let Err(error) = catch_up(&state, &session).await {
+            tracing::warn!(%error,session_id=%session.id,"artifact replay deferred to next read");
+        }
+    });
+}
+
+fn row(a: &ConversationArtifact, role: ArtifactRole, title: Option<String>) -> IndexedArtifact {
+    IndexedArtifact {
+        source: a.source,
+        path: a.path.clone(),
+        role,
+        title,
+        pinned: false,
+        created_at: a.created_at.unwrap_or(a.updated_at),
+        updated_at: a.updated_at,
+    }
+}
+
+pub(crate) async fn register(
+    state: &AppState,
+    session_id: &str,
+    path: &str,
+    title: Option<String>,
+) -> Result<ConversationArtifact, RpcError> {
+    let session = load_session(state, session_id).await?;
+    catch_up(state, &session).await.map_err(internal)?;
+    let root = workspace_root(&session).ok_or_else(|| not_found("会话目录不可用"))?;
+    let path = path.to_owned();
+    let mut artifact = tokio::task::spawn_blocking(move || {
+        resolve_artifact(Some(&root), None, &path, None, None, None)
+    })
+    .await
+    .map_err(internal)?
+    .map_err(not_found)?;
+    let title = title.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let seq = state
+        .store
+        .artifact_range(session_id)
+        .await
+        .map_err(internal)?
+        .1;
+    artifact.created_at = Some(Utc::now());
+    artifact.role = ArtifactRole::Deliverable;
+    artifact.session_id = Some(session_id.to_owned());
+    if let Some(value) = &title {
+        artifact.title = value.clone();
+    }
+    state
+        .store
+        .apply_artifacts(
+            session_id,
+            None,
+            &[ArtifactChange::Seen(
+                seq,
+                row(&artifact, artifact.role, title),
+            )],
+        )
+        .await
+        .map_err(internal)?;
+    state.broadcast(ServerEvent::ArtifactsChanged {
+        session_id: session_id.into(),
+    });
+    Ok(artifact)
+}
+
+pub(crate) async fn register_report_links(state: &AppState, session_id: &str, detail: &str) {
+    for path in links(detail) {
+        if let Err(error) = register(state, session_id, &path, None).await {
+            tracing::debug!(session_id,reason=%error.message,"ignored unavailable delivery link");
+        }
+    }
+}
+
+fn materialize(
+    root: Option<&Path>,
+    native: Option<&Path>,
+    rows: Vec<IndexedArtifact>,
+    legacy: Vec<WorkspaceArtifactReference>,
+) -> Vec<ConversationArtifact> {
+    let mut result = Vec::new();
+    for entry in rows {
+        let found = resolve_artifact(root, native, &entry.path, None, None, Some(entry.source))
+            .ok()
+            .filter(|a| a.source == entry.source && a.path == entry.path);
+        let mut a = match found {
+            Some(a) => a,
+            None if entry.pinned => ConversationArtifact {
+                session_id: None,
+                agent_name: None,
+                session_title: None,
+                role: entry.role,
+                pinned: true,
+                exists: false,
+                source: entry.source,
+                format: ArtifactFormat::File,
+                title: Path::new(&entry.path)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                path: entry.path,
+                created_at: None,
+                updated_at: entry.updated_at,
+                line: None,
+                column: None,
+            },
+            None => continue,
+        };
+        if let Some(title) = entry.title {
+            a.title = title;
+        }
+        a.pinned = entry.pinned;
+        a.role = entry.role;
+        a.updated_at = entry.updated_at;
+        a.created_at = Some(entry.created_at);
+        result.push(a);
+    }
+    // Compatibility hints from legacy clients must never undo a rewind or change an indexed role.
+    if let Some(root) = root.filter(|_| !legacy.is_empty()) {
+        for a in workspace_artifacts(root, legacy) {
+            if !result
+                .iter()
+                .any(|old| old.source == a.source && old.path == a.path)
+            {
+                result.push(a);
+            }
+        }
+    }
+    result
+}
+
+async fn for_session(
+    state: &AppState,
+    session: Session,
+    legacy: Vec<WorkspaceArtifactReference>,
+) -> Result<Vec<ConversationArtifact>, RpcError> {
+    catch_up(state, &session).await.map_err(internal)?;
+    let mut rows = state
+        .store
+        .indexed_artifacts(&session.id)
+        .await
+        .map_err(internal)?;
+    let root = workspace_root(&session);
+    let native = native_root(&state.home, &session);
+    if let Some(dir) = native.clone() {
+        let current = tokio::task::spawn_blocking(move || native_artifacts(&dir))
+            .await
+            .map_err(internal)?;
+        let mut additions = Vec::new();
+        for a in current {
+            if rows
+                .iter()
+                .any(|r| r.source == a.source && r.path == a.path)
+            {
+                continue;
+            }
+            additions.push(ArtifactChange::Seen(
+                0,
+                row(&a, ArtifactRole::Deliverable, None),
+            ));
+            rows.push(row(&a, ArtifactRole::Deliverable, None));
+        }
+        if !additions.is_empty() {
+            state
+                .store
+                .apply_artifacts(&session.id, None, &additions)
+                .await
+                .map_err(internal)?;
+        }
+    }
+    let mut artifacts = tokio::task::spawn_blocking(move || {
+        materialize(root.as_deref(), native.as_deref(), rows, legacy)
+    })
+    .await
+    .map_err(internal)?;
+    for a in &mut artifacts {
+        a.session_id = Some(session.id.clone());
+        a.session_title = Some(session.title.clone());
+    }
+    Ok(artifacts)
+}
+
+fn sort(artifacts: &mut [ConversationArtifact]) {
+    artifacts.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then(b.role.cmp(&a.role))
+            .then(
+                b.created_at
+                    .unwrap_or(b.updated_at)
+                    .cmp(&a.created_at.unwrap_or(a.updated_at)),
+            )
+            .then(a.path.cmp(&b.path))
+            .then(a.session_id.cmp(&b.session_id))
+    });
+}
+
+pub(crate) async fn list(
+    state: &AppState,
+    params: ListSessionArtifactsParams,
+) -> Result<Vec<ConversationArtifact>, RpcError> {
+    let session = load_session(state, &params.session_id).await?;
+    let mut artifacts =
+        for_session(state, session, params.workspace_files.unwrap_or_default()).await?;
+    sort(&mut artifacts);
+    Ok(artifacts)
+}
+
+pub(crate) async fn list_todo(
+    state: &AppState,
+    params: ListTodoArtifactsParams,
+) -> Result<Vec<ConversationArtifact>, RpcError> {
+    let sessions = state
+        .store
+        .sessions_for_todo(&params.todo_id)
+        .await
+        .map_err(internal)?;
+    let names: HashMap<_, _> = state
+        .store
+        .list_agents()
+        .await
+        .map_err(internal)?
+        .into_iter()
+        .map(|a| (a.id, a.name))
+        .collect();
+    let mut result = Vec::new();
+    for session in sessions
+        .into_iter()
+        .filter(|s| s.status != SessionStatus::Archived)
+    {
+        let name = names.get(&session.agent_id);
+        let mut artifacts = for_session(state, session, Vec::new()).await?;
+        for a in &mut artifacts {
+            a.agent_name = name.cloned();
+        }
+        result.extend(artifacts);
+    }
+    sort(&mut result);
+    Ok(result)
+}
+
+pub(crate) async fn pin(state: &AppState, params: PinArtifactParams) -> Result<(), RpcError> {
+    state
+        .store
+        .pin_artifact(
+            &params.session_id,
+            params.source,
+            &params.path,
+            params.pinned,
+        )
+        .await
+        .map_err(not_found)?;
+    state.broadcast(ServerEvent::ArtifactsChanged {
+        session_id: params.session_id,
+    });
+    Ok(())
+}
