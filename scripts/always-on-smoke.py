@@ -346,13 +346,14 @@ def shared_assignment_scenario(daemon, bridge, todo_id, lead_id):
     try:
         visible = {tool["name"] for tool in worker.call("tools/list")["tools"]}
         assert {"get_todo_context", "ask_user", "schedule_followup"} <= visible
-        assert not visible.intersection({"delegate", "check_delegations", "steer_delegation", "accept_delegation"})
+        assert not visible.intersection({"delegate", "check_delegations", "steer_delegation", "accept_delegation", "cancel_delegation"})
         checked = bridge.tool("check_delegations", assignment_id=assignment_id)
         assert f"assignment_id={assignment_id}" in checked and title in checked, checked
         assert instruction in checked, checked
         refused = worker.refused("delegate", agent="Tools", title="再往下派", prompt="不允许递归分工")
         assert "组长" in refused, refused
         worker.refused("accept_delegation", assignment_id=assignment_id)
+        worker.refused("cancel_delegation", assignment_id=assignment_id, reason="仅组长可取消")
         worker.refused("request_approval", title="完成主任务", detail="成员不能代组长提交",
                        action={"kind": "todoComplete"})
         assert {s["id"] for s in rpc("session.list", todoId=todo_id)} == {lead_id, assignment_id}
@@ -407,6 +408,14 @@ def shared_assignment_scenario(daemon, bridge, todo_id, lead_id):
         assert current.get(field) == parent.get(field), (field, current)
     assert snapshot["memories"] == memories_before, snapshot["memories"]
 
+    # The closed contribution stays visible without adding an adoption receipt.
+    bridge.tool("delegate", agent="小查", title="补充检查", prompt="检查记录", fresh_session=True)
+    extra = next(s["id"] for s in rpc("session.list", todoId=todo_id)
+                 if s.get("assignment") and s["id"] != assignment_id)
+    bridge.tool("cancel_delegation", assignment_id=extra, reason="由组长核实", taken_over=True)
+    checked = bridge.tool("check_delegations", assignment_id=extra)
+    assert "[组长接管]" in checked and "由组长核实" in checked, checked
+
 
 def agent_tools_scenario(daemon):
     """The Agent's own tools: follow-up, memory and a durable approval."""
@@ -425,7 +434,7 @@ def agent_tools_scenario(daemon):
         assert names == {"get_todo_context", "ask_user",
                          "schedule_followup", "cancel_followup", "recall",
                          "request_approval", "delegate", "check_delegations",
-                         "steer_delegation", "accept_delegation",
+                         "steer_delegation", "accept_delegation", "cancel_delegation",
                          "link_pull_request", "create_todo"}, names
 
         denied = rpc_raw(daemon, "memory.remember", sessionId=session_id, content="不能自动写")
