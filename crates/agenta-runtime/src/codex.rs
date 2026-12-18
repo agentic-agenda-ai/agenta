@@ -2838,6 +2838,7 @@ fn mcp_config(mcp: &crate::McpBridge, ctx: &RuntimeContext) -> String {
         "cancel_followup",
         "recall",
         "request_approval",
+        "register_artifact",
         "delegate",
         "check_delegations",
         "steer_delegation",
@@ -3832,6 +3833,7 @@ mod composer_tests {
             "cancel_followup",
             "recall",
             "request_approval",
+            "register_artifact",
             "delegate",
             "check_delegations",
             "steer_delegation",
@@ -3879,7 +3881,7 @@ mod composer_tests {
                 .split(", ")
                 .map(|entry| entry.strip_suffix(" = {}").unwrap())
                 .collect();
-            assert_eq!(registered.len(), if member { 8 } else { 13 });
+            assert_eq!(registered.len(), if member { 9 } else { 14 });
             for tool in [
                 "delegate",
                 "check_delegations",
@@ -3896,6 +3898,7 @@ mod composer_tests {
                 "cancel_followup",
                 "recall",
                 "request_approval",
+                "register_artifact",
                 "link_pull_request",
                 "create_todo",
             ] {

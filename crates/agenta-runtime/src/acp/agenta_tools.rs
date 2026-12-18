@@ -97,6 +97,7 @@ pub(super) fn approval(name: &str, args: &Value) -> (String, String) {
         }
         "accept_delegation" => ("采纳成员交付", format!("{target} · {}", field("note"))),
         "report_progress" => ("汇报进度", field("summary").into()),
+        "register_artifact" => ("登记交付物", field("path").into()),
         "schedule_followup" => (
             "安排定时跟进",
             match args["delay_seconds"].as_u64() {
@@ -194,6 +195,13 @@ mod tests {
                 "查看成员交付".into(),
                 "查看分工 child 的状态与回复。".into()
             )
+        );
+        assert_eq!(
+            approval(
+                "register_artifact",
+                &json!({"path":" reports/REPORT.md ", "title":"报告"})
+            ),
+            ("登记交付物".into(), "reports/REPORT.md".into())
         );
     }
 }

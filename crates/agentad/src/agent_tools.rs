@@ -11,21 +11,25 @@ use agenta_core::actions::APPROVAL_REASON;
 use agenta_core::{actions, automation, memory, routines, service};
 use agenta_protocol::{
     AcceptDelegationParams, Agent, ApprovalAction, AskUserParams, CancelFollowupParams,
-    CheckDelegationsParams, CreateTodoFromSessionParams, CreateTodoParams, DelegateParams,
-    Delegation, DeleteMemoryParams, DeliveryDestination, GetTodoContextParams, Group,
-    GroupMemberDetail, LinkPullRequestParams, ListMemoriesParams, Membership, Memory, MemoryScope,
-    PendingAction, PendingActionStatus, PullRequestLink, PullRequestReview, PullRequestState,
-    RecallParams, RememberParams, ReportProgressParams, RequestApprovalParams, ResolveActionParams,
-    Routine, RpcError, ScheduleFollowupParams, SendMessageParams, ServerEvent, Session,
-    SessionStatus, SourceKind, SourceRef, SteerDelegationParams, Todo, TodoContext, TodoStatus,
-    UpdateMemoryParams, UpdateTodoParams,
+    CheckDelegationsParams, ConversationArtifact, CreateTodoFromSessionParams, CreateTodoParams,
+    DelegateParams, Delegation, DeleteMemoryParams, DeliveryDestination, GetTodoContextParams,
+    Group, GroupMemberDetail, LinkPullRequestParams, ListMemoriesParams, Membership, Memory,
+    MemoryScope, PendingAction, PendingActionStatus, PullRequestLink, PullRequestReview,
+    PullRequestState, RecallParams, RememberParams, ReportProgressParams, RequestApprovalParams,
+    ResolveActionParams, Routine, RpcError, ScheduleFollowupParams, SendMessageParams, ServerEvent,
+    Session, SessionStatus, SourceKind, SourceRef, SteerDelegationParams, Todo, TodoContext,
+    TodoStatus, UpdateMemoryParams, UpdateTodoParams,
 };
 use chrono::{DateTime, Duration, Utc};
+use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashSet;
 use tokio::sync::broadcast::error::RecvError;
 
 pub(crate) mod cancellation;
+
+#[cfg(test)]
+mod tests;
 
 pub(crate) struct SessionScope {
     pub(crate) session: Session,
@@ -755,6 +759,39 @@ pub(crate) async fn create_todo(
     Ok(todo)
 }
 
+/// Params for the session-scoped MCP `register_artifact` tool. The bridge always
+/// supplies the injected session id; it is never taken from tool arguments.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RegisterArtifactParams {
+    pub(crate) session_id: String,
+    pub(crate) path: String,
+    #[serde(default)]
+    pub(crate) title: Option<String>,
+}
+
+/// Explicitly register a deliverable for the calling conversation. Both main
+/// and member sessions may register their own files; the scope checks keep a
+/// cancelled, archived or reassigned conversation read-only.
+pub(crate) async fn register_artifact(
+    state: &AppState,
+    params: RegisterArtifactParams,
+) -> Result<ConversationArtifact, RpcError> {
+    let scope = load_scope(state, &params.session_id).await?;
+    if scope.todo.is_some() {
+        validate_handoff(state, &scope, false).await?;
+    }
+    let path = params.path.trim();
+    if path.is_empty() {
+        return Err(invalid_params("请提供当前会话工作目录内的文件路径"));
+    }
+    let title = params
+        .title
+        .map(|title| title.trim().to_owned())
+        .filter(|title| !title.is_empty());
+    crate::conversation_artifacts::register(state, &scope.session.id, path, title).await
+}
+
 pub(crate) async fn request_approval(
     state: &AppState,
     params: RequestApprovalParams,
@@ -795,6 +832,16 @@ pub(crate) async fn request_approval(
     )
     .await
     .map_err(invalid_params)?;
+    if matches!(&params.action, ApprovalAction::TodoComplete) {
+        // Evidence linked from a submitted completion request is a deliverable
+        // of this conversation even before the user approves it.
+        crate::conversation_artifacts::register_report_links(
+            state,
+            &scope.session.id,
+            &params.detail,
+        )
+        .await;
+    }
     for action in replaced {
         state.broadcast(ServerEvent::PendingActionUpserted { action });
     }

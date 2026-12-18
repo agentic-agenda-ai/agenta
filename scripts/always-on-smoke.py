@@ -433,7 +433,7 @@ def agent_tools_scenario(daemon):
         names = {tool["name"] for tool in bridge.call("tools/list")["tools"]}
         assert names == {"get_todo_context", "ask_user",
                          "schedule_followup", "cancel_followup", "recall",
-                         "request_approval", "delegate", "check_delegations",
+                         "request_approval", "register_artifact", "delegate", "check_delegations",
                          "steer_delegation", "accept_delegation", "cancel_delegation",
                          "link_pull_request", "create_todo"}, names
 
@@ -477,6 +477,15 @@ def agent_tools_scenario(daemon):
         linked = next(t for t in rpc("app.bootstrap")["todos"] if t["id"] == todo["id"])
         assert linked["pullRequests"][0]["repo"] == "agenta-smoke/nonexistent", linked
         assert linked["pullRequests"][0]["state"] == "open", linked
+        # Explicit delivery registration makes a real file a deliverable artifact.
+        workdir = Path(daemon.transcript(session_id)["session"]["worktreePath"])
+        report = workdir / "reports" / "smoke.md"
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text("# 冒烟报告\n", encoding="utf-8")
+        registered = bridge.tool("register_artifact", path="reports/smoke.md", title="冒烟报告")
+        assert "已登记交付物" in registered and "smoke.md" in registered, registered
+        artifacts = rpc("session.artifacts", sessionId=session_id)
+        assert any(a.get("path") == "reports/smoke.md" for a in artifacts), artifacts
 
         shared_assignment_scenario(daemon, bridge, todo["id"], session_id)
 

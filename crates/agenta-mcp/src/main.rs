@@ -200,6 +200,7 @@ impl Bridge {
             "accept_delegation" => self.accept_delegation(&args)?,
             "cancel_delegation" => self.cancel_delegation(&args)?,
             "link_pull_request" => self.link_pull_request(&args)?,
+            "register_artifact" => self.register_artifact(&args)?,
             "create_todo" => self.create_todo(&args)?,
             other => {
                 return Err(RpcFailure::Protocol(
@@ -535,6 +536,46 @@ impl Bridge {
             .and_then(Value::as_str)
             .unwrap_or("这个任务");
         Ok(format!("已验收「{title}」。"))
+    }
+
+    fn register_artifact_params(&self, args: &Value) -> Result<Value, RpcFailure> {
+        check_handoff_args(args, &["path", "title"])?;
+        let path = string_arg(args, "path")?;
+        let path = path.trim();
+        if path.is_empty() {
+            return Err(RpcFailure::Protocol(-32602, "path 不能为空".into()));
+        }
+        let mut params = json!({"sessionId": self.session_id, "path": path});
+        let title = match args.get("title") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(title)) => Some(title.trim()).filter(|title| !title.is_empty()),
+            Some(_) => return Err(RpcFailure::Protocol(-32602, "title 必须是字符串".into())),
+        };
+        if let Some(title) = title {
+            params["title"] = json!(title);
+        }
+        Ok(params)
+    }
+
+    fn register_artifact(&self, args: &Value) -> Result<String, RpcFailure> {
+        let params = self.register_artifact_params(args)?;
+        let fallback = params["path"].as_str().unwrap_or_default().to_string();
+        let artifact = self.rpc("session.registerArtifact", params)?;
+        let title = artifact
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .unwrap_or(&fallback);
+        let stored = artifact
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|stored| !stored.is_empty())
+            .unwrap_or(&fallback);
+        Ok(format!(
+            "已登记交付物「{title}」（{stored}），会显示在产物栏。"
+        ))
     }
 
     fn create_todo(&self, args: &Value) -> Result<String, RpcFailure> {
@@ -1090,6 +1131,18 @@ fn tools() -> Value {
             }
         },
         {
+            "name": "register_artifact",
+            "description": "把本会话生成的报告、图表或交付文件显式登记为当前 Todo 的交付物，显示在产物栏。仅登记当前会话工作目录内真实存在的文件；path 用相对工作目录的路径，可选 title 用简短中文标题。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "minLength": 1, "description": "相对当前会话工作目录的文件路径，例如 reports/REPORT.md"},
+                    "title": {"type": "string", "description": "可选，产物栏显示的中文标题"}
+                },
+                "required": ["path"]
+            }
+        },
+        {
             "name": "create_todo",
             "description": "把工作过程中发现、但不属于当前 Todo 的事记成一个新 Todo，归到当前 Todo 的组里。它不会自动开始，由用户安排。不要用它拆解当前 Todo 的步骤，也不要一次创建很多。",
             "inputSchema": {
@@ -1430,10 +1483,19 @@ mod tests {
     fn tools_are_well_formed() {
         let tools = tools();
         let tools = tools.as_array().unwrap();
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 14);
         assert!(!tools
             .iter()
             .any(|tool| tool.get("name").and_then(Value::as_str) == Some("remember")));
+        let register = tools
+            .iter()
+            .find(|tool| tool.get("name").and_then(Value::as_str) == Some("register_artifact"))
+            .expect("register_artifact tool");
+        assert_eq!(register["inputSchema"]["required"], json!(["path"]));
+        assert_eq!(
+            register["inputSchema"]["properties"]["title"]["type"],
+            "string"
+        );
         assert!(!tools
             .iter()
             .any(|tool| tool.get("name").and_then(Value::as_str) == Some("report_progress")));
@@ -1457,7 +1519,7 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap().to_owned())
             .collect();
-        assert_eq!(member.len(), 8);
+        assert_eq!(member.len(), 9);
         for name in LEADER_TOOLS {
             assert!(!member.contains(name), "member saw leader tool {name}");
         }
@@ -1469,11 +1531,12 @@ mod tests {
             "recall",
             "request_approval",
             "link_pull_request",
+            "register_artifact",
             "create_todo",
         ] {
             assert!(member.contains(name), "member lost shared tool {name}");
         }
-        assert_eq!(scoped_tools(false).as_array().unwrap().len(), 13);
+        assert_eq!(scoped_tools(false).as_array().unwrap().len(), 14);
     }
 
     #[test]
@@ -1485,7 +1548,7 @@ mod tests {
             member: true,
         };
         let (listed, _) = bridge.handle("tools/list", json!({})).ok().unwrap();
-        assert_eq!(listed["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(listed["tools"].as_array().unwrap().len(), 9);
         for name in LEADER_TOOLS {
             let error = match bridge.call_tool(json!({"name": name, "arguments": {}})) {
                 Err(error) => error,
@@ -1936,6 +1999,117 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("deferred-id"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn register_artifact_validates_path_and_optional_title() {
+        let bridge = Bridge {
+            session_id: "leader".into(),
+            token: "test".into(),
+            addr: "127.0.0.1:0".parse().unwrap(),
+            member: false,
+        };
+        for bad in [
+            json!({}),
+            json!({"path": "  "}),
+            json!({"path": 7}),
+            json!({"path": "reports/REPORT.md", "title": 7}),
+            json!({"path": "reports/REPORT.md", "sessionId": "spoof"}),
+            json!({"path": "reports/REPORT.md", "session_id": "spoof"}),
+        ] {
+            assert!(
+                matches!(
+                    bridge.register_artifact_params(&bad),
+                    Err(RpcFailure::Protocol(-32602, _))
+                ),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            bridge
+                .register_artifact_params(&json!({"path": " reports/REPORT.md ", "title": "  "}))
+                .ok()
+                .unwrap(),
+            json!({"sessionId": "leader", "path": "reports/REPORT.md"})
+        );
+        assert_eq!(
+            bridge
+                .register_artifact_params(
+                    &json!({"path": "reports/REPORT.md", "title": " 验收报告 "})
+                )
+                .ok()
+                .unwrap(),
+            json!({
+                "sessionId": "leader",
+                "path": "reports/REPORT.md",
+                "title": "验收报告"
+            })
+        );
+    }
+
+    #[test]
+    fn register_artifact_uses_the_injected_session_and_reports_the_stored_artifact() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bridge = Bridge {
+            session_id: "member".into(),
+            token: "test".into(),
+            addr: listener.local_addr().unwrap(),
+            member: true,
+        };
+        let server = std::thread::spawn(move || {
+            let request = reply_once(
+                &listener,
+                json!({
+                    "source": "workspace",
+                    "format": "markdown",
+                    "path": "reports/REPORT.md",
+                    "title": "验收报告",
+                    "updatedAt": "2026-12-18T00:00:00Z"
+                }),
+            );
+            assert_eq!(request["method"], "session.registerArtifact");
+            assert_eq!(
+                request["params"],
+                json!({
+                    "sessionId": "member",
+                    "path": "reports/REPORT.md",
+                    "title": "验收报告"
+                })
+            );
+            let request = reply_once(&listener, json!({"path": "chart.png"}));
+            assert_eq!(request["method"], "session.registerArtifact");
+            assert_eq!(
+                request["params"],
+                json!({"sessionId": "member", "path": "chart.png"})
+            );
+        });
+        assert!(matches!(
+            bridge.call_tool(json!({
+                "name": "register_artifact",
+                "arguments": {"path": "reports/REPORT.md", "sessionId": "spoof"}
+            })),
+            Err(RpcFailure::Protocol(-32602, _))
+        ));
+        let (response, _) = bridge
+            .call_tool(json!({
+                "name": "register_artifact",
+                "arguments": {"path": " reports/REPORT.md ", "title": " 验收报告 "}
+            }))
+            .ok()
+            .unwrap();
+        assert_eq!(response["isError"], json!(false));
+        let text = response["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("已登记交付物「验收报告」（reports/REPORT.md）"));
+        let (response, _) = bridge
+            .call_tool(json!({
+                "name": "register_artifact",
+                "arguments": {"path": "chart.png"}
+            }))
+            .ok()
+            .unwrap();
+        let text = response["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("已登记交付物「chart.png」（chart.png）"));
         server.join().unwrap();
     }
 }
