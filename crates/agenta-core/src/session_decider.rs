@@ -24,7 +24,11 @@ pub fn can_deliver_followup(
     live: bool,
 ) -> Result<(), &'static str> {
     use FollowupDeliveryKind::*;
-    if session.assignment.as_deref().is_some_and(|work| work.is_closed()) {
+    if session
+        .assignment
+        .as_deref()
+        .is_some_and(|work| work.is_closed())
+    {
         return Err("这份分工已结案");
     }
     if kind == LeadRetry && session.status != SessionStatus::Failed {
@@ -39,7 +43,8 @@ pub fn can_deliver_followup(
             matches!(kind, UserResponse | RestartFollowup | ScheduledTimer)
         }
         SessionStatus::Failed => {
-            matches!(kind, UserResponse | RestartFollowup | LeadRetry) && (live || caps.resume_from_failed)
+            matches!(kind, UserResponse | RestartFollowup | LeadRetry)
+                && (live || caps.resume_from_failed)
         }
         _ => false,
     };

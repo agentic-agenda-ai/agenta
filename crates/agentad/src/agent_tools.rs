@@ -39,7 +39,11 @@ async fn load_scope(state: &AppState, session_id: &str) -> Result<SessionScope, 
         .await
         .map_err(internal)?
         .ok_or_else(|| not_found("会话不存在"))?;
-    if session.assignment.as_deref().is_some_and(|work| work.cancelled_at.is_some()) {
+    if session
+        .assignment
+        .as_deref()
+        .is_some_and(|work| work.cancelled_at.is_some())
+    {
         return Err(conflict("这份分工已取消，会话只读"));
     }
     let todo = match session.todo_id.as_deref() {
@@ -1271,7 +1275,9 @@ async fn delegate_inner(
     let assignments = agenta_core::delegation::assignments(&state.store, &parent)
         .await
         .map_err(internal)?;
-    let replacement = params.replaces_assignment_id.as_deref()
+    let replacement = params
+        .replaces_assignment_id
+        .as_deref()
         .map(|id| cancellation::validate(&parent, &group, &assignments, id, "已改派新分工", false))
         .transpose()?;
     if replacement.is_some() && params.target_session_id.is_some() {
@@ -1456,7 +1462,10 @@ async fn pick_reusable(
                     .is_some_and(|work| work.is_closed())
                 && matches!(
                     session.status,
-                    SessionStatus::WaitingInput | SessionStatus::Completed | SessionStatus::Failed | SessionStatus::Interrupted
+                    SessionStatus::WaitingInput
+                        | SessionStatus::Completed
+                        | SessionStatus::Failed
+                        | SessionStatus::Interrupted
                 )
                 && session.pending_approval.is_none()
                 && session.turn_id.is_none()
@@ -1689,9 +1698,7 @@ async fn outstanding_assignments(
         .map_err(internal)?;
     sessions.retain(|s| {
         s.status != agenta_protocol::SessionStatus::Archived
-            && s.assignment
-                .as_ref()
-                .is_some_and(|work| work.is_open())
+            && s.assignment.as_ref().is_some_and(|work| work.is_open())
     });
     Ok(sessions)
 }

@@ -107,9 +107,10 @@ async fn finish(state: &AppState, closed: Closure) {
         todo,
     } = closed.cancelled;
     let id = session.id.clone();
-    if let Err(error) = state.runtime_manager.stop_for_history(&id).await {
-        tracing::warn!(%error, "failed to retire cancelled member");
-    }
+    state
+        .runtime_manager
+        .stop_after_interaction_expiry(&id)
+        .await;
     crate::conversation_checkpoints::discard(&id);
     let root = state.home.join("attachments").join(&id);
     for file in closed.staged {

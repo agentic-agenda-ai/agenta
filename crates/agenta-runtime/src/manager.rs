@@ -1026,13 +1026,25 @@ impl RuntimeManager {
     }
 
     pub async fn stop_for_history(&self, session_id: &str) -> Result<()> {
+        self.retire_and_join(session_id, false).await;
+        Ok(())
+    }
+
+    pub async fn stop_after_interaction_expiry(&self, session_id: &str) {
+        self.retire_and_join(session_id, true).await;
+    }
+
+    async fn retire_and_join(&self, session_id: &str, expired: bool) {
         let handle = self.sessions.write().await.remove(session_id);
         if let Some(handle) = handle {
-            handle.events.retire();
+            if expired {
+                handle.events.retire_after_expiry();
+            } else {
+                handle.events.retire();
+            }
             handle.join.abort();
             let _ = handle.join.await;
         }
-        Ok(())
     }
 
     pub async fn answer_question(&self, session_id: &str, request_id: String, answers: BTreeMap<String, Vec<String>>) -> Result<()> {

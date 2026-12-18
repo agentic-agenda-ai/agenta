@@ -156,7 +156,11 @@ pub(crate) async fn record_locked(
         }
     }
     let session = state.store.get_session(&event.session_id).await?;
-    if session.as_ref().and_then(|s| s.assignment.as_ref()).is_some_and(|w| w.cancelled_at.is_some()) {
+    if session
+        .as_ref()
+        .and_then(|s| s.assignment.as_ref())
+        .is_some_and(|w| w.cancelled_at.is_some())
+    {
         // Cancellation already persisted the expiry of every pending interaction.
         return Ok(());
     }

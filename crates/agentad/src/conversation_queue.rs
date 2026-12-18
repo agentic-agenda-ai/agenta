@@ -103,9 +103,18 @@ async fn get_session(state: &AppState, id: &str) -> Result<Session, RpcError> {
         .ok_or_else(|| not_found("会话不存在或已归档"))
 }
 
-pub(crate) async fn staged_on(conn: &mut sqlx::SqliteConnection, id: &str) -> anyhow::Result<Vec<RuntimeAttachment>> {
-    let queue = Store::conversation_queue_on::<Queue>(conn, id).await?.unwrap_or_default();
-    Ok(queue.entries.into_iter().flat_map(|entry| entry.attachments).collect())
+pub(crate) async fn staged_on(
+    conn: &mut sqlx::SqliteConnection,
+    id: &str,
+) -> anyhow::Result<Vec<RuntimeAttachment>> {
+    let queue = Store::conversation_queue_on::<Queue>(conn, id)
+        .await?
+        .unwrap_or_default();
+    Ok(queue
+        .entries
+        .into_iter()
+        .flat_map(|entry| entry.attachments)
+        .collect())
 }
 
 async fn load(state: &AppState, session_id: &str) -> Result<Queue, RpcError> {
@@ -153,15 +162,24 @@ pub(crate) async fn enqueue(state: &AppState, params: SendMessageParams) -> Resu
 }
 
 pub(crate) async fn enqueue_member(
-    state: &AppState, retry: bool, params: SendMessageParams,
+    state: &AppState,
+    retry: bool,
+    params: SendMessageParams,
 ) -> Result<ConversationQueue, RpcError> {
     let session = get_session(state, &params.session_id).await?;
-    if session.assignment.as_deref().is_some_and(|work| work.is_closed()) {
+    if session
+        .assignment
+        .as_deref()
+        .is_some_and(|work| work.is_closed())
+    {
         return Err(conflict("这份分工已结案，会话只读"));
     }
     let mut queue = load(state, &session.id).await?;
     if retry {
-        use agenta_core::{actions, service::{can_deliver_followup, FollowupDeliveryKind}};
+        use agenta_core::{
+            actions,
+            service::{can_deliver_followup, FollowupDeliveryKind},
+        };
         let runtime = &state.runtime_manager;
         can_deliver_followup(&session, &session.runtime.capabilities(), FollowupDeliveryKind::LeadRetry,
             runtime.is_running(&session.id).await)
@@ -169,12 +187,24 @@ pub(crate) async fn enqueue_member(
         if queue.sending_id.is_some() || (queue.paused && !queue.paused_by_failure) || queue.paused_by_restart {
             return Err(conflict("成员队列已暂停或正在发送，请先由用户检查"));
         }
-        let todo = session.todo_id.as_deref().ok_or_else(|| conflict("分工缺少 Todo"))?;
-        if runtime.awaits_user_input(&session.id).await || runtime.has_pending_approval(&session.id).await
-            || actions::pending_for_todo(&state.store, todo).await.map_err(internal)?
-                .iter().any(|a| a.session_id == session.id)
-            || crate::conversation_interaction::find_unresolved_prompt_question(&state.store, &session.id)
-                .await.map_err(internal)?.is_some()
+        let todo = session
+            .todo_id
+            .as_deref()
+            .ok_or_else(|| conflict("分工缺少 Todo"))?;
+        if runtime.awaits_user_input(&session.id).await
+            || runtime.has_pending_approval(&session.id).await
+            || actions::pending_for_todo(&state.store, todo)
+                .await
+                .map_err(internal)?
+                .iter()
+                .any(|a| a.session_id == session.id)
+            || crate::conversation_interaction::find_unresolved_prompt_question(
+                &state.store,
+                &session.id,
+            )
+            .await
+            .map_err(internal)?
+            .is_some()
         {
             return Err(conflict("成员正在等待审批或回答，请先处理"));
         }
@@ -189,8 +219,20 @@ pub(crate) async fn enqueue_member(
         return Err(conflict("消息队列已满"));
     }
     let uploads = message_uploads(&params.text, params.attachments)?;
-    let staged = attachments::stage(&state.home, &session.id, uploads).await.map_err(internal)?;
-    if let Err(error) = append_message(state, &session, &mut queue, params.text, &staged, retry, retry).await {
+    let staged = attachments::stage(&state.home, &session.id, uploads)
+        .await
+        .map_err(internal)?;
+    if let Err(error) = append_message(
+        state,
+        &session,
+        &mut queue,
+        params.text,
+        &staged,
+        retry,
+        retry,
+    )
+    .await
+    {
         attachments::remove_turn(&staged).await;
         return Err(error);
     }
@@ -218,7 +260,16 @@ pub(crate) async fn enqueue_rejected_steer(
         return Err(conflict("消息队列已满"));
     }
     let require_original = session.native_session_id.is_some();
-    append_message(state, &session, &mut queue, text, staged, require_original, false).await?;
+    append_message(
+        state,
+        &session,
+        &mut queue,
+        text,
+        staged,
+        require_original,
+        false,
+    )
+    .await?;
     // The queue owns the staged files after the write, even if starting delivery fails.
     if let Err(error) = advance_after_steer(state, &session, &mut queue).await {
         tracing::warn!(error = %error.message, session_id = %session.id, "could not start queued follow-up");
@@ -236,7 +287,13 @@ async fn append_message(
     retry: bool,
 ) -> Result<(), RpcError> {
     // A queue request can reach the daemon just after the stop was recorded.
-    if !retry && !queue.paused && matches!(session.status, SessionStatus::Interrupted | SessionStatus::Failed) {
+    if !retry
+        && !queue.paused
+        && matches!(
+            session.status,
+            SessionStatus::Interrupted | SessionStatus::Failed
+        )
+    {
         queue.paused_by_failure = session.status == SessionStatus::Failed;
         queue.paused = true;
         queue.paused_by_restart = false;

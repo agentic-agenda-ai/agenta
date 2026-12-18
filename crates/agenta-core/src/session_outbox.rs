@@ -28,7 +28,8 @@ impl Store {
         marker: Option<&mut SessionEvent>,
     ) -> Result<Admission> {
         let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
-        let result = Self::commit_turn_on(&mut tx, session, effect, request, pin_group, marker).await?;
+        let result =
+            Self::commit_turn_on(&mut tx, session, effect, request, pin_group, marker).await?;
         tx.commit().await?;
         Ok(result)
     }

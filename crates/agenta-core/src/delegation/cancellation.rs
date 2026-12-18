@@ -53,8 +53,9 @@ pub async fn cancel_on(
         work.is_open() && work.source_agent_id == spec.lead_agent_id,
         "分工已结案或授权已变更"
     );
+    let source = work.source_session_id.clone();
     let approval = session.pending_approval.clone();
-    let status = session.status.clone();
+    let status = session.status;
     let events = crate::session_recovery::expire_on(
         conn,
         &mut session,
@@ -89,13 +90,32 @@ pub async fn cancel_on(
              OR replace(key,'retry:','') GLOB 'delegation:*')")
         .bind(now.timestamp_millis()).bind(format!("todo:{}", todo.id)).bind(id).execute(&mut *conn).await?;
 
+    // Member replies coalesce by lead. Retain a shared wake if another
+    // outstanding contribution can still need review.
+    sqlx::query(
+        "UPDATE event_queue SET state='cancelled',lease=NULL,lease_until=NULL,finished_at=?1
+        WHERE target=?2 AND kind='start' AND state IN ('ready','leased') AND dispatched_at IS NULL
+        AND key GLOB 'delegation:*' AND json_extract(payload,'$.sessionId')=?3
+        AND NOT EXISTS (SELECT 1 FROM entities WHERE kind='session'
+          AND json_extract(data,'$.todoId')=?4 AND json_extract(data,'$.status')<>'archived'
+          AND json_extract(data,'$.assignment.sourceSessionId')=?3
+          AND json_extract(data,'$.assignment.notifyLead')=1
+          AND json_extract(data,'$.assignment.acceptedAt') IS NULL
+          AND json_extract(data,'$.assignment.cancelledAt') IS NULL)",
+    )
+    .bind(now.timestamp_millis())
+    .bind(format!("todo:{}", todo.id))
+    .bind(source)
+    .bind(&todo.id)
+    .execute(&mut *conn)
+    .await?;
+
     // A shared Todo can have unrelated holds, including the lead's pending review.
     let released = todo.needs_me_reason.as_deref().is_some_and(|r| {
         actions.iter().any(|a| actions::pending_reason(a) == r)
             || approval.as_ref().is_some_and(|a| a.title == r)
             || (status == SessionStatus::WaitingApproval && r == "等待审批")
             || (status == SessionStatus::Failed && r == crate::service::SESSION_FAILED_REASON)
-            || (!events.is_empty() && r.starts_with("等待你的回答"))
     });
     let todo = if released && todo.status == TodoStatus::NeedsMe {
         let mut next = actions::next_pending_reason_on(&mut *conn, &todo.id).await?;

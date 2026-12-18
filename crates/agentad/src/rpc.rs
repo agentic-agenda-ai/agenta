@@ -3507,9 +3507,24 @@ pub(crate) async fn create_scoped_session_locked(
     // If the daemon exits after committing, startup recovery exposes the interrupted session.
     use agenta_core::session_outbox::Admission;
     let admission = if let Some(spec) = replacement {
-        Box::pin(crate::agent_tools::cancellation::replace(state, &spec, &mut session, &effect)).await
+        Box::pin(crate::agent_tools::cancellation::replace(
+            state,
+            &spec,
+            &mut session,
+            &effect,
+        ))
+        .await
     } else {
-        state.store.commit_turn(&mut session, &effect, request.as_ref(), inherited_project_group, None).await
+        state
+            .store
+            .commit_turn(
+                &mut session,
+                &effect,
+                request.as_ref(),
+                inherited_project_group,
+                None,
+            )
+            .await
     };
     let lease = match admission {
         Ok(Admission::Committed(lease, updated)) => {

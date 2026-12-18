@@ -732,8 +732,9 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
             lost_approval.as_ref().map(|a| a.id.as_str()),
         )
         .await?;
-        let was_waiting_for_approval =
-            session.status == SessionStatus::WaitingApproval || lost_approval.is_some() || !expired.is_empty();
+        let was_waiting_for_approval = session.status == SessionStatus::WaitingApproval
+            || lost_approval.is_some()
+            || !expired.is_empty();
         if session.status == SessionStatus::Starting && turn_id.is_none() {
             let caps = session.runtime.capabilities();
             turn_id = if caps.mid_turn_steer {

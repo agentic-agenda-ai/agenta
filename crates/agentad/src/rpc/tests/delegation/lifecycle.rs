@@ -284,3 +284,82 @@ async fn cancellation_requires_lead_local_assignment_and_bounded_reason() {
     assert!(read(&state, &id).await.assignment.unwrap().is_open());
     cleanup(state).await;
 }
+
+#[tokio::test]
+async fn cancellation_expires_native_approval_once_and_drops_last_lead_wake() {
+    let (state, lead, worker) = setup().await;
+    let id = fresh(&state, &lead, &worker).await;
+    let mut member = read(&state, &id).await;
+    member.status = SessionStatus::WaitingApproval;
+    member.pending_approval = Some(Box::new(agenta_protocol::ApprovalRequest {
+        id: "a1".into(),
+        session_id: id.clone(),
+        kind: agenta_protocol::ApprovalKind::Command,
+        title: "Run".into(),
+        detail: String::new(),
+        command: None,
+        cwd: None,
+        options: vec![],
+        elicitation: None,
+        created_at: chrono::Utc::now(),
+    }));
+    state.store.save_session(&member).await.unwrap();
+    automation::enqueue(
+        &state.store,
+        &format!("delegation:{id}:1"),
+        &format!("todo:{}", lead.todo_id.as_ref().unwrap()),
+        "start",
+        &json!({"sessionId":lead.id}),
+    )
+    .await
+    .unwrap();
+    dispatch(
+        &state,
+        "delegation.cancel",
+        Some(json!({"sessionId":lead.id,"assignmentId":id,"reason":"skip"})),
+    )
+    .await
+    .unwrap();
+    let saved = read(&state, &id).await;
+    assert!(saved.pending_approval.is_none());
+    assert_eq!(saved.assignment.unwrap().taken_over_by_lead, Some(false));
+    let events = state.store.list_events(&id, None).await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.kind == SessionEventKind::ApprovalResolved
+                && e.data.as_ref().unwrap()["approvalId"] == "a1")
+            .count(),
+        1
+    );
+    let wakes: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM event_queue WHERE state='ready' AND key GLOB 'delegation:*'",
+    )
+    .fetch_one(state.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(wakes, 0);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn lead_retry_respects_manual_pause_and_pending_question() {
+    let (state, lead, worker) = setup().await;
+    let id = fresh(&state, &lead, &worker).await;
+    fail_assignment(&state, &id).await;
+    steer(&state, &lead, &id).await.unwrap();
+    crate::conversation_queue::pause(&state, &id).await.unwrap();
+    assert!(retry(&state, &lead.id, &id).await.is_err());
+    let other = fresh(&state, &lead, &worker).await;
+    dispatch(
+        &state,
+        "session.askUser",
+        Some(json!({"sessionId":other,"question":"Which?"})),
+    )
+    .await
+    .unwrap();
+    fail_assignment(&state, &other).await;
+    assert!(retry(&state, &lead.id, &other).await.is_err());
+    assert!(!state.runtime_manager.is_running(&other).await);
+    cleanup(state).await;
+}

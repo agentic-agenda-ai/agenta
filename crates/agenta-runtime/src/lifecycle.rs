@@ -31,6 +31,7 @@ fn running_command_item_id(event: &SessionEvent) -> Option<&str> {
 #[derive(Default)]
 struct Activity {
     retired: bool,
+    interactions_settled: bool,
     preparing: bool,
     emitted: u64,
     applied: u64,
@@ -63,7 +64,8 @@ pub struct RuntimeEvent {
 
 impl RuntimeEvent {
     pub fn is_retired(&self) -> bool {
-        !self.survives_retire && self.activity.lock().unwrap().retired
+        let activity = self.activity.lock().unwrap();
+        activity.retired && (!self.survives_retire || activity.interactions_settled)
     }
 
     pub fn projects_current_turn(&self) -> bool {
@@ -703,6 +705,13 @@ impl RuntimeEvents {
         true
     }
 
+    // A caller that already persisted expiry must also fence any queued
+    // resolution. A reused session can have identical native interaction IDs.
+    pub(crate) fn retire_after_expiry(&self) {
+        self.activity.lock().unwrap().interactions_settled = true;
+        self.retire();
+    }
+
     pub(crate) fn retire(&self) {
         if self.activity.lock().unwrap().retired {
             return;
@@ -1114,6 +1123,18 @@ mod tests {
         third.applied();
         assert!(target_rx.try_recv().is_err());
         assert!(events.settled());
+    }
+
+    #[test]
+    fn retirement_after_persisted_expiry_fences_late_resolution() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let events = RuntimeEvents::new(tx, false, false);
+        events.send(SessionEvent::new("s", 0, SessionEventKind::ApprovalRequested)
+            .data(serde_json::json!({"id":"approval", "title":"Run"})));
+        rx.try_recv().unwrap().applied();
+        events.expire_interactions("expired");
+        events.retire_after_expiry();
+        assert!(rx.try_recv().unwrap().is_retired());
     }
 
     #[test]
