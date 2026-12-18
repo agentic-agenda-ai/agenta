@@ -33,10 +33,6 @@ export function readInteraction(value: unknown): InteractionMeta | undefined {
   return { id, durability, state: raw.state, ...(outcome ? { outcome } : {}) };
 }
 
-export function interactionResolved(event: SessionEvent): boolean {
-  return readInteraction(event.data)?.state === "resolved";
-}
-
 export function interactionStatusInEvents(
   events: readonly SessionEvent[] | undefined,
   sessionId: string | undefined,
