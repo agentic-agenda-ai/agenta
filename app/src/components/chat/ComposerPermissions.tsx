@@ -30,9 +30,11 @@ const KNOWN_ICON_BY_VALUE: Record<string, ComponentType<SVGProps<SVGSVGElement>>
   default: LockIcon,
   "accept-edits": PenLineIcon,
   "auto-accept-edits": PenLineIcon,
+  "workspace-write": PenLineIcon,
   "approve-for-me": ShieldCheckIcon,
   auto: ShieldCheckIcon,
   "full-access": ShieldOffIcon,
+  "danger-full-access": ShieldOffIcon,
   never: ShieldOffIcon,
 };
 
@@ -46,6 +48,7 @@ export function ComposerPermissionsSection({
   options,
   hint,
   notice,
+  locked = false,
   onChange,
 }: {
   title?: string;
@@ -53,6 +56,7 @@ export function ComposerPermissionsSection({
   options: readonly PermissionOptionItem[];
   hint?: string;
   notice?: string;
+  locked?: boolean;
   onChange: (value: string) => void;
 }) {
   const [previewMode, setPreviewMode] = useState<string | null>(null);
@@ -61,16 +65,17 @@ export function ComposerPermissionsSection({
   const hintId = hint ? `${descriptionId}-hint` : undefined;
 
   return (
-    <div data-composer-permissions="" className="grid w-72 gap-1.5 px-2 py-1.5">
+    <div data-composer-permissions="" data-permission-locked={locked ? "" : undefined} className="grid w-72 gap-1.5 px-2 py-1.5">
       <div className="font-medium text-muted-foreground text-xs">{title ?? t("权限")}</div>
       {hint ? <p id={hintId} className="text-muted-foreground text-xs leading-4">{hint}</p> : null}
       {notice ? <p data-permission-restriction="" className="text-warning-foreground text-xs leading-4">{notice}</p> : null}
       <MenuPrimitive.RadioGroup
         aria-label={title ?? t("权限")}
         aria-describedby={hintId}
+        aria-disabled={locked || undefined}
         value={value}
         onValueChange={(nextValue: string) => {
-          if (nextValue !== value) onChange(nextValue);
+          if (!locked && nextValue !== value) onChange(nextValue);
         }}
         className="flex rounded-lg bg-input/40 p-0.5"
         onKeyDown={(event) => {
@@ -92,7 +97,7 @@ export function ComposerPermissionsSection({
             <MenuPrimitive.RadioItem
               key={option.value}
               value={option.value}
-              disabled={option.disabled}
+              disabled={locked || option.disabled}
               label={option.label}
               aria-label={option.label}
               aria-describedby={`${descriptionId}-${option.value}`}
@@ -146,11 +151,11 @@ export function ComposerPermissionsSection({
             data-permission-preview={shown ? undefined : ""}
             className={cn(
               "col-start-1 row-start-1 text-muted-foreground",
-              value === "default" ? "text-sm" : "text-xs leading-4",
+              value === "default" || locked ? "text-sm" : "text-xs leading-4",
               shown && "invisible",
             )}
           >
-            {value === "default" ? t("默认") : t("当前权限未记录，请选择权限。")}
+            {locked ? t("权限未记录") : value === "default" ? t("默认") : t("当前权限未记录，请选择权限。")}
           </span>
         )}
       </div>
@@ -168,6 +173,7 @@ export function ComposerPermissionsMenu({
   tooltip,
   hint,
   notice,
+  locked = false,
   variant = "context",
   className,
   onChange,
@@ -181,12 +187,13 @@ export function ComposerPermissionsMenu({
   tooltip?: string;
   hint?: string;
   notice?: string;
+  locked?: boolean;
   variant?: "context" | "picker-footer";
   className?: string;
   onChange: (value: string) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const SelectedIcon = iconForPermissionMode(value);
+  const SelectedIcon = locked ? LockIcon : iconForPermissionMode(value);
   const currentOption = options.find((option) => option.value === value);
   const details = [hint, notice].filter(Boolean).join(" · ");
   const effectiveTooltip = disabled
@@ -205,7 +212,9 @@ export function ComposerPermissionsMenu({
           type="button"
           data-composer-permissions-trigger=""
           data-mode={value}
-          aria-label={[title, selectedLabel !== title && selectedLabel].filter(Boolean).join(" ")}
+          data-locked={locked ? "" : undefined}
+          title={locked ? (hint ?? notice) : undefined}
+          aria-label={[title, selectedLabel !== title && selectedLabel, locked ? t("已锁定") : ""].filter(Boolean).join(" ")}
           className={cn(
             variant === "picker-footer"
               ? "ms-auto flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground outline-none hover:bg-foreground/[0.09] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset data-popup-open:bg-foreground/[0.09] data-popup-open:text-foreground disabled:pointer-events-none disabled:opacity-50"
@@ -250,6 +259,7 @@ export function ComposerPermissionsMenu({
           options={options}
           hint={hint}
           notice={notice}
+          locked={locked}
           onChange={(nextValue) => {
             onChange(nextValue);
             setOpen(false);

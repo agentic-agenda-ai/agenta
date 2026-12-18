@@ -1,6 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { AcpOptionSelection, Agent, ConversationCatalogParams, RuntimeKind, Session, SessionEvent } from "../protocol";
-import { nativeReconnectBlockedReason, isElevatedMode, NATIVE_FULL_ACCESS } from "../lib/antigravityPermissions";
+import {
+  DSH_LAUNCH_PERMISSION,
+  dshLaunchPermissionLockedReason,
+  isDshLaunchPermissionOption,
+  isElevatedMode,
+  mergeDshLaunchChoices,
+  NATIVE_FULL_ACCESS,
+  nativeReconnectBlockedReason,
+} from "../lib/antigravityPermissions";
 import { useApp } from "../state";
 
 export type NativeCommand = { name: string; description: string; inputHint?: string };
@@ -12,6 +20,8 @@ export type NativeOption = {
   description?: string;
   currentValue?: string;
   choices: Array<{ value: string; name: string; description?: string; disabled?: boolean }>;
+  locked?: boolean;
+  lockedReason?: string;
 };
 export type NativeCatalog = {
   status: "ready" | "unavailable" | "unsupported";
@@ -62,6 +72,48 @@ function hasAuthorizedLaunchMode(options: readonly AcpOptionSelection[] | null |
     && options.every((selection) => selection.value === NATIVE_FULL_ACCESS || !looksLikeOtherMode(selection));
 }
 
+function prepareDshLaunchOption(
+  rawOptions: readonly NativeOption[],
+  catalog: NativeCatalog | undefined,
+  session: Session | undefined,
+  agentDefaultMode: string | null | undefined,
+): NativeOption | undefined {
+  const catalogLaunch = catalog?.options?.find(isDshLaunchPermissionOption);
+  const rawLaunch = rawOptions.find(isDshLaunchPermissionOption);
+  const recorded = session?.acpOptions?.find((selection) => selection.configId === DSH_LAUNCH_PERMISSION)?.value;
+  if (!catalogLaunch && !rawLaunch && !recorded) return undefined;
+  if (!session && !catalogLaunch && !rawLaunch) return undefined;
+  const source = rawLaunch ?? catalogLaunch;
+  const choices = mergeDshLaunchChoices(source?.choices);
+  const name = source?.name?.trim() || "权限";
+  if (!session) {
+    const previewMode = agentDefaultMode && !isElevatedMode(agentDefaultMode)
+      && choices.some((choice) => choice.value === agentDefaultMode) ? agentDefaultMode : undefined;
+    return {
+      id: DSH_LAUNCH_PERMISSION,
+      category: "mode",
+      name,
+      currentValue: previewMode ?? source?.currentValue,
+      choices,
+    };
+  }
+  if (recorded && !choices.some((choice) => choice.value === recorded)) {
+    choices.push({ value: recorded, name: recorded });
+  }
+  return {
+    id: DSH_LAUNCH_PERMISSION,
+    category: "mode",
+    name,
+    // An existing session only trusts the selection recorded at creation.
+    // Catalog defaults describe a new conversation and must not masquerade
+    // as the active launch permission of an older session.
+    currentValue: recorded,
+    choices,
+    locked: true,
+    lockedReason: dshLaunchPermissionLockedReason(Boolean(recorded)),
+  };
+}
+
 export function useAcpConversation(
   session: Session | undefined, agent: Agent | undefined, events: SessionEvent[] | undefined,
   workspaceId: string | undefined, todoId: string | undefined, groupId: string | undefined, connected: boolean,
@@ -99,6 +151,10 @@ export function useAcpConversation(
     }
   }, [events, session?.id, runtime]);
   const hasReportedOptions = Boolean(session && reportedOptions?.length);
+  // A session that recorded a real ACP mode must never be treated as an old
+  // DSH session missing its launch permission.
+  const sessionRealMode = Boolean(session?.acpOptions?.some((selection) =>
+    selection.configId !== DSH_LAUNCH_PERMISSION && looksLikeOtherMode(selection)));
   const sessionLaunchFullAccess = hasAuthorizedLaunchMode(session?.acpOptions);
   // Reconnecting launch-time full access requires the live session to have
   // reported its own real `mode` selector, not just a catalog probe.
@@ -112,16 +168,39 @@ export function useAcpConversation(
     ? nativeReconnectBlockedReason(session, hasPendingQuestion, reportedModeSelectorReady)
     : undefined;
   const nativeOptions = useMemo(() => {
-    const rawOptions = (hasReportedOptions ? reportedOptions : undefined) ?? catalog?.options ?? [];
+    let rawOptions = (hasReportedOptions ? reportedOptions : undefined) ?? catalog?.options ?? [];
     if (runtime !== "antigravity" && runtime !== "dsh") return rawOptions;
     const catalogMode = catalog?.options?.find((entry) => entry.category === "mode");
+    // An Agent default only belongs to its own runtime. A cross-runtime draft
+    // switched to DSH must not inherit another runtime's saved default.
+    const agentDefaultMode = agent?.runtime === runtime
+      ? runtime === "antigravity"
+        ? agent?.antigravityPermissionMode
+        : runtime === "dsh" ? agent?.dshPermissionMode : undefined
+      : undefined;
+    if (runtime === "dsh") {
+      const catalogRealMode = Boolean(catalog?.options?.some((entry) =>
+        entry.category === "mode" && !isDshLaunchPermissionOption(entry)));
+      const hasRealMode = sessionRealMode || catalogRealMode || rawOptions.some((entry) =>
+        entry.category === "mode" && !isDshLaunchPermissionOption(entry));
+      if (hasRealMode) {
+        // A real ACP mode stays dynamic; a launch preset must not shadow it.
+        rawOptions = rawOptions.filter((entry) => !isDshLaunchPermissionOption(entry));
+      } else {
+        const launch = prepareDshLaunchOption(rawOptions, catalog, session, agentDefaultMode);
+        if (launch) {
+          const index = rawOptions.findIndex(isDshLaunchPermissionOption);
+          rawOptions = index >= 0
+            ? rawOptions.map((entry, entryIndex) => entryIndex === index ? launch : entry)
+            : [...rawOptions, launch];
+        }
+      }
+    }
     return rawOptions.map((option) => {
       if (option.category !== "mode") return option;
+      if (runtime === "dsh" && isDshLaunchPermissionOption(option)) return option;
       let choices = option.choices.map((choice) => ({ ...choice }));
       if (!session) {
-        const agentDefaultMode = runtime === "antigravity"
-          ? agent?.antigravityPermissionMode
-          : runtime === "dsh" ? agent?.dshPermissionMode : undefined;
         const previewMode = agentDefaultMode && !isElevatedMode(agentDefaultMode)
           && choices.some((choice) => choice.value === agentDefaultMode) ? agentDefaultMode : undefined;
         if (previewMode) return { ...option, currentValue: previewMode, choices };
@@ -161,7 +240,8 @@ export function useAcpConversation(
       return { ...option, currentValue, choices };
     });
   }, [reportedOptions, hasReportedOptions, catalog?.options, runtime, session, reportedPermissionMode, reconnectBlockedReason,
-    sessionLaunchFullAccess, reportedModeSelectorReady, agent?.antigravityPermissionMode, agent?.dshPermissionMode]);
+    sessionLaunchFullAccess, reportedModeSelectorReady, sessionRealMode,
+    agent?.runtime, agent?.antigravityPermissionMode, agent?.dshPermissionMode]);
   const remembered = useMemo(() => {
     return supported && workspaceId && !preferAgentPreset
       ? readChoicePreferences<Preferences>(projectKey) ?? {} : {};
@@ -180,7 +260,7 @@ export function useAcpConversation(
   });
   const mode = nativeOptions.find((option) => option.category === "mode");
   const reportedModeOverrides = Boolean(
-    mode && reportedPermissionMode
+    mode && !mode.locked && reportedPermissionMode
     && (!sessionLaunchFullAccess || reportedPermissionMode === NATIVE_FULL_ACCESS)
     && mode.choices.some((choice) => choice.value === reportedPermissionMode),
   );
@@ -193,8 +273,13 @@ export function useAcpConversation(
 
   // Existing Antigravity sessions also need the catalog's real choices to know
   // whether the runtime can reconnect the original conversation with launch-time
-  // full access. DSH keeps its existing lazy fetch.
-  const shouldFetchCatalog = supported && (!session || runtime === "antigravity" || (events !== undefined && !reportedOptions?.length));
+  // full access. DSH fetches lazily when no real ACP mode was reported so it can
+  // learn whether native launch presets are available.
+  const reportedRealMode = Boolean(reportedOptions?.some((entry) =>
+    entry.category === "mode" && !isDshLaunchPermissionOption(entry)));
+  const shouldFetchCatalog = supported && (!session
+    || runtime === "antigravity"
+    || (events !== undefined && (runtime === "dsh" ? !reportedRealMode && !sessionRealMode : !reportedOptions?.length)));
   useEffect(() => {
     if (!shouldFetchCatalog || !agentId || !connected) return;
     let active = true;
@@ -238,7 +323,7 @@ export function useAcpConversation(
   async function chooseOption(configId: string, value: string) {
     if (session && pendingRef.current === session.id) return false;
     const option = nativeOptions.find((entry) => entry.id === configId);
-    if (!option || option.category === "model"
+    if (!option || option.category === "model" || (session && option.locked)
       || !option.choices.some((choice) => choice.value === value && !choice.disabled)) return false;
     if (session && choices.some((choice) => choice.configId === configId && choice.value === value)) return true;
     const next = [...choices.filter((choice) => choice.configId !== configId), { configId, value }];

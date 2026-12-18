@@ -28,14 +28,25 @@ function installFixture() {
         permissions: { canWrite: true, canRunCommands: true, canNetwork: true, allowedMachines: ["local"] } },
       { id: "antigravity-agent", name: "Antigravity developer", runtime: "antigravity", model: "gemini-4-neon", effort: "high",
         permissions: { canWrite: true, canRunCommands: true, canNetwork: true, allowedMachines: ["local"] } },
+      { id: "dsh-agent", name: "DSH developer", runtime: "dsh", model: "dsh-fast", effort: "medium",
+        title: "DSH engineer", description: "Fixture DSH agent", color: "#30d158",
+        approvalReviewer: "user", systemPrompt: "", skills: [], skillIsolation: false,
+        inheritGlobalMemory: true, bot: null,
+        permissions: { canWrite: true, canRunCommands: true, canNetwork: true, allowedMachines: ["local"] } },
     ],
     groups: [
       { id: "team", leadAgentId: "member", allowedWorkspaceIds: ["repo"],
         permissions: { canWrite: true, canRunCommands: true, canNetwork: true } },
       { id: "antigravity-team", leadAgentId: "antigravity-agent", allowedWorkspaceIds: ["repo"],
         permissions: { canWrite: true, canRunCommands: true, canNetwork: true } },
+      { id: "dsh-team", leadAgentId: "dsh-agent", allowedWorkspaceIds: ["repo"],
+        permissions: { canWrite: true, canRunCommands: true, canNetwork: true } },
     ],
-    memberships: [{ groupId: "team", agentId: "secondary" }], workspaces: [workspace], inbox: [], routines: [], memories: [],
+    memberships: [
+      { groupId: "team", agentId: "secondary", extraSkills: [] },
+      { groupId: "team", agentId: "dsh-agent", extraSkills: [] },
+    ],
+    workspaces: [workspace], inbox: [], routines: [], memories: [],
     runtimes: [{
       kind: "codex", name: "Codex", available: true, adapterReady: true, loggedIn: true, capabilities: { images: true },
       models: [
@@ -48,6 +59,11 @@ function installFixture() {
       models: [
         { id: "gemini-4-neon", name: "Gemini 4 Neon", efforts: ["low", "medium", "high", "xhigh"], defaultEffort: "high", isDefault: true },
         { id: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)", efforts: ["low", "medium", "high", "xhigh"], defaultEffort: "high" },
+      ],
+    }, {
+      kind: "dsh", name: "DSH", available: true, adapterReady: true, loggedIn: true, capabilities: { images: true },
+      models: [
+        { id: "dsh-fast", name: "DeepSeek-V4.1-Flash", efforts: ["max"], defaultEffort: "max", isDefault: true },
       ],
     }],
     machines: [], sources: [], todos: [{ id: "todo", status: "in_progress", title: "Original Todo", updatedAt: at }],
@@ -85,6 +101,7 @@ function installFixture() {
     fileFailure: false, clipboard: "", clipboardBlocked: false,
     permissionPresets: ["ask-for-approval", "auto-accept-edits", "approve-for-me", "full-access"],
     acpModeChoices: [...nativeAntigravityModes],
+    dshLaunchPermission: null,
     setModelFast(modelId, codexFast) {
       const model = snapshot.runtimes.find((entry) => entry.kind === "codex")?.models.find((entry) => entry.id === modelId);
       if (!model) return;
@@ -133,6 +150,12 @@ function installFixture() {
       fixture.update = (change) => {
         Object.assign(project, change, { updatedAt: new Date(Date.parse(at) + ++fixture.lastSequence * 1000).toISOString() });
         emit({ type: "sessionUpserted", session: project });
+      };
+      fixture.updateAgent = (agentId, changes) => {
+        const agent = snapshot.agents.find((entry) => entry.id === agentId);
+        if (!agent) return;
+        Object.assign(agent, changes);
+        emit({ type: "agentUpserted", agent });
       };
       fixture.resyncHistory = () => emit({ type: "toast", message: "事件积压，刷新会话", level: "warning" });
       fixture.event = (kind, data, extra, publish = true, sessionId = project.id) => {
@@ -195,36 +218,68 @@ function installFixture() {
           ? [{ name: "draftfile.md", dir: "notes", path: "notes/draftfile.md" }] : []);
         case "runtime.codexCommands": return respond([{ name: "compact", description: "Compact the current context" }]);
         case "runtime.codexPermissionPresets": return respond(params.sessionId === other.id ? [] : fixture.permissionPresets);
-        case "runtime.conversationCatalog": return respond({
-          status: "ready",
-          modelChoices: [
-            { id: "gemini-4-neon", name: "Gemini 4 Neon" },
-            { id: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
-          ],
-          modelChoiceId: "gemini-4-neon",
-          commands: [],
-          options: [
-            {
-              id: "thought_level",
-              category: "thought_level",
-              name: "Thinking Level",
-              currentValue: "high",
-              choices: [
-                { value: "low", name: "Low" },
-                { value: "medium", name: "Medium" },
-                { value: "high", name: "High" },
-                { value: "xhigh", name: "Extra" },
+        case "runtime.conversationCatalog": {
+          const requestedAgent = snapshot.agents.find((entry) => entry.id === params.agentId);
+          const requestedRuntime = params.runtimeOverride ?? requestedAgent?.runtime;
+          if (requestedRuntime === "dsh") {
+            const overrideChangedRuntime = Boolean(params.runtimeOverride && params.runtimeOverride !== requestedAgent?.runtime);
+            const agentDefault = overrideChangedRuntime ? undefined : requestedAgent?.dshPermissionMode;
+            const launch = fixture.dshLaunchPermission;
+            const currentValue = ["read-only", "workspace-write", "danger-full-access"].includes(agentDefault)
+              ? agentDefault : launch?.currentValue ?? "workspace-write";
+            return respond({
+              status: "ready",
+              modelChoices: [{ id: "dsh-fast", name: "DeepSeek-V4.1-Flash" }],
+              modelChoiceId: "dsh-fast",
+              commands: [],
+              options: [
+                { id: "model", category: "model", name: "Model", currentValue: "dsh-fast",
+                  choices: [{ value: "dsh-fast", name: "DeepSeek-V4.1-Flash" }] },
+                { id: "reasoning_effort", category: "thought_level", name: "Reasoning effort", currentValue: "max",
+                  choices: [{ value: "max", name: "Max" }] },
+                ...(launch ? [{
+                  id: "dsh-launch-permission", category: "mode", name: "权限",
+                  currentValue,
+                  choices: launch.choices ?? [
+                    { value: "read-only", name: "只读" },
+                    { value: "workspace-write", name: "工作区访问" },
+                    { value: "danger-full-access", name: "完全访问" },
+                  ],
+                }] : []),
               ],
-            },
-            {
-              id: "mode",
-              category: "mode",
-              name: "Mode",
-              currentValue: "default",
-              choices: fixture.acpModeChoices,
-            },
-          ],
-        });
+            });
+          }
+          return respond({
+            status: "ready",
+            modelChoices: [
+              { id: "gemini-4-neon", name: "Gemini 4 Neon" },
+              { id: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+            ],
+            modelChoiceId: "gemini-4-neon",
+            commands: [],
+            options: [
+              {
+                id: "thought_level",
+                category: "thought_level",
+                name: "Thinking Level",
+                currentValue: "high",
+                choices: [
+                  { value: "low", name: "Low" },
+                  { value: "medium", name: "Medium" },
+                  { value: "high", name: "High" },
+                  { value: "xhigh", name: "Extra" },
+                ],
+              },
+              {
+                id: "mode",
+                category: "mode",
+                name: "Mode",
+                currentValue: "default",
+                choices: fixture.acpModeChoices,
+              },
+            ],
+          });
+        }
         case "runtime.conversationSkills": return respond([
           { name: "fixture-skill", description: "An installed skill", path: "/skills/fixture-skill/SKILL.md",
             aliasPath: "/home/demo/.codex/skills/fixture-skill/SKILL.md" },
@@ -236,6 +291,7 @@ function installFixture() {
             + "## 使用步骤\n\n1. 确认区域和服务名称。\n2. 选择需要检查的时间范围。\n3. 对照请求 ID 检查日志。\n\n"
             + "## 输出\n\n汇总关键时间点，附上对应的日志链接。",
         });
+        case "spaceWorker.list": return respond([]);
         case "session.getApprovalReviewer": return respond("user");
         case "session.configurePermissions": {
           const policy = params.mode === "full-access" ? "never" : params.mode === "ask-for-approval" ? "untrusted" : "on-request";
@@ -2812,7 +2868,7 @@ async function run() {
     assert.equal(await page((history) => document.querySelector(history).querySelectorAll(".work-tool").length, history), 3);
     log("CONV-TOOL-LIVE-FAILURE-COPY");
 
-    // CONV-DSH-PERMISSIONS: DSH only exposes a permission menu when the runtime reports a native mode.
+    // CONV-DSH-PERMISSIONS: DSH without a native mode or launch preset support exposes no permission menu.
     await click("nav button", "project");
     const dshOptions = [
       {
@@ -2851,6 +2907,380 @@ async function run() {
     });
     await shows('.composer-footer-permission[data-mode="accept-edits"]:enabled', "自动接受编辑");
     log("CONV-DSH-PERMISSIONS");
+
+    // CONV-DSH-LAUNCH-DRAFT: native DSH launch presets keep Agent defaults,
+    // explicit draft selections and workspace defaults distinct, enforce
+    // permission ceilings, and do not leak full access across runtimes.
+    const originalAgModes = await page(() => window.fixture.acpModeChoices);
+    await page(() => {
+      window.fixture.dshLaunchPermission = { currentValue: "workspace-write" };
+      localStorage.removeItem("agenta.acp.default:dsh:dsh-agent:repo");
+      localStorage.removeItem("agenta.acp.default:dsh:member:repo");
+      localStorage.removeItem("agenta.workspace.targetDefault:dsh-agent:repo");
+      localStorage.removeItem("agenta.workspace.targetDefault:member:repo");
+    });
+    const openFooterPermissions = async () => {
+      await click(".composer-footer-permission");
+      await exists("[data-composer-permissions] [role=menuitemradio]");
+    };
+    const footerPermissionLabels = () => page(() => [...document.querySelectorAll("[data-composer-permissions] [role=menuitemradio]")]
+      .map((item) => ({
+        label: item.getAttribute("aria-label"),
+        disabled: item.getAttribute("aria-disabled") === "true" || item.hasAttribute("data-disabled"),
+      })));
+    const chooseFooterPermission = async (label) => {
+      await openFooterPermissions();
+      await until((label) => {
+        const item = [...document.querySelectorAll("[data-composer-permissions] [role=menuitemradio]")]
+          .find((entry) => entry.getAttribute("aria-label") === label);
+        if (!item || item.getAttribute("aria-disabled") === "true" || item.hasAttribute("data-disabled")) return false;
+        item.click();
+        return true;
+      }, label);
+      await until(() => !document.querySelector("[data-composer-permissions]"));
+    };
+    const createDraftSession = async (prompt) => {
+      const before = await count("session.create");
+      await fill(field, prompt);
+      await click(".composer-send-actions .send-button");
+      await until((n) => window.fixture.calls.filter((call) => call.method === "session.create").length > n, before);
+      const created = await lastCall("session.create");
+      await until(() => !document.querySelector(".composer-shell--standalone > .todo-conversation-status")?.innerText.includes("发送中"));
+      return created;
+    };
+    await click("nav button", "dsh-draft");
+    await shows('.composer-footer-permission[data-mode="workspace-write"]:enabled', "工作区访问");
+    await openFooterPermissions();
+    const dshDraftOptions = await footerPermissionLabels();
+    assert.deepEqual(dshDraftOptions.map((item) => item.label), ["只读模式", "工作区访问", "完全访问"]);
+    assert.equal(dshDraftOptions.some((item) => item.disabled), false);
+    await press("Escape");
+    await until(() => !document.querySelector("[data-composer-permissions]"));
+    const dshDefaultCreate = await createDraftSession("Use the DSH runtime default");
+    assert.equal(dshDefaultCreate.agentId, "dsh-agent");
+    assert.equal(dshDefaultCreate.runtimeOverride, undefined);
+    assert.equal(dshDefaultCreate.acpOptions, undefined,
+      "a runtime default must not be written as an explicit session override");
+    await chooseFooterPermission("只读模式");
+    await shows('.composer-footer-permission[data-mode="read-only"]:enabled', "只读模式");
+    const dshReadOnlyCreate = await createDraftSession("Use DSH read only once");
+    assert.deepEqual(dshReadOnlyCreate.acpOptions, [{ configId: "dsh-launch-permission", value: "read-only" }]);
+    await chooseFooterPermission("完全访问");
+    await shows('.composer-footer-permission[data-mode="danger-full-access"]:enabled', "完全访问");
+    const dshFullCreate = await createDraftSession("Use DSH full access once");
+    assert.deepEqual(dshFullCreate.acpOptions, [{ configId: "dsh-launch-permission", value: "danger-full-access" }]);
+    await click(".composer-model-trigger");
+    await until(() => Boolean(document.querySelector(".composer-model-picker:popover-open")));
+    await click(".composer-model-picker .picker-footer-action", "设为工作区默认");
+    await until(() => localStorage.getItem("agenta.acp.default:dsh:dsh-agent:repo") !== null);
+    const savedDshDefault = await page(() => JSON.parse(localStorage.getItem("agenta.acp.default:dsh:dsh-agent:repo")));
+    assert.equal(JSON.stringify(savedDshDefault).includes("danger-full-access"), false,
+      "full access must never be saved into project preferences");
+    await closeModelPicker();
+    await click("nav button", "other");
+    await click("nav button", "dsh-draft");
+    await shows('.composer-footer-permission[data-mode="workspace-write"]:enabled', "工作区访问");
+    await page(() => localStorage.setItem("agenta.acp.default:dsh:dsh-agent:repo", JSON.stringify({
+      model: "dsh-fast",
+      options: [{ configId: "dsh-launch-permission", value: "danger-full-access" }],
+    })));
+    await click("nav button", "other");
+    await click("nav button", "dsh-draft");
+    await shows('.composer-footer-permission[data-mode="workspace-write"]:enabled', "工作区访问");
+    const dshInheritedCreate = await createDraftSession("Ignore inherited DSH full access");
+    assert.equal(dshInheritedCreate.acpOptions, undefined,
+      "an old project preference must not restore full access");
+    await page(() => window.fixture.updateAgent("dsh-agent", {
+      permissions: { canWrite: false, canRunCommands: true, canNetwork: true, allowedMachines: ["local"] },
+    }));
+    await settleUi();
+    await until(() => Boolean(document.querySelector('.composer-footer-permission[data-mode="workspace-write"]')));
+    await openFooterPermissions();
+    const dshNoWriteOptions = await footerPermissionLabels();
+    assert.deepEqual(dshNoWriteOptions.map((item) => item.label), ["只读模式", "工作区访问", "完全访问"]);
+    assert.equal(dshNoWriteOptions.find((item) => item.label === "只读模式").disabled, false);
+    assert.equal(dshNoWriteOptions.find((item) => item.label === "工作区访问").disabled, true);
+    assert.equal(dshNoWriteOptions.find((item) => item.label === "完全访问").disabled, true);
+    await press("Escape");
+    await until(() => !document.querySelector("[data-composer-permissions]"));
+    await page(() => window.fixture.updateAgent("dsh-agent", {
+      permissions: { canWrite: true, canRunCommands: false, canNetwork: true, allowedMachines: ["local"] },
+    }));
+    await settleUi();
+    await openFooterPermissions();
+    const dshNoCommandsOptions = await footerPermissionLabels();
+    assert.equal(dshNoCommandsOptions.find((item) => item.label === "工作区访问").disabled, false);
+    assert.equal(dshNoCommandsOptions.find((item) => item.label === "完全访问").disabled, true);
+    await press("Escape");
+    await until(() => !document.querySelector("[data-composer-permissions]"));
+    await page(() => window.fixture.updateAgent("dsh-agent", {
+      permissions: { canWrite: true, canRunCommands: true, canNetwork: false, allowedMachines: ["local"] },
+    }));
+    await settleUi();
+    await openFooterPermissions();
+    const dshNoNetworkOptions = await footerPermissionLabels();
+    assert.equal(dshNoNetworkOptions.find((item) => item.label === "工作区访问").disabled, false);
+    assert.equal(dshNoNetworkOptions.find((item) => item.label === "完全访问").disabled, true);
+    await press("Escape");
+    await until(() => !document.querySelector("[data-composer-permissions]"));
+    await page(() => window.fixture.updateAgent("dsh-agent", {
+      permissions: { canWrite: true, canRunCommands: true, canNetwork: true, allowedMachines: ["local"] },
+    }));
+    await settleUi();
+    log("CONV-DSH-LAUNCH-DRAFT");
+
+    // CONV-DSH-LAUNCH-CROSS-RUNTIME: switching a draft to DSH drops another
+    // runtime's full-access selection, and switching away from DSH drops its
+    // launch selection instead of forwarding it to Codex.
+    await page(() => {
+      window.fixture.dshLaunchPermission = { currentValue: "read-only" };
+      window.fixture.acpModeChoices = [
+        { value: "default", name: "Default" },
+        { value: "accept-edits", name: "Accept edits" },
+        { value: "native-full-access", name: "完全访问" },
+      ];
+    });
+    await click("nav button", "draft");
+    await click(".composer-model-trigger");
+    await until(() => Boolean(document.querySelector(".composer-model-picker:popover-open")));
+    await click('.composer-model-picker [role="tab"][aria-label="Antigravity"]');
+    await click(".picker-model-row [role=option] .picker-model-name", "Gemini 4 Neon");
+    await until(() => Boolean(document.querySelector('.composer-model-picker__footer [data-composer-permissions-trigger][data-mode="default"]')));
+    await click(".composer-model-picker__footer [data-composer-permissions-trigger]");
+    await click('[data-composer-permissions] [role="menuitemradio"][aria-label="完全访问"]');
+    await until(() => !document.querySelector("[data-composer-permissions]"));
+    await until(() => document.querySelector('.composer-model-picker__footer [data-composer-permissions-trigger]')
+      ?.getAttribute("data-mode") === "native-full-access");
+    await click('.composer-model-picker [role="tab"][aria-label="DSH"]');
+    await click(".picker-model-row [role=option] .picker-model-name", "DeepSeek-V4.1-Flash");
+    await until(() => Boolean(document.querySelector('.composer-model-picker__footer [data-composer-permissions-trigger][data-mode="read-only"]')));
+    await shows('.composer-model-picker__footer [data-composer-permissions-trigger]', "只读模式");
+    await click(".composer-model-picker__footer [data-composer-permissions-trigger]");
+    const crossRuntimeOptions = await footerPermissionLabels();
+    assert.deepEqual(crossRuntimeOptions.map((item) => item.label), ["只读模式", "工作区访问", "完全访问"]);
+    assert.equal(crossRuntimeOptions.some((item) => item.label === "完全访问" && item.disabled === false), true);
+    await press("Escape");
+    await until(() => !document.querySelector("[data-composer-permissions]"));
+    await closeModelPicker();
+    const dshFromAntigravity = await createDraftSession("Switch from Antigravity to DSH");
+    assert.equal(dshFromAntigravity.runtimeOverride, "dsh");
+    assert.equal(dshFromAntigravity.acpOptions, undefined,
+      "another runtime's full access must not become a DSH launch override");
+    assert.equal(JSON.stringify(dshFromAntigravity).includes("native-full-access"), false);
+    await click(".composer-model-trigger");
+    await until(() => Boolean(document.querySelector(".composer-model-picker:popover-open")));
+    await click('.composer-model-picker [role="tab"][aria-label="DSH"]');
+    await click(".picker-model-row [role=option] .picker-model-name", "DeepSeek-V4.1-Flash");
+    await until(() => Boolean(document.querySelector('.composer-model-picker__footer [data-composer-permissions-trigger][data-mode="read-only"]')));
+    await closeModelPicker();
+    await chooseFooterPermission("完全访问");
+    await shows('.composer-footer-permission[data-mode="danger-full-access"]:enabled', "完全访问");
+    await click(".composer-model-trigger");
+    await until(() => Boolean(document.querySelector(".composer-model-picker:popover-open")));
+    await click('.composer-model-picker [role="tab"][aria-label="Codex"]');
+    await click(".picker-model-row [role=option] .picker-model-name", "Fixture model");
+    await closeModelPicker();
+    const codexFromDsh = await createDraftSession("Switch from DSH to Codex");
+    assert.equal(codexFromDsh.runtimeOverride, undefined);
+    assert.equal(codexFromDsh.acpOptions, undefined,
+      "a DSH launch override must not be forwarded to Codex");
+    assert.equal(JSON.stringify(codexFromDsh).includes("danger-full-access"), false);
+    await page((modes) => { window.fixture.acpModeChoices = modes; }, originalAgModes);
+    log("CONV-DSH-LAUNCH-CROSS-RUNTIME");
+
+    // CONV-DSH-LAUNCH-EXISTING: existing DSH sessions read their recorded launch
+    // permission read-only; old sessions show unrecorded, while a real ACP mode
+    // keeps dynamic switching.
+    await page(() => {
+      window.fixture.dshLaunchPermission = { currentValue: "workspace-write" };
+      window.fixture.update({
+        runtime: "dsh", agentId: "dsh-agent", groupId: "dsh-team", model: "dsh-fast", effort: "medium",
+        codexOptions: null, acpOptions: [{ configId: "dsh-launch-permission", value: "workspace-write" }],
+        status: "waiting_input", turnId: null, pendingApproval: null, nativeSessionId: "dsh-native",
+      });
+      window.fixture.event("status", { composer: { options: [
+        { id: "model", category: "model", name: "Model", currentValue: "dsh-fast",
+          choices: [{ value: "dsh-fast", name: "DeepSeek-V4.1-Flash" }] },
+        { id: "reasoning_effort", category: "thought_level", name: "Reasoning effort", currentValue: "max",
+          choices: [{ value: "max", name: "Max" }] },
+      ] } });
+    });
+    await click("nav button", "other");
+    await click("nav button", "project");
+    await shows('.composer-footer-permission[data-mode="workspace-write"][data-locked]:enabled', "工作区访问");
+    const existingConfigureBefore = await count("session.configureAcpOption");
+    await click(".composer-footer-permission");
+    await exists("[data-composer-permissions][data-permission-locked] [role=menuitemradio]");
+    await shows("[data-composer-permissions]", "启动权限在创建会话时确定，已有会话不能切换；仅新会话可设置。");
+    const existingLockedOptions = await footerPermissionLabels();
+    assert.equal(existingLockedOptions.length, 3);
+    assert.equal(existingLockedOptions.every((item) => item.disabled), true);
+    await page(() => document.querySelector('[data-composer-permissions] [role="menuitemradio"][aria-label="只读模式"]')?.click());
+    await page(() => new Promise((resolve) => setTimeout(resolve, 40)));
+    assert.equal(await count("session.configureAcpOption"), existingConfigureBefore,
+      "a locked DSH launch permission must not call session.configureAcpOption");
+    await press("Escape");
+    await until(() => !document.querySelector("[data-composer-permissions]"));
+    await click(".composer-model-trigger");
+    await until(() => Boolean(document.querySelector(".composer-model-picker:popover-open")));
+    await shows('.composer-model-picker__footer [data-composer-permissions-trigger][data-locked][data-mode="workspace-write"]', "工作区访问");
+    await click(".composer-model-picker__footer [data-composer-permissions-trigger]");
+    await shows("[data-composer-permissions]", "启动权限在创建会话时确定，已有会话不能切换；仅新会话可设置。");
+    await press("Escape");
+    await until(() => !document.querySelector("[data-composer-permissions]"));
+    await closeModelPicker();
+    await page(() => window.fixture.update({ acpOptions: null, nativeSessionId: "dsh-old" }));
+    await click("nav button", "other");
+    await click("nav button", "project");
+    await shows('.composer-footer-permission[data-mode=""][data-locked]:enabled', "权限未记录");
+    await click(".composer-footer-permission");
+    await shows("[data-composer-permissions]", "权限未记录，仅新会话可设置启动权限。");
+    const oldDshOptions = await footerPermissionLabels();
+    assert.equal(oldDshOptions.length, 3);
+    assert.equal(oldDshOptions.every((item) => item.disabled), true);
+    await press("Escape");
+    await until(() => !document.querySelector("[data-composer-permissions]"));
+    await page(() => window.fixture.update({ acpOptions: [{ configId: "mode", value: "default" }] }));
+    await settleUi();
+    await until(() => !document.querySelector(".composer-footer-permission"));
+    await page(() => {
+      window.fixture.event("status", { composer: { options: [
+        { id: "model", category: "model", name: "Model", currentValue: "dsh-fast",
+          choices: [{ value: "dsh-fast", name: "DeepSeek-V4.1-Flash" }] },
+        { id: "mode", category: "mode", name: "权限", currentValue: "default",
+          choices: [{ value: "default", name: "需审批" }, { value: "accept-edits", name: "自动接受编辑" }] },
+      ], permissionMode: "default", permissionModeConfigId: "mode" } });
+    });
+    await shows('.composer-footer-permission[data-mode="default"]:enabled', "需审批");
+    assert.equal(await page(() => document.querySelector(".composer-footer-permission")?.hasAttribute("data-locked")), false);
+    await click(".composer-footer-permission");
+    await click('[data-composer-permissions] [role="menuitemradio"][aria-label="自动接受编辑"]');
+    await until((n) => window.fixture.calls.filter((call) => call.method === "session.configureAcpOption").length > n,
+      existingConfigureBefore);
+    assert.deepEqual(await lastCall("session.configureAcpOption"), {
+      sessionId: "project", configId: "mode", value: "accept-edits",
+    });
+    log("CONV-DSH-LAUNCH-EXISTING");
+    await page(() => window.fixture.update({
+      runtime: "codex", agentId: "member", groupId: "team", model: "fixture-model", effort: "medium",
+      codexOptions: null, acpOptions: null, status: "waiting_input", turnId: null, pendingApproval: null, nativeSessionId: null,
+    }));
+
+    // CONV-DSH-AGENT-DEFAULT: Agent edit exposes all three native presets and
+    // disables them per permission; details show the saved default and lock note.
+    await page(() => {
+      // The backend catalog filters choices by saved permissions; the UI still
+      // shows all three tiers and disables the restricted ones locally.
+      window.fixture.dshLaunchPermission = {
+        currentValue: "read-only",
+        choices: [{ value: "read-only", name: "只读" }],
+      };
+      window.fixture.updateAgent("dsh-agent", {
+        dshPermissionMode: undefined,
+        permissions: { canWrite: true, canRunCommands: true, canNetwork: true, allowedMachines: ["local"] },
+      });
+    });
+    await settleUi();
+    await click("nav button", "agents");
+    await shows(".settings-heading h1", "Agent 库");
+    await shows(".settings-entity-heading", "DSH developer");
+    await shows(".settings-data", "默认审批模式");
+    await shows(".settings-data", "跟随运行时默认");
+    await shows(".settings-entity-panel", "启动权限在创建会话时确定，已有会话不能切换；默认值用于新建会话。");
+    const dshModeState = () => page(() => {
+      const select = document.querySelector('select[aria-labelledby="dsh-permission-label"]');
+      return select ? {
+        value: select.value,
+        options: [...select.options].map((option) => ({
+          value: option.value,
+          label: option.querySelector(".choice-option-label")?.textContent?.trim() || option.textContent.trim(),
+          disabled: option.disabled,
+        })),
+      } : null;
+    });
+    const toggleAgentPermission = (label) => page((label) => {
+      const row = [...document.querySelectorAll("label.skill-row")].find((entry) => entry.innerText.includes(label));
+      const input = row?.querySelector('input[role="switch"]');
+      if (!input) return false;
+      input.click();
+      return true;
+    }, label);
+    await click(".settings-entity-heading button", "编辑");
+    await shows(".modal h2", "编辑 Agent");
+    await until(() => Boolean(document.querySelector('select[aria-labelledby="dsh-permission-label"]')));
+    const initialDshMode = await dshModeState();
+    assert.deepEqual(initialDshMode.options.map((option) => option.value), ["", "read-only", "workspace-write", "danger-full-access"]);
+    assert.deepEqual(initialDshMode.options.map((option) => option.label), ["跟随运行时默认", "只读模式", "工作区访问", "完全访问"]);
+    assert.equal(initialDshMode.value, "");
+    assert.equal(initialDshMode.options.some((option) => option.disabled), false);
+    await toggleAgentPermission("允许写文件");
+    await until(() => {
+      const select = document.querySelector('select[aria-labelledby="dsh-permission-label"]');
+      return select && [...select.options].find((option) => option.value === "workspace-write")?.disabled === true;
+    });
+    let agentModeState = await dshModeState();
+    assert.equal(agentModeState.options.find((option) => option.value === "read-only").disabled, false);
+    assert.equal(agentModeState.options.find((option) => option.value === "workspace-write").disabled, true);
+    assert.equal(agentModeState.options.find((option) => option.value === "danger-full-access").disabled, true);
+    await toggleAgentPermission("允许写文件");
+    await until(() => {
+      const select = document.querySelector('select[aria-labelledby="dsh-permission-label"]');
+      return select && [...select.options].find((option) => option.value === "workspace-write")?.disabled === false;
+    });
+    await toggleAgentPermission("允许执行命令");
+    await until(() => {
+      const select = document.querySelector('select[aria-labelledby="dsh-permission-label"]');
+      return select && [...select.options].find((option) => option.value === "danger-full-access")?.disabled === true;
+    });
+    agentModeState = await dshModeState();
+    assert.equal(agentModeState.options.find((option) => option.value === "workspace-write").disabled, false);
+    assert.equal(agentModeState.options.find((option) => option.value === "danger-full-access").disabled, true);
+    await toggleAgentPermission("允许执行命令");
+    await until(() => {
+      const select = document.querySelector('select[aria-labelledby="dsh-permission-label"]');
+      return select && [...select.options].find((option) => option.value === "danger-full-access")?.disabled === false;
+    });
+    await toggleAgentPermission("允许访问网络");
+    await until(() => {
+      const select = document.querySelector('select[aria-labelledby="dsh-permission-label"]');
+      return select && [...select.options].find((option) => option.value === "danger-full-access")?.disabled === true;
+    });
+    await toggleAgentPermission("允许访问网络");
+    await until(() => {
+      const select = document.querySelector('select[aria-labelledby="dsh-permission-label"]');
+      return select && [...select.options].find((option) => option.value === "danger-full-access")?.disabled === false;
+    });
+    await page(() => {
+      const select = document.querySelector('select[aria-labelledby="dsh-permission-label"]');
+      select.value = "danger-full-access";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await click(".modal-foot button", "保存");
+    await until(() => !document.querySelector(".modal"));
+    assert.equal((await lastCall("agent.update")).dshPermissionMode, "danger-full-access");
+    await until(() => {
+      const dt = [...document.querySelectorAll(".settings-data dt")].find((el) => el.textContent.trim() === "默认审批模式");
+      return dt?.nextElementSibling?.textContent?.trim() === "完全访问";
+    });
+    await click(".settings-disclosure summary", "权限");
+    await toggleAgentPermission("允许执行命令");
+    await shows(".settings-entity-panel", "已保存的默认审批模式受当前 Agent 权限限制，新建会话时会回退到允许的模式。");
+    await until(() => {
+      const row = [...document.querySelectorAll("label.skill-row")].find((entry) => entry.innerText.includes("允许执行命令"));
+      return Boolean(row?.querySelector('input[role="switch"]:not(:disabled)'));
+    });
+    await toggleAgentPermission("允许执行命令");
+    await until(() => !document.body.innerText.includes("已保存的默认审批模式受当前 Agent 权限限制"));
+    await shows(".settings-data", "完全访问");
+    await page(() => localStorage.removeItem("agenta.acp.default:dsh:dsh-agent:repo"));
+    await click("nav button", "dsh-draft");
+    await shows('.composer-footer-permission[data-mode="danger-full-access"]:enabled', "完全访问");
+    const agentDefaultCreate = await createDraftSession("Use the saved DSH Agent default");
+    assert.equal(agentDefaultCreate.agentId, "dsh-agent");
+    assert.equal(agentDefaultCreate.acpOptions, undefined,
+      "the Agent default must not be sent as an explicit session override");
+    await page(() => { window.fixture.dshLaunchPermission = null; });
+    log("CONV-DSH-AGENT-DEFAULT");
 
     // CONV-ELICITATION: interactive authorization cards
     await click("nav button", "project");

@@ -7,6 +7,10 @@ import type { CodexAccount, AddGroupMemberParams, Agent, AgentPermissions, Antig
 import { useApp } from "../state";
 import {
   acpModeAllowedByPermissions,
+  DSH_LAUNCH_PRESETS,
+  isDshLaunchPermissionOption,
+  isDshLaunchPreset,
+  mergeDshLaunchChoices,
   NATIVE_FULL_ACCESS,
   nativeModeDescription,
   nativeModeLabel,
@@ -77,7 +81,7 @@ const AGENT_TEMPLATES: ReadonlyArray<{
 ];
 
 const AGENT_ANTIGRAVITY_MODES = new Set(["default", "accept-edits", "auto", "full-access"]);
-const AGENT_DSH_MODES = new Set(["default", "accept-edits", "full-access"]);
+const AGENT_DSH_MODES = new Set<string>(["default", "accept-edits", "full-access", ...DSH_LAUNCH_PRESETS]);
 
 function useAgentModeChoices(agent: Agent | undefined, runtime: RuntimeKind, enabled: boolean) {
   const { rpc } = useApp();
@@ -97,7 +101,12 @@ function useAgentModeChoices(agent: Agent | undefined, runtime: RuntimeKind, ena
     }, { quiet: true }).then((catalog) => {
       if (!active) return;
       const mode = catalog.options?.find((option) => option.category === "mode");
-      setState({ key, choices: mode?.choices ?? [] });
+      setState({
+        key,
+        choices: mode && isDshLaunchPermissionOption(mode)
+          ? mergeDshLaunchChoices(mode.choices)
+          : mode?.choices ?? [],
+      });
     }).catch(() => {
       if (active) setState({ key, choices: [] });
     });
@@ -319,6 +328,8 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
   const savedDefaultChoice = defaultModeOptions.find((choice) => choice.value === savedDefaultMode);
   const hasDefaultModes = defaultModeOptions.length > 0;
   const savedDefaultUnsupported = Boolean(savedDefaultMode && hasDefaultModes && !savedDefaultChoice);
+  const savedDefaultRestricted = Boolean(savedDefaultMode && savedDefaultChoice?.disabled);
+  const dshLaunchModes = agent.runtime === "dsh" && Boolean(modeChoices?.some((choice) => isDshLaunchPreset(choice.value)));
   const supportsNativeFullAccess = Boolean(modeChoices?.some((choice) => choice.value === NATIVE_FULL_ACCESS));
   const restriction = permissionRestrictionSummary(permissions);
   const memberships = (bootstrap?.memberships ?? []).filter((entry) => entry.agentId === agent.id);
@@ -407,6 +418,12 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
         ) : null}
         {hasDefaultModes && savedDefaultUnsupported ? (
           <p className="agent-permission-note settings-row-meta">{t("已保存的默认审批模式不受当前运行时支持，请重新选择。")}</p>
+        ) : null}
+        {savedDefaultRestricted ? (
+          <p className="agent-permission-note settings-row-meta">{t("已保存的默认审批模式受当前 Agent 权限限制，新建会话时会回退到允许的模式。")}</p>
+        ) : null}
+        {dshLaunchModes ? (
+          <p className="agent-permission-note settings-row-meta">{t("启动权限在创建会话时确定，已有会话不能切换；默认值用于新建会话。")}</p>
         ) : null}
         {supportsNativeFullAccess ? (
           <p className="agent-permission-note settings-row-meta">{t("原生完全访问可在空闲会话底栏切换，不作为 Agent 默认值。")}</p>
@@ -676,6 +693,7 @@ export function AgentFormModal({
   const selectedDshMode = selectedAgentDefaultMode(dshDefaultOptions, dshPermissionMode);
   const antigravitySelectOptions = agentDefaultModeSelectOptions(antigravityDefaultOptions, selectedAntigravityMode);
   const dshSelectOptions = agentDefaultModeSelectOptions(dshDefaultOptions, selectedDshMode);
+  const dshLaunchModes = runtime === "dsh" && Boolean(modeChoices?.some((choice) => isDshLaunchPreset(choice.value)));
   const supportsNativeFullAccess = Boolean(modeChoices?.some((choice) => choice.value === NATIVE_FULL_ACCESS));
   const restriction = permissionRestrictionSummary(permissions);
 
@@ -934,6 +952,7 @@ export function AgentFormModal({
             </div>
             <p id={`${fieldId}-${runtime}-permission-help`} className="agent-form-help">
               {t("用于此 Agent 的新会话和 Todo 自动开工；仅列出运行时报告支持的模式。")}
+              {dshLaunchModes ? ` ${t("启动权限在创建会话时确定，已有会话不能切换；默认值用于新建会话。")}` : ""}
             </p>
           </>
         ) : null}

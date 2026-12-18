@@ -6,7 +6,7 @@ import { ConversationArtifactWorkspace, useConversationTabs } from "../src/compo
 import { TooltipProvider } from "../src/components/t3-ui/tooltip";
 import { openMessage } from "../src/components/ConversationSearch";
 import { TodoConversation } from "../src/components/TodoConversation";
-import { AgentFormModal } from "../src/components/AgentsView";
+import { AgentFormModal, AgentsView } from "../src/components/AgentsView";
 import { conversationDraftKey, useConversationDraft } from "../src/lib/conversation-drafts";
 import type { Session } from "../src/protocol";
 import { AppProvider, useApp } from "../src/state";
@@ -54,7 +54,7 @@ function Fixture() {
   return (
     <>
       <nav>
-        {["project", "other", "draft", "files", "multi", "antigravity-agent", "antigravity-draft"].map((id) =>
+        {["project", "other", "draft", "files", "multi", "antigravity-agent", "antigravity-draft", "dsh-draft", "agents"].map((id) =>
           <button key={id} onClick={() => { select(id); setTarget(undefined); }}>{id}</button>)}
         <button onClick={() => openMessage({ sessionId: "project", seq: 1 })}>Find prompt</button>
         <button onClick={() => draft.setDraft({ context: [{ kind: "thread", sessionId: "other", label: "Other transcript" }] })}>Seed reference</button>
@@ -64,10 +64,11 @@ function Fixture() {
         {selected === "files" ? <ConversationFilesDialog session={bootstrap.sessions[0]} close={() => select("project")} /> :
           selected === "antigravity-agent" ? <AgentFormModal agent={bootstrap.agents.find((agent) => agent.id === "antigravity-agent")}
             onClose={() => select("project")} onSaved={async () => select("antigravity-draft")} /> :
+          selected === "agents" ? <AgentsView initialWorkerAgentId="dsh-agent" onOpenSession={() => {}} /> :
           selected === "multi" ? <MultiSessionFixture sessions={bootstrap.sessions.slice(0, 2)} /> : (
           <StandaloneChat key={selected} session={session} independent={!session?.todoId}
             workspaceId={session ? undefined : "repo"}
-            groupId={session ? undefined : selected === "antigravity-draft" ? "antigravity-team" : "team"}
+            groupId={session ? undefined : selected === "antigravity-draft" ? "antigravity-team" : selected === "dsh-draft" ? "dsh-team" : "team"}
             onStarted={(started) => setNavigation(`started:${started.id}`)}
             onOpenTodo={(todo, sessionId) => setNavigation(`todo:${todo.id}:${sessionId}`)}
             onProject={() => {}}

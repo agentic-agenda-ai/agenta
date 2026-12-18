@@ -6,12 +6,50 @@ import { t } from "./i18n";
 // the original native conversation.
 export const NATIVE_FULL_ACCESS = "native-full-access";
 
+// DSH pins a native sandbox preset at session creation. It is reported as a
+// mode-shaped catalog option but never switches on an existing conversation.
+export const DSH_LAUNCH_PERMISSION = "dsh-launch-permission";
+export const DSH_LAUNCH_PRESETS = ["read-only", "workspace-write", "danger-full-access"] as const;
+
 export type NativeModeChoice = {
   value: string;
   name?: string;
   description?: string;
   disabled?: boolean;
 };
+
+export const DSH_LAUNCH_PERMISSION_CHOICES: ReadonlyArray<NativeModeChoice & { name: string }> = [
+  { value: "read-only", name: "只读" },
+  { value: "workspace-write", name: "工作区访问" },
+  { value: "danger-full-access", name: "完全访问" },
+];
+
+export function isDshLaunchPreset(value: string | undefined): boolean {
+  return Boolean(value && (DSH_LAUNCH_PRESETS as readonly string[]).includes(value));
+}
+
+export function isDshLaunchPermissionOption(option: { id: string; category?: string }): boolean {
+  return option.category === "mode" && option.id === DSH_LAUNCH_PERMISSION;
+}
+
+export function mergeDshLaunchChoices(
+  choices: readonly NativeModeChoice[] | undefined,
+): Array<{ value: string; name: string; description?: string; disabled?: boolean }> {
+  const merged = new Map<string, { value: string; name: string; description?: string; disabled?: boolean }>();
+  for (const choice of choices ?? []) {
+    merged.set(choice.value, { ...choice, name: choice.name?.trim() || choice.value });
+  }
+  for (const preset of DSH_LAUNCH_PERMISSION_CHOICES) {
+    if (!merged.has(preset.value)) merged.set(preset.value, { ...preset });
+  }
+  return [...merged.values()];
+}
+
+export function dshLaunchPermissionLockedReason(recorded: boolean): string {
+  return recorded
+    ? t("启动权限在创建会话时确定，已有会话不能切换；仅新会话可设置。")
+    : t("权限未记录，仅新会话可设置启动权限。");
+}
 
 const KNOWN_MODE_LABELS: Record<string, string> = {
   default: "需审批",
@@ -22,6 +60,8 @@ const KNOWN_MODE_LABELS: Record<string, string> = {
   "approve-for-me": "自动",
   "full-access": "完全访问",
   [NATIVE_FULL_ACCESS]: "完全访问",
+  "workspace-write": "工作区访问",
+  "danger-full-access": "完全访问",
   plan: "计划模式",
   "read-only": "只读模式",
 };
@@ -56,7 +96,10 @@ export function nativeModeDescription(
     case "approve-for-me":
       return t("支持此模式的提供方会自动批准常规操作，其他提供方仍会询问。");
     case "full-access":
+    case "danger-full-access":
       return t("允许执行命令和编辑，无需确认。");
+    case "workspace-write":
+      return t("允许修改当前工作区文件，执行其他操作前询问。");
     case "plan":
       return t("先制定计划，不直接执行。");
     case "read-only":
@@ -67,7 +110,7 @@ export function nativeModeDescription(
 }
 
 export function isElevatedMode(value: string | undefined): boolean {
-  return value === "full-access" || value === NATIVE_FULL_ACCESS;
+  return value === "full-access" || value === "danger-full-access" || value === NATIVE_FULL_ACCESS;
 }
 
 // Both the footer and the slash menu use the same gate for launch-time changes.
@@ -128,10 +171,12 @@ export function acpModeAllowedByPermissions(
   switch (normalized) {
     case "acceptedits":
     case "autoacceptedits":
+    case "workspacewrite":
       return permissions.canWrite === true;
     case "auto":
     case "approveforme":
     case "fullaccess":
+    case "dangerfullaccess":
     case "nativefullaccess":
     case "dangerouslyskippermissions":
     case "bypasspermissions":

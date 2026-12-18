@@ -74,6 +74,7 @@ export function ComposerModelPicker({
   permissionDisabledTitle,
   permissionHint,
   permissionNotice,
+  permissionLocked = false,
   onSelectTarget,
   onSaveWorkspaceDefault,
   onResetWorkspaceDefault,
@@ -109,6 +110,7 @@ export function ComposerModelPicker({
   permissionDisabledTitle?: string;
   permissionHint?: string;
   permissionNotice?: string;
+  permissionLocked?: boolean;
   onSelectTarget: (target: {
     runtime: RuntimeKind;
     modelId: string;
@@ -721,6 +723,7 @@ export function ComposerModelPicker({
             options={fallbackPermissionOptions}
             hint={permissionHint}
             notice={permissionNotice}
+            locked={permissionLocked}
             disabled={permissionDisabled ?? (!connected || (isSession && runtimeBusy))}
             disabledTitle={permissionDisabledTitle}
             onChange={onSelectPermission}
