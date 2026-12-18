@@ -1,5 +1,5 @@
-use agenta_protocol::RuntimeKind;
 use super::*;
+use agenta_protocol::RuntimeKind;
 
 struct Fixture(PathBuf);
 
@@ -16,6 +16,13 @@ impl Fixture {
         fs::write(&target, text).unwrap();
         target
     }
+
+    fn write_bytes(&self, relative: &str, bytes: &[u8]) -> PathBuf {
+        let target = self.0.join(relative);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, bytes).unwrap();
+        target
+    }
 }
 
 impl Drop for Fixture {
@@ -26,6 +33,13 @@ impl Drop for Fixture {
 
 fn at(second: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(second, 0).unwrap()
+}
+
+const PIXEL_PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aFDsAAAAASUVORK5CYII=";
+
+fn pixel_png() -> Vec<u8> {
+    STANDARD.decode(PIXEL_PNG).unwrap()
 }
 
 #[test]
@@ -309,4 +323,631 @@ fn antigravity_reports_are_user_facing_and_bound_to_the_native_session() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn document_links_resolve_from_the_base_directory_before_workspace_root() {
+    let fixture = Fixture::new();
+    fixture.write("work/diagnostics/run/REPORT.md", "# Report");
+    let figure = fixture.write_bytes("work/diagnostics/run/diagrams/fig1.png", &pixel_png());
+    fixture.write("work/diagnostics/shared/fig2.svg", "<svg/>");
+    fixture.write("work/diagnostics/run/script.py", "print('hi')\n");
+    fixture.write("work/root.png", "root");
+    let root = fixture.0.join("work");
+    let resolve = |path: &str, base_path: Option<&str>, base_source: Option<ArtifactSource>| {
+        resolve_artifact(
+            Some(root.as_path()),
+            None,
+            path,
+            base_path,
+            base_source,
+            None,
+        )
+    };
+
+    let artifact = resolve(
+        "./diagrams/fig1.png",
+        Some("diagnostics/run/REPORT.md"),
+        Some(ArtifactSource::Workspace),
+    )
+    .unwrap();
+    assert_eq!(artifact.source, ArtifactSource::Workspace);
+    assert_eq!(artifact.path, "diagnostics/run/diagrams/fig1.png");
+    assert_eq!(artifact.format, ArtifactFormat::Image);
+    assert_eq!(artifact.title, "fig1.png");
+    let updated_at: DateTime<Utc> = figure.metadata().unwrap().modified().unwrap().into();
+    assert_eq!(artifact.updated_at, updated_at);
+
+    let svg = resolve(
+        "../shared/fig2.svg",
+        Some("diagnostics/run/REPORT.md"),
+        Some(ArtifactSource::Workspace),
+    )
+    .unwrap();
+    assert_eq!(svg.path, "diagnostics/shared/fig2.svg");
+    assert_eq!(svg.format, ArtifactFormat::Image);
+
+    let code = resolve("./script.py:12:4", Some("diagnostics/run/REPORT.md"), None).unwrap();
+    assert_eq!(code.path, "diagnostics/run/script.py");
+    assert_eq!(code.format, ArtifactFormat::Text);
+    assert_eq!((code.line, code.column), (Some(12), Some(4)));
+
+    // Relative to the document directory first, then fall back to the workspace root.
+    let fallback = resolve("root.png", Some("diagnostics/run/REPORT.md"), None).unwrap();
+    assert_eq!(fallback.path, "root.png");
+    assert!(resolve("root.png", None, None).is_ok());
+    // Nested paths are not guessed from the workspace root without base_path.
+    assert!(matches!(
+        resolve("diagrams/fig1.png", None, None),
+        Err(AssetError::NotFound)
+    ));
+
+    let absolute = url::Url::from_file_path(&figure).unwrap();
+    let from_url = resolve(absolute.as_str(), Some("diagnostics/run/REPORT.md"), None).unwrap();
+    assert_eq!(from_url.path, "diagnostics/run/diagrams/fig1.png");
+
+    // A base path that escapes the root is ignored in favor of the validated workspace root.
+    let escaping_base = resolve("root.png", Some("../../elsewhere/REPORT.md"), None).unwrap();
+    assert_eq!(escaping_base.path, "root.png");
+    assert!(matches!(
+        resolve("outside.png", Some("../../elsewhere/REPORT.md"), None),
+        Err(AssetError::NotFound)
+    ));
+}
+
+#[test]
+fn document_links_reject_escapes_git_internals_and_symlink_targets() {
+    let fixture = Fixture::new();
+    fixture.write("work/reports/REPORT.md", "# Report");
+    let inside = fixture.write_bytes("work/reports/diagrams/fig.png", &pixel_png());
+    fixture.write("work/.git/config.png", "git internals");
+    let outside = fixture.write_bytes("outside.png", &pixel_png());
+    let root = fixture.0.join("work");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, root.join("reports/escape.png")).unwrap();
+        std::os::unix::fs::symlink(&inside, root.join("reports/alias.png")).unwrap();
+    }
+
+    let resolve = |path: &str, base_path: Option<&str>| {
+        resolve_artifact(Some(root.as_path()), None, path, base_path, None, None)
+    };
+    assert!(matches!(
+        resolve("../../outside.png", Some("reports/REPORT.md")),
+        Err(AssetError::OutsideScope)
+    ));
+    assert!(matches!(
+        resolve("../../outside.png", None),
+        Err(AssetError::OutsideScope)
+    ));
+    assert!(matches!(
+        resolve(outside.to_str().unwrap(), None),
+        Err(AssetError::OutsideScope)
+    ));
+    let outside_url = url::Url::from_file_path(&outside).unwrap();
+    assert!(matches!(
+        resolve(outside_url.as_str(), None),
+        Err(AssetError::OutsideScope)
+    ));
+    assert!(matches!(
+        resolve(".git/config.png", Some("reports/REPORT.md")),
+        Err(AssetError::NotFound)
+    ));
+    assert!(matches!(
+        resolve(root.join(".git/config.png").to_str().unwrap(), None),
+        Err(AssetError::NotFound)
+    ));
+    #[cfg(unix)]
+    {
+        assert!(matches!(
+            resolve("escape.png", Some("reports/REPORT.md")),
+            Err(AssetError::OutsideScope)
+        ));
+        let alias = resolve("alias.png", Some("reports/REPORT.md")).unwrap();
+        assert_eq!(alias.path, "reports/diagrams/fig.png");
+    }
+    let inside_url = url::Url::from_file_path(&inside).unwrap();
+    assert_eq!(
+        resolve(inside_url.as_str(), None).unwrap().path,
+        "reports/diagrams/fig.png"
+    );
+}
+
+#[test]
+fn antigravity_native_images_resolve_without_metadata_and_stay_out_of_the_artifact_list() {
+    let fixture = Fixture::new();
+    let legacy = "runtimes/antigravity/agent/antigravity-cli/brain/native";
+    let public = r#"{"userFacing":true,"updatedAt":"2026-11-30T15:44:53.188077Z"}"#;
+    fixture.write(&format!("{legacy}/report.md"), "# Report");
+    fixture.write(&format!("{legacy}/report.md.metadata.json"), public);
+    let nested = fixture.write_bytes(&format!("{legacy}/diagrams/fig.png"), &pixel_png());
+    fixture.write(&format!("{legacy}/top.svg"), "<svg/>");
+    fixture.write(&format!("{legacy}/private.md"), "internal draft");
+    fixture.write(
+        &format!("{legacy}/private.md.metadata.json"),
+        r#"{"userFacing":false}"#,
+    );
+    let outside = fixture.write_bytes("outside.png", &pixel_png());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            &outside,
+            fixture.0.join(format!("{legacy}/diagrams/escape.png")),
+        )
+        .unwrap();
+    }
+    let root = agenta_runtime::antigravity_artifact_root(&fixture.0, "session", "agent", "native")
+        .unwrap();
+    let workspace = fixture.0.join("work");
+    fs::create_dir(&workspace).unwrap();
+
+    let resolve = |path: &str,
+                   base_path: Option<&str>,
+                   base_source: Option<ArtifactSource>,
+                   source_hint: Option<ArtifactSource>| {
+        resolve_artifact(
+            Some(workspace.as_path()),
+            Some(root.as_path()),
+            path,
+            base_path,
+            base_source,
+            source_hint,
+        )
+    };
+
+    let absolute = resolve(nested.to_str().unwrap(), None, None, None).unwrap();
+    assert_eq!(absolute.source, ArtifactSource::Antigravity);
+    assert_eq!(absolute.format, ArtifactFormat::Image);
+    assert_eq!(absolute.path, "diagrams/fig.png");
+    assert_eq!(absolute.title, "fig.png");
+
+    let relative = resolve(
+        "./diagrams/fig.png",
+        Some("report.md"),
+        Some(ArtifactSource::Antigravity),
+        None,
+    )
+    .unwrap();
+    assert_eq!(relative.source, ArtifactSource::Antigravity);
+    assert_eq!(relative.path, "diagrams/fig.png");
+
+    let parent_relative = resolve(
+        "../top.svg",
+        Some("diagrams/fig.png"),
+        Some(ArtifactSource::Antigravity),
+        None,
+    )
+    .unwrap();
+    assert_eq!(parent_relative.path, "top.svg");
+    assert_eq!(parent_relative.format, ArtifactFormat::Image);
+
+    // Single-file legacy fallback still reaches the native root.
+    let fallback = resolve("top.svg", None, None, None).unwrap();
+    assert_eq!(fallback.source, ArtifactSource::Antigravity);
+    assert!(matches!(
+        resolve("diagrams/fig.png", None, None, None),
+        Err(AssetError::NotFound)
+    ));
+    // HTTP callers can address a canonical relative path under the native root.
+    let hinted = resolve(
+        "diagrams/fig.png",
+        None,
+        None,
+        Some(ArtifactSource::Antigravity),
+    )
+    .unwrap();
+    assert_eq!(hinted.path, "diagrams/fig.png");
+
+    // Non-image native files still require the user-facing metadata sidecar.
+    assert!(matches!(
+        resolve(
+            "private.md",
+            Some("report.md"),
+            Some(ArtifactSource::Antigravity),
+            None
+        ),
+        Err(AssetError::NotFound)
+    ));
+    #[cfg(unix)]
+    {
+        assert!(matches!(
+            resolve(
+                "escape.png",
+                Some("diagrams/fig.png"),
+                Some(ArtifactSource::Antigravity),
+                None
+            ),
+            Err(AssetError::OutsideScope)
+        ));
+    }
+    let artifacts = native_artifacts(&root);
+    assert_eq!(artifacts.len(), 1);
+    assert_eq!(artifacts[0].path, "report.md");
+}
+
+#[test]
+fn legacy_image_previews_stay_for_small_raster_images_only() {
+    let fixture = Fixture::new();
+    let png = fixture.write_bytes("pixel.png", &pixel_png());
+    let svg = fixture.write("vector.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"/>");
+    let avif = fixture.write_bytes("photo.avif", b"avif");
+    let gif = fixture.write_bytes("anim.gif", b"GIF89a");
+    let jpg = fixture.write_bytes("photo.JPG", b"jpeg");
+
+    assert_eq!(image_mime_type(&svg), Some("image/svg+xml"));
+    assert_eq!(image_mime_type(&avif), Some("image/avif"));
+    assert_eq!(image_mime_type(&gif), Some("image/gif"));
+    assert_eq!(image_mime_type(&jpg), Some("image/jpeg"));
+    assert!(read_image_preview(&png).is_some());
+    assert!(read_image_preview(&gif).is_some());
+    assert!(read_image_preview(&jpg).is_some());
+    assert!(read_image_preview(&svg).is_none());
+    assert!(read_image_preview(&avif).is_none());
+    for (path, format) in [
+        ("vector.svg", ArtifactFormat::Image),
+        ("photo.avif", ArtifactFormat::Image),
+        ("anim.gif", ArtifactFormat::Image),
+    ] {
+        let artifact =
+            resolve_artifact(Some(fixture.0.as_path()), None, path, None, None, None).unwrap();
+        assert_eq!(artifact.format, format, "{path}");
+        assert_eq!(preview_format(&fixture.0.join(path)), format, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn open_asset_opens_whitelisted_images_and_rejects_escapes_and_other_files() {
+    use crate::rpc::{dispatch, tests::fixture_with_events};
+    use agenta_protocol::Effort;
+    use serde_json::json;
+
+    let (state, _events) = fixture_with_events().await;
+    let fixture = Fixture(state.home.canonicalize().unwrap());
+    let agent =
+        agenta_core::service::default_agent(RuntimeKind::Fake, "fake", Effort::Medium, "Fixture");
+    state.store.save_agent(&agent).await.unwrap();
+    let session: Session = serde_json::from_value(
+        dispatch(
+            &state,
+            "session.create",
+            Some(json!({"agentId": agent.id, "temporaryWorkspace": true})),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let root = workspace_root(&session).unwrap();
+    let png = pixel_png();
+    fs::write(root.join("diagram.png"), &png).unwrap();
+    fs::create_dir_all(root.join("reports/diagrams")).unwrap();
+    fs::write(root.join("reports/REPORT.md"), "# Report").unwrap();
+    fs::write(root.join("reports/diagrams/fig.svg"), "<svg/>").unwrap();
+    fs::write(root.join("reports/diagrams/photo.JPG"), b"jpeg").unwrap();
+    fs::write(root.join("reports/notes.txt"), "notes").unwrap();
+    let outside = fixture.write_bytes("outside.png", &png);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, root.join("reports/escape.png")).unwrap();
+    }
+
+    let (mut file, mime) = open_asset(
+        &state,
+        &session.id,
+        ArtifactSource::Workspace,
+        "diagram.png",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(mime, "image/png");
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, png);
+
+    let (_, mime) = open_asset(
+        &state,
+        &session.id,
+        ArtifactSource::Workspace,
+        "diagrams/fig.svg",
+        Some("reports/REPORT.md"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mime, "image/svg+xml");
+    let (_, mime) = open_asset(
+        &state,
+        &session.id,
+        ArtifactSource::Workspace,
+        "diagrams/photo.JPG",
+        Some("reports/REPORT.md"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mime, "image/jpeg");
+    let (_, mime) = open_asset(
+        &state,
+        &session.id,
+        ArtifactSource::Workspace,
+        "diagram.png",
+        Some("reports/REPORT.md"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mime, "image/png");
+
+    let unsupported = open_asset(
+        &state,
+        &session.id,
+        ArtifactSource::Workspace,
+        "reports/notes.txt",
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        unsupported.downcast_ref::<AssetError>(),
+        Some(AssetError::Unsupported)
+    ));
+    let missing = open_asset(
+        &state,
+        &session.id,
+        ArtifactSource::Workspace,
+        "missing.png",
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        missing.downcast_ref::<AssetError>(),
+        Some(AssetError::NotFound)
+    ));
+    for path in [
+        outside.to_str().unwrap().to_owned(),
+        url::Url::from_file_path(&outside).unwrap().to_string(),
+        "../../outside.png".to_owned(),
+    ] {
+        let error = open_asset(
+            &state,
+            &session.id,
+            ArtifactSource::Workspace,
+            &path,
+            Some("reports/REPORT.md"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<AssetError>(),
+                Some(AssetError::OutsideScope)
+            ),
+            "{path}: {error}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        let error = open_asset(
+            &state,
+            &session.id,
+            ArtifactSource::Workspace,
+            "escape.png",
+            Some("reports/REPORT.md"),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<AssetError>(),
+            Some(AssetError::OutsideScope)
+        ));
+    }
+    let error = open_asset(
+        &state,
+        "missing-session",
+        ArtifactSource::Workspace,
+        "diagram.png",
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<AssetError>(),
+        Some(AssetError::SessionNotFound)
+    ));
+
+    // Native images need no metadata sidecar and may live in subdirectories.
+    let mut native_session = session.clone();
+    native_session.runtime = RuntimeKind::Antigravity;
+    native_session.native_session_id = Some("native".to_owned());
+    state.store.save_session(&native_session).await.unwrap();
+    let native_root = state.home.join(format!(
+        "runtimes/antigravity-sessions/{}/antigravity-cli/brain/native",
+        session.id
+    ));
+    fs::create_dir_all(native_root.join("diagrams")).unwrap();
+    fs::write(native_root.join("report.md"), "# Native report").unwrap();
+    fs::write(
+        native_root.join("report.md.metadata.json"),
+        r#"{"userFacing":true}"#,
+    )
+    .unwrap();
+    fs::write(native_root.join("diagrams/fig.png"), &png).unwrap();
+    fs::write(native_root.join("diagrams/icon.svg"), "<svg/>").unwrap();
+    let (_, mime) = open_asset(
+        &state,
+        &session.id,
+        ArtifactSource::Antigravity,
+        "diagrams/fig.png",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(mime, "image/png");
+    let (_, mime) = open_asset(
+        &state,
+        &session.id,
+        ArtifactSource::Antigravity,
+        "./diagrams/fig.png",
+        Some("report.md"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mime, "image/png");
+    let (_, mime) = open_asset(
+        &state,
+        &session.id,
+        ArtifactSource::Antigravity,
+        "diagrams/icon.svg",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(mime, "image/svg+xml");
+    let image_preview = preview(
+        &state,
+        ReadSessionArtifactParams {
+            session_id: session.id.clone(),
+            source: ArtifactSource::Antigravity,
+            path: "diagrams/fig.png".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(image_preview.content.starts_with("data:image/png;base64,"));
+    assert!(!image_preview.truncated);
+    let svg_preview = preview(
+        &state,
+        ReadSessionArtifactParams {
+            session_id: session.id.clone(),
+            source: ArtifactSource::Antigravity,
+            path: "diagrams/icon.svg".to_owned(),
+        },
+    )
+    .await;
+    assert!(svg_preview.is_err());
+    let resolved_location = location(
+        &state,
+        ReadSessionArtifactParams {
+            session_id: session.id.clone(),
+            source: ArtifactSource::Antigravity,
+            path: "diagrams/fig.png".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        PathBuf::from(resolved_location),
+        native_root.canonicalize().unwrap().join("diagrams/fig.png")
+    );
+    let error = open_asset(
+        &state,
+        &session.id,
+        ArtifactSource::Antigravity,
+        "report.md",
+        Some("report.md"),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<AssetError>(),
+        Some(AssetError::Unsupported)
+    ));
+
+    state.runtime_manager.stop_all().await;
+    state.store.pool().close().await;
+}
+
+#[tokio::test]
+async fn session_file_rpc_uses_document_base_path_and_base_source() {
+    use crate::rpc::{dispatch, tests::fixture_with_events};
+    use agenta_protocol::Effort;
+    use serde_json::json;
+
+    let (state, _events) = fixture_with_events().await;
+    let fixture = Fixture(state.home.canonicalize().unwrap());
+    let agent =
+        agenta_core::service::default_agent(RuntimeKind::Fake, "fake", Effort::Medium, "Fixture");
+    state.store.save_agent(&agent).await.unwrap();
+    let mut session: Session = serde_json::from_value(
+        dispatch(
+            &state,
+            "session.create",
+            Some(json!({"agentId": agent.id, "temporaryWorkspace": true})),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let root = workspace_root(&session).unwrap();
+    fs::create_dir_all(root.join("reports/diagrams")).unwrap();
+    fs::write(root.join("reports/REPORT.md"), "# Report").unwrap();
+    fs::write(root.join("reports/diagrams/fig.png"), pixel_png()).unwrap();
+    fs::create_dir_all(root.join("shared")).unwrap();
+    fs::write(root.join("shared/logo.svg"), "<svg/>").unwrap();
+    fs::write(root.join("root.png"), pixel_png()).unwrap();
+    let outside = fixture.write_bytes("outside.png", &pixel_png());
+    let session_id = session.id.clone();
+
+    let resolve = |path: &str, base_path: Option<&str>, base_source: Option<ArtifactSource>| {
+        let mut params = json!({"sessionId": session_id, "path": path});
+        if let Some(base_path) = base_path {
+            params["basePath"] = json!(base_path);
+        }
+        if let Some(base_source) = base_source {
+            params["baseSource"] = json!(base_source);
+        }
+        dispatch(&state, "session.resolveFile", Some(params))
+    };
+
+    let artifact = resolve("./diagrams/fig.png", Some("reports/REPORT.md"), None)
+        .await
+        .unwrap();
+    assert_eq!(artifact["path"], "reports/diagrams/fig.png");
+    assert_eq!(artifact["source"], "workspace");
+    assert_eq!(artifact["format"], "image");
+    let svg = resolve(
+        "../shared/logo.svg",
+        Some("reports/REPORT.md"),
+        Some(ArtifactSource::Workspace),
+    )
+    .await
+    .unwrap();
+    assert_eq!(svg["path"], "shared/logo.svg");
+    assert_eq!(svg["format"], "image");
+    let fallback = resolve("root.png", Some("reports/REPORT.md"), None)
+        .await
+        .unwrap();
+    assert_eq!(fallback["path"], "root.png");
+    let error = resolve("../../outside.png", Some("reports/REPORT.md"), None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, -32004);
+    assert_eq!(error.message, OUTSIDE_WORKSPACE_MESSAGE);
+    let error = resolve(outside.to_str().unwrap(), None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, -32004);
+    assert_eq!(error.message, OUTSIDE_WORKSPACE_MESSAGE);
+
+    session.runtime = RuntimeKind::Antigravity;
+    session.native_session_id = Some("native".to_owned());
+    state.store.save_session(&session).await.unwrap();
+    let native_root = state.home.join(format!(
+        "runtimes/antigravity-sessions/{}/antigravity-cli/brain/native",
+        session.id
+    ));
+    fs::create_dir_all(native_root.join("diagrams")).unwrap();
+    fs::write(native_root.join("report.md"), "# Native report").unwrap();
+    fs::write(native_root.join("diagrams/fig.png"), pixel_png()).unwrap();
+    let native = resolve(
+        "./diagrams/fig.png",
+        Some("report.md"),
+        Some(ArtifactSource::Antigravity),
+    )
+    .await
+    .unwrap();
+    assert_eq!(native["source"], "antigravity");
+    assert_eq!(native["format"], "image");
+    assert_eq!(native["path"], "diagrams/fig.png");
+
+    state.runtime_manager.stop_all().await;
+    state.store.pool().close().await;
 }

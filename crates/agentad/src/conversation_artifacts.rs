@@ -12,17 +12,42 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use std::{
     collections::HashSet,
+    ffi::OsString,
+    fmt,
     fs::{self, File},
-    io::{self, Read},
-    path::{Path, PathBuf},
+    io::Read,
+    path::{Component, Path, PathBuf},
 };
 
 const MAX_PREVIEW_BYTES: u64 = 512 * 1024;
+/// Legacy `data:` previews stay for small raster images. SVG, AVIF, and
+/// larger images are streamed through the read-only `/artifacts/...` route.
 const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 const TEXT_SAMPLE_BYTES: u64 = 8 * 1024;
 const MAX_METADATA_BYTES: u64 = 64 * 1024;
 const OUTSIDE_WORKSPACE_MESSAGE: &str =
     "链接指向会话目录外的文件。请让 Agent 把文件保存到当前会话目录，再发送链接。";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AssetError {
+    SessionNotFound,
+    NotFound,
+    OutsideScope,
+    Unsupported,
+}
+
+impl fmt::Display for AssetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::SessionNotFound => "会话不存在",
+            Self::NotFound => "文件不可用",
+            Self::OutsideScope => OUTSIDE_WORKSPACE_MESSAGE,
+            Self::Unsupported => "不支持的文件类型",
+        })
+    }
+}
+
+impl std::error::Error for AssetError {}
 
 pub(crate) async fn list(
     state: &AppState,
@@ -56,31 +81,82 @@ pub(crate) async fn resolve_file(
     state: &AppState,
     params: ResolveSessionFileParams,
 ) -> Result<ConversationArtifact, RpcError> {
-    let session = load_session(state, &params.session_id).await?;
+    let ResolveSessionFileParams {
+        session_id,
+        path,
+        base_path,
+        base_source,
+    } = params;
+    let session = load_session(state, &session_id).await?;
     let home = state.home.clone();
-    let requested = link_path(&params.path).ok_or_else(|| not_found("文件不可用"))?;
     tokio::task::spawn_blocking(move || {
         let workspace = workspace_root(&session);
         let native = native_root(&home, &session);
-        resolve_link(workspace.as_deref(), native.as_deref(), &requested).ok_or_else(|| {
-            // Failed absolute links get the same guidance whether the external file exists or not.
-            let within_scope = [
-                session.worktree_path.as_deref().map(Path::new),
-                workspace.as_deref(),
-                native.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|root| requested.starts_with(root));
-            not_found(if requested.is_absolute() && !within_scope {
-                OUTSIDE_WORKSPACE_MESSAGE
-            } else {
-                "文件不可用"
-            })
-        })
+        match resolve_artifact(
+            workspace.as_deref(),
+            native.as_deref(),
+            &path,
+            base_path.as_deref(),
+            base_source,
+            None,
+        ) {
+            Ok(artifact) => Ok(artifact),
+            Err(AssetError::OutsideScope) => Err(not_found(OUTSIDE_WORKSPACE_MESSAGE)),
+            Err(_) => Err(not_found("文件不可用")),
+        }
     })
     .await
     .map_err(internal)?
+}
+
+/// Opens one whitelisted image inside the session's workspace or native root.
+/// The HTTP layer owns the 20 MB stream limit and response headers.
+pub(crate) async fn open_asset(
+    state: &AppState,
+    session_id: &str,
+    source: ArtifactSource,
+    path: &str,
+    base_path: Option<&str>,
+) -> anyhow::Result<(File, &'static str)> {
+    open_document(state, session_id, source, path, base_path, image_mime_type).await
+}
+
+async fn open_document(
+    state: &AppState,
+    session_id: &str,
+    source: ArtifactSource,
+    path: &str,
+    base_path: Option<&str>,
+    mime_type: fn(&Path) -> Option<&'static str>,
+) -> anyhow::Result<(File, &'static str)> {
+    let session = state
+        .store
+        .get_session(session_id)
+        .await
+        .map_err(|error| anyhow::anyhow!("load session for artifact asset: {error}"))?
+        .ok_or(anyhow::Error::new(AssetError::SessionNotFound))?;
+    let home = state.home.clone();
+    let path = path.to_owned();
+    let base_path = base_path.map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+        let workspace = workspace_root(&session);
+        let native = native_root(&home, &session);
+        let requested = link_path(&path).ok_or(anyhow::Error::new(AssetError::NotFound))?;
+        let (_, _, file) = resolve_document_asset(
+            workspace.as_deref(),
+            native.as_deref(),
+            &requested,
+            base_path.as_deref(),
+            Some(source),
+            Some(source),
+        )
+        .map_err(anyhow::Error::new)?;
+        let mime = mime_type(&file).ok_or(anyhow::Error::new(AssetError::Unsupported))?;
+        let file = open_canonical_file(&file).ok_or(anyhow::Error::new(AssetError::NotFound))?;
+        Ok((file, mime))
+    })
+    .await
+    .map_err(anyhow::Error::new)?
 }
 
 pub(crate) async fn preview(
@@ -143,15 +219,19 @@ fn artifact_file(
     source: ArtifactSource,
     path: &str,
 ) -> Option<PathBuf> {
-    match source {
-        ArtifactSource::Workspace => workspace_file(&workspace_root(session)?, path),
-        ArtifactSource::Antigravity => {
-            let root = native_root(home, session)?;
-            native_metadata(&root, path)?;
-            let file = root.join(path);
-            (file.canonicalize().ok()? == file).then_some(file)
-        }
-    }
+    let workspace = workspace_root(session);
+    let native = native_root(home, session);
+    let requested = link_path(path)?;
+    let (resolved_source, _root, file) = resolve_document_asset(
+        workspace.as_deref(),
+        native.as_deref(),
+        &requested,
+        None,
+        None,
+        Some(source),
+    )
+    .ok()?;
+    (resolved_source == source).then_some(file)
 }
 
 fn link_path(requested: &str) -> Option<PathBuf> {
@@ -162,69 +242,351 @@ fn link_path(requested: &str) -> Option<PathBuf> {
     }
 }
 
+#[derive(Debug)]
+struct ResolvedDocument {
+    source: ArtifactSource,
+    root: PathBuf,
+    file: PathBuf,
+    line: Option<u32>,
+    column: Option<u32>,
+}
+
+/// Single path resolver shared by `session.resolveFile` and the read-only
+/// artifact route. Absolute paths must canonicalize inside a session root.
+/// Relative paths prefer the document directory, then fall back to legacy
+/// workspace-root (and single-file-name native) resolution.
+fn resolve_document_asset(
+    workspace: Option<&Path>,
+    native: Option<&Path>,
+    requested: &Path,
+    base_path: Option<&str>,
+    base_source: Option<ArtifactSource>,
+    source_hint: Option<ArtifactSource>,
+) -> Result<(ArtifactSource, PathBuf, PathBuf), AssetError> {
+    if requested.is_absolute() {
+        return resolve_absolute_asset(workspace, native, requested);
+    }
+    if workspace.is_none() && native.is_none() {
+        return Err(AssetError::NotFound);
+    }
+    let mut outside_seen = false;
+    let base_path = base_path.filter(|path| !path.is_empty());
+
+    if let Some(base_path) = base_path {
+        let base_source = base_source.unwrap_or(ArtifactSource::Workspace);
+        if let Some(root) = root_for_source(workspace, native, base_source) {
+            if let Some(base_dir) = base_directory(root, base_path) {
+                match resolve_in_root(root, base_source, requested, &base_dir) {
+                    Ok(file) => return Ok((base_source, root.to_path_buf(), file)),
+                    Err(AssetError::OutsideScope) => outside_seen = true,
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
+    if base_path.is_none() {
+        if let Some(source) = source_hint {
+            if let Some(root) = root_for_source(workspace, native, source) {
+                match resolve_in_root(root, source, requested, root) {
+                    Ok(file) => return Ok((source, root.to_path_buf(), file)),
+                    Err(AssetError::OutsideScope) => outside_seen = true,
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
+    if let Some(root) = workspace {
+        match resolve_in_root(root, ArtifactSource::Workspace, requested, root) {
+            Ok(file) => return Ok((ArtifactSource::Workspace, root.to_path_buf(), file)),
+            Err(AssetError::OutsideScope) => outside_seen = true,
+            Err(_) => {}
+        }
+    }
+
+    if let Some(root) = native {
+        if requested.file_name() == Some(requested.as_os_str()) {
+            match resolve_in_root(root, ArtifactSource::Antigravity, requested, root) {
+                Ok(file) => return Ok((ArtifactSource::Antigravity, root.to_path_buf(), file)),
+                Err(AssetError::OutsideScope) => outside_seen = true,
+                Err(_) => {}
+            }
+        }
+    }
+
+    Err(if outside_seen {
+        AssetError::OutsideScope
+    } else {
+        AssetError::NotFound
+    })
+}
+
+fn root_for_source<'a>(
+    workspace: Option<&'a Path>,
+    native: Option<&'a Path>,
+    source: ArtifactSource,
+) -> Option<&'a Path> {
+    match source {
+        ArtifactSource::Workspace => workspace,
+        ArtifactSource::Antigravity => native,
+    }
+}
+
+fn resolve_absolute_asset(
+    workspace: Option<&Path>,
+    native: Option<&Path>,
+    requested: &Path,
+) -> Result<(ArtifactSource, PathBuf, PathBuf), AssetError> {
+    let file = match requested.canonicalize() {
+        Ok(file) => file,
+        Err(_) => {
+            // Missing absolute links get the same guidance whether the external
+            // file exists or not, while a missing file inside a session root is
+            // a plain unavailable file.
+            let within = [workspace, native].into_iter().flatten().any(|root| {
+                requested.starts_with(root)
+                    || requested
+                        .parent()
+                        .and_then(|parent| parent.canonicalize().ok())
+                        .is_some_and(|parent| parent.starts_with(root))
+            });
+            return Err(if within {
+                AssetError::NotFound
+            } else {
+                AssetError::OutsideScope
+            });
+        }
+    };
+    if let Some(root) = workspace {
+        if file.starts_with(root) {
+            return if workspace_relative(root, &file).is_some() && file.is_file() {
+                Ok((ArtifactSource::Workspace, root.to_path_buf(), file))
+            } else {
+                Err(AssetError::NotFound)
+            };
+        }
+    }
+    if let Some(root) = native {
+        if file.starts_with(root) {
+            return if allowed_in_root(ArtifactSource::Antigravity, root, &file) {
+                Ok((ArtifactSource::Antigravity, root.to_path_buf(), file))
+            } else {
+                Err(AssetError::NotFound)
+            };
+        }
+    }
+    Err(AssetError::OutsideScope)
+}
+
+fn resolve_in_root(
+    root: &Path,
+    source: ArtifactSource,
+    requested: &Path,
+    base_dir: &Path,
+) -> Result<PathBuf, AssetError> {
+    let candidate = lexical_candidate(root, base_dir, requested).ok_or(AssetError::OutsideScope)?;
+    let file = candidate.canonicalize().map_err(|_| AssetError::NotFound)?;
+    if !file.starts_with(root) {
+        return Err(AssetError::OutsideScope);
+    }
+    if !allowed_in_root(source, root, &file) {
+        return Err(AssetError::NotFound);
+    }
+    Ok(file)
+}
+
+/// Normalizes `requested` against `base_dir` without touching the filesystem.
+/// Canonicalization still happens later to reject symlink escapes.
+fn lexical_candidate(root: &Path, base_dir: &Path, requested: &Path) -> Option<PathBuf> {
+    let relative_base = base_dir.strip_prefix(root).ok()?;
+    let mut parts: Vec<OsString> = relative_base
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_os_string()),
+            _ => None,
+        })
+        .collect();
+    for component in requested.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => parts.push(part.to_os_string()),
+            Component::ParentDir => {
+                parts.pop()?;
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(
+        parts
+            .into_iter()
+            .fold(root.to_path_buf(), |mut path, part| {
+                path.push(part);
+                path
+            }),
+    )
+}
+
+fn base_directory(root: &Path, base_path: &str) -> Option<PathBuf> {
+    let base = link_path(base_path)?;
+    let relative = if base.is_absolute() {
+        base.canonicalize()
+            .ok()?
+            .strip_prefix(root)
+            .ok()?
+            .to_path_buf()
+    } else {
+        base
+    };
+    let candidate = lexical_candidate(root, root, &relative)?;
+    let parent = candidate.parent()?.canonicalize().ok()?;
+    (parent.strip_prefix(root).is_ok() && parent.is_dir()).then_some(parent)
+}
+
+fn allowed_in_root(source: ArtifactSource, root: &Path, file: &Path) -> bool {
+    if !file
+        .metadata()
+        .map(|metadata| metadata.is_file())
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    match source {
+        ArtifactSource::Workspace => workspace_relative(root, file).is_some(),
+        ArtifactSource::Antigravity => {
+            let Ok(relative) = file.strip_prefix(root) else {
+                return false;
+            };
+            // Native images are resources: no metadata sidecar and no
+            // top-level-only restriction. The artifact list keeps its strict
+            // user-facing markdown filter.
+            if image_mime_type(file).is_some() {
+                return true;
+            }
+            let Some(name) = relative.to_str() else {
+                return false;
+            };
+            relative.components().count() == 1 && native_metadata(root, name).is_some()
+        }
+    }
+}
+
+fn resolve_path_with_locator(
+    workspace: Option<&Path>,
+    native: Option<&Path>,
+    requested: &Path,
+    base_path: Option<&str>,
+    base_source: Option<ArtifactSource>,
+    source_hint: Option<ArtifactSource>,
+) -> Result<ResolvedDocument, AssetError> {
+    match resolve_document_asset(
+        workspace,
+        native,
+        requested,
+        base_path,
+        base_source,
+        source_hint,
+    ) {
+        Ok((source, root, file)) => Ok(ResolvedDocument {
+            source,
+            root,
+            file,
+            line: None,
+            column: None,
+        }),
+        Err(AssetError::NotFound) => {
+            let Some((path, line, column)) = requested.to_str().and_then(link_locator) else {
+                return Err(AssetError::NotFound);
+            };
+            let (source, root, file) = resolve_document_asset(
+                workspace,
+                native,
+                Path::new(path),
+                base_path,
+                base_source,
+                source_hint,
+            )?;
+            Ok(ResolvedDocument {
+                source,
+                root,
+                file,
+                line: Some(line),
+                column,
+            })
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn resolve_artifact(
+    workspace: Option<&Path>,
+    native: Option<&Path>,
+    requested: &str,
+    base_path: Option<&str>,
+    base_source: Option<ArtifactSource>,
+    source_hint: Option<ArtifactSource>,
+) -> Result<ConversationArtifact, AssetError> {
+    let path = link_path(requested).ok_or(AssetError::NotFound)?;
+    let document = resolve_path_with_locator(
+        workspace,
+        native,
+        &path,
+        base_path,
+        base_source,
+        source_hint,
+    )?;
+    artifact_from_document(document).ok_or(AssetError::NotFound)
+}
+
+#[cfg(test)]
 fn resolve_link(
     workspace: Option<&Path>,
     native: Option<&Path>,
     requested: &Path,
 ) -> Option<ConversationArtifact> {
-    if workspace.is_none() && native.is_none() {
-        return None;
-    }
-    let (requested, file, line, column) = match canonical_link(workspace, native, requested) {
-        Ok((requested, file)) => (requested, file, None, None),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let (path, line, column) = link_locator(requested.to_str()?)?;
-            let (requested, file) = canonical_link(workspace, native, Path::new(path)).ok()?;
-            (requested, file, Some(line), column)
-        }
-        Err(_) => return None,
-    };
-    let mut artifact =
-        if let Some(relative) = workspace.and_then(|root| workspace_relative(root, &file)) {
-            let metadata = file.metadata().ok()?;
-            if !metadata.is_file() {
-                return None;
-            }
-            ConversationArtifact {
-                source: ArtifactSource::Workspace,
-                format: preview_format(&file),
-                path: relative.to_str()?.to_owned(),
-                title: file.file_name()?.to_str()?.to_owned(),
-                updated_at: metadata.modified().ok()?.into(),
-                line: None,
-                column: None,
-            }
-        } else {
-            let root = native?;
-            let name = file.strip_prefix(root).ok()?.to_str()?;
-            if !requested.symlink_metadata().ok()?.is_file() {
-                return None;
-            }
-            native_artifact(root, name)?
-        };
-    artifact.line = line;
-    artifact.column = column;
-    Some(artifact)
+    let document =
+        resolve_path_with_locator(workspace, native, requested, None, None, None).ok()?;
+    artifact_from_document(document)
 }
 
-fn canonical_link(
-    workspace: Option<&Path>,
-    native: Option<&Path>,
-    requested: &Path,
-) -> io::Result<(PathBuf, PathBuf)> {
-    if requested.is_absolute() {
-        return Ok((requested.to_owned(), requested.canonicalize()?));
+fn artifact_from_document(document: ResolvedDocument) -> Option<ConversationArtifact> {
+    let metadata = document.file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
     }
-    let native = native.filter(|_| requested.file_name() == Some(requested.as_os_str()));
-    for root in [workspace, native].into_iter().flatten() {
-        let candidate = root.join(requested);
-        match candidate.canonicalize() {
-            Ok(file) => return Ok((candidate, file)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
+    let relative = document.file.strip_prefix(&document.root).ok()?;
+    let path = relative.to_str()?.to_owned();
+    match document.source {
+        ArtifactSource::Workspace => {
+            workspace_relative(&document.root, &document.file)?;
+            Some(ConversationArtifact {
+                source: ArtifactSource::Workspace,
+                format: preview_format(&document.file),
+                path,
+                title: document.file.file_name()?.to_str()?.to_owned(),
+                updated_at: metadata.modified().ok()?.into(),
+                line: document.line,
+                column: document.column,
+            })
+        }
+        ArtifactSource::Antigravity => {
+            if let Some(mut artifact) = native_artifact(&document.root, &path) {
+                artifact.line = document.line;
+                artifact.column = document.column;
+                return Some(artifact);
+            }
+            image_mime_type(&document.file)?;
+            Some(ConversationArtifact {
+                source: ArtifactSource::Antigravity,
+                format: ArtifactFormat::Image,
+                path,
+                title: document.file.file_name()?.to_str()?.to_owned(),
+                updated_at: metadata.modified().ok()?.into(),
+                line: document.line,
+                column: document.column,
+            })
         }
     }
-    Err(io::ErrorKind::NotFound.into())
 }
 
 fn link_locator(path: &str) -> Option<(&str, u32, Option<u32>)> {
@@ -249,9 +611,8 @@ fn indexed_format(path: &Path) -> Option<ArtifactFormat> {
     match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "md" | "markdown" => Some(ArtifactFormat::Markdown),
         "txt" | "csv" | "tsv" => Some(ArtifactFormat::Text),
-        "pdf" | "html" | "htm" | "docx" | "xlsx" | "pptx" | "png" | "jpg" | "jpeg" | "webp" => {
-            Some(ArtifactFormat::File)
-        }
+        "pdf" | "html" | "htm" | "docx" | "xlsx" | "pptx" | "png" | "jpg" | "jpeg" | "gif"
+        | "webp" | "svg" | "avif" => Some(ArtifactFormat::File),
         _ => None,
     }
 }
@@ -395,12 +756,22 @@ fn image_mime_type(file: &Path) -> Option<&'static str> {
         "jpg" | "jpeg" => Some("image/jpeg"),
         "gif" => Some("image/gif"),
         "webp" => Some("image/webp"),
+        "svg" => Some("image/svg+xml"),
+        "avif" => Some("image/avif"),
         _ => None,
     }
 }
 
 fn read_image_preview(file: &Path) -> Option<ConversationArtifactPreview> {
     let mime_type = image_mime_type(file)?;
+    // Keep the legacy `data:` preview only for small raster formats the old
+    // renderer understood. SVG/AVIF and large images stream over HTTP.
+    if !matches!(
+        mime_type,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    ) {
+        return None;
+    }
     let bytes = read_bytes(file, MAX_IMAGE_BYTES + 1)?;
     if bytes.len() as u64 > MAX_IMAGE_BYTES {
         return None;
