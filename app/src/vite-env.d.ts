@@ -65,7 +65,7 @@ interface AgentaBridge {
     sessionId: string,
     source: import("./protocol").ArtifactSource,
     path: string,
-    action: "default" | "choose" | "reveal" | "app",
+    action: "default" | "choose" | "reveal" | "app" | "browser",
     appPath?: string,
   ): Promise<void>;
   getPathForFile?(file: File): string;

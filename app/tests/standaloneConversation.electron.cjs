@@ -51,7 +51,9 @@ function installFixture() {
     "  addEventListener('message', (event) => {",
     "    if (event.data === 'fixture-html-click') button.click();",
     "  });",
-    "  parent.postMessage({ type: 'fixture-html-ready' }, '*');",
+    "  let isolated = false;",
+    "  try { void parent.document; } catch (error) { isolated = error.name === 'SecurityError'; }",
+    "  parent.postMessage({ type: 'fixture-html-ready', isolated, bridge: typeof window.agenta }, '*');",
     "</script>",
   ].join("\n");
   const htmlArtifact = { source: "workspace", path: "interactive.html", title: "Interactive HTML report", format: "text", updatedAt: at, sizeBytes: htmlContent.length };
@@ -182,7 +184,7 @@ function installFixture() {
           return reply(params.path === "report.md:2:3" ? { ...artifact, line: 2, column: 3 } : artifact);
         case "session.artifactPreview": return reply({
           content: /\.html?$/i.test(params.path) ? htmlContent : "Fixture report preview\nSecond line of fixture report",
-          truncated: false,
+          truncated: params.path === "legacy.htm" && fixture.partialHtml === true,
         });
         case "session.changeSources": return reply({ git: true, baseBranch: "main", branches: ["main"], commits: [], turns: [] });
         case "session.diff":
@@ -924,6 +926,9 @@ async function run() {
         preview.querySelectorAll(`button[aria-label="${label}"]`).length);
     }, pane), [1, 1, 1]);
     await until(() => window.fixture.htmlMessages.some((entry) => entry.type === "fixture-html-ready"));
+    assert.deepEqual(await page(() => window.fixture.htmlMessages[0]), {
+      type: "fixture-html-ready", isolated: true, bridge: "undefined",
+    });
     await page((selector) => {
       document.querySelector(selector).contentWindow.postMessage("fixture-html-click", "*");
     }, htmlFrame);
@@ -950,6 +955,10 @@ async function run() {
     await click(`${pane} .transcript-message .conversation-file-link`, "Legacy report");
     await htmlFrameVisible();
     assert.equal(await page((selector) => document.querySelector(selector)?.getAttribute("sandbox"), htmlFrame), "allow-scripts");
+    await page(() => { window.fixture.partialHtml = true; });
+    await click(htmlButton("刷新"));
+    await shows(`${pane} .conversation-artifact-content`, "仅显示部分源码");
+    await absent(htmlFrame);
     await click(`${tabs}[aria-label="关闭标签 Legacy HTM report"]`);
     await absent(`${pane} .conversation-navigator-tabs`);
     console.log("Standalone HTML artifacts preview in a sandboxed iframe, toggle source/preview, and open in browser");

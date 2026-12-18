@@ -296,6 +296,11 @@ function rendererPreferences() {
 }
 
 function protectNavigation(window) {
+  // A sandboxed srcdoc can still navigate its own frame. Never let an
+  // artifact replace the offline document, including via a meta refresh.
+  window.webContents.on("will-frame-navigate", (event) => {
+    if (!event.isMainFrame && event.url !== "about:srcdoc") event.preventDefault();
+  });
   window.webContents.on("will-navigate", (event, url) => {
     if (isDev && new URL(url).origin === new URL(devUrl).origin) return;
     if (!isDev && url.startsWith("file:") &&
@@ -323,8 +328,8 @@ function createMainWindow(bounds) {
     openViewReady = false;
     pendingOpenTarget = null;
   });
-  mainWindow.webContents.on("did-start-loading", () => {
-    openViewReady = false;
+  mainWindow.webContents.on("did-start-navigation", (event) => {
+    if (event.isMainFrame && !event.isSameDocument) openViewReady = false;
   });
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith("http://") || url.startsWith("https://")) {
@@ -921,7 +926,7 @@ ipcMain.handle("agenta:list-open-apps", async (event) => {
 ipcMain.handle("agenta:open-session-artifact", async (event, sessionId, source, requestedPath, action, appPath) => {
   const isLocalWindow = () => currentEnvironmentWindow(event) && !environment.remote;
   if (!isLocalWindow() || typeof sessionId !== "string" || typeof requestedPath !== "string" ||
-      !["workspace", "antigravity"].includes(source) || !["default", "choose", "reveal", "app"].includes(action)) {
+      !["workspace", "antigravity"].includes(source) || !["default", "choose", "reveal", "app", "browser"].includes(action)) {
     throw new Error(text("文件不可用"));
   }
   async function resolveArtifact() {
@@ -935,6 +940,9 @@ ipcMain.handle("agenta:open-session-artifact", async (event, sessionId, source, 
   }
 
   const { target, stat } = await resolveArtifact();
+  if (action === "browser" && (!/\.html?$/i.test(target) || requiresReveal(target, stat))) {
+    throw new Error(text("文件不可用"));
+  }
   if (action === "reveal" || requiresReveal(target, stat)) {
     shell.showItemInFolder(target);
     return;
@@ -946,7 +954,15 @@ ipcMain.handle("agenta:open-session-artifact", async (event, sessionId, source, 
 
   if (process.platform !== "darwin") throw new Error(text("文件不可用"));
   let application = null;
-  if (action === "app") {
+  if (action === "browser") {
+    // A .html file may be associated with an editor. Use the system's
+    // HTTPS handler without accepting an app or URL from the renderer.
+    const browser = await app.getApplicationInfoForProtocol("https://");
+    if (!path.isAbsolute(browser.path) || !/\.app$/i.test(browser.path)) {
+      throw new Error(text("文件不可用"));
+    }
+    application = browser.path;
+  } else if (action === "app") {
     if (typeof appPath !== "string" || !path.isAbsolute(appPath) || !/\.app$/i.test(appPath)) {
       throw new Error(text("文件不可用"));
     }

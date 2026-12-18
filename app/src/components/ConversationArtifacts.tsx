@@ -26,12 +26,14 @@ import {
   Code2Icon,
   CopyIcon,
   ExternalLinkIcon,
+  EyeIcon,
   FolderOpenIcon,
   FolderPlusIcon,
   GitCompareArrowsIcon,
   MessageSquareIcon,
   PaperclipIcon,
   PencilIcon,
+  RefreshCwIcon,
   RotateCcwIcon,
   SearchIcon,
   Trash2Icon,
@@ -47,6 +49,7 @@ import {
   closeConversationTab,
   conversationTabKey,
   isConversationUtilityTab,
+  isHtmlArtifact,
   mergeUtilityTabs,
   nextDraftId,
   openConversationTab,
@@ -1587,7 +1590,7 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
           tabs:
             index < 0
               ? [...tabs, artifact]
-              : artifact.line == null
+              : artifact.line == null && !isHtmlArtifact(artifact)
                 ? tabs
                 : tabs.map((item, offset) => (offset === index ? artifact : item)),
         };
@@ -1819,6 +1822,33 @@ function ConversationArtifactIndex({
 const ArtifactCodeLines = lazy(() => import("./ArtifactCodeLines"));
 const PREFERRED_OPEN_APP_KEY = "agenta:preferred-open-app";
 
+// This policy must precede all artifact markup. Inline scripts support
+// self-contained reports without granting the frame access to Agenta's origin.
+const HTML_PREVIEW_PREFIX = `<!doctype html><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">`;
+
+function HtmlArtifactFrame({ content, title, visible }: { content: string; title: string; visible: boolean }) {
+  // Restored background tabs and source links must not run scripts on mount.
+  // Once visited, keep the document alive so switching views preserves inputs.
+  const [started, setStarted] = useState(visible);
+  useEffect(() => {
+    if (visible) setStarted(true);
+  }, [visible]);
+  if (!started) return null;
+  return (
+    <iframe
+      className="conversation-artifact-html"
+      title={title}
+      hidden={!visible}
+      sandbox="allow-scripts"
+      referrerPolicy="no-referrer"
+      allow="camera 'none'; microphone 'none'; geolocation 'none'; clipboard-read 'none'; clipboard-write 'none'"
+      srcDoc={HTML_PREVIEW_PREFIX + content}
+    />
+  );
+}
+
 export function ArtifactPreview({
   artifact,
   sessionId,
@@ -1838,6 +1868,10 @@ export function ArtifactPreview({
   const copyTimer = useRef<number | undefined>(undefined);
   const pathCopyTimer = useRef<number | undefined>(undefined);
   const { format, path, source, line, column } = artifact;
+  const html = isHtmlArtifact(artifact);
+  const [sourceView, setSourceView] = useState(Boolean(line));
+  useLayoutEffect(() => setSourceView(Boolean(line)), [path, line, column]);
+  const showPage = html && !sourceView && !preview?.truncated;
   const location = line ? [path, line, column].filter((part) => part != null).join(":") : path;
   const codeLanguage = format === "image" ? undefined : detectCodeLanguage(path);
   const lineCount =
@@ -1885,7 +1919,7 @@ export function ArtifactPreview({
   }
 
   return (
-    <article className="conversation-artifact-preview" aria-label={artifact.title}>
+    <article className="conversation-artifact-preview" data-html={html || undefined} aria-label={artifact.title}>
       <header>
         <div className="conversation-artifact-meta">
           <button
@@ -1903,20 +1937,37 @@ export function ArtifactPreview({
               <CopyIcon className="size-3.5 shrink-0" aria-hidden="true" />
             )}
           </button>
-          {codeLanguage ? (
+          {codeLanguage && !html ? (
             <span className="conversation-artifact-lang">{codeLanguage.label}</span>
           ) : null}
-          {lineCount ? (
+          {lineCount && !showPage ? (
             <span className="conversation-artifact-lines">{t("{0} 行", lineCount)}</span>
           ) : null}
         </div>
         <div className="conversation-artifact-actions">
+          {html && preview ? (
+            <>
+              <div className="artifact-view-switch" role="group" aria-label={t("HTML 视图")}>
+                <button type="button" aria-label={t("预览")} aria-pressed={showPage} disabled={preview.truncated}
+                  title={t("隔离预览仅加载内嵌资源")} onClick={() => setSourceView(false)}>
+                  <EyeIcon aria-hidden="true" className="size-3.5" />{t("预览")}
+                </button>
+                <button type="button" aria-label={t("源码")} aria-pressed={!showPage} onClick={() => setSourceView(true)}>
+                  <Code2Icon aria-hidden="true" className="size-3.5" />{t("源码")}
+                </button>
+              </div>
+              <button type="button" className="ghost-button artifact-html-refresh" aria-label={t("刷新")}
+                data-tooltip={t("刷新")} disabled={connection !== "online"} onClick={() => setPreview(undefined)}>
+                <RefreshCwIcon aria-hidden="true" className="size-3.5" />
+              </button>
+            </>
+          ) : null}
           {format !== "image" && preview?.content ? (
             <button
               type="button"
               className="ghost-button conversation-artifact-copy"
-              aria-label={t("复制文件内容")}
-              data-tooltip={t("复制文件内容")}
+              aria-label={html ? t("复制源码") : t("复制文件内容")}
+              data-tooltip={html ? t("复制源码") : t("复制文件内容")}
               onClick={() => void copyContent()}
             >
               {copied ? (
@@ -1924,7 +1975,7 @@ export function ArtifactPreview({
               ) : (
                 <CopyIcon className="size-3.5" aria-hidden="true" />
               )}
-              <span>{copied ? t("已复制") : t("复制")}</span>
+              {!html && <span>{copied ? t("已复制") : t("复制")}</span>}
             </button>
           ) : null}
           <ArtifactOpenOptions artifact={artifact} sessionId={sessionId} />
@@ -1937,9 +1988,15 @@ export function ArtifactPreview({
           className="conversation-artifact-content"
           aria-busy={!preview && !error && connection === "online"}
         >
+          {html && preview && !preview.truncated ? (
+            <HtmlArtifactFrame content={preview.content} title={artifact.title} visible={active && showPage} />
+          ) : null}
+          {html && preview?.truncated ? (
+            <p role="status">{t("HTML 文件过大，仅显示部分源码。")}</p>
+          ) : null}
           {preview ? (
             <>
-              {format === "image" ? (
+              {showPage ? null : format === "image" ? (
                 /^data:image\/(png|jpeg|gif|webp);base64,/.test(preview.content) ? (
                   <img
                     className="conversation-artifact-image"
@@ -1959,7 +2016,7 @@ export function ArtifactPreview({
                   active={active}
                 />
               )}
-              {preview.truncated ? <p role="status">{t("预览仅显示文件开头。")}</p> : null}
+              {preview.truncated && !html ? <p role="status">{t("预览仅显示文件开头。")}</p> : null}
             </>
           ) : (
             <>
@@ -2113,8 +2170,9 @@ function ArtifactOpenOptions({
   if (!bridge?.openSessionArtifact || bridge.remoteId) return null;
 
   const preferredApp = apps.find((app) => app.path === preferredPath) ?? apps[0];
+  const browser = isHtmlArtifact(artifact);
 
-  async function runOpen(action: "default" | "choose" | "reveal" | "app", appPath?: string) {
+  async function runOpen(action: "default" | "choose" | "reveal" | "app" | "browser", appPath?: string) {
     popover.current?.hidePopover();
     setLaunching(true);
     try {
@@ -2134,17 +2192,19 @@ function ArtifactOpenOptions({
 
   return (
     <>
-      {preferredApp ? (
+      {browser || preferredApp ? (
         <div className="conversation-artifact-open-group">
           <button
             type="button"
             className="conversation-artifact-open-primary"
             disabled={launching}
-            data-tooltip={t("使用 {0} 打开", preferredApp.name)}
-            onClick={() => void runOpen("app", preferredApp.path)}
+            aria-label={browser ? t("在浏览器中打开") : undefined}
+            data-tooltip={browser ? t("在浏览器中打开") : t("使用 {0} 打开", preferredApp.name)}
+            onClick={() => void (browser ? runOpen("browser") : runOpen("app", preferredApp.path))}
           >
-            <Code2Icon className="size-3.5 shrink-0" aria-hidden="true" />
-            <span>{preferredApp.name}</span>
+            {browser ? <ExternalLinkIcon className="size-3.5 shrink-0" aria-hidden="true" />
+              : <Code2Icon className="size-3.5 shrink-0" aria-hidden="true" />}
+            <span>{browser ? t("在浏览器中打开") : preferredApp.name}</span>
           </button>
           <button
             type="button"

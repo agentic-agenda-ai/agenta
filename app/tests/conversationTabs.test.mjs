@@ -12,6 +12,15 @@ import {
 } from "../src/lib/conversation-tabs.ts";
 
 describe("conversation tabs", () => {
+  it("returns from an HTML line link to the rendered page in the same tab", () => {
+    const artifact = { source: "workspace", path: "report.HTM", format: "text" };
+    const tab = { kind: "artifact", sessionId: "s1", artifact };
+    const source = openConversationTab({ tabs: [] }, { ...tab, artifact: { ...artifact, line: 7 } });
+    const preview = openConversationTab(source, tab);
+    assert.deepEqual(preview.tabs, [tab]);
+    assert.equal(preview.activeKey, source.activeKey);
+  });
+
   it("opens and promotes side-by-side draft tabs in place without losing order", () => {
     let state = syncSessionTabs(
       { tabs: [], activeKey: undefined },

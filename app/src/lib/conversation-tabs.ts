@@ -193,12 +193,17 @@ export function conversationTabKey(tab: ConversationTab): string {
   return JSON.stringify([tab.kind, tab.sessionId]);
 }
 
+export function isHtmlArtifact(artifact: ConversationArtifact) {
+  return artifact.format === "text" && /\.html?$/i.test(artifact.path);
+}
+
 export function openConversationTab(state: ConversationTabsState, tab: ConversationTab): ConversationTabsState {
   const key = conversationTabKey(tab);
   const index = state.tabs.findIndex((entry) => conversationTabKey(entry) === key);
   if (index < 0) return { tabs: [...state.tabs, tab], activeKey: key };
   const previous = state.tabs[index];
-  if (tab.kind === "artifact" && tab.artifact.line != null && previous.kind === "artifact" &&
+  if (tab.kind === "artifact" && previous.kind === "artifact" &&
+      (tab.artifact.line != null || isHtmlArtifact(tab.artifact)) &&
       (previous.artifact.line !== tab.artifact.line || previous.artifact.column !== tab.artifact.column)) {
     const tabs = state.tabs.slice();
     tabs[index] = tab;
