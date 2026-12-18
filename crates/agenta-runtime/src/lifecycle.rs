@@ -1,4 +1,5 @@
-use agenta_protocol::{SessionEvent, SessionEventKind};
+use crate::ingestion::{ProviderRuntimeIngestion, INTERACTION_OUTCOME_EXPIRED};
+use agenta_protocol::{InteractionRequest, SessionEvent, SessionEventKind};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -55,14 +56,20 @@ pub struct RuntimeEvent {
     pub event: SessionEvent,
     activity: Arc<Mutex<Activity>>,
     sequence: u64,
+    // Interaction expiry must still reach the daemon when the runtime instance
+    // retires, otherwise a native approval/question card would stay stuck.
+    survives_retire: bool,
 }
 
 impl RuntimeEvent {
     pub fn is_retired(&self) -> bool {
-        self.activity.lock().unwrap().retired
+        !self.survives_retire && self.activity.lock().unwrap().retired
     }
 
     pub fn projects_current_turn(&self) -> bool {
+        if self.survives_retire {
+            return true;
+        }
         let activity = self.activity.lock().unwrap();
         (!activity.queued_send && self.sequence > activity.before_send)
             // ACP can acknowledge a queued prompt and begin its replacement
@@ -321,6 +328,7 @@ impl RuntimeEventsConfig {
 pub struct RuntimeEvents {
     sink: EventSink,
     activity: Arc<Mutex<Activity>>,
+    ingestion: ProviderRuntimeIngestion,
     resume: Option<watch::Sender<Option<Result<(), String>>>>,
     ready: Option<watch::Sender<Option<Result<(), String>>>>,
     restart_only: bool,
@@ -360,6 +368,7 @@ impl RuntimeEvents {
                 preparing: matches!(config.behavior, StartBehavior::PermissionSwitch),
                 ..Activity::default()
             })),
+            ingestion: ProviderRuntimeIngestion::new(),
             resume: config.require_resume.then(|| watch::channel(None).0),
             ready: config.wait_ready.then(|| watch::channel(None).0),
             restart_only: !matches!(config.behavior, StartBehavior::Standard),
@@ -454,7 +463,20 @@ impl RuntimeEvents {
         Ok(())
     }
 
+    /// Unified provider event entry. Every driver delivers through here so
+    /// turn attribution, noise deduplication and native interaction lifecycle
+    /// are applied identically before the daemon sees an event.
     pub(crate) fn send(&self, event: SessionEvent) {
+        if self.activity.lock().unwrap().retired {
+            return;
+        }
+        for event in self.ingestion.ingest(event) {
+            let survives_retire = crate::ingestion::is_expiry_event(&event);
+            self.send_one(event, survives_retire);
+        }
+    }
+
+    fn send_one(&self, event: SessionEvent, survives_retire: bool) {
         let mut a = self.activity.lock().unwrap();
         if a.retired {
             return;
@@ -555,7 +577,23 @@ impl RuntimeEvents {
             event,
             activity: self.activity.clone(),
             sequence: a.emitted,
+            survives_retire,
         });
+    }
+
+    /// Resolve every open ephemeral RPC interaction as `outcome` (typically
+    /// `"expired"`). Managers call this when interrupting or replacing a
+    /// runtime so an unanswered native approval/question cannot outlive the
+    /// RPC channel that owns it.
+    pub fn expire_interactions(&self, outcome: &str) {
+        for event in self.ingestion.expire_pending(outcome) {
+            self.send_one(event, true);
+        }
+    }
+
+    /// Snapshot of the native interactions currently open in this runtime.
+    pub fn pending_interactions(&self) -> Vec<InteractionRequest> {
+        self.ingestion.pending_interactions()
     }
 
     pub(crate) fn reserve_send(&self) -> bool {
@@ -666,6 +704,12 @@ impl RuntimeEvents {
     }
 
     pub(crate) fn retire(&self) {
+        if self.activity.lock().unwrap().retired {
+            return;
+        }
+        // Expire native interactions while the sink still accepts events so
+        // an exited runtime never leaves a zombie approval or question card.
+        self.expire_interactions(INTERACTION_OUTCOME_EXPIRED);
         self.activity.lock().unwrap().retired = true;
         self.sink.discard();
         self.confirm_resume(Err("运行时已关闭，消息尚未发送".into()));
@@ -1070,5 +1114,125 @@ mod tests {
         third.applied();
         assert!(target_rx.try_recv().is_err());
         assert!(events.settled());
+    }
+
+    #[test]
+    fn retire_expires_pending_native_interactions() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let events = RuntimeEvents::new(tx, false, false);
+        let mut approval = SessionEvent::new("session", 0, SessionEventKind::ApprovalRequested);
+        approval.data = Some(serde_json::json!({"id": "a1", "title": "Run"}));
+        events.send(approval);
+        let opened = rx.try_recv().unwrap();
+        assert_eq!(
+            opened.event.data.as_ref().unwrap()["interaction"]["state"],
+            "opened"
+        );
+        opened.applied();
+        assert_eq!(events.pending_interactions().len(), 1);
+
+        // An ordinary queued event still belongs to the retiring instance.
+        events.send(
+            SessionEvent::new("session", 0, SessionEventKind::AssistantMessage).text("late"),
+        );
+        events.retire();
+        assert!(events.retired());
+        assert!(events.pending_interactions().is_empty());
+        assert!(rx.try_recv().unwrap().is_retired());
+
+        let expired = rx.try_recv().unwrap();
+        assert!(!expired.is_retired(), "expiry must reach the daemon");
+        assert!(expired.projects_current_turn());
+        assert_eq!(expired.event.kind, SessionEventKind::ApprovalResolved);
+        let data = expired.event.data.as_ref().unwrap();
+        assert_eq!(data["approvalId"], "a1");
+        assert_eq!(data["remaining"], 0);
+        assert_eq!(
+            data["interaction"],
+            serde_json::json!({
+                "id": "a1",
+                "durability": "ephemeral_rpc",
+                "state": "resolved",
+                "outcome": "expired",
+            })
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn interrupt_status_expires_open_question_and_releases_waiting_state() {
+        let (events, mut receiver) = test_channel();
+        running_turn(&events, &mut receiver, "turn-1");
+        let mut question = SessionEvent::new("session", 0, SessionEventKind::QuestionRequested);
+        question.data = Some(serde_json::json!({"requestId": "q1"}));
+        send(&events, &mut receiver, question);
+        assert_eq!(events.quiet_turn(), None);
+        assert!(events.awaits_user_input());
+
+        events.send(status(SessionStatus::Interrupted));
+        let resolved = receiver.try_recv().unwrap();
+        assert_eq!(resolved.kind, SessionEventKind::QuestionResolved);
+        assert_eq!(
+            resolved.data.as_ref().unwrap()["interaction"],
+            serde_json::json!({
+                "id": "q1",
+                "durability": "ephemeral_rpc",
+                "state": "resolved",
+                "outcome": "expired",
+            })
+        );
+        let interrupted = receiver.try_recv().unwrap();
+        assert_eq!(interrupted.kind, SessionEventKind::Status);
+        assert_eq!(interrupted.status.as_deref(), Some("interrupted"));
+        assert!(!events.awaits_user_input());
+        assert_eq!(events.quiet_turn(), None);
+        assert!(events.reserve_send());
+        assert!(events.pending_interactions().is_empty());
+    }
+
+    #[test]
+    fn explicit_expire_interactions_resolves_pending_once() {
+        let (events, mut receiver) = test_channel();
+        let mut question = SessionEvent::new("session", 0, SessionEventKind::QuestionRequested);
+        question.data = Some(serde_json::json!({"requestId": "q1"}));
+        events.send(question);
+        let _ = receiver.try_recv().unwrap();
+
+        events.expire_interactions("expired");
+        let resolved = receiver.try_recv().unwrap();
+        assert_eq!(resolved.kind, SessionEventKind::QuestionResolved);
+        assert_eq!(
+            resolved.data.as_ref().unwrap()["interaction"]["outcome"],
+            "expired"
+        );
+        events.expire_interactions("expired");
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn late_turn_completion_does_not_expire_current_question() {
+        let (events, mut receiver) = test_channel();
+        send(
+            &events,
+            &mut receiver,
+            turn(SessionEventKind::TurnStarted, "turn-1"),
+        );
+        send(
+            &events,
+            &mut receiver,
+            turn(SessionEventKind::TurnStarted, "turn-2"),
+        );
+        let mut question = SessionEvent::new("session", 0, SessionEventKind::QuestionRequested);
+        question.data = Some(serde_json::json!({"requestId": "q2"}));
+        send(&events, &mut receiver, question);
+
+        let mut late = turn(SessionEventKind::TurnCompleted, "turn-1");
+        late.status = Some("failed".into());
+        events.send(late);
+        let late = receiver.try_recv().unwrap();
+        assert_eq!(late.kind, SessionEventKind::TurnCompleted);
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(events.pending_interactions().len(), 1);
+        assert_eq!(events.pending_interactions()[0].id, "q2");
     }
 }

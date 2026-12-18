@@ -74,6 +74,7 @@ dependencies = [
 name = "agenta-runtime"
 version = "0.1.2"
 dependencies = [
+ "agenta-core",
  "agenta-node",
  "agenta-protocol",
  "anyhow",

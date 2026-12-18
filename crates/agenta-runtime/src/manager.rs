@@ -663,6 +663,7 @@ impl RuntimeManager {
         };
         let event_tx = events.clone();
         let session_id = ctx.session_id.clone();
+        let handle_id = session_id.clone();
         let join = tokio::spawn(async move {
             let new_session_start = ctx.send_initial_prompt && !require_resume;
             // Every runtime uses the same transcript for the user's first message.
@@ -771,7 +772,7 @@ impl RuntimeManager {
 
         let abort = join.abort_handle();
         sessions.insert(
-            session_id,
+            handle_id,
             SessionHandle {
                 tx: cmd_tx,
                 join,

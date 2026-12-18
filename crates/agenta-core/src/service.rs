@@ -727,8 +727,11 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
         };
         let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
         let lost_approval = session.pending_approval.take();
+        let expired = crate::session_recovery::expire_on(
+            &mut tx, &mut session, lost_approval.as_ref().map(|a| a.id.as_str()),
+        ).await?;
         let was_waiting_for_approval =
-            session.status == SessionStatus::WaitingApproval || lost_approval.is_some();
+            session.status == SessionStatus::WaitingApproval || lost_approval.is_some() || expired;
         if session.status == SessionStatus::Starting && turn_id.is_none() {
             turn_id = match session.runtime {
                 RuntimeKind::Codex => starting_codex_turn_on(&mut tx, &session).await?,
@@ -2147,6 +2150,129 @@ mod tests {
             assignment_history: Vec::new(),
             default_approval_reviewer: Default::default(),
         }
+    }
+
+    #[test]
+    fn delivery_matrix_is_scoped_to_the_original_session() {
+        use crate::session_decider::{FollowupDeliveryKind::*, SessionCommand, SessionDecider};
+        use SessionStatus::*;
+        for runtime in [
+            RuntimeKind::Codex,
+            RuntimeKind::Dsh,
+            RuntimeKind::Antigravity,
+            RuntimeKind::Fake,
+        ] {
+            let caps = runtime.capabilities();
+            for status in [
+                WaitingInput,
+                Starting,
+                Running,
+                WaitingApproval,
+                Failed,
+                Interrupted,
+                Completed,
+                Archived,
+            ] {
+                let mut s = recovery_session("s", "todo", status);
+                s.runtime = runtime;
+                for kind in [
+                    UserResponse,
+                    RestartFollowup,
+                    ScheduledTimer,
+                    MemberReply,
+                    Background,
+                ] {
+                    for native in [false, true] {
+                        s.native_session_id = native.then(|| "thread".into());
+                        for live in [false, true] {
+                            let eligible = match kind {
+                                UserResponse | RestartFollowup => {
+                                    matches!(status, WaitingInput | Failed | Interrupted)
+                                }
+                                ScheduledTimer => matches!(status, WaitingInput | Interrupted),
+                                _ => status == WaitingInput,
+                            };
+                            let result = can_deliver_followup(&s, &caps, kind, live);
+                            assert_eq!(
+                                result.is_ok(),
+                                eligible && (live || native || !caps.requires_native_session_id),
+                                "{runtime:?}/{status:?}/{kind:?}"
+                            );
+                        }
+                    }
+                }
+                let cmd = || SessionCommand::StartOrSendTurn {
+                    at: Utc::now(),
+                    automatic: false,
+                };
+                let accepted = SessionDecider::apply(&mut s, cmd()).is_ok();
+                assert_eq!(
+                    accepted,
+                    matches!(status, WaitingInput | Failed | Interrupted | Completed)
+                );
+                if accepted {
+                    assert!(SessionDecider::apply(&mut s, cmd()).is_err());
+                }
+                SessionDecider::apply(&mut s, SessionCommand::DetachOnTodoDelete(Utc::now())).unwrap();
+                assert_eq!(s.status, Archived);
+                assert!(s.todo_id.is_none());
+            }
+        }
+        let s = recovery_session("s", "todo", Failed);
+        let mut caps = s.runtime.capabilities();
+        caps.resume_from_failed = false;
+        assert!(can_deliver_followup(&s, &caps, UserResponse, false).is_err());
+        assert!(can_deliver_followup(&s, &caps, UserResponse, true).is_ok());
+    }
+
+    #[tokio::test]
+    async fn restart_expires_only_unresolved_native_interactions_once() {
+        let dir = temp_dir("native-expiry");
+        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+        let mut s = recovery_session("s", "todo", SessionStatus::WaitingApproval);
+        s.turn_id = Some("turn".into());
+        for (kind, data) in [
+            (
+                SessionEventKind::ApprovalRequested,
+                serde_json::json!({"id":"a"}),
+            ),
+            (
+                SessionEventKind::QuestionRequested,
+                serde_json::json!({"requestId":"q"}),
+            ),
+            (
+                SessionEventKind::QuestionRequested,
+                serde_json::json!({"requestId":"answered"}),
+            ),
+            (
+                SessionEventKind::QuestionResolved,
+                serde_json::json!({"requestId":"answered"}),
+            ),
+            (
+                SessionEventKind::QuestionRequested,
+                serde_json::json!({"requestId":"keep","delivery":"prompt"}),
+            ),
+        ] {
+            let mut event = SessionEvent::new("s", 0, kind).data(data);
+            store
+                .save_session_with_event(&mut s, &mut event)
+                .await
+                .unwrap();
+        }
+        assert_eq!(recover_active_sessions(&store).await.unwrap(), 1);
+        assert_eq!(recover_active_sessions(&store).await.unwrap(), 0);
+        let expired: Vec<_> = store
+            .list_events("s", None)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| e.data)
+            .filter(|d| d["interaction"]["outcome"] == "expired")
+            .map(|d| d["interaction"]["id"].clone())
+            .collect();
+        assert_eq!(expired, vec!["q", "a"]);
+        store.pool().close().await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
