@@ -27,6 +27,8 @@ const LEADER_TOOLS: [&str; 5] = [
     "cancel_delegation",
 ];
 
+mod delegation_query;
+
 struct Bridge {
     session_id: String,
     token: String,
@@ -102,7 +104,7 @@ fn main() {
                 json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}),
                 None,
             ),
-            Err(RpcFailure::Daemon(message)) => (
+            Err(RpcFailure::Daemon(message) | RpcFailure::DaemonRpc(_, message)) => (
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -133,6 +135,9 @@ fn dirs_home() -> PathBuf {
 enum RpcFailure {
     Protocol(i64, String),
     Daemon(String),
+    // A JSON-RPC error returned by the daemon. Keep the code so an older
+    // daemon's -32601 can fall back to delegation.list.
+    DaemonRpc(i64, String),
 }
 
 impl Bridge {
@@ -166,9 +171,7 @@ impl Bridge {
             .and_then(Value::as_str)
             .ok_or_else(|| RpcFailure::Protocol(-32602, "missing tool name".into()))?;
         if is_leader_tool(name) && self.member {
-            return Err(RpcFailure::Daemon(
-                "仅组长会话可使用分工管理工具。".into(),
-            ));
+            return Err(RpcFailure::Daemon("仅组长会话可使用分工管理工具。".into()));
         }
         let args = params
             .get("arguments")
@@ -446,33 +449,6 @@ impl Bridge {
         Ok(params)
     }
 
-    fn check_delegations(&self, args: &Value) -> Result<String, RpcFailure> {
-        let mut params = self.delegation_params(args, false)?;
-        let targeted = params.get("assignmentId").is_some();
-        if let Some(offset) = args.get("message_offset") {
-            if !targeted || !offset.as_u64().is_some_and(|n| n <= u32::MAX.into()) {
-                return Err(RpcFailure::Protocol(
-                    -32602,
-                    "续读需要指定分工和非负整数 message_offset".into(),
-                ));
-            }
-            params["messageOffset"] = offset.clone();
-        }
-        let delegations = self.rpc("delegation.list", params)?;
-        let items = delegations
-            .as_array()
-            .ok_or_else(|| RpcFailure::Daemon("分工列表格式无效".into()))?;
-        if items.is_empty() {
-            let message = if targeted {
-                "未找到这项分工，请核对 assignment_id 或旧版 todo_id。"
-            } else {
-                "当前 Todo 还没有成员分工。"
-            };
-            return Ok(message.into());
-        }
-        Ok(items.iter().map(describe).collect::<Vec<_>>().join("\n"))
-    }
-
     fn steer_delegation(&self, args: &Value) -> Result<String, RpcFailure> {
         let mut params = self.delegation_params(args, true)?;
         params["message"] = json!(string_arg(args, "message")?);
@@ -637,11 +613,12 @@ impl Bridge {
             .map_err(|error| RpcFailure::Daemon(format!("守护进程返回了无效响应：{error}")))?;
         // The daemon always includes `error`, as `null` on success.
         if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+            let code = error.get("code").and_then(Value::as_i64).unwrap_or(0);
             let message = error
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("调用失败");
-            return Err(RpcFailure::Daemon(message.to_string()));
+            return Err(RpcFailure::DaemonRpc(code, message.to_string()));
         }
         if !(200..300).contains(&status) {
             return Err(RpcFailure::Daemon(format!("守护进程返回 HTTP {status}")));
@@ -700,6 +677,10 @@ fn approval_action(action: &Value) -> Result<Value, RpcFailure> {
 }
 
 fn describe(delegation: &Value) -> String {
+    describe_with_preview(delegation, false)
+}
+
+fn describe_with_preview(delegation: &Value, preview: bool) -> String {
     let agent = delegation["agentName"].as_str().unwrap_or("未分配");
     let session = delegation["sessionId"].as_str().filter(|id| !id.is_empty());
     let session_status = delegation["sessionStatus"].as_str().unwrap_or("未知");
@@ -713,22 +694,21 @@ fn describe(delegation: &Value) -> String {
             execution.push_str(&format!(" · {label}={value}"));
         }
     }
+    if let Some(time) = delegation["lastReplyAt"]
+        .as_str()
+        .and_then(|s| s.get(11..19))
+    {
+        execution.push_str(&format!(" · 最近回复 {time} UTC"));
+    }
+    if let Some(seq) = delegation["lastReplySeq"].as_i64() {
+        execution.push_str(&format!(" · seq={seq}"));
+    }
     let assignment = &delegation["assignment"];
     let todo = &delegation["todo"];
     // A shared Todo's title, progress and acceptance belong to the lead.
     let (mut text, report) = if assignment.is_object() {
         let title = assignment["title"].as_str().unwrap_or("(未命名分工)");
-        let status = if assignment["acceptedAt"].is_string() {
-            "已采纳"
-        } else if assignment["cancelledAt"].is_string() || assignment["takenOverByLead"] == true {
-            if assignment["takenOverByLead"] == true {
-                "组长接管"
-            } else {
-                "已取消"
-            }
-        } else {
-            "未采纳"
-        };
+        let status = delegation_query::member_status(delegation);
         let report = &assignment["progress"];
         let mut text = format!("- [{status}] {title} · {agent}");
         if let Some(history) = delegation["assignmentHistory"]
@@ -784,19 +764,6 @@ fn describe(delegation: &Value) -> String {
     if session.is_none() {
         text.push_str("\n  暂无可用会话");
     }
-    if let Some(message) = delegation.get("lastMessage").and_then(Value::as_str) {
-        text.push_str(&format!("\n  最近结论：{message}"));
-        if let Some(offset) = delegation["nextMessageOffset"].as_u64() {
-            let target = if assignment.is_object() {
-                session
-            } else {
-                todo["id"].as_str()
-            };
-            if let Some(id) = target {
-                text.push_str(&format!("\n  回复未完。用 check_delegations(assignment_id={id}, message_offset={offset}) 继续读取，无需成员重发。"));
-            }
-        }
-    }
     if let Some(pending) = delegation.get("pendingApproval").and_then(Value::as_str) {
         text.push_str(&format!("\n  等待批准：{pending}"));
     }
@@ -806,6 +773,38 @@ fn describe(delegation: &Value) -> String {
         .filter(|summary| !summary.is_empty())
     {
         text.push_str(&format!("\n  进展说明：{summary}"));
+    }
+    if !assignment.is_object() {
+        if let Some(reason) = todo["needsMeReason"]
+            .as_str()
+            .filter(|r| !r.trim().is_empty())
+        {
+            text.push_str(&format!("\n  阻塞原因：{reason}"));
+        }
+    }
+    if let Some(message) = delegation.get("lastMessage").and_then(Value::as_str) {
+        let id = if assignment.is_object() {
+            session
+        } else {
+            todo["id"].as_str()
+        };
+        let next = delegation["nextMessageOffset"].as_u64();
+        if preview {
+            text.push_str(&format!("\n  最近结论：{message:.300}"));
+            if let Some(id) = id.filter(|_| next.is_some() || message.chars().nth(300).is_some()) {
+                text.push_str(&format!(
+                    "\n  回复未完，用 check_delegations(assignment_id={id}) 查看完整回复"
+                ));
+            }
+        } else {
+            text.push_str(&format!("\n  最近结论：{message}"));
+            if let (Some(id), Some(offset)) = (id, next) {
+                text.push_str(&format!("\n  回复未完。用 check_delegations(assignment_id={id}, message_offset={offset}) 继续读取，无需成员重发。"));
+            }
+        }
+    }
+    if preview {
+        return text;
     }
     if let Some(branch) = delegation
         .get("branch")
@@ -1094,13 +1093,26 @@ fn tools() -> Value {
         },
         {
             "name": "check_delegations",
-            "description": "查看成员会话的实际运行时、模型、状态、分工进度、结论、待审批事项以及采纳、取消或组长接管情况。默认列出摘要；传 assignment_id 或旧版 todo_id 查看详细回复。如有后续，按提示续读，勿要求成员重复提交。",
+            "description": "查看成员分工的实际运行时、模型、状态、分工进度、结论、待审批事项以及采纳、取消或组长接管情况。默认仅列出未结案分工与历史统计；回看历史传 scope=\"recent\"；查看完整回复或续读传 assignment_id（旧版 todo_id），按返回的提示续读，勿要求成员重复提交。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "assignment_id": assignment_id,
                     "todo_id": todo_id,
-                    "message_offset": {"type": "integer", "minimum": 0, "description": "仅在指定分工时使用上次返回的后续字符位置。"}
+                    "message_offset": {"type": "integer", "minimum": 0, "description": "仅在指定分工时使用上次返回的后续字符位置。"},
+                    "scope": {
+                        "type": "string",
+                        "enum": ["open", "recent", "all"],
+                        "default": "open",
+                        "description": "查询范围：open（默认，仅看未结案分工及历史计数）、recent（未结案 + 最近已结案摘要）、all（最多 50 条已结案摘要）。传 assignment_id 时忽略。"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 50,
+                        "default": 10,
+                        "description": "scope 为 recent/all 时最多返回的已结案条目数（1~50），不影响未结案分工。"
+                    }
                 }
             }
         },
@@ -1615,6 +1627,20 @@ mod tests {
     }
 
     fn reply_once(listener: &std::net::TcpListener, result: Value) -> Value {
+        reply_json_once(listener, json!({"result": result, "error": null}))
+    }
+
+    fn reply_error_once(listener: &std::net::TcpListener, code: i64, message: &str) -> Value {
+        reply_json_once(
+            listener,
+            json!({
+                "result": null,
+                "error": {"code": code, "message": message, "data": null}
+            }),
+        )
+    }
+
+    fn reply_json_once(listener: &std::net::TcpListener, response: Value) -> Value {
         let (mut stream, _) = listener.accept().unwrap();
         stream.set_read_timeout(Some(CONNECT_TIMEOUT)).unwrap();
         let mut reader = Reader::new(&mut stream);
@@ -1627,12 +1653,12 @@ mod tests {
             .parse()
             .unwrap();
         let body = serde_json::from_slice(&reader.exact(length).unwrap()).unwrap();
-        let result = json!({"result": result, "error": null}).to_string();
+        let payload = response.to_string();
         write!(
             stream,
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
-            result.len(),
-            result
+            payload.len(),
+            payload
         )
         .unwrap();
         body
@@ -1658,7 +1684,20 @@ mod tests {
             assert_eq!(request["params"]["sessionId"], "lead");
             assert!(request["params"].get("replacesAssignmentId").is_none());
             for (method, target, result) in [
-                ("delegation.list", "worker", json!([work])),
+                (
+                    "delegation.query",
+                    "worker",
+                    json!({
+                        "scope": "open",
+                        "items": [work.clone()],
+                        "counts": {
+                            "open": 1, "accepted": 0, "cancelled": 0,
+                            "takenOver": 0, "legacyOpen": 0, "legacyClosed": 0
+                        },
+                        "hiddenClosed": 0,
+                        "hasMoreClosed": false
+                    }),
+                ),
                 (
                     "delegation.steer",
                     "worker",
@@ -1671,6 +1710,10 @@ mod tests {
                 assert_eq!(request["method"], method);
                 assert_eq!(request["params"]["sessionId"], "lead");
                 assert_eq!(request["params"]["assignmentId"], target);
+                if method == "delegation.query" {
+                    assert!(request["params"].get("scope").is_none());
+                    assert!(request["params"].get("limit").is_none());
+                }
                 if method == "delegation.steer" {
                     assert!(request["params"].get("resumeFailed").is_none());
                 }
@@ -2110,6 +2153,113 @@ mod tests {
             .unwrap();
         let text = response["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("已登记交付物「chart.png」（chart.png）"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn check_delegations_schema_exposes_scope_and_limit() {
+        let tools = tools();
+        let tool = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "check_delegations")
+            .unwrap();
+        let properties = &tool["inputSchema"]["properties"];
+        assert_eq!(properties["scope"]["type"], "string");
+        assert_eq!(
+            properties["scope"]["enum"],
+            json!(["open", "recent", "all"])
+        );
+        assert_eq!(properties["scope"]["default"], "open");
+        assert_eq!(properties["limit"]["type"], "integer");
+        assert_eq!(properties["limit"]["minimum"], 1);
+        assert_eq!(properties["limit"]["maximum"], 50);
+        assert_eq!(properties["limit"]["default"], 10);
+        let description = tool["description"].as_str().unwrap();
+        assert!(description.contains("未结案"));
+        assert!(description.contains("scope=\"recent\""));
+        assert!(description.contains("assignment_id"));
+    }
+
+    #[test]
+    fn check_delegations_scopes_history_and_preserves_targeted_replies() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bridge = Bridge {
+            session_id: "lead".into(),
+            token: "test".into(),
+            addr: listener.local_addr().unwrap(),
+            member: false,
+        };
+        for invalid in [
+            json!({"scope":"bogus"}),
+            json!({"limit":0}),
+            json!({"limit":51}),
+            json!({"message_offset":1}),
+        ] {
+            assert!(matches!(
+                bridge.check_delegations(&invalid),
+                Err(RpcFailure::Protocol(-32602, _))
+            ));
+        }
+        let server = std::thread::spawn(move || {
+            let history =
+                json!({"items":[],"counts":{"accepted":66,"takenOver":4},"hiddenClosed":70});
+            let open = json!({"sessionId":"open","assignment":{"title":"查数据"},"sessionStatus":"failed","agentName":"QA","lastMessage":"文".repeat(300),"nextMessageOffset":300,"lastReplySeq":412,"lastReplyAt":"2026-12-18T15:22:36Z"});
+            let closed = json!({"sessionId":"closed","agentName":"QA","assignment":{"title":"旧报告","acceptedAt":"2026-12-18T14:55:32Z","note":"private"},"lastMessage":"完".repeat(8000),"nextMessageOffset":8000,"worktreePath":"private"});
+            let request = reply_once(&listener, json!({"items":[],"counts":{},"hiddenClosed":0}));
+            assert_eq!(request["method"], "delegation.query");
+            assert_eq!(request["params"]["scope"], "open");
+            reply_once(&listener, history.clone());
+            let mut mixed = history.clone();
+            mixed["items"] = json!([open]);
+            reply_once(&listener, mixed);
+            let recent = reply_once(
+                &listener,
+                json!({"items":[open,closed],"hiddenClosed":69,"counts":history["counts"]}),
+            );
+            assert_eq!(recent["params"]["scope"], "recent");
+            assert_eq!(recent["params"]["limit"], 1);
+            reply_once(&listener, json!({"items":[closed]}));
+            let err = reply_error_once(&listener, -32601, "method not found");
+            assert_eq!(err["method"], "delegation.query");
+            let fallback = reply_once(
+                &listener,
+                json!([closed,{"sessionId":"run","sessionStatus":"running","assignment":{"title":"Run"}},open]),
+            );
+            assert_eq!(fallback["method"], "delegation.list");
+            assert_eq!(fallback["params"], json!({"sessionId":"lead"}));
+            reply_error_once(&listener, -32009, "权限变更");
+        });
+        let check = |args| bridge.check_delegations(&args).ok().unwrap();
+        assert_eq!(check(json!({})), "当前 Todo 还没有成员分工。");
+        let compact = check(json!({}));
+        assert!(compact.starts_with("当前没有未结案分工（另有 66 项已采纳、4 项组长接管"));
+        assert!(compact.chars().count() < 100);
+        let mixed = check(json!({}));
+        assert!(mixed.contains("最近回复 15:22:36") && mixed.contains("seq=412"));
+        assert!(
+            mixed.contains("assignment_id=open) 查看完整回复") && !mixed.contains("message_offset")
+        );
+        assert!(mixed.contains("另有 66 项已采纳"));
+        let recent = check(json!({"scope":"recent","limit":1}));
+        assert!(recent.contains(
+            "- [已采纳] 旧报告 · QA · assignment_id=closed · 2026-12-18 14:55\n还有 69 项"
+        ));
+        assert!(!recent.contains("private") && !recent.contains("完完完"));
+        let detail = check(json!({"assignment_id":"closed"}));
+        assert!(
+            detail.contains("private")
+                && detail.contains(&"完".repeat(8000))
+                && detail.contains("message_offset=8000")
+        );
+        let legacy = check(json!({}));
+        assert!(legacy.find("查数据").unwrap() < legacy.find("Run").unwrap());
+        assert!(!legacy.contains("旧报告") && legacy.contains("1 项已采纳"));
+        assert!(matches!(
+            bridge.check_delegations(&json!({})),
+            Err(RpcFailure::DaemonRpc(-32009, _))
+        ));
         server.join().unwrap();
     }
 }

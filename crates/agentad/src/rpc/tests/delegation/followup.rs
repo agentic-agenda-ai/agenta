@@ -3,17 +3,18 @@ use crate::scheduler::deliver_next_for_test;
 use agenta_core::automation;
 use agenta_protocol::{BackgroundRunStatus, BackgroundTrigger};
 
-async fn delegate(
+async fn delegate_titled(
     state: &AppState,
     updates: &mut broadcast::Receiver<ServerEvent>,
     leader: &Session,
     worker: &Agent,
+    title: &str,
 ) -> String {
     let reply = dispatch(
         state,
         "delegation.create",
         Some(json!({
-            "sessionId": leader.id, "agent": worker.id, "title": "Review logs",
+            "sessionId": leader.id, "agent": worker.id, "title": title,
             "prompt": "Check samples.", "notifyLead": true
         })),
     )
@@ -22,6 +23,33 @@ async fn delegate(
     let id = reply["sessionId"].as_str().unwrap();
     wait_for_input(updates, id).await;
     id.to_owned()
+}
+
+async fn delegate(
+    state: &AppState,
+    updates: &mut broadcast::Receiver<ServerEvent>,
+    leader: &Session,
+    worker: &Agent,
+) -> String {
+    delegate_titled(state, updates, leader, worker, "Review logs").await
+}
+
+async fn delegation_followup_event(state: &AppState, session_id: &str) -> SessionEvent {
+    state
+        .store
+        .list_events(session_id, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find(|event| {
+            event.kind == SessionEventKind::UserMessage
+                && event
+                    .data
+                    .as_ref()
+                    .is_some_and(|data| data["delegationFollowup"] == true)
+        })
+        .expect("missing delegation followup event")
 }
 
 #[tokio::test]
@@ -266,4 +294,128 @@ async fn deferred_acceptance_does_not_hide_new_work_or_bypass_user_decisions() {
         consumer.abort();
         cleanup(state).await;
     }
+}
+
+#[tokio::test]
+async fn single_member_reply_names_the_exact_assignment_id() {
+    let (state, events) = fixture_with_events().await;
+    let (group, lead) = team(&state, "Lead", vec![]).await;
+    let worker = member(&state, &group, "Worker").await;
+    let mut updates = state.broadcast_tx.subscribe();
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let (_todo, leader) = lead_session(&state, &group, &lead).await;
+    wait_for_input(&mut updates, &leader.id).await;
+    let assignment = delegate(&state, &mut updates, &leader, &worker).await;
+    assert!(deliver_next_for_test(&state).await.unwrap());
+    wait_for_input(&mut updates, &leader.id).await;
+
+    let event = delegation_followup_event(&state, &leader.id).await;
+    let text = event.text.as_deref().unwrap_or_default();
+    assert!(
+        text.contains(&format!(
+            "成员「Worker」已回复分工「Review logs」（assignment_id={assignment}）"
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("check_delegations(assignment_id=\"{assignment}\")")),
+        "{text}"
+    );
+    assert!(
+        text.contains("accept_delegation") && text.contains("steer_delegation"),
+        "{text}"
+    );
+    assert!(!text.contains("全部分工"), "{text}");
+    assert!(!text.contains("当前另有"), "{text}");
+    assert_eq!(
+        event.data.as_ref().unwrap()["assignmentIds"],
+        json!([assignment])
+    );
+    consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn coalesced_replies_name_every_ready_assignment() {
+    let (state, events) = fixture_with_events().await;
+    let (group, lead) = team(&state, "Lead", vec![]).await;
+    let first_worker = member(&state, &group, "Worker A").await;
+    let second_worker = member(&state, &group, "Worker B").await;
+    let mut updates = state.broadcast_tx.subscribe();
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let (_todo, leader) = lead_session(&state, &group, &lead).await;
+    wait_for_input(&mut updates, &leader.id).await;
+    let first = delegate_titled(&state, &mut updates, &leader, &first_worker, "Review logs").await;
+    let second =
+        delegate_titled(&state, &mut updates, &leader, &second_worker, "Check metrics").await;
+    assert!(deliver_next_for_test(&state).await.unwrap());
+    wait_for_input(&mut updates, &leader.id).await;
+
+    let event = delegation_followup_event(&state, &leader.id).await;
+    let text = event.text.as_deref().unwrap_or_default();
+    assert!(
+        text.contains(&format!("- Worker A · Review logs（assignment_id={first}）")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("- Worker B · Check metrics（assignment_id={second}）")),
+        "{text}"
+    );
+    assert!(text.contains("check_delegations(assignment_id=...)"), "{text}");
+    assert!(text.contains("check_delegations()"), "{text}");
+    assert!(!text.contains("当前另有"), "{text}");
+    let ids = event.data.as_ref().unwrap()["assignmentIds"]
+        .as_array()
+        .unwrap();
+    assert_eq!(ids.len(), 2, "{text}");
+    assert!(
+        ids.iter().any(|id| id.as_str() == Some(first.as_str())),
+        "{text}"
+    );
+    assert!(
+        ids.iter().any(|id| id.as_str() == Some(second.as_str())),
+        "{text}"
+    );
+    assert!(!deliver_next_for_test(&state).await.unwrap());
+    consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn accepted_assignment_is_not_named_in_a_queued_followup() {
+    let (state, events) = fixture_with_events().await;
+    let (group, lead) = team(&state, "Lead", vec![]).await;
+    let first_worker = member(&state, &group, "Worker A").await;
+    let second_worker = member(&state, &group, "Worker B").await;
+    let mut updates = state.broadcast_tx.subscribe();
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let (_todo, leader) = lead_session(&state, &group, &lead).await;
+    wait_for_input(&mut updates, &leader.id).await;
+    let first = delegate_titled(&state, &mut updates, &leader, &first_worker, "Review logs").await;
+    let second =
+        delegate_titled(&state, &mut updates, &leader, &second_worker, "Check metrics").await;
+    accept(&state, &leader, &first).await.unwrap();
+    assert!(deliver_next_for_test(&state).await.unwrap());
+    wait_for_input(&mut updates, &leader.id).await;
+
+    let event = delegation_followup_event(&state, &leader.id).await;
+    let text = event.text.as_deref().unwrap_or_default();
+    assert!(
+        text.contains(&format!(
+            "成员「Worker B」已回复分工「Check metrics」（assignment_id={second}）"
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("check_delegations(assignment_id=\"{second}\")")),
+        "{text}"
+    );
+    assert!(!text.contains(&first), "{text}");
+    assert!(!text.contains("当前另有"), "{text}");
+    assert_eq!(
+        event.data.as_ref().unwrap()["assignmentIds"],
+        json!([second])
+    );
+    consumer.abort();
+    cleanup(state).await;
 }

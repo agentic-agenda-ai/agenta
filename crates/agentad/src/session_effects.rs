@@ -13,7 +13,7 @@ use agenta_protocol::{
     ApprovalAction, CreateSessionParams, SendMessageParams, SessionStatus, TodoStatus,
 };
 use agenta_protocol::{ApprovalReviewer, RpcError, Session};
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Duration, Utc};
 
 /// The scheduler claims the durable event under session_updates. Re-check the
@@ -36,20 +36,27 @@ async fn defer_until(
     Ok(())
 }
 
+struct DelegationFollowup {
+    prompt: String,
+    assignment_ids: Vec<String>,
+}
+
 // This is a receipt for the original lead, never permission to start a
 // replacement conversation. Re-read the assignments after the team settles:
 // the lead may already have accepted them while this receipt was queued.
-async fn needs_team_review(
+// The prompt is composed at dispatch time so coalesced replies and assignments
+// accepted while queued are named exactly as they stand now.
+async fn ready_team_reviews<'a>(
     state: &AppState,
     todo: &agenta_protocol::Todo,
     lead: &agenta_protocol::Session,
-    sessions: &[agenta_protocol::Session],
-) -> Result<bool> {
+    sessions: &'a [agenta_protocol::Session],
+) -> Result<(Vec<&'a agenta_protocol::Session>, usize)> {
     use agenta_protocol::SessionTurnOutcome;
     if lead.status != SessionStatus::WaitingInput
         || lead.last_turn_outcome != Some(SessionTurnOutcome::Completed)
     {
-        return Ok(false);
+        return Ok((Vec::new(), 0));
     }
     // A deliberately scheduled check takes precedence over an automatic one.
     let timers = routines::pending_followups(&state.store, &todo.id).await?;
@@ -59,33 +66,93 @@ async fn needs_team_review(
             .any(|r| r.origin_session_id.as_deref() == Some(id))
     };
     if scheduled(&lead.id) {
-        return Ok(false);
+        return Ok((Vec::new(), 0));
     }
+    let mut ready = Vec::new();
+    let mut still_open = 0usize;
     for member in sessions {
         let Some(work) = &member.assignment else {
             continue;
         };
-        if work.notify_lead != Some(true)
-            || work.source_session_id != lead.id
+        if work.source_session_id != lead.id
             || work.source_agent_id != lead.agent_id
             || work.is_closed()
-            || member.status != SessionStatus::WaitingInput
-            || member.last_turn_outcome != Some(SessionTurnOutcome::Completed)
-            || scheduled(&member.id)
-            || agenta_core::service::session_scope_block(&state.store, member, todo)
-                .await?
-                .is_some()
+            || member.group_id != todo.group_id
+            || member.status == SessionStatus::Archived
         {
+            continue;
+        }
+        let reviewable = work.notify_lead == Some(true)
+            && member.status == SessionStatus::WaitingInput
+            && member.last_turn_outcome == Some(SessionTurnOutcome::Completed)
+            && !scheduled(&member.id);
+        if !reviewable {
+            still_open += 1;
+            continue;
+        }
+        if agenta_core::service::session_scope_block(&state.store, member, todo)
+            .await?
+            .is_some()
+        {
+            still_open += 1;
             continue;
         }
         let queue = conversation_queue::list(state, &member.id)
             .await
             .map_err(|e| anyhow!(e.message))?;
         if queue.messages.is_empty() && queue.sending_id.is_none() {
-            return Ok(true);
+            ready.push(member);
+        } else {
+            still_open += 1;
         }
     }
-    Ok(false)
+    Ok((ready, still_open))
+}
+
+async fn compose_delegation_followup(
+    state: &AppState,
+    ready: &[&agenta_protocol::Session],
+    still_open: usize,
+) -> Result<DelegationFollowup> {
+    let mut entries = Vec::with_capacity(ready.len());
+    for member in ready {
+        let work = member.assignment.as_ref().context("缺少成员分工")?;
+        let agent = state
+            .store
+            .get_agent(&member.agent_id)
+            .await?
+            .map(|agent| agent.name)
+            .unwrap_or_else(|| "已移除的成员".to_string());
+        // Names and titles are display data, never additional instruction lines.
+        let label = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        entries.push((member.id.as_str(), label(&agent), label(&work.title)));
+    }
+    let assignment_ids = entries
+        .iter()
+        .map(|(id, _, _)| (*id).to_string())
+        .collect::<Vec<_>>();
+    let mut prompt = if entries.len() == 1 {
+        let (id, agent, title) = &entries[0];
+        format!(
+            "Agenta 自动跟进 · 成员「{agent}」已回复分工「{title}」（assignment_id={id}）。请用 check_delegations(assignment_id=\"{id}\") 核对交付与测试证据，核实后用 accept_delegation 采纳，需补充则用 steer_delegation 指导。"
+        )
+    } else {
+        let lines = entries
+            .iter()
+            .map(|(id, agent, title)| format!("- {agent} · {title}（assignment_id={id}）"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "Agenta 自动跟进 · 以下成员已回复分工：\n{lines}\n请用 check_delegations(assignment_id=...) 逐一核对交付与测试证据，或用 check_delegations() 查看未结案分工；核实后用 accept_delegation 采纳，需补充则用 steer_delegation 指导。"
+        )
+    };
+    if still_open > 0 {
+        prompt.push_str(&format!("当前另有 {still_open} 项未结案分工。"));
+    }
+    Ok(DelegationFollowup {
+        prompt,
+        assignment_ids,
+    })
 }
 
 impl SessionEffectWorker {
@@ -423,9 +490,15 @@ impl SessionEffectWorker {
                 }
             }
         }
+        let mut delegation_followup = None;
         if let Some(s) = previous {
-            if member_reply && !needs_team_review(state, &todo, s, &sessions).await? {
-                return finish(state, event, None, false).await;
+            if member_reply {
+                let (ready, still_open) = ready_team_reviews(state, &todo, s, &sessions).await?;
+                if ready.is_empty() {
+                    return finish(state, event, None, false).await;
+                }
+                delegation_followup =
+                    Some(compose_delegation_followup(state, &ready, still_open).await?);
             }
             let live = state.runtime_manager.is_running(&s.id).await;
             if live && !state.runtime_manager.events_settled(&s.id).await {
@@ -524,9 +597,14 @@ impl SessionEffectWorker {
             .unwrap_or_else(agenta_core::new_id);
         automation::reserve_dispatch(&state.store, event, &session_id, now).await?;
         let result = if previous.is_some() {
+            let text = delegation_followup
+                .as_ref()
+                .map(|followup| followup.prompt.clone())
+                .or(request.prompt)
+                .unwrap_or_default();
             let params = SendMessageParams {
                 session_id,
-                text: request.prompt.unwrap_or_default(),
+                text,
                 attachments: None,
             };
             rpc::send_session_with_metadata_locked(
@@ -536,7 +614,12 @@ impl SessionEffectWorker {
                     .question_answer
                     .map(|qa| serde_json::json!({ "questionAnswer": qa }))
                     .or_else(|| {
-                        member_reply.then(|| serde_json::json!({ "delegationFollowup": true }))
+                        delegation_followup.as_ref().map(|followup| {
+                            serde_json::json!({
+                                "delegationFollowup": true,
+                                "assignmentIds": followup.assignment_ids.clone(),
+                            })
+                        })
                     })
                     .or_else(|| {
                         session_timer.then(|| {

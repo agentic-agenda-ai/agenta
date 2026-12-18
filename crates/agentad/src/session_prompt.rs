@@ -75,25 +75,25 @@ pub fn agent_tools_hint(is_lead: bool, capabilities: RuntimeCapabilities) -> Str
     // Providers that intercept tool calls (currently Antigravity) expose a
     // native schedule tool that keeps the turn alive for short waits.
     let wait_rule = if capabilities.question_protocol == QuestionProtocol::ToolCallIntercept {
-        "- 不要 sleep 或轮询。短时等待优先用运行时原生 schedule；长时间或需跨重启的等待用 schedule_followup 并结束本轮，收到含时间回执再告知已安排，失败说明原因；不用 cancel_followup。"
+        "- 不要 sleep 或轮询。短时等待优先用运行时原生 schedule；长时间或需跨重启的等待用 schedule_followup 并结束本轮，收到时间回执再告知已安排，失败说明原因；不用 cancel_followup。"
     } else {
-        "- 不要 sleep 或轮询。等待用 schedule_followup 结束本轮，收到含时间回执再告知已安排，失败说明原因；不用 cancel_followup。"
+        "- 不要 sleep 或轮询。等待用 schedule_followup 结束本轮，收到时间回执再告知已安排，失败说明原因；不用 cancel_followup。"
     };
     let mut hint = format!(
-        "Agenta MCP 工具规则：\n\
-         - 首轮注入 Todo/小组/记忆/权限；仅 Todo 变更/恢复/成员查 get_todo_context，记忆查 recall。\n\
+        "MCP 规则：\n\
+         - 首轮注入上下文；仅变更/恢复/成员查 get_todo_context，记忆查 recall。\n\
          {wait_rule}\n\
-         - 需用户决定用 ask_user 存「需要我」，禁止用普通文本提问替代；原生提问在线时优先，可并行用 mode=continue，否则 mode=await。\n\
-         - 外部写入用 request_approval：PR 评论/主会话 todoComplete/larkReply 飞书；建 PR 用 link_pull_request，其余用 create_todo。\n\
-         - 报告/图表用 register_artifact 登记到产物栏。",
+         - 需用户决定用 ask_user 存「需要我」，禁止用普通文本提问替代；原生提问优先，可并行 mode=continue，否则 mode=await。\n\
+         - 外部写入用 request_approval：PR 评论/主会话 todoComplete/larkReply 飞书；建 PR 用 link_pull_request，其余 create_todo。\n\
+         - 报告/图表 register_artifact 登记产物。",
     );
     if is_lead {
         hint.push_str(
-            "\n- 组长：delegate 派工，写清边界和验证，并行用 fresh_session=true。\
-             保留 assignment_id，check_delegations 查进度、steer_delegation 指导/重试(resume_failed=true)、accept_delegation 采纳；\
+            "\n- 组长：delegate 派工写清边界和验证，并行 fresh_session=true。\
+             保留 assignment_id；steer_delegation 指导/重试(resume_failed=true)，accept_delegation 采纳；\
              换人 delegate(replaces_assignment_id=...)，接手/放弃 cancel_delegation(taken_over=...)。\
              排队/发送中仅表示未确认送达，勿重复提交；队列暂停先查成员，中断须用户恢复。\
-             成员回复且空闲后自动通知，可结束本轮，收到通知先查全部分工。\
+             成员回复且空闲后自动通知，可结束本轮；收到通知优先按 assignment_id 查回复，或用 check_delegations 查未结案分工，勿短间隔重复轮询。\
              采纳不完成主 Todo，验证后 request_approval(todoComplete) 验收。",
         );
     } else {
@@ -158,7 +158,11 @@ mod tests {
         assert!(lead.contains(
             "排队/发送中仅表示未确认送达，勿重复提交；队列暂停先查成员，中断须用户恢复。"
         ));
-        assert!(lead.contains("自动通知") && lead.contains("先查全部分工"));
+        assert!(lead.contains("自动通知"));
+        assert!(lead.contains("收到通知优先按 assignment_id 查回复"));
+        assert!(lead.contains("check_delegations 查未结案分工"));
+        assert!(lead.contains("勿短间隔重复轮询"));
+        assert!(!lead.contains("先查全部分工"));
         assert!(!lead.contains("report_progress"));
         assert!(!lead.contains("reuse_session_id"));
         assert!(!lead.contains("delay_seconds"));

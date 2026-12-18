@@ -334,6 +334,7 @@ def shared_assignment_scenario(daemon, bridge, todo_id, lead_id):
                      and (e.get("data") or {}).get("delegationFollowup")]
         if callbacks and history["session"]["status"] == "waiting_input":
             assert len(callbacks) == 1, callbacks
+            assert callbacks[0]["data"]["assignmentIds"] == [assignment_id], callbacks
             return True
         return False
 
@@ -415,6 +416,10 @@ def shared_assignment_scenario(daemon, bridge, todo_id, lead_id):
     bridge.tool("cancel_delegation", assignment_id=extra, reason="由组长核实", taken_over=True)
     checked = bridge.tool("check_delegations", assignment_id=extra)
     assert "[组长接管]" in checked and "由组长核实" in checked, checked
+    settled = bridge.tool("check_delegations")
+    assert settled.startswith("当前没有未结案分工（另有 1 项已采纳、1 项组长接管") and len(settled) < 100, settled
+    recent = bridge.tool("check_delegations", scope="recent", limit=1)
+    assert extra in recent and assignment_id not in recent and "还有 1 项" in recent, recent
 
 
 def agent_tools_scenario(daemon):
