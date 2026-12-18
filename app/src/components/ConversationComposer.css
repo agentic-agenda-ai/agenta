@@ -854,6 +854,7 @@ button.composer-footer-pill:disabled {
 }
 
 .composer-footer-permission[data-mode="never"]:not(:disabled),
+.composer-footer-permission[data-mode="danger-full-access"]:not(:disabled),
 .composer-footer-permission[data-mode="full-access"]:not(:disabled) {
   color: var(--t3-warning-foreground);
 }

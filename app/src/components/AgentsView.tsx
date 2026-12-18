@@ -10,7 +10,6 @@ import {
   DSH_LAUNCH_PRESETS,
   isDshLaunchPermissionOption,
   isDshLaunchPreset,
-  mergeDshLaunchChoices,
   NATIVE_FULL_ACCESS,
   nativeModeDescription,
   nativeModeLabel,
@@ -101,12 +100,13 @@ function useAgentModeChoices(agent: Agent | undefined, runtime: RuntimeKind, ena
     }, { quiet: true }).then((catalog) => {
       if (!active) return;
       const mode = catalog.options?.find((option) => option.category === "mode");
-      setState({
-        key,
-        choices: mode && isDshLaunchPermissionOption(mode)
-          ? mergeDshLaunchChoices(mode.choices)
-          : mode?.choices ?? [],
-      });
+      // The DSH launch selector confirms all three presets, but the catalog
+      // filters it using saved limits. Only the Agent editor can change those
+      // limits, so re-evaluate the choices against the in-form permissions.
+      const choices = mode && isDshLaunchPermissionOption(mode)
+        ? DSH_LAUNCH_PRESETS.map((value) => mode.choices.find((item) => item.value === value) ?? { value, name: value })
+        : mode?.choices ?? [];
+      setState({ key, choices });
     }).catch(() => {
       if (active) setState({ key, choices: [] });
     });
@@ -132,7 +132,7 @@ function agentDefaultModeOptions<Value extends string = string>(
         nativeModeDescription(choice),
         restricted ? t("受 Agent 或小组权限限制。") : "",
       ].filter(Boolean).join(" "),
-      disabled: restricted,
+      disabled: choice.disabled || restricted,
     }];
   });
 }
@@ -423,7 +423,7 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
           <p className="agent-permission-note settings-row-meta">{t("已保存的默认审批模式受当前 Agent 权限限制，新建会话时会回退到允许的模式。")}</p>
         ) : null}
         {dshLaunchModes ? (
-          <p className="agent-permission-note settings-row-meta">{t("启动权限在创建会话时确定，已有会话不能切换；默认值用于新建会话。")}</p>
+          <p className="agent-permission-note settings-row-meta">{t("仅用于新会话和 Todo 自动开工。已有会话保留原权限。")}</p>
         ) : null}
         {supportsNativeFullAccess ? (
           <p className="agent-permission-note settings-row-meta">{t("原生完全访问可在空闲会话底栏切换，不作为 Agent 默认值。")}</p>
@@ -681,7 +681,11 @@ export function AgentFormModal({
   const [skills, setSkills] = useState<string[]>(agent?.skills ?? []);
   const [inheritGlobalMemory, setInheritGlobalMemory] = useState(agent?.inheritGlobalMemory ?? true);
   const [saving, setSaving] = useState(false);
-  const modeChoices = useAgentModeChoices(agent, runtime, connection === "online");
+  // The catalog RPC requires an existing id even when creating the first DSH Agent.
+  const probeAgent = agent ?? (runtime === "dsh"
+    ? bootstrap?.agents.find((entry) => entry.id === bootstrap.settings.defaultAgentId) ?? bootstrap?.agents[0]
+    : undefined);
+  const modeChoices = useAgentModeChoices(probeAgent, runtime, connection === "online");
   const antigravityDefaultOptions = agentDefaultModeOptions<AntigravityPermissionMode>(
     runtime === "antigravity" ? modeChoices : undefined, runtime, permissions,
   );
@@ -951,8 +955,9 @@ export function AgentFormModal({
               )}
             </div>
             <p id={`${fieldId}-${runtime}-permission-help`} className="agent-form-help">
-              {t("用于此 Agent 的新会话和 Todo 自动开工；仅列出运行时报告支持的模式。")}
-              {dshLaunchModes ? ` ${t("启动权限在创建会话时确定，已有会话不能切换；默认值用于新建会话。")}` : ""}
+              {dshLaunchModes
+                ? t("仅用于新会话和 Todo 自动开工。已有会话保留原权限。")
+                : t("用于此 Agent 的新会话和 Todo 自动开工；仅列出运行时报告支持的模式。")}
             </p>
           </>
         ) : null}

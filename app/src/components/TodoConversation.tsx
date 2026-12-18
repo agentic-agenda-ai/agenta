@@ -1213,7 +1213,7 @@ function SessionComposer(props: ConversationComposerProps) {
       ? nativeModeDescription(choice, { existingSession: Boolean(session) })
       : choice.description ? t(choice.description) : undefined;
   const hasAcpModePermission = Boolean(!codex && acpMode && (
-    acpMode.locked ||
+    acpMode.id === DSH_LAUNCH_PERMISSION ||
     acpMode.choices.length > 1 ||
     acpMode.choices.some((choice) => choice.value === NATIVE_FULL_ACCESS)
   ));

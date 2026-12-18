@@ -64,18 +64,31 @@ export function ComposerPermissionsSection({
   const descriptionId = useId();
   const hintId = hint ? `${descriptionId}-hint` : undefined;
 
+  if (locked) {
+    const current = options.find((option) => option.value === value);
+    return (
+      <div data-composer-permissions="" data-permission-locked="" className="grid w-64 gap-1 px-2 py-1.5">
+        <div className="flex items-center gap-1.5 text-sm font-medium">
+          <LockIcon aria-hidden="true" className="size-3.5" />
+          {current?.label ?? t("权限未记录")}
+        </div>
+        {hint && <p className="text-muted-foreground text-xs leading-4">{hint}</p>}
+        {notice && <p className="text-warning-foreground text-xs leading-4">{notice}</p>}
+      </div>
+    );
+  }
+
   return (
-    <div data-composer-permissions="" data-permission-locked={locked ? "" : undefined} className="grid w-72 gap-1.5 px-2 py-1.5">
+    <div data-composer-permissions="" className="grid w-72 gap-1.5 px-2 py-1.5">
       <div className="font-medium text-muted-foreground text-xs">{title ?? t("权限")}</div>
       {hint ? <p id={hintId} className="text-muted-foreground text-xs leading-4">{hint}</p> : null}
       {notice ? <p data-permission-restriction="" className="text-warning-foreground text-xs leading-4">{notice}</p> : null}
       <MenuPrimitive.RadioGroup
         aria-label={title ?? t("权限")}
         aria-describedby={hintId}
-        aria-disabled={locked || undefined}
         value={value}
         onValueChange={(nextValue: string) => {
-          if (!locked && nextValue !== value) onChange(nextValue);
+          if (nextValue !== value) onChange(nextValue);
         }}
         className="flex rounded-lg bg-input/40 p-0.5"
         onKeyDown={(event) => {
@@ -97,7 +110,7 @@ export function ComposerPermissionsSection({
             <MenuPrimitive.RadioItem
               key={option.value}
               value={option.value}
-              disabled={locked || option.disabled}
+              disabled={option.disabled}
               label={option.label}
               aria-label={option.label}
               aria-describedby={`${descriptionId}-${option.value}`}
@@ -151,11 +164,11 @@ export function ComposerPermissionsSection({
             data-permission-preview={shown ? undefined : ""}
             className={cn(
               "col-start-1 row-start-1 text-muted-foreground",
-              value === "default" || locked ? "text-sm" : "text-xs leading-4",
+              value === "default" ? "text-sm" : "text-xs leading-4",
               shown && "invisible",
             )}
           >
-            {locked ? t("权限未记录") : value === "default" ? t("默认") : t("当前权限未记录，请选择权限。")}
+            {value === "default" ? t("默认") : t("当前权限未记录，请选择权限。")}
           </span>
         )}
       </div>
@@ -213,7 +226,7 @@ export function ComposerPermissionsMenu({
           data-composer-permissions-trigger=""
           data-mode={value}
           data-locked={locked ? "" : undefined}
-          title={locked ? (hint ?? notice) : undefined}
+          title={locked && variant === "picker-footer" ? hint : undefined}
           aria-label={[title, selectedLabel !== title && selectedLabel, locked ? t("已锁定") : ""].filter(Boolean).join(" ")}
           className={cn(
             variant === "picker-footer"

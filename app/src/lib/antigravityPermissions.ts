@@ -18,12 +18,6 @@ export type NativeModeChoice = {
   disabled?: boolean;
 };
 
-export const DSH_LAUNCH_PERMISSION_CHOICES: ReadonlyArray<NativeModeChoice & { name: string }> = [
-  { value: "read-only", name: "只读" },
-  { value: "workspace-write", name: "工作区访问" },
-  { value: "danger-full-access", name: "完全访问" },
-];
-
 export function isDshLaunchPreset(value: string | undefined): boolean {
   return Boolean(value && (DSH_LAUNCH_PRESETS as readonly string[]).includes(value));
 }
@@ -32,22 +26,9 @@ export function isDshLaunchPermissionOption(option: { id: string; category?: str
   return option.category === "mode" && option.id === DSH_LAUNCH_PERMISSION;
 }
 
-export function mergeDshLaunchChoices(
-  choices: readonly NativeModeChoice[] | undefined,
-): Array<{ value: string; name: string; description?: string; disabled?: boolean }> {
-  const merged = new Map<string, { value: string; name: string; description?: string; disabled?: boolean }>();
-  for (const choice of choices ?? []) {
-    merged.set(choice.value, { ...choice, name: choice.name?.trim() || choice.value });
-  }
-  for (const preset of DSH_LAUNCH_PERMISSION_CHOICES) {
-    if (!merged.has(preset.value)) merged.set(preset.value, { ...preset });
-  }
-  return [...merged.values()];
-}
-
 export function dshLaunchPermissionLockedReason(recorded: boolean): string {
   return recorded
-    ? t("启动权限在创建会话时确定，已有会话不能切换；仅新会话可设置。")
+    ? t("如需更改权限，请新建会话。")
     : t("权限未记录，仅新会话可设置启动权限。");
 }
 
@@ -99,11 +80,11 @@ export function nativeModeDescription(
     case "danger-full-access":
       return t("允许执行命令和编辑，无需确认。");
     case "workspace-write":
-      return t("允许修改当前工作区文件，执行其他操作前询问。");
+      return t("可在工作区内读写文件，超出范围时询问。");
     case "plan":
       return t("先制定计划，不直接执行。");
     case "read-only":
-      return t("使用只读沙箱，禁止请求额外权限。");
+      return t("在只读沙箱中运行。");
     default:
       return "";
   }
