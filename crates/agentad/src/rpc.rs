@@ -160,6 +160,7 @@ async fn dispatch_inner(
         | "session.followup"
         | "session.followupCancel"
         | "session.followupRunNow"
+        | "session.registerArtifact"
         | "session.getTodoContext"
         | "session.askUser"
         | "delegation.create"
@@ -323,6 +324,9 @@ async fn dispatch_inner(
                 .map_err(internal)?;
             state.broadcast(ServerEvent::RoutineRemoved { id: params.id });
             Ok(json!({"ok":true}))
+        }
+        "session.registerArtifact" => {
+            to_value(crate::agent_tools::register_artifact(state, parse(params)?).await?)
         }
         "session.getTodoContext" => {
             to_value(crate::agent_tools::get_todo_context(state, parse(params)?).await?)
