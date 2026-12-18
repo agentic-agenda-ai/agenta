@@ -27,14 +27,29 @@ impl Store {
         pin_group: bool,
         marker: Option<&mut SessionEvent>,
     ) -> Result<Admission> {
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let result = Self::commit_turn_on(&mut tx, session, effect, request, pin_group, marker).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    // Replacement must close the outgoing assignment and admit its successor
+    // together. The caller owns the transaction and dispatches only after commit.
+    pub async fn commit_turn_on(
+        tx: &mut sqlx::SqliteConnection,
+        session: &mut Session,
+        effect: &SessionEffect,
+        request: Option<&CreateRequest>,
+        pin_group: bool,
+        marker: Option<&mut SessionEvent>,
+    ) -> Result<Admission> {
         ensure!(
             session.status == SessionStatus::Starting
                 && effect.target == format!("session:{}", session.id),
             "回合意图与会话不匹配"
         );
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
         if let Some(request) = request {
-            if !Self::reserve_creation(&mut tx, "session", request, &session.id).await? {
+            if !Self::reserve_creation(tx, "session", request, &session.id).await? {
                 return Ok(Admission::Replay);
             }
         }
@@ -59,13 +74,13 @@ impl Store {
             );
             todo.group_id.clone_from(&session.group_id);
             todo.updated_at = Utc::now();
-            Self::save_todo_on(&mut tx, &todo).await?;
+            Self::save_todo_on(tx, &todo).await?;
             Some(todo)
         } else {
             None
         };
         if let Some(marker) = marker {
-            Self::save_session_with_event_on(&mut tx, session, marker).await?;
+            Self::save_session_with_event_on(tx, session, marker).await?;
         } else {
             Self::put_on(&mut *tx, "session", &session.id, session).await?;
         }
@@ -81,7 +96,6 @@ impl Store {
              VALUES(?,?,'session_turn','reserved',?,?,?,?,?)")
             .bind(&effect.key).bind(&effect.target).bind(effect.payload.to_string()).bind(&session.id)
             .bind(&token).bind(now+120_000).bind(now).execute(&mut *tx).await?;
-        tx.commit().await?;
         Ok(Admission::Committed(
             TurnLease {
                 key: effect.key.clone(),

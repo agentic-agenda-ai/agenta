@@ -156,6 +156,10 @@ pub(crate) async fn record_locked(
         }
     }
     let session = state.store.get_session(&event.session_id).await?;
+    if session.as_ref().and_then(|s| s.assignment.as_ref()).is_some_and(|w| w.cancelled_at.is_some()) {
+        // Cancellation already persisted the expiry of every pending interaction.
+        return Ok(());
+    }
     if let Some(session) = session.as_ref().filter(|_| current) {
         let turn = event
             .data
@@ -315,7 +319,7 @@ pub(crate) async fn record_locked(
             && matches!(previous_status, SessionStatus::Running | SessionStatus::Starting)
             && session.last_turn_outcome == Some(SessionTurnOutcome::Completed)
             && session.assignment.as_ref().is_some_and(|work| {
-                work.notify_lead == Some(true) && work.accepted_at.is_none()
+                work.notify_lead == Some(true) && work.is_open()
             })
             && session.todo_id.is_some()
         {
@@ -612,7 +616,8 @@ async fn remaining_reason(
     current: &Session,
     restore_holds: bool,
 ) -> anyhow::Result<Option<String>> {
-    let sessions = state.store.sessions_for_todo(todo_id).await?;
+    let mut sessions = state.store.sessions_for_todo(todo_id).await?;
+    sessions.retain(|s| s.assignment.as_deref().is_none_or(|work| work.is_open()));
     for session in &sessions {
         if session.id == current.id || session.status == SessionStatus::Archived {
             continue;

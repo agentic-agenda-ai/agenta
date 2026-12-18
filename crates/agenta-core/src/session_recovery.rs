@@ -12,7 +12,7 @@ pub(super) async fn expire_on(
     conn: &mut SqliteConnection,
     session: &mut Session,
     pending: Option<&str>,
-) -> Result<bool> {
+) -> Result<Vec<SessionEvent>> {
     // Scan only the current turn. A native provider may reuse RPC IDs across processes.
     let rows=sqlx::query_scalar::<_,String>(
         "SELECT data FROM session_events WHERE session_id=?1 AND seq>coalesce((
@@ -52,7 +52,7 @@ pub(super) async fn expire_on(
             open.insert(key);
         }
     }
-    let expired = !open.is_empty();
+    let mut expired = Vec::new();
     for (approval, id) in open {
         let interaction = InteractionRequest {
             id: id.clone(),
@@ -69,6 +69,7 @@ pub(super) async fn expire_on(
         };
         event.status = Some("expired".into());
         Store::save_session_with_event_on(conn, session, &mut event).await?;
+        expired.push(event);
     }
     Ok(expired)
 }

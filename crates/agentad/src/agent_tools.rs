@@ -25,6 +25,8 @@ use serde_json::json;
 use std::collections::HashSet;
 use tokio::sync::broadcast::error::RecvError;
 
+pub(crate) mod cancellation;
+
 pub(crate) struct SessionScope {
     pub(crate) session: Session,
     pub(crate) todo: Option<Todo>,
@@ -37,6 +39,9 @@ async fn load_scope(state: &AppState, session_id: &str) -> Result<SessionScope, 
         .await
         .map_err(internal)?
         .ok_or_else(|| not_found("会话不存在"))?;
+    if session.assignment.as_deref().is_some_and(|work| work.cancelled_at.is_some()) {
+        return Err(conflict("这份分工已取消，会话只读"));
+    }
     let todo = match session.todo_id.as_deref() {
         Some(id) => state.store.get_todo(id).await.map_err(internal)?,
         None => None,
@@ -443,7 +448,7 @@ pub(crate) async fn run_followup_now(
             .session
             .assignment
             .as_ref()
-            .is_some_and(|work| work.accepted_at.is_some())
+            .is_some_and(|work| work.is_closed())
     {
         return Err(conflict("当前会话已完成或已采纳，无法继续定时跟进"));
     }
@@ -1266,18 +1271,25 @@ async fn delegate_inner(
     let assignments = agenta_core::delegation::assignments(&state.store, &parent)
         .await
         .map_err(internal)?;
+    let replacement = params.replaces_assignment_id.as_deref()
+        .map(|id| cancellation::validate(&parent, &group, &assignments, id, "已改派新分工", false))
+        .transpose()?;
+    if replacement.is_some() && params.target_session_id.is_some() {
+        return Err(invalid_params("改派将启动新会话，请勿同时指定复用会话"));
+    }
     let open = assignments
         .iter()
+        .filter(|s| params.replaces_assignment_id.as_ref() != Some(&s.id))
         .filter(|s| {
             s.assignment
                 .as_ref()
-                .is_some_and(|a| a.accepted_at.is_none())
+                .is_some_and(|a| a.is_open())
         })
         .count()
         + existing.iter().filter(|t| t.status.is_open()).count();
     if open >= MAX_OPEN_ASSIGNMENTS {
         return Err(conflict(format!(
-            "这个 Todo 已经委派了 {MAX_OPEN_ASSIGNMENTS} 份分工，请先采纳或归档已结束的分工"
+            "这个 Todo 已经委派了 {MAX_OPEN_ASSIGNMENTS} 份分工，请先采纳、取消或用 replaces_assignment_id 改派"
         )));
     }
     let member = resolve_member(state, &group, &params.agent).await?;
@@ -1314,10 +1326,14 @@ async fn delegate_inner(
         title: title.clone(),
         prompt: prompt.to_owned(),
         progress: None,
+        cancelled_at: None,
+        cancel_reason: None,
+        taken_over_by_lead: None,
+        superseded_by_session_id: None,
         accepted_at: None,
         note: None,
     };
-    if params.fresh_session != Some(true) {
+    if replacement.is_none() && params.fresh_session != Some(true) {
         if let Some(target) = params.target_session_id.as_deref() {
             let candidate = assignments
                 .iter()
@@ -1354,6 +1370,7 @@ async fn delegate_inner(
         },
         agenta_core::new_id(),
         Some(work),
+        replacement,
     )
     .await?;
     Ok(Delegation {
@@ -1375,7 +1392,7 @@ async fn delegate_inner(
     })
 }
 
-/// Reuse targets are accepted assignments, which the normal handoff check
+/// Reuse targets are closed assignments, which the normal handoff check
 /// rejects on purpose. Validate the same scope with acceptance cleared, since
 /// the caller installs a new, unaccepted assignment on this conversation.
 async fn ensure_reusable(
@@ -1397,7 +1414,7 @@ async fn ensure_reusable(
     if !candidate
         .assignment
         .as_ref()
-        .is_some_and(|work| work.accepted_at.is_some())
+        .is_some_and(|work| work.is_closed())
     {
         return Err(conflict(
             "这个会话还有未采纳的分工，请先采纳，或用 fresh_session 开新会话",
@@ -1406,6 +1423,7 @@ async fn ensure_reusable(
     let mut probe = candidate.clone();
     if let Some(work) = probe.assignment.as_mut() {
         work.accepted_at = None;
+        work.cancelled_at = None;
     }
     // Completed is an idle end-of-turn state that the runtime can resume, so
     // reuse allows it. Only the scope checks from the handoff path apply.
@@ -1435,10 +1453,10 @@ async fn pick_reusable(
                 && session
                     .assignment
                     .as_ref()
-                    .is_some_and(|work| work.accepted_at.is_some())
+                    .is_some_and(|work| work.is_closed())
                 && matches!(
                     session.status,
-                    SessionStatus::WaitingInput | SessionStatus::Completed
+                    SessionStatus::WaitingInput | SessionStatus::Completed | SessionStatus::Failed | SessionStatus::Interrupted
                 )
                 && session.pending_approval.is_none()
                 && session.turn_id.is_none()
@@ -1489,7 +1507,7 @@ async fn reuse_member_session(
     if !session
         .assignment
         .as_ref()
-        .is_some_and(|work| work.accepted_at.is_some())
+        .is_some_and(|work| work.is_closed())
     {
         return Err(conflict("这个会话的分工刚被修改，请重新确认后再复用"));
     }
@@ -1503,7 +1521,7 @@ async fn reuse_member_session(
     session.unread = false;
     // A completed conversation is reopened for this handoff, so it returns to
     // the idle state that accepts the new prompt.
-    if session.status == SessionStatus::Completed {
+    if session.status != SessionStatus::WaitingInput {
         agenta_core::session_decider::SessionDecider::apply(
             &mut session,
             agenta_core::session_decider::SessionCommand::RestoreIdle,
@@ -1631,8 +1649,12 @@ pub(crate) async fn steer_delegation(
     }
     // Queueing instead of rejecting a busy member keeps the lead's guidance in
     // order and lets it arrive after the current turn.
-    let queue = crate::conversation_queue::enqueue(
+    if params.resume_failed && summary.assignment.is_none() {
+        return Err(conflict("历史子 Todo 不支持原分工重试，请在原任务中处理"));
+    }
+    let queue = crate::conversation_queue::enqueue_member(
         state,
+        params.resume_failed,
         agenta_protocol::SendMessageParams {
             session_id: session_id.to_owned(),
             text: message.to_string(),
@@ -1669,7 +1691,7 @@ async fn outstanding_assignments(
         s.status != agenta_protocol::SessionStatus::Archived
             && s.assignment
                 .as_ref()
-                .is_some_and(|work| work.accepted_at.is_none())
+                .is_some_and(|work| work.is_open())
     });
     Ok(sessions)
 }
@@ -1686,8 +1708,8 @@ async fn ensure_assignments_reviewed(state: &AppState, todo_id: &str) -> Result<
     };
     error.message = format!(
         "暂不能验收 Todo。{}（assignment_id={}）。请组长用 check_delegations 核对分工，\
-         需补做时用 steer_delegation，队列暂停时请用户恢复。核实后用 accept_delegation 采纳，\
-         不再需要的分工请用户归档对应会话。",
+         失败用 steer_delegation(resume_failed=true) 重试，或用 delegate(replaces_assignment_id=...) 改派。核实后用 accept_delegation 采纳，\
+         接管或不再需要时用 cancel_delegation 结案。",
         error.message, session.id
     );
     Err(error)
@@ -1826,8 +1848,8 @@ pub(crate) async fn accept_delegation(
         .ok_or_else(|| conflict("这个委派没有可用的成员会话"))?;
     ensure_delegation_settled(state, &summary.todo.id, &target, true).await?;
     if let Some(work) = &summary.assignment {
-        if work.accepted_at.is_some() {
-            return Err(conflict("这份分工已采纳，不能重复验收"));
+        if work.is_closed() {
+            return Err(conflict("这份分工已采纳或取消，不能重复验收"));
         }
         if let Some(reason) = service::session_scope_block(&state.store, &target, parent)
             .await

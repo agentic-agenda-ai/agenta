@@ -68,7 +68,7 @@ async fn needs_team_review(
         if work.notify_lead != Some(true)
             || work.source_session_id != lead.id
             || work.source_agent_id != lead.agent_id
-            || work.accepted_at.is_some()
+            || work.is_closed()
             || member.status != SessionStatus::WaitingInput
             || member.last_turn_outcome != Some(SessionTurnOutcome::Completed)
             || scheduled(&member.id)
@@ -239,7 +239,7 @@ impl SessionEffectWorker {
                             && session.assignment.as_ref().is_some_and(|a| {
                                 a.source_session_id == lead.id
                                     && a.notify_lead == Some(true)
-                                    && a.accepted_at.is_none()
+                                    && a.is_open()
                             })
                     })
                 }))

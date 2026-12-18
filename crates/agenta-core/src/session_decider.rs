@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FollowupDeliveryKind {
     UserResponse,
+    LeadRetry,
     RestartFollowup,
     ScheduledTimer,
     MemberReply,
@@ -23,6 +24,12 @@ pub fn can_deliver_followup(
     live: bool,
 ) -> Result<(), &'static str> {
     use FollowupDeliveryKind::*;
+    if session.assignment.as_deref().is_some_and(|work| work.is_closed()) {
+        return Err("这份分工已结案");
+    }
+    if kind == LeadRetry && session.status != SessionStatus::Failed {
+        return Err("仅可重试失败分工，已停止的会话须由用户手动恢复");
+    }
     if session.pending_approval.is_some() {
         return Err("会话正在等待审批");
     }
@@ -32,7 +39,7 @@ pub fn can_deliver_followup(
             matches!(kind, UserResponse | RestartFollowup | ScheduledTimer)
         }
         SessionStatus::Failed => {
-            matches!(kind, UserResponse | RestartFollowup) && (live || caps.resume_from_failed)
+            matches!(kind, UserResponse | RestartFollowup | LeadRetry) && (live || caps.resume_from_failed)
         }
         _ => false,
     };
@@ -87,6 +94,7 @@ pub enum SessionCommand<'a> {
         at: DateTime<Utc>,
     },
     ApplyRuntimeEvent(&'a SessionEvent),
+    CancelAssignment,
     InterruptTurn,
     RestoreStatus(SessionStatus),
     Create,
@@ -286,6 +294,13 @@ impl SessionDecider {
                 s.status = SessionStatus::Archived;
                 s.turn_id = None;
                 s.pending_approval = None;
+            }
+            CancelAssignment => {
+                if active {
+                    s.status = SessionStatus::Interrupted;
+                }
+                s.pending_approval = None;
+                s.turn_id = None;
             }
             InterruptTurn | LaunchFailed | RestoreIdle => {
                 s.status = match cmd {

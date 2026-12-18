@@ -164,6 +164,7 @@ async fn dispatch_inner(
         | "session.askUser"
         | "delegation.create"
         | "delegation.steer"
+        | "delegation.cancel"
         | "delegation.accept"
         | "pullRequest.link"
         | "memory.remember"
@@ -401,6 +402,9 @@ async fn dispatch_inner(
             let delegation =
                 crate::agent_tools::steer_delegation(state, parse(params)?).await?;
             to_value(delegation)
+        }
+        "delegation.cancel" => {
+            to_value(Box::pin(crate::agent_tools::cancellation::cancel_delegation(state, parse(params)?)).await?)
         }
         "delegation.accept" => {
             let delegation =
@@ -3207,7 +3211,7 @@ pub(crate) async fn create_session_locked(
     session_id: Id,
 ) -> Result<Session, RpcError> {
     Box::pin(create_scoped_session_locked(
-        state, params, session_id, None,
+        state, params, session_id, None, None,
     ))
     .await
 }
@@ -3218,6 +3222,7 @@ pub(crate) async fn create_scoped_session_locked(
     mut params: CreateSessionParams,
     session_id: Id,
     assignment: Option<agenta_protocol::MemberAssignment>,
+    replacement: Option<agenta_core::delegation::Cancellation>,
 ) -> Result<Session, RpcError> {
     let shared = crate::space_worker::is_shared_session(&session_id);
     let explicit_agent = params.agent_id.is_some() && !shared && assignment.is_none();
@@ -3501,17 +3506,12 @@ pub(crate) async fn create_scoped_session_locked(
     // Only the transaction winner can hand the initial prompt to the runtime.
     // If the daemon exits after committing, startup recovery exposes the interrupted session.
     use agenta_core::session_outbox::Admission;
-    let lease = match state
-        .store
-        .commit_turn(
-            &mut session,
-            &effect,
-            request.as_ref(),
-            inherited_project_group,
-            None,
-        )
-        .await
-    {
+    let admission = if let Some(spec) = replacement {
+        Box::pin(crate::agent_tools::cancellation::replace(state, &spec, &mut session, &effect)).await
+    } else {
+        state.store.commit_turn(&mut session, &effect, request.as_ref(), inherited_project_group, None).await
+    };
+    let lease = match admission {
         Ok(Admission::Committed(lease, updated)) => {
             if let Some(updated) = updated {
                 state.broadcast(ServerEvent::TodoUpserted {

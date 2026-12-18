@@ -875,6 +875,16 @@ pub async fn expire_for_session(
     reason: &str,
 ) -> Result<Vec<PendingAction>> {
     let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let expired = expire_for_session_on(&mut tx, session_id, reason).await?;
+    tx.commit().await?;
+    Ok(expired)
+}
+
+pub(crate) async fn expire_for_session_on(
+    conn: &mut SqliteConnection,
+    session_id: &str,
+    reason: &str,
+) -> Result<Vec<PendingAction>> {
     let ids: Vec<String> = sqlx::query_scalar(
         "UPDATE pending_actions SET status='failed', result=?, resolved_at=?
          WHERE session_id=? AND status='pending' RETURNING id",
@@ -882,13 +892,12 @@ pub async fn expire_for_session(
     .bind(reason)
     .bind(Utc::now().timestamp_millis())
     .bind(session_id)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *conn)
     .await?;
     let mut out = Vec::new();
     for id in ids {
-        out.push(get_on(&mut tx, &id).await?.context("待批准动作不存在")?);
+        out.push(get_on(conn, &id).await?.context("待批准动作不存在")?);
     }
-    tx.commit().await?;
     Ok(out)
 }
 

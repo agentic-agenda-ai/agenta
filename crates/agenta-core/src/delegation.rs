@@ -2,6 +2,8 @@
 //! progress and results survive restarts without duplicating the user's agenda.
 //! Children created by earlier versions keep their original lifecycle.
 use crate::{actions, Store};
+mod cancellation;
+pub use cancellation::{cancel_on, Cancellation, Cancelled};
 use agenta_protocol::{Delegation, PendingAction, Session, SessionStatus, Todo, TodoStatus};
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
@@ -268,7 +270,7 @@ pub async fn adopt(
         "Todo 已结束或分工归属已变更"
     );
     let work = member.assignment.as_mut().context("会话没有关联分工")?;
-    ensure!(work.accepted_at.is_none(), "这份分工已采纳");
+    ensure!(work.is_open(), "这份分工已采纳或取消");
     work.accepted_at = Some(now);
     work.note = note
         .map(str::trim)
@@ -599,6 +601,10 @@ mod tests {
                 title: "查命中率".into(),
                 prompt: "对比基线，说明调查结果。".into(),
                 progress: None,
+                cancelled_at: None,
+                cancel_reason: None,
+                taken_over_by_lead: None,
+                superseded_by_session_id: None,
                 accepted_at: None,
                 note: None,
                 notify_lead: None,

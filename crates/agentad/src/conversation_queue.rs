@@ -30,6 +30,9 @@ struct Queue {
     paused: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     paused_by_restart: bool,
+    // An unclassified (legacy) pause must not override a possible manual stop.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    paused_by_failure: bool,
     sending_id: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     steering: bool,
@@ -100,6 +103,11 @@ async fn get_session(state: &AppState, id: &str) -> Result<Session, RpcError> {
         .ok_or_else(|| not_found("会话不存在或已归档"))
 }
 
+pub(crate) async fn staged_on(conn: &mut sqlx::SqliteConnection, id: &str) -> anyhow::Result<Vec<RuntimeAttachment>> {
+    let queue = Store::conversation_queue_on::<Queue>(conn, id).await?.unwrap_or_default();
+    Ok(queue.entries.into_iter().flat_map(|entry| entry.attachments).collect())
+}
+
 async fn load(state: &AppState, session_id: &str) -> Result<Queue, RpcError> {
     Ok(state.store.conversation_queue(session_id).await.map_err(internal)?.unwrap_or_default())
 }
@@ -141,14 +149,48 @@ pub(crate) async fn attachment(
 }
 
 pub(crate) async fn enqueue(state: &AppState, params: SendMessageParams) -> Result<ConversationQueue, RpcError> {
+    enqueue_member(state, false, params).await
+}
+
+pub(crate) async fn enqueue_member(
+    state: &AppState, retry: bool, params: SendMessageParams,
+) -> Result<ConversationQueue, RpcError> {
     let session = get_session(state, &params.session_id).await?;
+    if session.assignment.as_deref().is_some_and(|work| work.is_closed()) {
+        return Err(conflict("这份分工已结案，会话只读"));
+    }
     let mut queue = load(state, &session.id).await?;
+    if retry {
+        use agenta_core::{actions, service::{can_deliver_followup, FollowupDeliveryKind}};
+        let runtime = &state.runtime_manager;
+        can_deliver_followup(&session, &session.runtime.capabilities(), FollowupDeliveryKind::LeadRetry,
+            runtime.is_running(&session.id).await)
+            .map_err(|reason| conflict(format!("{reason}。可用 cancel_delegation 取消或 delegate(replaces_assignment_id=...) 改派")))?;
+        if queue.sending_id.is_some() || (queue.paused && !queue.paused_by_failure) || queue.paused_by_restart {
+            return Err(conflict("成员队列已暂停或正在发送，请先由用户检查"));
+        }
+        let todo = session.todo_id.as_deref().ok_or_else(|| conflict("分工缺少 Todo"))?;
+        if runtime.awaits_user_input(&session.id).await || runtime.has_pending_approval(&session.id).await
+            || actions::pending_for_todo(&state.store, todo).await.map_err(internal)?
+                .iter().any(|a| a.session_id == session.id)
+            || crate::conversation_interaction::find_unresolved_prompt_question(&state.store, &session.id)
+                .await.map_err(internal)?.is_some()
+        {
+            return Err(conflict("成员正在等待审批或回答，请先处理"));
+        }
+        queue.paused_by_failure = false;
+        queue.paused = false;
+        queue.error = None;
+        if let Some(first) = queue.entries.first_mut() {
+            first.require_original = true;
+        }
+    }
     if queue.entries.len() >= 64 {
         return Err(conflict("消息队列已满"));
     }
     let uploads = message_uploads(&params.text, params.attachments)?;
     let staged = attachments::stage(&state.home, &session.id, uploads).await.map_err(internal)?;
-    if let Err(error) = append_message(state, &session, &mut queue, params.text, &staged, false).await {
+    if let Err(error) = append_message(state, &session, &mut queue, params.text, &staged, retry, retry).await {
         attachments::remove_turn(&staged).await;
         return Err(error);
     }
@@ -176,7 +218,7 @@ pub(crate) async fn enqueue_rejected_steer(
         return Err(conflict("消息队列已满"));
     }
     let require_original = session.native_session_id.is_some();
-    append_message(state, &session, &mut queue, text, staged, require_original).await?;
+    append_message(state, &session, &mut queue, text, staged, require_original, false).await?;
     // The queue owns the staged files after the write, even if starting delivery fails.
     if let Err(error) = advance_after_steer(state, &session, &mut queue).await {
         tracing::warn!(error = %error.message, session_id = %session.id, "could not start queued follow-up");
@@ -191,9 +233,11 @@ async fn append_message(
     text: String,
     attachments: &[RuntimeAttachment],
     require_original: bool,
+    retry: bool,
 ) -> Result<(), RpcError> {
     // A queue request can reach the daemon just after the stop was recorded.
-    if matches!(session.status, SessionStatus::Interrupted | SessionStatus::Failed) {
+    if !retry && !queue.paused && matches!(session.status, SessionStatus::Interrupted | SessionStatus::Failed) {
+        queue.paused_by_failure = session.status == SessionStatus::Failed;
         queue.paused = true;
         queue.paused_by_restart = false;
     }
@@ -251,6 +295,7 @@ pub(crate) async fn pause_on(
         .unwrap_or_default();
     // Keep the pause even if the queue is currently empty. A follow-up can
     // arrive before the runtime acknowledges the interrupt.
+    queue.paused_by_failure = false;
     queue.paused = true;
     queue.paused_by_restart = false;
     Store::save_conversation_queue_on(conn, session_id, &queue).await
@@ -376,6 +421,7 @@ pub(crate) async fn resume(state: &AppState, session_id: &str) -> Result<Convers
     let mut queue = load(state, session_id).await?;
     if queue.paused && !queue.entries.is_empty() {
         queue.error = None;
+        queue.paused_by_failure = false;
         queue.paused = false;
         queue.paused_by_restart = false;
         save(state, session_id, &queue).await?;
@@ -394,6 +440,7 @@ pub(crate) async fn pause(state: &AppState, session_id: &str) -> Result<(), RpcE
         if (!queue.paused || queue.paused_by_restart) && state.store.get_session(session_id).await.map_err(internal)?
             .is_some_and(|s| matches!(s.status, SessionStatus::Running | SessionStatus::WaitingApproval))
         {
+            queue.paused_by_failure = false;
             queue.paused = true;
             queue.paused_by_restart = false;
             state.store.save_conversation_queue(session_id, &queue).await.map_err(internal)?;
@@ -410,7 +457,8 @@ pub(crate) async fn pause(state: &AppState, session_id: &str) -> Result<(), RpcE
         state.runtime_manager.stop_for_history(session_id).await.map_err(internal)?;
         return pause_stopped(state, session_id).await.map_err(internal);
     }
-    if !queue.paused || queue.paused_by_restart {
+    if !queue.paused || queue.paused_by_restart || queue.paused_by_failure {
+        queue.paused_by_failure = false;
         queue.paused = true;
         queue.paused_by_restart = false;
         save(state, session_id, &queue).await?;
@@ -433,6 +481,7 @@ pub(crate) async fn pause_for_handoff(state: &AppState, session: &Session) -> Re
             entry.codex_owner = Some((session.agent_id.clone(), session.codex_account_id.clone()));
         }
     }
+    queue.paused_by_failure = false;
     queue.paused = true;
     queue.paused_by_restart = false;
     save(state, &session.id, &queue).await
@@ -726,11 +775,15 @@ pub(crate) async fn after_event(
             && queue.error.is_none()
             && queue.sending_id.is_none()
         {
+            queue.paused_by_failure = false;
             queue.paused = false;
             queue.paused_by_restart = false;
             save(state, &session.id, &queue).await?;
         }
     } else if failed {
+        if !queue.paused && queue.sending_id.is_none() && session.status == SessionStatus::Failed {
+            queue.paused_by_failure = true;
+        }
         let error = event.text.clone().unwrap_or_default();
         if queue.steering {
             // A terminal event does not settle the separate turn/steer request.
@@ -788,6 +841,7 @@ async fn pause_stopped_inner(
             queue.error = Some("上次发送未收到确认，请检查对话后恢复队列。".into());
         }
     }
+    queue.paused_by_failure = false;
     queue.paused = true;
     queue.paused_by_restart = by_restart && !was_paused_manually && queue.error.is_none();
     save(state, session_id, &queue).await.map_err(|error| anyhow::anyhow!(error.message))

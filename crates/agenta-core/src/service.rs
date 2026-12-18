@@ -733,7 +733,7 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
         )
         .await?;
         let was_waiting_for_approval =
-            session.status == SessionStatus::WaitingApproval || lost_approval.is_some() || expired;
+            session.status == SessionStatus::WaitingApproval || lost_approval.is_some() || !expired.is_empty();
         if session.status == SessionStatus::Starting && turn_id.is_none() {
             let caps = session.runtime.capabilities();
             turn_id = if caps.mid_turn_steer {
@@ -932,8 +932,11 @@ async fn check_session_scope(
     allow_choice: bool,
 ) -> Result<Option<&'static str>> {
     let owner = if let Some(work) = &session.assignment {
-        if work.accepted_at.is_some() || !todo.status.is_open() {
-            return Ok(Some("这份分工已采纳或 Todo 已结束，无法再推进"));
+        if work.cancelled_at.is_some() {
+            return Ok(Some("这份分工已取消，仅可查看记录"));
+        }
+        if work.is_closed() || !todo.status.is_open() {
+            return Ok(Some("这份分工已采纳、已取消或 Todo 已结束，无法再推进"));
         }
         if session.membership_id.is_none() || session.group_id.is_none() {
             return Ok(Some("会话成员授权已移除"));
@@ -1314,7 +1317,7 @@ pub async fn report_progress(
     ensure!(todo.status.is_open(), "Todo 已完成或归档");
     let slot = match session.assignment.as_mut() {
         Some(work) => {
-            ensure!(work.accepted_at.is_none(), "这份分工已采纳");
+            ensure!(work.is_open(), "这份分工已采纳或取消");
             &mut work.progress
         }
         None => &mut todo.progress_report,
