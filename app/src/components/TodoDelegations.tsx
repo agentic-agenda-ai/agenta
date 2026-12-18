@@ -7,6 +7,7 @@ import { t } from "../lib/i18n";
 import { approvalLabel, executionLabel, shortIdentity } from "../lib/teamRuntime";
 import { assignmentLastActivityAt, isDelegation, recordedDelegation, teamAssignments, type DelegationProvenance, type WorkState } from "../lib/teamTasks";
 import { compareTodoRequests, isChiefReviewActive, todoSessionFollowups } from "../lib/todoLifecycle";
+import { assignmentSummary } from "../lib/todoPresentation";
 import {
   CollaborationGraph, type CollaborationActivity, type CollaborationEdge, type CollaborationNode, type CollaborationTask,
 } from "./CollaborationGraph";
@@ -48,6 +49,7 @@ function assignmentDisplay(
 ): Pick<CollaborationActivity, "status" | "tone"> {
   switch (state) {
     case "adopted": return { status: t("已采纳"), tone: "completed" };
+    case "cancelled": return { status: t(session.assignment?.takenOverByLead ? "已取消 · 组长接管" : "已取消") };
     case "approval": return { status: approvalLabel(session), tone: "waiting" };
     case "question": return { status: t("待回答"), tone: "waiting" };
     case "running": return { status: t(sessionStatusLabel[session.status]), tone: "running" };
@@ -62,7 +64,9 @@ function assignmentDisplay(
 }
 
 function adoptionSummary(entries: readonly SessionActivity[]) {
-  return t("{0}/{1} 项分工已采纳", entries.filter(({ session }) => session.assignment?.acceptedAt).length, entries.length);
+  const accepted = entries.filter(({ session }) => session.assignment?.acceptedAt).length;
+  const cancelled = entries.filter(({ session }) => session.assignment?.cancelledAt && !session.assignment?.acceptedAt).length;
+  return assignmentSummary(accepted, cancelled, entries.length);
 }
 
 export function TodoDelegations({ todo, sessions, onOpenTodo, onOpenConversation }: {
@@ -162,8 +166,10 @@ export function TodoDelegations({ todo, sessions, onOpenTodo, onOpenConversation
       const actor = session.agentId !== ownerId ? agentsById.get(session.agentId)?.name : undefined;
       const { assignment } = session;
       if (assignment) {
-        const { progress, note } = assignment;
-        const summary = note?.trim() || progress?.summary.trim();
+        const { progress, note, cancelledAt, cancelReason, takenOverByLead } = assignment;
+        const summary = cancelledAt
+          ? [takenOverByLead ? t("组长已接管") : undefined, cancelReason?.trim()].filter(Boolean).join(" · ")
+          : note?.trim() || progress?.summary.trim();
         const title = [actor, assignment.title, executionLabel(session, bootstrap?.runtimes), progress && `${progress.percent}%`, summary && truncate(summary, 100)]
           .filter(Boolean).join(" · ");
         const member = membersBySession.get(session.id);
@@ -171,7 +177,7 @@ export function TodoDelegations({ todo, sessions, onOpenTodo, onOpenConversation
         const lastActivityAt = member ? member.lastActivityAt : assignmentLastActivityAt(session, actions);
         return { session, lastActivityAt, activity: {
           id: session.id, title, action, ...state,
-          status: session.unread && session.status !== "archived" ? t("{0} · 有新结果", state.status) : state.status,
+          status: session.unread && session.status !== "archived" && !cancelledAt ? t("{0} · 有新结果", state.status) : state.status,
         } };
       }
       const sessionStatus = session.pendingApproval ? "waiting_approval" : session.status;
@@ -330,9 +336,13 @@ export function TodoDelegations({ todo, sessions, onOpenTodo, onOpenConversation
             const execution = executionLabel(session, bootstrap.runtimes);
             const suffix = shortIdentity(session.id, assignments.map((entry) => entry.session.id));
             const progress = session.assignment?.progress;
-            const progressLabel = progress
-              ? [`${progress.percent}%`, progress.summary.trim()].filter(Boolean).join(" · ")
-              : t("未上报进展");
+            const cancelled = session.assignment?.cancelledAt;
+            const cancelReason = session.assignment?.cancelReason?.trim();
+            const progressLabel = cancelled
+              ? [session.assignment?.takenOverByLead ? t("组长已接管") : undefined, cancelReason].filter(Boolean).join(" · ") || t("已取消")
+              : progress
+                ? [`${progress.percent}%`, progress.summary.trim()].filter(Boolean).join(" · ")
+                : t("未上报进展");
             const activityLabel = lastActivityAt ? t("最近活动 · {0}", dateTime(lastActivityAt)) : t("暂无活动记录");
             const description = [activity.action.label, label, activity.status, progressLabel, activityLabel, execution, session.id].join(" · ");
             return (

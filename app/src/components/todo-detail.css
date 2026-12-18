@@ -433,6 +433,41 @@
   box-sizing: border-box;
 }
 
+.todo-workflow-body .todo-assignment-cancelled {
+  flex: none;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin: 8px 20px 0;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+  font-size: 0.86rem;
+}
+
+.todo-assignment-cancelled-main {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+.todo-assignment-cancelled-main strong { color: var(--text); font-weight: 600; }
+.todo-assignment-cancelled-main span { color: var(--muted); }
+.todo-assignment-cancelled-detail {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+.todo-assignment-cancelled-detail p { margin: 0; overflow-wrap: anywhere; }
+
 .todo-history-banner-main {
   display: flex;
   align-items: center;

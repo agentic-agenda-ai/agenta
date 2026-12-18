@@ -131,7 +131,7 @@ function TodoConversationStatus({ session, events, connected, submitting, stoppi
   const [cancelling, setCancelling] = useState(false);
   const status = session?.pendingApproval ? "waiting_approval" : session?.status;
   const outcome = session && sessionTurnOutcome(session);
-  const question = activeQuestion(events, session);
+  const question = session?.assignment?.cancelledAt ? undefined : activeQuestion(events, session);
   const restartPhase = status === "starting" || status === "interrupted" ? latestRestartRecoveryPhase(events) : undefined;
   const lastTurn = status === "waiting_input" && !outcome
     ? events?.reduce<SessionEvent | undefined>((last, event) => {
@@ -151,6 +151,9 @@ function TodoConversationStatus({ session, events, connected, submitting, stoppi
   } else if (stopping) {
     label = "正在停止…";
     tone = "active";
+  } else if (session?.assignment?.cancelledAt) {
+    label = "已取消";
+    tone = "idle";
   } else if (status === "waiting_approval") {
     label = "等待你的审批";
     tone = "attention";
@@ -683,7 +686,7 @@ function SessionComposer(props: ConversationComposerProps) {
     () => (session && events ? findPendingQuestion(events, session) : undefined),
     [events, session],
   );
-  const question = activeQuestion(events, session);
+  const question = session?.assignment?.cancelledAt ? undefined : activeQuestion(events, session);
   const textOnlyQuestion = Boolean(question && isTextOnlyQuestion(question));
   const undeliveredAnswers = useMemo(
     () => readUndeliveredQuestionAnswers(events, session?.id),
@@ -1035,7 +1038,8 @@ function SessionComposer(props: ConversationComposerProps) {
 
   const draftAcpCommands = !standalone || acp ? acpSetup.catalog?.commands : undefined;
   const nativeCommands = metadata.commands ?? (nativeTurnOptions ? codexCatalog : draftAcpCommands) ?? noCommands;
-  const editingLocked = submitting || switchingTarget || codexSetup.saving || acpSetup.pending;
+  const editingLocked = submitting || switchingTarget || codexSetup.saving || acpSetup.pending ||
+    Boolean(session?.assignment?.cancelledAt);
   const busy = editingLocked || sending;
   const canChooseModel = unifiedModels.length > 0;
   const canReferenceFile = Boolean(session?.worktreePath && window.agenta?.listSessionFiles);
@@ -1630,12 +1634,12 @@ function SessionComposer(props: ConversationComposerProps) {
   const canSend = canCompose && hasDraft && typed !== "/" && !draftCompact;
   const showTodoStart = Boolean(todoId && !session && !hasDraft);
   const canStartTodo = showTodoStart && canCompose;
-  const showStop = session && displayBusy && (!hasDraft || stopping);
+  const showStop = session && !session.assignment?.cancelledAt && displayBusy && (!hasDraft || stopping);
   // A missing native ID can be the reason delivery failed. An explicit
   // retry sends a new user message and lets the daemon recheck ownership.
   const retryAnswer = hasUndeliveredAnswers && !question && (session?.status === "failed"
     || session?.status === "interrupted" || session?.status === "waiting_input");
-  const showResume = !displayBusy && !hasDraft && !session?.pendingApproval &&
+  const showResume = !session?.assignment?.cancelledAt && !displayBusy && !hasDraft && !session?.pendingApproval &&
     (retryAnswer || (Boolean(session?.nativeSessionId?.trim()) && (session?.status === "interrupted"
       || (session?.status === "failed" && capabilities.resumeFromFailed))));
   const resumeLabel = t(resuming ? "正在恢复原会话…"
@@ -2592,7 +2596,7 @@ function SessionComposer(props: ConversationComposerProps) {
               onAnswer={(requestId, answers) => rpc("session.answerQuestion", { sessionId: session.id, requestId, answers }, { quiet: true })}
               onCancel={() => rpc("session.interrupt", { sessionId: session.id }, { quiet: true })} />
           ) : null}
-          {session && metadata.runtimeLimit ? (
+          {session && !session.assignment?.cancelledAt && metadata.runtimeLimit ? (
             <ComposerBanner.Attachment>
               <ComposerBanner.Root variant="warning" density="comfortable" className="conversation-limit border-0" role="status">
                 <span>{t(metadata.runtimeLimit.kind === "context" ? "上下文已满" : metadata.runtimeLimit.willRetry

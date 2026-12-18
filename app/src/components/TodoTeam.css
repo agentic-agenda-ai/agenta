@@ -146,6 +146,25 @@
   gap: 5px 7px;
   font-size: 13px;
 }
+.team-entry-wrap { display: grid; gap: 3px; margin-bottom: 5px; min-width: 0; }
+.team-entry-wrap .team-entry { margin-bottom: 0; }
+.team-entry-actions { display: flex; flex-wrap: wrap; gap: 5px; padding: 0 4px 2px; }
+.team-entry-actions button {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.team-entry-actions button:hover:not(:disabled) { background: var(--panel-2); color: var(--text); }
+.team-entry-actions .team-entry-cancel:hover:not(:disabled) { color: var(--text-danger); }
+.team-entry-actions button:disabled { opacity: .45; cursor: default; }
 .team-dialog :is(.team-entry, .team-create)[aria-pressed="true"] { background: var(--accent-soft); }
 .team-dialog .team-entry:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .team-entry > :is(strong, small, time) { grid-column: 1 / -1; }
@@ -168,11 +187,37 @@
 .team-state[data-state="failed"] { color: var(--red); }
 .team-state[data-state="running"] { color: var(--accent); }
 .team-state[data-state="adopted"] { color: var(--green); }
+.team-state[data-state="cancelled"] { color: var(--muted); }
 
 .team-right { min-height: 0; display: flex; flex-direction: column; background: var(--panel); }
 .team-right .session-conversation { background: var(--t3-background, var(--panel)); }
 .team-task-head { display: grid; gap: 4px; padding: 14px 20px; border-bottom: 1px solid var(--border); }
 .team-task-head strong { font-size: 14px; font-weight: 550; }
+.team-task-head .team-task-notice {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: normal;
+  overflow: visible;
+  overflow-wrap: anywhere;
+}
+.team-task-head .team-task-notice[data-kind="failed"] { color: var(--text-danger); }
+.team-task-head .team-task-notice[data-kind="interrupted"] { color: var(--orange); }
+.team-task-head .team-cancel-receipt {
+  display: grid;
+  gap: 2px;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel-2);
+  font-size: 12px;
+  white-space: normal;
+  overflow: visible;
+}
+.team-cancel-receipt > strong { font-weight: 550; }
+.team-cancel-receipt > time, .team-cancel-receipt > small { color: var(--muted); }
+.team-cancel-receipt > p { margin: 0; overflow-wrap: anywhere; }
 .team-toolbar, .team-form-foot { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .team-toolbar { padding: 10px 14px; }
 .team-guidance {
@@ -205,6 +250,39 @@
   background: var(--text);
 }
 .team-guidance button:disabled { opacity: .35; }
+.team-cancel {
+  flex: none;
+  display: grid;
+  gap: 8px;
+  margin: 6px 14px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--panel-2);
+  font-size: 12px;
+}
+.team-cancel-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; }
+.team-cancel-head strong { font-size: 13px; }
+.team-cancel-head span { color: var(--muted); }
+.team-cancel-presets { display: flex; flex-wrap: wrap; gap: 5px; }
+.team-cancel-presets button { font-size: 12px; }
+.team-cancel-reason { display: grid; gap: 4px; }
+.team-cancel-reason > span { color: var(--muted); }
+.team-cancel-reason input {
+  width: 100%;
+  min-width: 0;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+}
+.team-cancel-reason small { justify-self: end; color: var(--muted); font-variant-numeric: tabular-nums; }
+.team-cancel-takeover { display: flex; align-items: center; gap: 6px; color: var(--muted); }
+.team-cancel-takeover input { accent-color: var(--accent); }
+.team-cancel-actions { display: flex; justify-content: flex-end; gap: 6px; }
+.team-cancel-actions button { font-size: 12px; }
 .team-toolbar button { font-size: 12px; }
 .team-toolbar button:first-child { margin-right: auto; }
 .team-right [role="alert"] { font-size: 13px; color: var(--orange); padding: 10px 18px; overflow-wrap: anywhere; }
@@ -273,6 +351,7 @@
 }
 .team-history li { line-height: 1.5; }
 .team-history li > strong { font-weight: 550; overflow-wrap: anywhere; }
+.team-history li .team-history-state { margin-inline-start: 6px; color: var(--muted); font-size: 11px; }
 .team-history li > time {
   margin-inline-start: 6px;
   color: var(--muted);
@@ -283,6 +362,7 @@
 @container (max-width: 650px) {
   .team-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .team-layout aside { display: flex; align-items: start; gap: 4px; border: 0; border-bottom: 1px solid var(--border); }
+  .team-entry-wrap { width: 218px; flex: none; }
   .team-dialog .team-entry { width: 218px; flex: none; margin: 0; padding: 6px; }
   .team-dialog .team-create { flex: none; width: auto; margin: 0; }
   .team-toolbar { gap: 2px; padding: 8px; }

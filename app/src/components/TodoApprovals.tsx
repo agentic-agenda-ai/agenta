@@ -8,6 +8,7 @@ import { useApp } from "../state";
 import { useConversationDraft } from "../lib/conversation-drafts";
 import { dateTime } from "../lib/format";
 import { t } from "../lib/i18n";
+import { isAssignmentClosed } from "../lib/teamTasks";
 import { executionLabel } from "../lib/teamRuntime";
 import { compareTodoRequests, isChiefReviewActive } from "../lib/todoLifecycle";
 import { echoesTodoTitle } from "../lib/todoPresentation";
@@ -384,7 +385,7 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
   const history = resolved.filter((action) => action !== accepted);
   if (!pending.length && !accepted && !history.length && !historyError) return null;
   const unreviewed = sessions.filter(s =>
-    s.todoId === todo.id && s.status !== "archived" && s.assignment && !s.assignment.acceptedAt);
+    s.todoId === todo.id && s.status !== "archived" && s.assignment && !isAssignmentClosed(s.assignment));
   const teamBlock = unreviewed.length
     ? t("还有 {0} 份分工未采纳，请先由组长核对，或退回修改。", String(unreviewed.length))
     : undefined;

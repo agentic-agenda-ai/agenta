@@ -18,7 +18,10 @@ const vite = await createServer({
   }],
 });
 const { executionLabel, shortIdentity, approvalLabel } = await vite.ssrLoadModule("/src/lib/teamRuntime.ts");
-const { assignmentLastActivityAt, assignmentOrigin, assignmentState, canDelegate, teamAssignments } =
+const {
+  assignmentLastActivityAt, assignmentOrigin, assignmentState, canDelegate, isAssignmentClosed,
+  isAssignmentOpen, teamAssignments,
+} =
   await vite.ssrLoadModule("/src/lib/teamTasks.ts").finally(() => vite.close());
 
 const todo = { id: "goal", status: "in_progress", groupId: "team" };
@@ -161,6 +164,31 @@ test("state distinguishes permission, input, execution and turn outcomes", () =>
   assert.equal(assignmentState({ ...accepted, status: "failed", pendingApproval: {
     sessionId: accepted.id, kind: "command",
   } }), "adopted");
+});
+
+test("cancelled assignments stay visible as closed audit records", () => {
+  const cancelledAt = "2026-12-12T10:00:00Z";
+  const cancelled = {
+    ...member, id: "cancelled", status: "failed", unread: true,
+    assignment: { ...member.assignment, cancelledAt, cancelReason: "不再需要", takenOverByLead: true },
+  };
+  assert.equal(assignmentState(cancelled), "cancelled");
+  assert.equal(assignmentState({ ...cancelled, status: "interrupted" }), "cancelled");
+  assert.equal(assignmentState({ ...cancelled, pendingApproval: { sessionId: cancelled.id, kind: "command" } }), "cancelled");
+  assert.equal(assignmentState({ ...cancelled, assignment: {
+    ...cancelled.assignment, acceptedAt: primary.updatedAt,
+  } }), "adopted");
+  assert.equal(isAssignmentOpen(cancelled.assignment), false);
+  assert.equal(isAssignmentClosed(cancelled.assignment), true);
+  assert.equal(isAssignmentOpen(member.assignment), true);
+  assert.equal(isAssignmentClosed(member.assignment), false);
+  assert.equal(isAssignmentOpen(undefined), false);
+  assert.equal(isAssignmentClosed(undefined), false);
+  const tasks = teamAssignments(todo, [member, cancelled, accepted, primary], [], undefined, undefined);
+  assert.deepEqual(tasks.map(({ session, state }) => [session.id, state]),
+    [["review", "replied"], ["baseline", "adopted"], ["cancelled", "cancelled"]]);
+  assert.equal(tasks.find(({ session }) => session.id === cancelled.id).followupAt, undefined);
+  assert.equal(assignmentLastActivityAt(cancelled), cancelledAt);
 });
 
 test("a supplied follow-up stays on its session and only surfaces when idle or replied", () => {

@@ -37,6 +37,7 @@ type SessionNavigationIndicator = {
     | "waiting_question"
     | "running"
     | "archived"
+    | "cancelled"
     | "waiting_followup"
     | "unread"
     | SessionTurnOutcome;
@@ -56,12 +57,15 @@ export function sessionNavigationIndicator(
   hasPendingQuestion?: boolean,
 ): SessionNavigationIndicator | undefined {
   const { status, pendingApproval, unread } = session;
+  if (status === "archived") return { state: "archived", label: t(sessionStatusLabel.archived) };
+  // Cancellation is final for the assignment even though the session keeps its
+  // original terminal status for audit.
+  if (session.assignment?.cancelledAt) return { state: "cancelled", label: t("已取消") };
   if (pendingApproval || status === "waiting_approval") {
     return { state: "waiting_approval", label: t(sessionStatusLabel.waiting_approval) };
   }
   if (hasPendingQuestion) return { state: "waiting_question", label: t("待回答") };
   if (status === "starting" || status === "running") return { state: "running", label: t(sessionStatusLabel[status]) };
-  if (status === "archived") return { state: "archived", label: t(sessionStatusLabel.archived) };
   if (followupAt) return { state: "waiting_followup", label: followupLabel(followupAt) };
 
   const outcome = sessionTurnOutcome(session);

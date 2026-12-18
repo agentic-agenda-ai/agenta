@@ -58,14 +58,22 @@ export function reviewTeamCounts(todo: Todo, sessions: readonly Session[]) {
   const members = sessions.filter(s => s.todoId === todo.id && s.groupId === todo.groupId &&
     s.status !== "archived" && s.assignment);
   if (!members.length) return;
-  return { accepted: members.filter(s => s.assignment?.acceptedAt).length, total: members.length };
+  const accepted = members.filter(s => s.assignment?.acceptedAt).length;
+  const cancelled = members.filter(s => s.assignment?.cancelledAt && !s.assignment?.acceptedAt).length;
+  return { accepted, cancelled, open: members.length - accepted - cancelled, total: members.length };
+}
+
+export function assignmentSummary(accepted: number, cancelled: number, total: number) {
+  return cancelled > 0
+    ? t("{0}/{1} 项分工已采纳 · {2} 项已取消", String(accepted), String(total), String(cancelled))
+    : t("{0}/{1} 项分工已采纳", String(accepted), String(total));
 }
 
 // The last manual progress report often predates adoption. While reviewing
 // a team delivery show its live count, without rewriting the reported percent.
 export function reviewTeamProgress(todo: Todo, sessions: readonly Session[]) {
   const counts = reviewTeamCounts(todo, sessions);
-  return counts && t("{0}/{1} 项分工已采纳", String(counts.accepted), String(counts.total));
+  return counts && assignmentSummary(counts.accepted, counts.cancelled, counts.total);
 }
 
 // A submitting or executing session can use a different Agent from the Todo default.
@@ -105,8 +113,8 @@ export function todoRowContext({ agents, groups, sessions, pendingActions = [] }
       color: agent?.color,
       requestedAt: request?.createdAt ?? session?.pendingApproval?.createdAt,
       activityAt,
-      teamProgress: team && team.accepted < team.total
-        ? t("{0}/{1} 项分工已采纳", String(team.accepted), String(team.total)) : undefined,
+      teamProgress: team && team.open > 0
+        ? assignmentSummary(team.accepted, team.cancelled, team.total) : undefined,
       info: step ? todoStepInfo(step, todo.id, pendingActions) : undefined,
     };
   };

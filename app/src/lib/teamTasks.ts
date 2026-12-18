@@ -1,4 +1,4 @@
-import type { Group, PendingAction, Session, SessionEvent, Todo } from "../protocol";
+import type { Group, MemberAssignment, PendingAction, Session, SessionEvent, Todo } from "../protocol";
 import { findPendingQuestion, isBlockingQuestion } from "../components/conversation-composer-state";
 import { runtimeCapabilities, usesNativeBlockingQuestions } from "./runtimeCapabilities";
 
@@ -43,8 +43,16 @@ export function canDelegate(todo: Todo, group?: Group, session?: Session): sessi
     session.status !== "archived" && session.status !== "completed" && todo.status !== "done" && todo.status !== "archived");
 }
 
-export const workStates = ["question", "approval", "failed", "interrupted", "running", "replied", "idle", "adopted"] as const;
+export const workStates = ["question", "approval", "failed", "interrupted", "running", "replied", "idle", "adopted", "cancelled"] as const;
 export type WorkState = typeof workStates[number];
+
+export function isAssignmentOpen(work?: Pick<MemberAssignment, "acceptedAt" | "cancelledAt"> | null): boolean {
+  return Boolean(work && !work.acceptedAt && !work.cancelledAt);
+}
+
+export function isAssignmentClosed(work?: Pick<MemberAssignment, "acceptedAt" | "cancelledAt"> | null) {
+  return Boolean(work && (work.acceptedAt || work.cancelledAt));
+}
 
 function runtimeRequest(session: Session) {
   const request = session.pendingApproval;
@@ -58,6 +66,9 @@ function requestPriority(request: PendingAction) {
 
 export function assignmentState(session: Session, request?: PendingAction): WorkState {
   if (session.assignment?.acceptedAt) return "adopted";
+  // Adoption receipts remain authoritative; a cancelled assignment keeps its
+  // terminal state for audit without looking like open work.
+  if (session.assignment?.cancelledAt) return "cancelled";
   const runtime = runtimeRequest(session);
   if (runtime) return runtime.kind === "user_input" ? "question" : "approval";
   if (session.status === "waiting_approval") return "approval";
@@ -96,7 +107,7 @@ function latestTimestamp(...values: (string | null | undefined)[]): string | und
 
 export function assignmentLastActivityAt(session: Session, actions?: readonly PendingAction[]): string | undefined {
   const work = session.assignment;
-  let latest = latestTimestamp(session.lastEventAt, work?.progress?.reportedAt, work?.acceptedAt,
+  let latest = latestTimestamp(session.lastEventAt, work?.progress?.reportedAt, work?.acceptedAt, work?.cancelledAt,
     runtimeRequest(session)?.createdAt);
   for (const action of actions ?? []) {
     if (action.sessionId !== session.id || action.todoId !== session.todoId) continue;

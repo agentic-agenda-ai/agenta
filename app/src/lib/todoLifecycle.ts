@@ -3,6 +3,10 @@ import type { PendingAction, Routine, Session, SessionTurnOutcome, Todo } from "
 type ScheduledRoutine = Routine & { nextRunAt: string };
 type FollowupTodo = Pick<Todo, "id" | "status" | "completedAt">;
 
+function isClosedAssignment(session: Session) {
+  return Boolean(session.assignment && (session.assignment.acceptedAt || session.assignment.cancelledAt));
+}
+
 export type TodoNextStep =
   | { kind: "approval"; title: string; sessionId?: string; actionId?: string; runningSessionId?: string }
   | { kind: "review"; title: string; actionId: string; runningSessionId?: string }
@@ -129,7 +133,7 @@ export function todoSessionFollowupDetails(
   if (todo.status === "archived") return followups;
 
   const candidates = sessions.filter((session) =>
-    session.todoId === todo.id && !session.assignment?.acceptedAt && session.status !== "archived" && session.status !== "completed");
+    session.todoId === todo.id && !isClosedAssignment(session) && session.status !== "archived" && session.status !== "completed");
   const sessionsById = new Map(candidates.map((session) => [session.id, session]));
   // For an unbound timer the scheduler selects a session at dispatch time.
   const primary = candidates.filter((s) => !s.assignment);
@@ -243,7 +247,7 @@ export function todoNextSteps(
     }
   }
   for (const session of sessions) {
-    if (!session.todoId || session.status === "archived" || session.assignment?.acceptedAt) continue;
+    if (!session.todoId || session.status === "archived" || isClosedAssignment(session)) continue;
     const first = primary.get(session.todoId);
     // Match the Todo's default conversation. A result in a side conversation
     // shouldn't hide an interruption in the main one.

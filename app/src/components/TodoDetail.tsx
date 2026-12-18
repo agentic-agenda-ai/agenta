@@ -99,7 +99,7 @@ import { TodoBackgroundRuns } from "./TodoBackgroundRuns";
 import { TodoMemory } from "./TodoMemory";
 import { TodoApprovals, todoActionCardId } from "./TodoApprovals";
 import { TodoTeam } from "./TodoTeam";
-import { assignmentOrigin, delegationOrigin } from "../lib/teamTasks";
+import { assignmentOrigin, delegationOrigin, isAssignmentClosed } from "../lib/teamTasks";
 import { TodoDelegations } from "./TodoDelegations";
 import { TodoPullRequests, todoPullRequestUrl } from "./TodoPullRequests";
 import { externalConversationUrl } from "../lib/conversation-links";
@@ -349,7 +349,7 @@ export function TodoDetail({
   );
   // ACP choices arrive with the session snapshot. Only native question events need replay.
   const questionHistories = (tab === "sessions" || tab === "relationships")
-    ? currentSessions.filter((session) => session.assignment && !session.assignment.acceptedAt &&
+    ? currentSessions.filter((session) => session.assignment && !isAssignmentClosed(session.assignment) &&
       session.groupId === todo.groupId && !session.pendingApproval &&
       runtimeCapabilities(session.runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, session.codexAccountId)
         .questionProtocol === "native_blocking_rpc" &&
@@ -405,22 +405,32 @@ export function TodoDetail({
   const pendingRequests = todoRequests.filter((action) => action.status === "pending").sort(compareTodoRequests);
   const showingReview = !closed && pendingRequests.some((action) => action.action.kind === "todoComplete");
   const teamProgress = showingReview && reviewTeamProgress(todo, currentSessions);
-  const running = currentSessions.some(canStopConversation);
+  const stoppableSessions = currentSessions.filter((session) =>
+    canStopConversation(session) && !isAssignmentClosed(session.assignment));
+  const running = stoppableSessions.length > 0;
   // A session has at most one pending request. Different runtimes can reuse an approval ID.
-  const runtimeApprovals = currentSessions.filter((session) => session.pendingApproval);
+  const runtimeApprovals = currentSessions.filter((session) =>
+    session.pendingApproval && !isAssignmentClosed(session.assignment));
   const runtimeApproval = runtimeApprovals[0];
   const restartAttention = isRestartAttention(todo.needsMeReason);
   const stageAction = nextStep && "actionId" in nextStep
     ? pendingRequests.find((action) => action.id === nextStep.actionId) : undefined;
   const stageSessionId = stageAction?.sessionId ?? (nextStep && "sessionId" in nextStep ? nextStep.sessionId : undefined);
   const stageSession = sessions.find((session) => session.id === stageSessionId);
-  const attentionSession = nextStep?.kind === "attention" && stageSession?.status !== "archived" ? stageSession : undefined;
+  const attentionSession = nextStep?.kind === "attention" && stageSession?.status !== "archived" &&
+    !isAssignmentClosed(stageSession?.assignment) ? stageSession : undefined;
   const attentionSessionIds = useMemo(() => {
     const ids = new Set<string>();
+    const closedSessionIds = new Set(currentSessions
+      .filter((session) => isAssignmentClosed(session.assignment))
+      .map((session) => session.id));
     for (const action of pendingRequests) {
-      if (action.action.kind === "askUser" && action.sessionId) ids.add(action.sessionId);
+      if (action.action.kind === "askUser" && action.sessionId && !closedSessionIds.has(action.sessionId)) {
+        ids.add(action.sessionId);
+      }
     }
     for (const session of currentSessions) {
+      if (isAssignmentClosed(session.assignment)) continue;
       const events = eventsBySession[session.id];
       const question = events && findPendingQuestion(events, session);
       if (question && isBlockingQuestion(question)) ids.add(session.id);
@@ -428,7 +438,7 @@ export function TodoDetail({
     return ids;
   }, [currentSessions, eventsBySession, pendingRequests]);
   const questionSession = currentSessions.find((session) => attentionSessionIds.has(session.id));
-  const unreadSessions = currentSessions.filter((session) => session.unread);
+  const unreadSessions = currentSessions.filter((session) => session.unread && !isAssignmentClosed(session.assignment));
   const runningBlock = running ? t("当前回合结束后可用") : undefined;
   const approvalBlock = runtimeApproval || pendingRequests.some((action) => action.action.kind !== "todoComplete")
     ? t("处理审批后可用") : runningBlock;
@@ -441,7 +451,7 @@ export function TodoDetail({
     (currentSessions.some((s) => s.assignment)
       ? sortedActiveSessions.find((s) => !s.assignment && s.agentId === bootstrap?.groups.find((g) => g.id === todo.groupId)?.leadAgentId)
       : undefined) ??
-    currentSessions.find(canStopConversation) ??
+    stoppableSessions[0] ??
     (closed ? unreadSessions[0] : undefined) ??
     (stageSession?.status !== "archived" ? stageSession : undefined) ??
     unreadSessions[0] ?? sortedActiveSessions[0];
@@ -491,7 +501,7 @@ export function TodoDetail({
       if (session.id === displayedSessionId || openedMemberIds.has(session.id) || !assignmentOrigin(session, sessions)) continue;
       if (session.pendingApproval || session.status === "waiting_approval" || attentionSessionIds.has(session.id)) continue;
       if (draftKeys.has(conversationDraftKey("session", session.id))) continue;
-      if (!session.assignment?.acceptedAt) {
+      if (!isAssignmentClosed(session.assignment)) {
         const outcome = sessionTurnOutcome(session);
         if (outcome === "failed" || outcome === "interrupted" || session.unread) continue;
       }
@@ -501,7 +511,7 @@ export function TodoDetail({
   }, [attentionSessionIds, displayedSessionId, draftKeys, openedMemberIds, sessions]);
   const sessionPendingQuestions = useMemo(
     () =>
-      displayedSession
+      displayedSession && !isAssignmentClosed(displayedSession.assignment)
         ? pendingRequests.filter(
             (action) => action.action.kind === "askUser" && action.sessionId === displayedSession.id,
           )
@@ -520,6 +530,8 @@ export function TodoDetail({
     return currentSessions.find((session) => session.id === first.sessionId);
   }, [currentSessions, otherPendingRequests]);
   const readOnly = Boolean(archived || evidenceSession || historySession);
+  const displayedAssignment = displayedSession?.assignment;
+  const displayedAssignmentClosed = isAssignmentClosed(displayedAssignment);
   const showTabbedSessions = tab === "sessions" && !evidenceSession && !historySession;
   const diff = loadedDiff?.sessionId === displayedSessionId ? loadedDiff : null;
   const openChanges = displayedSession?.worktreePath
@@ -623,12 +635,13 @@ export function TodoDetail({
   const memoryCount = (bootstrap?.memories ?? []).filter(
     (memory) => memory.scope === "todo" && memory.scopeId === todo.id,
   ).length;
-  const pending = readOnly ? undefined : displayedSession?.pendingApproval;
+  const pending = readOnly || displayedAssignmentClosed ? undefined : displayedSession?.pendingApproval;
   const visibleApproval = tab === "sessions" && activeTab?.kind === "session" && pending ? displayedSession : undefined;
   const formattedNeedsMeReason = restartAttention
     ? t("Agenta 重启时，上轮执行中断")
     : formatNeedsMeReason(todo.needsMeReason, bootstrap?.pendingActions, todo.id);
-  const selectedOutcome = tab === "sessions" && displayedSession ? sessionTurnOutcome(displayedSession) : undefined;
+  const selectedOutcome = tab === "sessions" && displayedSession && !displayedSession.assignment?.cancelledAt
+    ? sessionTurnOutcome(displayedSession) : undefined;
   const todoOutcome = isTurnOutcome(nextStep?.kind) ? nextStep.kind : undefined;
   const headerOutcome = archived ? undefined :
     selectedOutcome && (!nextStep || todoOutcome || nextStep.kind === "continue" || nextStep.kind === "unread")
@@ -1055,7 +1068,8 @@ export function TodoDetail({
     const value = input.text.trim();
     const session = displayedSession;
     if ((!value && !attachments.length && !input.startFromTodo) || (input.startFromTodo && session)
-        || startBlock || sending || creating || readOnly || actionInFlight || updatingTodo.current || !online) return false;
+        || startBlock || sending || creating || readOnly || actionInFlight || updatingTodo.current || !online
+        || (session !== undefined && isAssignmentClosed(session.assignment))) return false;
     const submittingDraftId = !session ? activeDraftId : undefined;
     const submittingAgentChoice = submittingDraftId ? draftAgents[submittingDraftId] : draftAgentChoice;
     if (!session) setSending(true);
@@ -1235,7 +1249,7 @@ export function TodoDetail({
   }
 
   async function resumeInterruptedSession(session: Session) {
-    if (!online || actionInFlight || creating || sending || updatingTodo.current) return;
+    if (!online || actionInFlight || creating || sending || updatingTodo.current || isAssignmentClosed(session.assignment)) return;
     setActionInFlight(true);
     setResumingSessionId(session.id);
     setUpdateError(undefined);
@@ -1381,7 +1395,8 @@ export function TodoDetail({
           <span>{reason}</span>
         </div>
         <div className="todo-attention-banner-actions">
-          {session?.nativeSessionId && (session.status === "interrupted" || session.status === "failed") ? (
+          {session?.nativeSessionId && !isAssignmentClosed(session.assignment) &&
+            (session.status === "interrupted" || session.status === "failed") ? (
             <button type="button" className="primary-button" disabled={!online || detailBusy || !!startBlock}
               title={startBlock} onClick={() => void resumeInterruptedSession(session)}>
               <Play size={13} aria-hidden="true" />{t(hasUndeliveredAnswers ? "带未送达答复继续"
@@ -1446,6 +1461,11 @@ export function TodoDetail({
   const { label: stageLinkLabel, Icon: StageLinkIcon } = stageLink();
   const ownerName = reviewer?.agentName || owner?.name;
   const startHint = !online ? t("连接恢复后可用") : !draftAgent ? t("没有可用的 Agent") : undefined;
+  const assignmentBlock = displayedAssignment?.acceptedAt
+    ? t("这份分工已采纳，请回到组长会话继续")
+    : displayedAssignment?.cancelledAt
+      ? t("这份分工已取消，会话只读保留，请回到组长会话重新分派")
+      : undefined;
 
   const tabChangesPanel = displayedSession?.worktreePath ? (
     <SessionChangesPanel
@@ -1750,7 +1770,7 @@ export function TodoDetail({
                 onAction={(id) => { setTab("overview"); focusEvidence(todoActionCardId(id)); }}
                 onReference={actions.addReference} />
             ) : null}
-            {!readOnly && showAttentionBanner && (!attentionSession || attentionSession.id === displayedSessionId)
+            {!readOnly && showAttentionBanner && !displayedAssignmentClosed && (!attentionSession || attentionSession.id === displayedSessionId)
               ? attentionBanner(displayedSession, false) : null}
             {!readOnly && otherPendingRequests.length > 0 ? (
               <div className="todo-sessions-pending-banner" role="status">
@@ -1783,6 +1803,18 @@ export function TodoDetail({
                 >
                   {t(otherQuestionSession ? "切到该会话回答" : "查看审批与验收")}
                 </button>
+              </div>
+            ) : null}
+            {!readOnly && displayedAssignment?.cancelledAt ? (
+              <div className="todo-assignment-cancelled" role="status">
+                <div className="todo-assignment-cancelled-main">
+                  <strong>{t(displayedAssignment.takenOverByLead ? "分工已取消 · 组长已接管" : "分工已取消")}</strong>
+                  <span>{t("此会话只读保留，不能再发送消息或恢复执行。")}</span>
+                </div>
+                <div className="todo-assignment-cancelled-detail">
+                  {displayedAssignment.cancelReason ? <p>{t("取消原因：{0}", displayedAssignment.cancelReason)}</p> : null}
+                  <time dateTime={displayedAssignment.cancelledAt}>{dateTime(displayedAssignment.cancelledAt)}</time>
+                </div>
               </div>
             ) : null}
             {readOnly && displayedSession ? (
@@ -1920,7 +1952,8 @@ export function TodoDetail({
 
         {tab === "overview" ? (
           <>
-            {showAttentionBanner ? attentionBanner(attentionSession ?? activeSession, true) : null}
+            {showAttentionBanner ? attentionBanner(
+              attentionSession ?? (activeSession && !isAssignmentClosed(activeSession.assignment) ? activeSession : undefined), true) : null}
             {todo.status === "blocked" && !stageAction && formattedNeedsMeReason ? (
               <div className="todo-attention-banner" role="status">
                 <div className="todo-attention-banner-main">
@@ -2301,8 +2334,7 @@ export function TodoDetail({
             draftKey={composerKey}
             draftPatch={actions.draftPatch} onDraftPatchApplied={actions.consumePatch}
             focusOnMount={messageTarget?.sessionId !== displayedSessionId || messageTarget?.seq === undefined}
-            onSend={send} submitBlock={displayedSession?.assignment?.acceptedAt
-              ? t("这份分工已采纳，请回到组长会话继续") : startBlock} todoId={todo.id} groupId={todo.groupId ?? undefined}
+            onSend={send} submitBlock={assignmentBlock ?? startBlock} todoId={todo.id} groupId={todo.groupId ?? undefined}
             onStop={(session) => void interrupt(session)} inputRef={composeRef}
             workspaceIsGit={activeWorkspace?.kind === "repo" && (Boolean(displayedSession) || !temporaryWorkspace)}
             workspaceName={activeWorkspace?.name}

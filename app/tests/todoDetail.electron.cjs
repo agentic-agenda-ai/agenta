@@ -480,8 +480,35 @@ function installFixture() {
           return reply({ sessionId: assigned.id, assignment: assigned.assignment, todo: lead });
         }
         case "delegation.steer": {
-          if (params.sessionId !== leadSession.id || params.assignmentId !== "shared-review") return fail("Invalid target");
+          if (params.sessionId !== leadSession.id) return fail("Invalid lead");
+          const assigned = snapshot.sessions.find((s) => s.id === params.assignmentId);
+          if (!assigned?.assignment) return fail("Invalid target");
+          if (params.resumeFailed && assigned.status === "interrupted") {
+            return fail("成员会话已中断，需要用户在原会话中手动恢复");
+          }
+          if (params.resumeFailed && assigned.status === "failed") {
+            Object.assign(assigned, {
+              status: "running", turnId: "retry-turn", lastTurnOutcome: null,
+              unread: false, updatedAt: new Date().toISOString(),
+            });
+            fixture.pushEvent({ type: "sessionUpserted", session: { ...assigned } });
+          }
           return reply({ sessionId: params.assignmentId, steerStatus: "queued" });
+        }
+        case "delegation.cancel": {
+          if (params.sessionId !== leadSession.id) return fail("Invalid lead");
+          const assigned = snapshot.sessions.find((s) => s.id === params.assignmentId);
+          if (!assigned?.assignment) return fail("Invalid assignment");
+          if (assigned.assignment.acceptedAt || assigned.assignment.cancelledAt) return fail("分工已结案");
+          const reason = String(params.reason ?? "").trim();
+          if (!reason || Array.from(reason).length > 500) return fail("reason 必须是 1 到 500 个字符");
+          assigned.assignment = {
+            ...assigned.assignment, cancelledAt: at, cancelReason: reason,
+            takenOverByLead: Boolean(params.takenOver), notifyLead: false,
+          };
+          assigned.updatedAt = new Date().toISOString();
+          fixture.pushEvent({ type: "sessionUpserted", session: { ...assigned } });
+          return reply({ sessionId: assigned.id, assignment: assigned.assignment, todo: lead });
         }
         case "delegation.accept": {
           if (params.sessionId !== leadSession.id || params.assignmentId !== "shared-review") return fail("Invalid target");
@@ -1560,6 +1587,7 @@ async function run() {
         id: "shared-sibling", title: "独立检查", todoId, groupId, agentId, createdAt, updatedAt,
         runtime: "codex", model: "fixture-model", effort: "medium", defaultApprovalReviewer: "user",
         status: "waiting_input", lastEventAt: null, unread: false, eventCount: 0,
+        nativeSessionId: "native-shared-sibling",
         assignment: { sourceAgentId: "default-agent", sourceSessionId: "lead-session",
           title: "独立检查", prompt: "检查独立样本", progress: null },
       };
@@ -1574,11 +1602,20 @@ async function run() {
         pushEvent({ type: "routineUpserted", routine: { id: "sibling-followup", todoId, groupId,
           title: "继续独立检查", cadence: "once", enabled: true, nextRunAt, originSessionId: sibling.id } });
       };
+      let siblingErrorSeq = 60;
       window.todoDetailFixture.updateSibling = (status, lastEventAt) => {
         pushEvent({ type: "sessionUpserted", session: { ...sibling, status, lastEventAt, updatedAt: lastEventAt,
           turnId: status === "running" ? "member-turn" : null,
+          lastTurnOutcome: status === "failed" || status === "interrupted" ? status : null,
           assignment: { ...sibling.assignment,
             progress: { agentId, sessionId: sibling.id, percent: 42, summary: "正在检查独立样本", reportedAt: lastEventAt } } } });
+        if (status === "failed") {
+          pushEvent({ type: "sessionEvent", event: {
+            id: `sibling-failure-${siblingErrorSeq}`, sessionId: sibling.id, seq: siblingErrorSeq++,
+            kind: "error", text: "模型容量已满，请稍后重试", createdAt: lastEventAt,
+            data: { willRetry: false },
+          } });
+        }
       };
     });
     await until(() => [...document.querySelectorAll(".team-entry")].some((row) =>
@@ -1688,6 +1725,127 @@ async function run() {
     await click('.collaboration-assignment-links [data-session-id="shared-review"]');
     await shows(".conversation-reader-tab[data-active]", "核对回归测试结果");
     await click(".team-back");
+
+    // Failed/interrupted assignments expose retry and cancel directly. Retrying a
+    // failed member sends resumeFailed, while interrupted recovery opens the
+    // original conversation for manual resume without auto-starting it.
+    await click(".team-trigger", "份分工");
+    await click('.team-entry[data-session-id="shared-sibling"]', "独立检查");
+    await shows(".team-task-head", "失败摘要 · 模型容量已满，请稍后重试");
+    assert.equal(await page(() => Boolean(document.querySelector(
+      '.team-entry-wrap[data-session-id="shared-sibling"] .team-entry-retry'))), true);
+    assert.equal(await page(() => Boolean(document.querySelector(
+      '.team-entry-wrap[data-session-id="shared-sibling"] .team-entry-cancel'))), true);
+    assert.equal(await page(() => Boolean(document.querySelector(
+      '.team-entry-wrap[data-session-id="shared-review"] .team-entry-cancel'))), false,
+      "Accepted assignments keep their receipt without cancel controls");
+
+    const steersBefore = await page(() => window.todoDetailFixture.calls
+      .filter(({ method }) => method === "delegation.steer").length);
+    await click('.team-entry-wrap[data-session-id="shared-sibling"] .team-entry-retry');
+    await until((before) => window.todoDetailFixture.calls
+      .filter(({ method }) => method === "delegation.steer").length === before + 1, steersBefore);
+    assert.deepEqual(await page(() => window.todoDetailFixture.calls
+      .filter(({ method, params }) => method === "delegation.steer" && params.assignmentId === "shared-sibling")
+      .at(-1).params), {
+      sessionId: "lead-session", assignmentId: "shared-sibling",
+      message: "请重试并继续完成当前分工。", resumeFailed: true,
+    });
+    await until(() => document.querySelector('.team-entry[data-session-id="shared-sibling"]')?.textContent.includes("执行中"));
+
+    await page(() => window.todoDetailFixture.updateSibling("failed", "2026-12-04T11:05:00Z"));
+    await until(() => document.querySelector('.team-entry[data-session-id="shared-sibling"]')?.textContent.includes("失败"));
+    await page(() => window.todoDetailFixture.updateSibling("interrupted", "2026-12-04T11:10:00Z"));
+    await until(() => document.querySelector('.team-entry[data-session-id="shared-sibling"]')?.textContent.includes("已中断"));
+    const interruptedCalls = await page(() => ({
+      steers: window.todoDetailFixture.calls.filter(({ method }) => method === "delegation.steer").length,
+      resumes: window.todoDetailFixture.calls.filter(({ method }) => method === "session.resume").length,
+      sends: window.todoDetailFixture.calls.filter(({ method }) => method === "session.send").length,
+    }));
+    await click('.team-entry-wrap[data-session-id="shared-sibling"] .team-entry-retry');
+    await until(() => !document.querySelector(".team-dialog") &&
+      document.querySelector(".conversation-reader-tab[data-active]")?.textContent.includes("独立检查"));
+    assert.deepEqual(await page(() => ({
+      steers: window.todoDetailFixture.calls.filter(({ method }) => method === "delegation.steer").length,
+      resumes: window.todoDetailFixture.calls.filter(({ method }) => method === "session.resume").length,
+      sends: window.todoDetailFixture.calls.filter(({ method }) => method === "session.send").length,
+    })), interruptedCalls, "Interrupted recovery opens the original session without auto-starting it");
+    await until(() => {
+      const button = document.querySelector(".composer-send-actions .composer-resume");
+      return Boolean(button && !button.disabled && button.getAttribute("aria-label")?.includes("继续原会话"));
+    });
+    await click(".team-back", "组长");
+    await until(() => document.querySelector(".conversation-reader-tab[data-active]")?.textContent.includes("Lead coordination"));
+
+    // Cancelling with the preset keeps the conversation for audit and unblocks acceptance.
+    await click(".team-trigger", "份分工");
+    await page(() => window.todoDetailFixture.updateSibling("failed", "2026-12-04T11:15:00Z"));
+    await until(() => document.querySelector('.team-entry[data-session-id="shared-sibling"]')?.textContent.includes("失败"));
+    await click('.team-entry[data-session-id="shared-sibling"]', "独立检查");
+    await click('.team-entry-wrap[data-session-id="shared-sibling"] .team-entry-cancel');
+    await shows(".team-cancel", "取消后成员会话只读保留");
+    await click(".team-cancel-presets button", "不再需要");
+    await until(() => window.todoDetailFixture.calls.some(({ method, params }) =>
+      method === "delegation.cancel" && params.assignmentId === "shared-sibling"));
+    assert.deepEqual(await page(() => window.todoDetailFixture.calls.find(({ method, params }) =>
+      method === "delegation.cancel" && params.assignmentId === "shared-sibling").params), {
+      sessionId: "lead-session", assignmentId: "shared-sibling", reason: "不再需要", takenOver: false,
+    });
+    await until(() => document.querySelector('.team-entry[data-session-id="shared-sibling"]')?.textContent.includes("已取消"));
+    await shows(".team-task-head .team-cancel-receipt", "分工已取消");
+    await shows(".team-task-head .team-cancel-receipt", "取消原因：不再需要");
+    assert.equal(await page(() => Boolean(document.querySelector(
+      '.team-entry-wrap[data-session-id="shared-sibling"] .team-entry-retry'))), false);
+    assert.equal(await page(() => Boolean(document.querySelector(
+      '.team-entry-wrap[data-session-id="shared-sibling"] .team-entry-cancel'))), false);
+
+    // Custom reasons and lead takeover are recorded on the cancelled assignment.
+    await page(() => {
+      window.todoDetailFixture.pushEvent({ type: "sessionUpserted", session: {
+        id: "shared-cancel", title: "接管检查", todoId: "lead", groupId: "delegation-team", agentId: "member-agent",
+        createdAt: "2026-12-04T08:10:00Z", updatedAt: "2026-12-04T11:20:00Z", runtime: "codex", model: "fixture-model",
+        effort: "medium", defaultApprovalReviewer: "user", status: "failed", lastTurnOutcome: "failed",
+        lastEventAt: "2026-12-04T11:20:00Z", unread: false, eventCount: 0, nativeSessionId: "native-shared-cancel",
+        assignment: { sourceAgentId: "default-agent", sourceSessionId: "lead-session",
+          title: "接管检查", prompt: "检查接管流程", progress: null },
+      } });
+    });
+    await until(() => document.querySelector('.team-entry[data-session-id="shared-cancel"]')?.textContent.includes("接管检查"));
+    await click('.team-entry[data-session-id="shared-cancel"]', "接管检查");
+    await click('.team-entry-wrap[data-session-id="shared-cancel"] .team-entry-cancel');
+    await setField(".team-cancel-reason input", "已由组长接手后续验证");
+    await page(() => document.querySelector(".team-cancel-takeover input").click());
+    await click(".team-cancel-actions button", "确认取消");
+    await until(() => window.todoDetailFixture.calls.some(({ method, params }) =>
+      method === "delegation.cancel" && params.assignmentId === "shared-cancel"));
+    assert.deepEqual(await page(() => window.todoDetailFixture.calls.find(({ method, params }) =>
+      method === "delegation.cancel" && params.assignmentId === "shared-cancel").params), {
+      sessionId: "lead-session", assignmentId: "shared-cancel",
+      reason: "已由组长接手后续验证", takenOver: true,
+    });
+    await shows(".team-task-head .team-cancel-receipt", "分工已取消 · 组长已接管");
+    await shows(".team-task-head .team-cancel-receipt", "取消原因：已由组长接手后续验证");
+
+    // Cancelled conversations are read-only in the main TodoDetail view and stay
+    // visibly closed across tabs and the collaboration graph.
+    await click(".team-toolbar button", "打开会话");
+    await until(() => !document.querySelector(".team-dialog") &&
+      document.querySelector(".conversation-reader-tab[data-active]")?.textContent.includes("接管检查"));
+    await shows(".todo-assignment-cancelled", "分工已取消 · 组长已接管");
+    await shows(".todo-assignment-cancelled", "此会话只读保留，不能再发送消息或恢复执行。");
+    await shows(".todo-assignment-cancelled", "取消原因：已由组长接手后续验证");
+    await shows(".todo-conversation-status", "已取消");
+    await shows(".composer-input-hint", "这份分工已取消，会话只读保留，请回到组长会话重新分派");
+    assert.equal(await page(() => document.querySelector(".conversation-reader-tab[data-active]")?.getAttribute("data-session-state")), "cancelled");
+    assert.equal(await page(() => [...document.querySelectorAll(".composer-send-actions button")]
+      .some((button) => !button.disabled && button.getClientRects().length)), false,
+      "Cancelled assignment composer stays read-only");
+    await tab("协作关系");
+    const cancelledLink = '.collaboration-assignment-links [data-session-id="shared-cancel"]';
+    await shows(cancelledLink, "已取消 · 组长接管");
+    await shows(cancelledLink, "已由组长接手后续验证");
+    await shows('.collaboration-assignment-links [data-session-id="shared-review"]', "已采纳");
+    await shows(".collaboration-graph-heading", "2 项已取消");
 
     // Multi-session side-by-side tabs + new draft tab + in-place promotion + reactive draft badges
     await click(".side-item", "全部 Todo");
@@ -2855,6 +3013,26 @@ async function run() {
     await click("#todo-action-team-review .todo-review-details > summary", reviewDisclosure);
     await shows("#todo-action-team-review .todo-contribution", "提交后采纳");
     await shows("#todo-action-team-review .todo-contribution", "Verified after submission");
+
+    // Cancelled assignments no longer block acceptance, stay out of the adoption
+    // receipt list, and remain visible in the live team counts.
+    const cancelledMember = {
+      ...idleMember, id: "solo-cancelled-member", title: "Cancelled member",
+      status: "failed", lastTurnOutcome: "failed",
+      assignment: {
+        ...idleMember.assignment, acceptedAt: null, note: null,
+        cancelledAt: "2026-12-04T12:06:00Z", cancelReason: "不再需要", takenOverByLead: false,
+      },
+    };
+    await pushSession(cancelledMember);
+    await shows(".todo-detail-meta .todo-detail-team", "1/2 项分工已采纳 · 1 项已取消");
+    assert.equal(await page(() => Boolean(document.querySelector("#todo-action-team-review button:disabled"))), false,
+      "Cancelled assignments do not block final acceptance");
+    assert.equal(await page(() => document.querySelector("#todo-action-team-review")?.innerText.includes("未采纳")), false);
+    await shows("#todo-action-team-review .todo-contribution", "Verified after submission");
+    assert.equal(await page(() => [...document.querySelectorAll("#todo-action-team-review .todo-contribution")]
+      .some((node) => node.textContent.includes("Cancelled member"))), false,
+      "Cancelled assignments never appear as adoption receipts");
 
     // Scheduled follow-up waiting banner & collapsible followup wakeup milestone
     const followupRoutine = () => ({

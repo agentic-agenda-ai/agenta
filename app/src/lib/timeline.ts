@@ -918,6 +918,7 @@ const agentaToolLabels = new Map([
   ["agenta/check_delegations", "检查分工"],
   ["agenta/steer_delegation", "指导成员"],
   ["agenta/accept_delegation", "采纳结果"],
+  ["agenta/cancel_delegation", "取消分工"],
   ["agenta/get_todo_context", "读取 Todo 上下文"],
   ["agenta/ask_user", "向用户提问"],
   ["agenta/schedule_followup", "添加定时跟进"],
@@ -933,6 +934,8 @@ export const agentaOutcomeLabels = {
   created: "已创建分工",
   accepted: "已采纳",
   reviewed: "已验收",
+  cancelled: "已取消",
+  takenOver: "已接管",
   queued: "已排队",
   paused: "队列已暂停",
   sending: "发送中",
@@ -1000,8 +1003,9 @@ function assignmentSubject(agent: unknown, title: unknown) {
 
 // Match the bridge's receipt headers only. The rest can contain arbitrary member replies,
 // paths and quoted instructions, including words such as "失败" and "已排队".
-const assignmentHeader = /^- \[(?:[未已]采纳|\S+ \d+%)\] (.+?) · ([^·\r\n]+?)(?: · (?:assignment_id=|Todo ID: )(\S+))?$/gm;
+const assignmentHeader = /^- \[(?:[未已]采纳|已取消|组长接管|\S+ \d+%)\] (.+?) · ([^·\r\n]+?)(?: · (?:assignment_id=|Todo ID: )(\S+))?$/gm;
 const steerHeaders = [
+  ["paused", /^(.+?) 的会话已中断，队列保持暂停/],
   ["paused", /^(.+?) 的消息队列已暂停。/],
   ["queued", /^给 (.+?) 的补充说明已排队(?:[，。]|$)/],
   ["sending", /^正在向 (.+?) 发送补充说明(?:[，。]|$)/],
@@ -1039,6 +1043,7 @@ function describeAgentaTool(tool: ToolEntry, label: string, assignments: Map<str
       break;
     }
     case "agenta/steer_delegation": {
+      if (args.resume_failed === true || args.resumeFailed === true) action.label = t("重试成员");
       tool.title = target;
       for (const [outcome, header] of steerHeaders) {
         const match = receipt.match(header);
@@ -1053,6 +1058,18 @@ function describeAgentaTool(tool: ToolEntry, label: string, assignments: Map<str
       const accepted = receipt.match(/^(已采纳分工|已验收)「(.+?)」(?:[。，]|$)/);
       if (accepted) action.outcome = accepted[1] === "已采纳分工" ? "accepted" : "reviewed";
       tool.title = subjectPart(accepted?.[2]) || target;
+      break;
+    }
+    case "agenta/cancel_delegation": {
+      const takenOver = args.taken_over === true || args.takenOver === true;
+      const closed = receipt.match(/^(已取消分工|已接管分工)「(.+?)」(?:[。，]|$)/);
+      if (takenOver || closed?.[1] === "已接管分工") action.label = t("接管分工");
+      if (closed) {
+        action.outcome = closed[1] === "已接管分工" ? "takenOver" : "cancelled";
+        tool.title = subjectPart(closed[2]) || target;
+      } else {
+        tool.title = target;
+      }
       break;
     }
     case "agenta/request_approval":

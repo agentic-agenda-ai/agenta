@@ -455,3 +455,26 @@ test("conversationSessionFollowups aggregates Todo-linked and standalone origin 
   assert.equal(map.get("solo")?.canCancel, true);
   assert.equal(map.get("solo-int")?.id, "f-int");
 });
+
+test("cancelled assignments stay out of Todo steps and follow-ups", () => {
+  const lead = { ...session, id: "lead", status: "waiting_input", unread: false };
+  const cancelled = {
+    ...session, id: "cancelled", status: "failed", unread: true,
+    assignment: {
+      sourceSessionId: lead.id, sourceAgentId: "lead-agent", title: "Cancelled",
+      prompt: "Check", progress: null, acceptedAt: null, note: null,
+      cancelledAt: date, cancelReason: "不再需要",
+    },
+  };
+  assert.equal(step(todo, [lead, cancelled]), undefined);
+  assert.equal(step(todo, [cancelled]), undefined);
+  const needsMe = { ...todo, status: "needs_me", needsMeReason: "后台服务已重启，会话已中断，发消息可继续" };
+  assert.deepEqual(step(needsMe, [{ ...cancelled, status: "interrupted" }]),
+    { kind: "attention", reason: needsMe.needsMeReason });
+  const nextRunAt = "2026-12-18T09:20:00Z";
+  const bound = { ...reminder, originSessionId: cancelled.id, nextRunAt };
+  assert.equal(todoSessionFollowupDetails(todo, [lead, cancelled], [bound]).size, 0);
+  assert.deepEqual([...todoSessionFollowups(todo, [lead, cancelled], [bound]).keys()], []);
+  const unbound = { ...reminder, nextRunAt };
+  assert.deepEqual([...todoSessionFollowups(todo, [lead, cancelled], [unbound]).keys()], [lead.id]);
+});

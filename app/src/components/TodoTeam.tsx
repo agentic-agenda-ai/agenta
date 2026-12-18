@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { dateTime, relativeTime } from "../lib/format";
 import { t } from "../lib/i18n";
 import { approvalLabel, executionLabel, shortIdentity } from "../lib/teamRuntime";
-import { assignmentOrigin, canDelegate, teamAssignments, type WorkState } from "../lib/teamTasks";
+import { assignmentOrigin, canDelegate, isAssignmentOpen, teamAssignments, type WorkState } from "../lib/teamTasks";
 import type { ConversationContextRef } from "../lib/conversation-context";
 import type { Agent, Delegation, PendingAction, Session, SessionEvent, Todo } from "../protocol";
 import { useApp } from "../state";
@@ -28,8 +28,25 @@ type Props = {
 
 const labels: Record<WorkState, string> = {
   question: "待回答", approval: "待审批", running: "执行中", failed: "失败",
-  interrupted: "已中断", replied: "已回复", idle: "等待输入", adopted: "已采纳",
+  interrupted: "已中断", replied: "已回复", idle: "等待输入", adopted: "已采纳", cancelled: "已取消",
 };
+
+function assignmentFailureDetail(events: readonly SessionEvent[] | undefined, sessionId: string) {
+  if (!events?.length) return undefined;
+  for (let index = events.length - 1; index >= 0; index--) {
+    const event = events[index];
+    if (event.sessionId !== sessionId) continue;
+    if (event.kind === "user_message") break;
+    const data = event.data as { willRetry?: boolean; turn?: { error?: { message?: string } } } | null;
+    if (event.kind === "error" && data?.willRetry !== true && event.text?.trim()) return event.text.trim();
+    if (event.kind === "turn_completed") {
+      const message = data?.turn?.error?.message?.trim();
+      if (message) return message;
+      if (event.status === "failed" && event.text?.trim()) return event.text.trim();
+    }
+  }
+  return undefined;
+}
 
 export function TodoTeam({ todo, sessions, current, actions, followups, assignmentEvents, onOpen, onAction, onReference, compact = false }: Props) {
   const { bootstrap, connection, loadEvents, eventsBySession, rpc, refresh, toast } = useApp();
@@ -61,6 +78,9 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
   const [title, setTitle] = useState("");
   const [prompt, setPrompt] = useState("");
   const [freshSession, setFreshSession] = useState(false);
+  const [cancellingId, setCancellingId] = useState<string>();
+  const [cancelReason, setCancelReason] = useState("");
+  const [cancelTakenOver, setCancelTakenOver] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [loadError, setLoadError] = useState<string>();
@@ -72,6 +92,10 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
   const previewId = panel === "list" ? active?.session.id : undefined;
   const raw = previewId ? eventsBySession[previewId] : undefined;
   const events = useMemo(() => visibleConversationEvents(raw), [raw]);
+  const failureDetail = useMemo(
+    () => active?.state === "failed" ? assignmentFailureDetail(events, active.session.id) : undefined,
+    [active?.session.id, active?.state, events],
+  );
   const latest = useMemo(() => {
     if (!events) return;
     for (let i = events.length - 1; i >= 0; i--) {
@@ -97,6 +121,13 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
     void loadEvents(previewId).catch(() => { if (!disposed) setLoadError(previewId); });
     return () => { disposed = true; };
   }, [loadEvents, previewId, online, attempt]);
+  useEffect(() => {
+    if (!cancellingId) return;
+    if (tasks.some((task) => task.session.id === cancellingId && isAssignmentOpen(task.work))) return;
+    setCancellingId(undefined);
+    setCancelReason("");
+    setCancelTakenOver(false);
+  }, [cancellingId, tasks]);
 
   const inline = Boolean(tasks.length || canAssign);
   const bannerOnly = pinnedNonLead && !canAssign;
@@ -109,6 +140,7 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
   const attentionCount = questions + permissions + blocked;
   const running = tasks.filter((task) => task.state === "running").length;
   const accepted = tasks.filter((task) => task.state === "adopted").length;
+  const cancelled = tasks.filter((task) => task.state === "cancelled").length;
   const scheduled = tasks.filter((task) => task.followupAt).length;
   const replied = tasks.filter((task) => task.state === "replied" && !task.followupAt).length;
   const summary = [
@@ -116,17 +148,28 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
     blocked && t("{0} 项需处理", blocked), running && t("{0} 项执行中", running),
     scheduled && t("{0} 项等待定时跟进", scheduled),
     replied && t("{0} 项已回复", replied), accepted && t("{0} 项已采纳", accepted),
+    cancelled && t("{0} 项已取消", cancelled),
   ].filter(Boolean).join(" · ");
-  const close = () => { if (!busy) { setPanel(undefined); setError(""); } };
+  const close = () => {
+    if (busy) return;
+    setPanel(undefined);
+    setError("");
+    setCancellingId(undefined);
+    setCancelReason("");
+    setCancelTakenOver(false);
+  };
   const open = (mode: "list" | "new") => {
     setSelection(current.assignment ? current.id : tasks[0]?.session.id);
     setPanel(mode);
     if (mode === "new") setFreshSession(false);
     setError("");
+    setCancellingId(undefined);
+    setCancelReason("");
+    setCancelTakenOver(false);
   };
   const jump = () => {
     close();
-    if (!active.nativeQuestion && active.request && active.request.action.kind !== "askUser" && !active.session.pendingApproval) {
+    if (isAssignmentOpen(active.work) && !active.nativeQuestion && active.request && active.request.action.kind !== "askUser" && !active.session.pendingApproval) {
       onAction(active.request.id);
     } else {
       onOpen(active.session.id, true);
@@ -141,16 +184,21 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
   const instruction = previewId ? guidance[previewId] ?? "" : "";
   async function steer() {
     const message = instruction.trim();
-    if (!isLead || !online || busy || !previewId || !message) return;
+    if (!isLead || !online || busy || !previewId || !active || !isAssignmentOpen(active.work) || !message) return;
     setBusy(true);
     setError("");
     try {
       const result = await rpc<Delegation>("delegation.steer", {
         sessionId: current.id, assignmentId: previewId, message,
+        ...(active.state === "failed" ? { resumeFailed: true } : {}),
       }, { quiet: true });
       setGuidance((prev) => ({ ...prev, [previewId]: "" }));
       if (result.steerStatus === "paused") {
-        setError(t("补充说明已保存，队列暂停中。请打开成员会话继续发送。"));
+        setError(active.state === "interrupted"
+          ? t("会话已中断，补充说明已保存。请在原会话中手动恢复。")
+          : active.state === "failed"
+            ? t("重试未启动：成员仍在等待审批或回答。请先处理后再重试。")
+            : t("补充说明已保存，队列暂停中。请打开成员会话继续发送。"));
       } else {
         toast(result.steerStatus === "sending" ? t("正在发送补充说明") : t("补充说明已排队"));
       }
@@ -160,9 +208,70 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
       setBusy(false);
     }
   }
+  async function retry(session: Session, state: WorkState) {
+    if (busy || !isLead || !isAssignmentOpen(session.assignment)) return;
+    if (state === "interrupted") {
+      // Interrupted sessions must go through the original conversation's manual
+      // resume entry; never auto-start them from the team panel.
+      setPanel(undefined);
+      setError("");
+      setCancellingId(undefined);
+      onOpen(session.id, true);
+      return;
+    }
+    if (!online || state !== "failed") return;
+    const message = (guidance[session.id] ?? "").trim() || t("请重试并继续完成当前分工。");
+    setBusy(true);
+    setError("");
+    try {
+      const result = await rpc<Delegation>("delegation.steer", {
+        sessionId: current.id, assignmentId: session.id, message, resumeFailed: true,
+      }, { quiet: true });
+      if (result.steerStatus === "paused") {
+        setError(t("重试未启动：成员仍在等待审批或回答。请先处理后再重试。"));
+      } else {
+        setGuidance((prev) => ({ ...prev, [session.id]: "" }));
+        toast(result.steerStatus === "sending" ? t("正在恢复成员会话") : t("重试指令已排队"));
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  function startCancel(sessionId: string) {
+    setSelection(sessionId);
+    setPanel("list");
+    setCancellingId(sessionId);
+    setCancelReason("");
+    setCancelTakenOver(false);
+    setError("");
+  }
+  async function cancelAssignment(sessionId: string, rawReason: string, takenOver: boolean) {
+    const reason = rawReason.trim();
+    if (busy || !isLead || !online || !reason || Array.from(reason).length > 500) return;
+    setBusy(true);
+    setError("");
+    try {
+      await rpc<Delegation>("delegation.cancel", {
+        sessionId: current.id, assignmentId: sessionId, reason, takenOver,
+      }, { quiet: true });
+      setCancellingId(undefined);
+      setCancelReason("");
+      setCancelTakenOver(false);
+      setGuidance((prev) => ({ ...prev, [sessionId]: "" }));
+      toast(t(takenOver ? "已取消分工，由组长接管" : "已取消分工"), "success");
+      void refresh().catch(() => setError(t("已提交，等待重新连接后同步")));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
   async function submit(mode: "create" | "accept") {
     if (busy || !online || !isLead) return;
     if (mode === "create" && (!title.trim() || !prompt.trim() || promptOverLimit)) return;
+    if (mode === "accept" && (!active || !isAssignmentOpen(active.work))) return;
     setBusy(true);
     setError("");
     try {
@@ -216,6 +325,7 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
   const decision = active?.state === "approval" || active?.state === "question";
   const ready = active?.state === "replied" && active.session.lastTurnOutcome === "completed" && !active.followupAt;
   const assignmentHistory = active?.session.assignmentHistory ?? [];
+  const historyCancelled = assignmentHistory.filter((assignment) => !assignment.acceptedAt && assignment.cancelledAt).length;
   return (
     <div className={compact ? "todo-team is-inline" : "todo-team"}>
       {current.assignment && leader ? <button className="team-back" type="button" onClick={() => onOpen(leader.id)}>
@@ -280,35 +390,59 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
                   const absolute = lastActivityAt && dateTime(lastActivityAt);
                   const activity = lastActivityAt ? t("最近活动 · {0}", relativeTime(lastActivityAt)) : t("暂无活动记录");
                   const progress = work.progress;
-                  const detail = session.pendingApproval?.title ?? (nativeQuestion ? undefined : request?.title);
+                  const open = isAssignmentOpen(work);
+                  const detail = work.cancelledAt
+                    ? work.cancelReason?.trim() || t("已取消")
+                    : session.pendingApproval?.title ?? (nativeQuestion ? undefined : request?.title);
                   const stateLabel = followupAt ? t("等待定时跟进")
                     : state === "approval" ? approvalLabel(session)
                     : state === "replied" && session.lastTurnOutcome === "completed" ? t("已回复 · 待采纳")
                     : t(labels[state]);
-                  return <button type="button" key={session.id} className="team-entry" disabled={busy}
-                    data-session-id={session.id}
-                    data-tooltip={absolute && t("最近活动 · {0}", absolute)}
-                    aria-pressed={previewId === session.id} onClick={() => { setPanel("list"); setSelection(session.id); setError(""); }}>
-                    <Avatar name={name(a)} color={a?.color} />
-                    <span className="team-person" title={name(a)}>{name(a)}</span>
-                    <span className="team-state" data-state={followupAt ? "followup" : state}>
-                      {stateLabel}
-                    </span>
-                    <small className="team-runtime" title={runtime(session)}>{runtime(session)}</small>
-                    <strong title={work.title}>{work.title}</strong>
-                    <small className="team-progress">
-                      <span className="team-percent">{progress ? t("已上报 {0}%", progress.percent) : t("未上报进展")}</span>
-                      {progress?.summary ? <span title={progress.summary}>{progress.summary}</span> : null}
-                    </small>
-                    <small className="team-activity">
-                      {lastActivityAt && absolute ? <time dateTime={lastActivityAt}>
-                        {activity}<span className="sr-only">{t("（本地时间 {0}）", absolute)}</span>
-                      </time> : activity}
-                      <code title={session.id}>#{shortIdentity(session.id, taskIds)}</code>
-                    </small>
-                    {followupAt ? <time className="team-followup" dateTime={followupAt}>{t("下次跟进 · {0}", dateTime(followupAt))}</time> : null}
-                    {detail && detail !== progress?.summary ? <small title={detail}>{detail}</small> : null}
-                  </button>;
+                  return <div key={session.id} className="team-entry-wrap" data-session-id={session.id} data-state={state}>
+                    <button type="button" className="team-entry" disabled={busy}
+                      data-session-id={session.id}
+                      data-tooltip={absolute && t("最近活动 · {0}", absolute)}
+                      aria-pressed={previewId === session.id}
+                      onClick={() => {
+                        setPanel("list"); setSelection(session.id); setError("");
+                        setCancellingId(undefined); setCancelReason(""); setCancelTakenOver(false);
+                      }}>
+                      <Avatar name={name(a)} color={a?.color} />
+                      <span className="team-person" title={name(a)}>{name(a)}</span>
+                      <span className="team-state" data-state={followupAt ? "followup" : state}>
+                        {stateLabel}
+                      </span>
+                      <small className="team-runtime" title={runtime(session)}>{runtime(session)}</small>
+                      <strong title={work.title}>{work.title}</strong>
+                      <small className="team-progress">
+                        <span className="team-percent">{progress ? t("已上报 {0}%", progress.percent) : t("未上报进展")}</span>
+                        {progress?.summary ? <span title={progress.summary}>{progress.summary}</span> : null}
+                      </small>
+                      <small className="team-activity">
+                        {lastActivityAt && absolute ? <time dateTime={lastActivityAt}>
+                          {activity}<span className="sr-only">{t("（本地时间 {0}）", absolute)}</span>
+                        </time> : activity}
+                        <code title={session.id}>#{shortIdentity(session.id, taskIds)}</code>
+                      </small>
+                      {followupAt ? <time className="team-followup" dateTime={followupAt}>{t("下次跟进 · {0}", dateTime(followupAt))}</time> : null}
+                      {detail && detail !== progress?.summary ? <small title={detail}>{detail}</small> : null}
+                    </button>
+                    {isLead && open && (state === "failed" || state === "interrupted") ? (
+                      <div className="team-entry-actions">
+                        <button type="button" className="team-entry-retry"
+                          disabled={busy || (state === "failed" && !online)}
+                          title={state === "interrupted" ? t("打开原会话，由你手动恢复") : t("发送重试指令并恢复成员会话")}
+                          aria-description={state === "interrupted" ? t("已中断的会话不会自动恢复，将打开原会话供你手动继续。") : undefined}
+                          onClick={() => void retry(session, state)}>
+                          {t("重试")}
+                        </button>
+                        <button type="button" className="team-entry-cancel" disabled={busy || !online}
+                          onClick={() => startCancel(session.id)}>
+                          {t("取消分工")}
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>;
                 })}
               </aside>
               <section className="team-right">
@@ -366,6 +500,23 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
                     <strong>{active.work.title}</strong>
                     <span title={runtime(active.session)}>{[name(contributor), runtime(active.session), active.session.branch].filter(Boolean).join(" · ")}</span>
                     <span className="team-identity" title={active.session.id}>{t("分工 ID")} · {active.session.id}</span>
+                    {active.state === "failed" ? (
+                      <p className="team-task-notice" data-kind="failed" role="status">
+                        {failureDetail ? t("失败摘要 · {0}", failureDetail) : t("上一轮执行失败，可重试或取消分工。")}
+                      </p>
+                    ) : active.state === "interrupted" ? (
+                      <p className="team-task-notice" data-kind="interrupted" role="status">
+                        {t("已中断，不会自动恢复。请打开原会话手动继续，或取消分工。")}
+                      </p>
+                    ) : null}
+                    {active.work.cancelledAt ? (
+                      <div className="team-cancel-receipt" role="status">
+                        <strong>{t(active.work.takenOverByLead ? "分工已取消 · 组长已接管" : "分工已取消")}</strong>
+                        <time dateTime={active.work.cancelledAt}>{dateTime(active.work.cancelledAt)}</time>
+                        {active.work.cancelReason ? <p>{t("取消原因：{0}", active.work.cancelReason)}</p> : null}
+                        {active.work.supersededBySessionId ? <small>{t("已由新分工替代")}</small> : null}
+                      </div>
+                    ) : null}
                     {active.work.note || active.work.progress?.summary ? (
                       <details key={active.session.id} className="team-receipt">
                         <summary>{active.work.note ? t("采纳说明") : t("成员进展")}</summary>
@@ -374,15 +525,27 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
                     ) : null}
                     {assignmentHistory.length ? (
                       <details key={`${active.session.id}-history`} className="team-receipt team-history">
-                        <summary>{t("历史分工（{0} 轮已采纳）", assignmentHistory.length)}</summary>
+                        <summary>{historyCancelled > 0
+                          ? t("历史分工（{0} 轮已采纳 · {1} 轮已取消）", assignmentHistory.length - historyCancelled, historyCancelled)
+                          : t("历史分工（{0} 轮已采纳）", assignmentHistory.length)}</summary>
                         <ol>
-                          {assignmentHistory.map((assignment, index) => (
-                            <li key={`${assignment.sourceSessionId}-${index}`}>
-                              <strong>{assignment.title}</strong>
-                              {assignment.acceptedAt ? <time dateTime={assignment.acceptedAt}>{dateTime(assignment.acceptedAt)}</time> : null}
-                              {assignment.note ? <p>{assignment.note}</p> : null}
-                            </li>
-                          ))}
+                          {assignmentHistory.map((assignment, index) => {
+                            const cancelledAt = assignment.acceptedAt ? undefined : assignment.cancelledAt;
+                            return (
+                              <li key={`${assignment.sourceSessionId}-${index}`} data-state={assignment.acceptedAt ? "adopted" : cancelledAt ? "cancelled" : undefined}>
+                                <strong>{assignment.title}</strong>
+                                {assignment.acceptedAt ? <time dateTime={assignment.acceptedAt}>{dateTime(assignment.acceptedAt)}</time> : null}
+                                {cancelledAt ? (
+                                  <>
+                                    <span className="team-history-state">{t(assignment.takenOverByLead ? "组长已接管" : "已取消")}</span>
+                                    <time dateTime={cancelledAt}>{dateTime(cancelledAt)}</time>
+                                  </>
+                                ) : null}
+                                {cancelledAt && assignment.cancelReason ? <p>{t("取消原因：{0}", assignment.cancelReason)}</p> : null}
+                                {assignment.note ? <p>{assignment.note}</p> : null}
+                              </li>
+                            );
+                          })}
                         </ol>
                       </details>
                     ) : null}
@@ -391,7 +554,8 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
                     {t("加载失败，点击重试")}</button> : null}
                   <SessionConversation preview sessionId={active.session.id} session={active.session} events={events}
                     onQuote={isLead ? quote : undefined} />
-                  {isLead && !decision && previewId && !active.work.acceptedAt && active.session.status !== "completed" ?
+                  {isLead && !decision && previewId && isAssignmentOpen(active.work) &&
+                    cancellingId !== active.session.id && active.session.status !== "completed" ?
                     <form className="team-guidance" onSubmit={(e) => { e.preventDefault(); void steer(); }}>
                       <input aria-label={t("补充说明")} placeholder={t("给 {0} 补充说明…", name(contributor))}
                         value={instruction} disabled={busy} maxLength={8000}
@@ -400,10 +564,56 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
                         <ArrowUp size={15} />
                       </button>
                     </form> : null}
+                  {isLead && cancellingId === active.session.id && isAssignmentOpen(active.work) ? (
+                    <form className="team-cancel" aria-label={t("取消分工")}
+                      onSubmit={(e) => { e.preventDefault(); void cancelAssignment(active.session.id, cancelReason, cancelTakenOver); }}>
+                      <div className="team-cancel-head">
+                        <strong>{t("取消分工")}</strong>
+                        <span>{t("取消后成员会话只读保留，历史消息仍可查看。")}</span>
+                      </div>
+                      <div className="team-cancel-presets">
+                        <button type="button" className="ghost-button" disabled={!online || busy}
+                          onClick={() => void cancelAssignment(active.session.id, t("不再需要"), false)}>
+                          {t("不再需要")}
+                        </button>
+                        <button type="button" className="ghost-button" disabled={!online || busy}
+                          onClick={() => void cancelAssignment(active.session.id, t("已由组长接管"), true)}>
+                          {t("已接管")}
+                        </button>
+                      </div>
+                      <label className="team-cancel-reason">
+                        <span>{t("取消原因")}</span>
+                        <input value={cancelReason} disabled={busy} maxLength={500}
+                          placeholder={t("填写简短原因（1–500 字）")}
+                          onChange={(e) => setCancelReason(e.target.value)} />
+                        {cancelReason ? <small>{Array.from(cancelReason).length}/500</small> : null}
+                      </label>
+                      <label className="team-cancel-takeover">
+                        <input type="checkbox" checked={cancelTakenOver} disabled={busy}
+                          onChange={(e) => setCancelTakenOver(e.target.checked)} />
+                        <span>{t("由组长接管这项工作")}</span>
+                      </label>
+                      <div className="team-cancel-actions">
+                        <button type="button" className="ghost-button" disabled={busy}
+                          onClick={() => { setCancellingId(undefined); setCancelReason(""); setCancelTakenOver(false); setError(""); }}>
+                          {t("返回")}
+                        </button>
+                        <button type="submit" className="ghost-button danger"
+                          disabled={!online || busy || !cancelReason.trim() || Array.from(cancelReason.trim()).length > 500}>
+                          {t("确认取消")}
+                        </button>
+                      </div>
+                    </form>
+                  ) : null}
                   <footer className="team-toolbar">
                     <button type="button" className="ghost-button" disabled={busy} onClick={jump}>
                       <ArrowUpRight size={15} />{decision ? t("前往处理") : t("打开会话")}
                     </button>
+                    {isLead && isAssignmentOpen(active.work) && cancellingId !== active.session.id ?
+                      <button type="button" className="ghost-button" disabled={!online || busy}
+                        onClick={() => startCancel(active.session.id)}>
+                        {t("取消分工")}
+                      </button> : null}
                     {isLead && latest?.text && active.session.status !== "running" && active.session.status !== "starting"
                       ? <button type="button" className="ghost-button team-quote" disabled={busy}
                         onClick={() => quote(latest.text!, latest.seq)}><Quote size={14} />{t("引用到组长会话")}</button> : null}

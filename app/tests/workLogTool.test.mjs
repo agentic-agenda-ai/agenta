@@ -675,3 +675,49 @@ test("historical running tools under 30 minutes keep their original display", ()
   )));
   assert.match(oldActive, /命令已运行 35 分钟/);
 });
+
+test("cancellation, takeover and failed retry receipts map to explicit outcomes", () => {
+  const cancelledText = "已取消分工「核验回归用例」。该分工已结案，不再阻塞主 Todo 验收；请核实其余分工后再汇总提交验收。";
+  const [cancelTool] = buildTimeline([
+    start("cancel_delegation", { assignment_id: assignment, reason: "不再需要", taken_over: false }),
+    done("cancel_delegation", cancelledText, "cancel_delegation"),
+  ], "inline");
+  assert.equal(cancelTool.name, "agenta/cancel_delegation");
+  assert.equal(cancelTool.agenta.label, "取消分工");
+  assert.equal(cancelTool.agenta.outcome, "cancelled");
+  assert.equal(cancelTool.title, "核验回归用例");
+
+  const takeoverText = "已接管分工「核验回归用例」，由组长继续完成。该分工已结案，不再阻塞主 Todo 验收。";
+  const [takeoverTool] = buildTimeline([
+    start("cancel_delegation", { assignment_id: assignment, reason: "模型持续满载", taken_over: true }),
+    done("cancel_delegation", takeoverText, "cancel_delegation"),
+  ], "inline");
+  assert.equal(takeoverTool.agenta.label, "接管分工");
+  assert.equal(takeoverTool.agenta.outcome, "takenOver");
+  assert.equal(takeoverTool.title, "核验回归用例");
+
+  const interruptedText = "Agenta 质量 的会话已中断，队列保持暂停，补充说明尚未发送。请用户手动恢复，或改用 cancel_delegation / delegate(replaces_assignment_id=...)；无需重复提交。";
+  const retry = start("steer_delegation", { assignment_id: assignment, message: "请重试", resume_failed: true });
+  const [paused] = buildTimeline([retry, done("steer_delegation", interruptedText, "steer_delegation")], "inline");
+  assert.equal(paused.agenta.label, "重试成员");
+  assert.equal(paused.agenta.outcome, "paused");
+  const pausedHtml = transcript([{ kind: "turn_started" }, retry, done("steer_delegation", interruptedText, "steer_delegation")], "waiting_input");
+  assert.match(pausedHtml, /重试成员[\s\S]*队列已暂停/);
+  assert.doesNotMatch(pausedHtml, /已送达|已发送|请重试|steer_delegation/);
+
+  const list = "- [已取消] 核验回归用例 · Agenta 质量 · assignment_id=" + assignment +
+    "\n- [组长接管] 接管检查 · 设计员 · assignment_id=other";
+  const [check] = buildTimeline([done("check_delegations", list)], "inline");
+  assert.equal(check.title, "2 项分工");
+  const [follow] = buildTimeline([
+    done("check_delegations", list),
+    start("accept_delegation", { assignment_id: assignment, note: "说明" }),
+  ], "inline");
+  assert.equal(follow.title, "Agenta 质量 · 核验回归用例");
+
+  const [dsh] = buildTimeline([
+    dshDone("cancel_delegation", { assignment_id: assignment, reason: "不再需要" }, cancelledText, true),
+  ], "inline");
+  assert.equal(dsh.name, "agenta/cancel_delegation");
+  assert.equal(dsh.agenta.outcome, "cancelled");
+});
