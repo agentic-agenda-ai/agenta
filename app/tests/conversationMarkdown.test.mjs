@@ -1,148 +1,155 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { RuleType } from "markdown-to-jsx/react";
-import {
-  bareUrlEnd,
-  delimitBareUrls,
-  parseConversationMarkdown,
-} from "../src/lib/conversation-markdown.ts";
+import { parseConversationMarkdown } from "../src/lib/conversation-markdown.ts";
 
-const parserOptions = {
-  disableParsingRawHTML: true,
-  disableFrontmatter: true,
-  forceBlock: true,
-};
-
-function parse(text, extra = {}) {
-  return parseConversationMarkdown(text, { ...parserOptions, ...extra });
+function parse(text, options) {
+  return parseConversationMarkdown(text, options);
 }
 
-function collectNodes(nodes, predicate, found = []) {
-  for (const node of nodes) {
-    if (predicate(node)) found.push(node);
-    if (node.type === RuleType.orderedList || node.type === RuleType.unorderedList) {
-      for (const item of node.items) collectNodes(item, predicate, found);
-    } else if (node.type === RuleType.table) {
-      for (const row of [node.header, ...node.cells]) {
-        for (const cell of row) collectNodes(cell, predicate, found);
-      }
-    } else if ("children" in node && Array.isArray(node.children)) {
-      collectNodes(node.children, predicate, found);
-    }
+function walk(node, predicate, found = []) {
+  if (!node || typeof node !== "object") return found;
+  if (predicate(node)) found.push(node);
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) walk(child, predicate, found);
   }
   return found;
 }
 
-function plainText(nodes) {
-  let text = "";
-  for (const node of nodes) {
-    if (node.type === RuleType.text || node.type === RuleType.codeInline || node.type === RuleType.codeBlock) {
-      text += node.text;
-    } else if (node.type === RuleType.orderedList || node.type === RuleType.unorderedList) {
-      for (const item of node.items) text += plainText(item);
-    } else if (node.type === RuleType.table) {
-      for (const row of [node.header, ...node.cells]) {
-        for (const cell of row) text += plainText(cell);
-      }
-    } else if ("children" in node && Array.isArray(node.children)) {
-      text += plainText(node.children);
-    }
+function findAll(root, type) {
+  return walk(root, (node) => node.type === type);
+}
+
+function plainText(node) {
+  if (!node) return "";
+  if (
+    node.type === "text"
+    || node.type === "inlineCode"
+    || node.type === "code"
+    || node.type === "inlineMath"
+    || node.type === "math"
+    || node.type === "html"
+  ) {
+    return node.value ?? "";
   }
-  return text;
+  if (node.type === "image" || node.type === "imageReference") return node.alt ?? "";
+  if (node.type === "break") return "\n";
+  if (Array.isArray(node.children)) return node.children.map(plainText).join("");
+  return "";
+}
+
+function links(root) {
+  return findAll(root, "link").map((node) => ({ url: node.url, label: plainText(node) }));
+}
+
+function linkUrls(root) {
+  return findAll(root, "link").map((node) => node.url);
+}
+
+function inlineCodes(root) {
+  return findAll(root, "inlineCode").map((node) => node.value);
+}
+
+function firstParagraph(root) {
+  const node = root.children.find((child) => child.type === "paragraph");
+  assert.ok(node, "expected a paragraph");
+  return node;
+}
+
+function sliceOf(source, node) {
+  assert.ok(node.position, "expected node position");
+  return source.slice(node.position.start.offset, node.position.end.offset);
 }
 
 test("session c541451a message splits bare URLs cleanly from CJK punctuation and inline code", () => {
   const text =
     "已创建新服务与 PSM `ecom.mixinfer.qwen4_35b_a3b_sft_1214`（服务详情：https://ml.tiktok-row.net/deployment/serviceList/service/detail/ecom.mixinfer.qwen4_35b_a3b_sft_1214），`Aliyun_VA` 镜像正在构建中（`job_id=189882333`，构建日志：https://cloud-i18n.bytedance.net/bytebuild/log/36858343）。";
   const ast = parse(text);
-  const links = collectNodes(ast, (node) => node.type === RuleType.link);
-  const codes = collectNodes(ast, (node) => node.type === RuleType.codeInline);
+  assert.equal(ast.type, "root");
 
+  assert.deepEqual(links(ast), [
+    {
+      url: "https://ml.tiktok-row.net/deployment/serviceList/service/detail/ecom.mixinfer.qwen4_35b_a3b_sft_1214",
+      label: "https://ml.tiktok-row.net/deployment/serviceList/service/detail/ecom.mixinfer.qwen4_35b_a3b_sft_1214",
+    },
+    {
+      url: "https://cloud-i18n.bytedance.net/bytebuild/log/36858343",
+      label: "https://cloud-i18n.bytedance.net/bytebuild/log/36858343",
+    },
+  ]);
+  assert.deepEqual(inlineCodes(ast), [
+    "ecom.mixinfer.qwen4_35b_a3b_sft_1214",
+    "Aliyun_VA",
+    "job_id=189882333",
+  ]);
+
+  const paragraph = firstParagraph(ast);
+  assert.equal(plainText(paragraph).includes("），Aliyun_VA 镜像"), true);
+  assert.equal(plainText(paragraph).endsWith("）。"), true);
   assert.deepEqual(
-    links.map((link) => ({ target: link.target, label: plainText(link.children) })),
-    [
-      {
-        target: "https://ml.tiktok-row.net/deployment/serviceList/service/detail/ecom.mixinfer.qwen4_35b_a3b_sft_1214",
-        label: "https://ml.tiktok-row.net/deployment/serviceList/service/detail/ecom.mixinfer.qwen4_35b_a3b_sft_1214",
-      },
-      {
-        target: "https://cloud-i18n.bytedance.net/bytebuild/log/36858343",
-        label: "https://cloud-i18n.bytedance.net/bytebuild/log/36858343",
-      },
-    ],
+    paragraph.children.map((node) => node.type),
+    ["text", "inlineCode", "text", "link", "text", "inlineCode", "text", "inlineCode", "text", "link", "text"],
   );
-  assert.deepEqual(
-    codes.map((code) => code.text),
-    ["ecom.mixinfer.qwen4_35b_a3b_sft_1214", "Aliyun_VA", "job_id=189882333"],
-  );
-  assert.equal(plainText(ast).includes("），Aliyun_VA 镜像"), true);
-  assert.equal(plainText(ast).endsWith("）。"), true);
+  for (const link of findAll(ast, "link")) assert.equal(sliceOf(text, link), link.url);
 });
 
 test("bare URLs followed by CJK punctuation do not swallow inline code, bold, links, or sibling URLs", () => {
   const inlineCodeAst = parse("参考 https://example.com/a），`my file.ts` 完成。");
-  assert.deepEqual(
-    collectNodes(inlineCodeAst, (n) => n.type === RuleType.link).map((n) => n.target),
-    ["https://example.com/a"],
-  );
-  assert.deepEqual(
-    collectNodes(inlineCodeAst, (n) => n.type === RuleType.codeInline).map((n) => n.text),
-    ["my file.ts"],
-  );
+  assert.deepEqual(linkUrls(inlineCodeAst), ["https://example.com/a"]);
+  assert.deepEqual(inlineCodes(inlineCodeAst), ["my file.ts"]);
+  assert.equal(plainText(inlineCodeAst), "参考 https://example.com/a），my file.ts 完成。");
 
   const boldAst = parse("参考 https://example.com/a），**粗体 内容** 完成。");
-  assert.deepEqual(
-    collectNodes(boldAst, (n) => n.type === RuleType.link).map((n) => n.target),
-    ["https://example.com/a"],
-  );
-  assert.deepEqual(
-    collectNodes(boldAst, (n) => n.type === RuleType.textFormatted && n.tag === "strong").map((n) => plainText(n.children)),
-    ["粗体 内容"],
-  );
+  assert.deepEqual(linkUrls(boldAst), ["https://example.com/a"]);
+  assert.deepEqual(findAll(boldAst, "strong").map((node) => plainText(node)), ["粗体 内容"]);
+  assert.equal(plainText(boldAst), "参考 https://example.com/a），粗体 内容 完成。");
 
   const linkAst = parse("参考 https://example.com/a），[a b](https://b.com) 完成。");
+  assert.deepEqual(links(linkAst), [
+    { url: "https://example.com/a", label: "https://example.com/a" },
+    { url: "https://b.com", label: "a b" },
+  ]);
+  assert.equal(plainText(linkAst), "参考 https://example.com/a），a b 完成。");
+
+  const wrappedBold = parse("**https://example.com/a**，其他");
+  assert.deepEqual(linkUrls(wrappedBold), ["https://example.com/a"]);
+  const strong = findAll(wrappedBold, "strong");
+  assert.deepEqual(strong.map((node) => plainText(node)), ["https://example.com/a"]);
+  assert.equal(strong[0].children[0].type, "link");
+
+  const consecutive = parse("（https://example.com/a(b)）和（https://example.com/c）");
+  assert.deepEqual(linkUrls(consecutive), ["https://example.com/a(b)", "https://example.com/c"]);
+
+  const bracketed = parse("[见 https://example.com/a）]");
+  assert.deepEqual(linkUrls(bracketed), ["https://example.com/a"]);
+  assert.equal(plainText(bracketed), "[见 https://example.com/a）]");
   assert.deepEqual(
-    collectNodes(linkAst, (n) => n.type === RuleType.link).map((n) => [n.target, plainText(n.children)]),
+    firstParagraph(bracketed).children.map((node) => [node.type, plainText(node)]),
     [
-      ["https://example.com/a", "https://example.com/a"],
-      ["https://b.com", "a b"],
+      ["text", "[见 "],
+      ["link", "https://example.com/a"],
+      ["text", "）]"],
     ],
   );
 
-  const wrappedBold = parse("**https://example.com/a**，其他");
-  assert.deepEqual(
-    collectNodes(wrappedBold, (n) => n.type === RuleType.link).map((n) => n.target),
-    ["https://example.com/a"],
-  );
-  assert.deepEqual(
-    collectNodes(wrappedBold, (n) => n.type === RuleType.textFormatted && n.tag === "strong").map((n) => plainText(n.children)),
-    ["https://example.com/a"],
-  );
+  const explicit = parse("[https://example.com/a），`foo`](https://example.com/b)");
+  assert.deepEqual(links(explicit), [
+    { url: "https://example.com/b", label: "https://example.com/a），foo" },
+  ]);
+  assert.deepEqual(inlineCodes(explicit), ["foo"]);
+  assert.equal(findAll(explicit, "link").length, 1);
 
-  const consecutive = parse("（https://example.com/a(b)）和（https://example.com/c）");
-  assert.deepEqual(
-    collectNodes(consecutive, (n) => n.type === RuleType.link).map((n) => n.target),
-    ["https://example.com/a(b)", "https://example.com/c"],
-  );
-
-  const bracketed = parse("[见 https://example.com/a）]");
-  assert.deepEqual(
-    collectNodes(bracketed, (n) => n.type === RuleType.link).map((n) => n.target),
-    ["https://example.com/a"],
-  );
-  assert.equal(plainText(bracketed), "[见 https://example.com/a）]");
+  const explicitPlainUrl = parse("[https://example.com/a](https://example.com/b)");
+  assert.deepEqual(links(explicitPlainUrl), [
+    { url: "https://example.com/b", label: "https://example.com/a" },
+  ]);
+  assert.equal(findAll(explicitPlainUrl, "link").length, 1);
 });
 
 test("bare URL boundary stops at glued backticks, quotes, Unicode spaces, CJK punctuation, and trailing entities", () => {
   const glued = parse("https://example.com/a`code`");
-  assert.deepEqual(
-    collectNodes(glued, (n) => n.type === RuleType.link).map((n) => n.target),
-    ["https://example.com/a"],
-  );
-  assert.deepEqual(
-    collectNodes(glued, (n) => n.type === RuleType.codeInline).map((n) => n.text),
-    ["code"],
-  );
+  assert.deepEqual(linkUrls(glued), ["https://example.com/a"]);
+  assert.deepEqual(inlineCodes(glued), ["code"]);
+  assert.deepEqual(firstParagraph(glued).children.map((node) => node.type), ["link", "inlineCode"]);
 
   for (const [sample, expected] of [
     ['"https://example.com/a"', "https://example.com/a"],
@@ -155,13 +162,29 @@ test("bare URL boundary stops at glued backticks, quotes, Unicode spaces, CJK pu
     ["https://example.com/a&amp;）", "https://example.com/a"],
   ]) {
     const ast = parse(sample);
-    const links = collectNodes(ast, (n) => n.type === RuleType.link);
-    assert.deepEqual(
-      links.map((l) => l.target),
-      [expected],
-      sample,
-    );
+    assert.deepEqual(linkUrls(ast), [expected], sample);
+    assert.equal(findAll(ast, "emphasis").length + findAll(ast, "strong").length, 0, sample);
+    assert.equal(plainText(ast).includes(expected), true, sample);
   }
+
+  const quoted = parse('"https://example.com/a"');
+  assert.deepEqual(
+    firstParagraph(quoted).children.map((node) => [node.type, plainText(node)]),
+    [
+      ["text", '"'],
+      ["link", "https://example.com/a"],
+      ["text", '"'],
+    ],
+  );
+
+  const entity = parse("https://example.com/a&amp;）");
+  assert.deepEqual(
+    firstParagraph(entity).children.map((node) => [node.type, plainText(node)]),
+    [
+      ["link", "https://example.com/a"],
+      ["text", "&）"],
+    ],
+  );
 });
 
 test("valid URLs with underscores, asterisks, parens, apostrophes, and Unicode IRIs are preserved", () => {
@@ -177,50 +200,67 @@ test("valid URLs with underscores, asterisks, parens, apostrophes, and Unicode I
     ["https://example.com/?a=1&b=2）", "https://example.com/?a=1&b=2"],
   ]) {
     const ast = parse(sample);
-    const links = collectNodes(ast, (n) => n.type === RuleType.link);
-    assert.deepEqual(
-      links.map((l) => l.target),
-      [expected],
-      sample,
-    );
-    assert.equal(collectNodes(ast, (n) => n.type === RuleType.textFormatted).length, 0, sample);
+    assert.deepEqual(links(ast), [{ url: expected, label: expected }], sample);
+    assert.equal(findAll(ast, "emphasis").length, 0, sample);
+    assert.equal(findAll(ast, "strong").length, 0, sample);
   }
 });
 
 test("www. bare URLs and invalid bare schemes behave cleanly", () => {
   const wwwClean = parse("见 www.example.com/a/_foo_/b），`my_var`");
-  assert.deepEqual(
-    collectNodes(wwwClean, (n) => n.type === RuleType.link).map((l) => [l.target, plainText(l.children)]),
-    [["http://www.example.com/a/_foo_/b", "www.example.com/a/_foo_/b"]],
-  );
-  assert.deepEqual(
-    collectNodes(wwwClean, (n) => n.type === RuleType.codeInline).map((c) => c.text),
-    ["my_var"],
-  );
+  assert.deepEqual(links(wwwClean), [
+    { url: "http://www.example.com/a/_foo_/b", label: "www.example.com/a/_foo_/b" },
+  ]);
+  assert.deepEqual(inlineCodes(wwwClean), ["my_var"]);
+  assert.equal(findAll(wwwClean, "emphasis").length, 0);
 
   const bangWww = parse("!www.example.com）");
-  assert.equal(collectNodes(bangWww, (n) => n.type === RuleType.image).length, 0);
+  assert.equal(findAll(bangWww, "image").length, 0);
+  assert.deepEqual(links(bangWww), [{ url: "http://www.example.com", label: "www.example.com" }]);
   assert.deepEqual(
-    collectNodes(bangWww, (n) => n.type === RuleType.link).map((l) => l.target),
-    ["http://www.example.com"],
+    firstParagraph(bangWww).children.map((node) => [node.type, plainText(node)]),
+    [
+      ["text", "!"],
+      ["link", "www.example.com"],
+      ["text", "）"],
+    ],
   );
 
-  for (const invalid of [
-    "https://），`foo`",
-    "www.foo.），`foo`",
-    "https://a_b.com）",
-  ]) {
-    const ast = parse(invalid);
-    assert.equal(collectNodes(ast, (n) => n.type === RuleType.link).length, 0, invalid);
-    assert.equal(bareUrlEnd(invalid), 0, invalid);
-  }
+  const invalidScheme = parse("https://），`foo`");
+  assert.equal(findAll(invalidScheme, "link").length, 0);
+  assert.deepEqual(inlineCodes(invalidScheme), ["foo"]);
   assert.deepEqual(
-    collectNodes(parse("https://），`foo`"), (n) => n.type === RuleType.codeInline).map((c) => c.text),
-    ["foo"],
+    firstParagraph(invalidScheme).children.map((node) => [node.type, plainText(node)]),
+    [
+      ["text", "https://），"],
+      ["inlineCode", "foo"],
+    ],
   );
+
+  const invalidWww = parse("www.foo.），`foo`");
+  assert.equal(findAll(invalidWww, "link").length, 0);
+  assert.deepEqual(inlineCodes(invalidWww), ["foo"]);
+  assert.deepEqual(
+    firstParagraph(invalidWww).children.map((node) => [node.type, plainText(node)]),
+    [
+      ["text", "www.foo.），"],
+      ["inlineCode", "foo"],
+    ],
+  );
+
+  const invalidAuthority = parse("https://a_b.com）");
+  assert.equal(findAll(invalidAuthority, "link").length, 0);
+  assert.equal(plainText(invalidAuthority), "https://a_b.com）");
+
+  const guarded = parse("xhttps://example.com 和 awww.example.com 和 https://user:pass@example.com");
+  assert.deepEqual(links(guarded), [
+    { url: "https://user:pass@example.com", label: "https://user:pass@example.com" },
+  ]);
+  assert.equal(plainText(guarded).includes("xhttps://example.com"), true);
+  assert.equal(plainText(guarded).includes("awww.example.com"), true);
 });
 
-test("delimitBareUrls leaves code blocks, inline code, explicit links, angle autolinks, and ref defs intact", () => {
+test("bare URLs stay literal in code blocks, inline code, explicit links, angle autolinks, and ref defs", () => {
   const fenced = [
     "```md",
     "https://example.com/a），`foo`",
@@ -234,64 +274,111 @@ test("delimitBareUrls leaves code blocks, inline code, explicit links, angle aut
     "> https://example.com/c），`baz`",
     "> ```",
   ].join("\n");
-  assert.equal(delimitBareUrls(fenced), fenced);
+  const fencedAst = parse(fenced);
+  assert.deepEqual(findAll(fencedAst, "code").map((node) => node.value), [
+    "https://example.com/a），`foo`",
+    "https://example.com/b），`bar`",
+    "https://example.com/c），`baz`",
+  ]);
+  assert.equal(findAll(fencedAst, "link").length, 0);
+  assert.equal(findAll(fencedAst, "inlineCode").length, 0);
+  assert.equal(findAll(fencedAst, "blockquote")[0].children[0].type, "code");
 
-  const indentedCode = [
+  const indented = [
     "    https://example.com/indented），`foo`",
     "",
     "- item",
     "",
     "      https://example.com/list-indented），`bar`",
   ].join("\n");
-  assert.equal(delimitBareUrls(indentedCode), indentedCode);
+  const indentedAst = parse(indented);
+  assert.deepEqual(findAll(indentedAst, "code").map((node) => node.value), [
+    "https://example.com/indented），`foo`",
+    "https://example.com/list-indented），`bar`",
+  ]);
+  assert.equal(findAll(indentedAst, "link").length, 0);
 
-  const listParagraph = [
-    "- item",
-    "",
-    "    https://example.com/list-para），`bar`",
-  ].join("\n");
-  assert.equal(
-    delimitBareUrls(listParagraph),
-    ["- item", "", "    <https://example.com/list-para>），`bar`"].join("\n"),
-  );
+  const listParagraph = ["- item", "", "    https://example.com/list-para），`bar`"].join("\n");
+  const listAst = parse(listParagraph);
+  assert.deepEqual(linkUrls(listAst), ["https://example.com/list-para"]);
+  assert.deepEqual(inlineCodes(listAst), ["bar"]);
+  assert.deepEqual(findAll(listAst, "paragraph").map((node) => plainText(node)), [
+    "item",
+    "https://example.com/list-para），bar",
+  ]);
 
   const inlineCode = [
     "`https://example.com/a），foo`",
     "``https://example.com/b），`bar` ``",
     "`https://example.com/c），\nnext line`",
   ].join("\n\n");
-  assert.equal(delimitBareUrls(inlineCode), inlineCode);
+  const inlineAst = parse(inlineCode);
+  assert.deepEqual(inlineCodes(inlineAst), [
+    "https://example.com/a），foo",
+    "https://example.com/b），`bar` ",
+    "https://example.com/c），\nnext line",
+  ]);
+  assert.equal(findAll(inlineAst, "link").length, 0);
 
   const explicitAndAngle = [
     "[https://example.com/a），`foo`](https://example.com/b)",
     "![https://example.com/img），`foo`](https://example.com/img.png)",
     "<https://example.com/a）>",
+    "",
     "[doc]: https://example.com/a）",
-    "[doc2]:\n  https://example.com/b）",
+    "[doc2]:",
+    "  https://example.com/b）",
   ].join("\n");
-  const refs = {
-    doc: { target: "https://example.com/a）", title: undefined },
-    doc2: { target: "https://example.com/b）", title: undefined },
-  };
-  assert.equal(delimitBareUrls(explicitAndAngle, refs), explicitAndAngle);
+  const explicitAst = parse(explicitAndAngle);
+  assert.deepEqual(links(explicitAst), [
+    { url: "https://example.com/b", label: "https://example.com/a），foo" },
+    { url: "https://example.com/a）", label: "https://example.com/a）" },
+  ]);
+  assert.deepEqual(inlineCodes(explicitAst), ["foo"]);
+  assert.deepEqual(findAll(explicitAst, "image").map((node) => ({ url: node.url, alt: node.alt })), [
+    { url: "https://example.com/img.png", alt: "https://example.com/img），foo" },
+  ]);
+  assert.deepEqual(findAll(explicitAst, "definition").map((node) => [node.identifier, node.url]), [
+    ["doc", "https://example.com/a）"],
+    ["doc2", "https://example.com/b）"],
+  ]);
 
-  const refUsage = "看 [doc] 和 [label][doc] 以及 [doc2][]，但 [见 https://example.com/c）] 要修。";
+  const refUsage = [
+    "看 [doc] 和 [label][doc] 以及 [doc2][]，但 [见 https://example.com/c）] 要修。",
+    "",
+    "[doc]: https://example.com/a）",
+    "[doc2]:",
+    "  https://example.com/b）",
+  ].join("\n");
+  const refAst = parse(refUsage);
+  const references = findAll(refAst, "linkReference");
+  assert.deepEqual(
+    references.map((node) => [node.identifier, node.referenceType, plainText(node)]),
+    [
+      ["doc", "shortcut", "doc"],
+      ["doc", "full", "label"],
+      ["doc2", "collapsed", "doc2"],
+    ],
+  );
+  for (const reference of references) assert.equal(findAll(reference, "link").length, 0);
+  assert.deepEqual(linkUrls(refAst), ["https://example.com/c"]);
   assert.equal(
-    delimitBareUrls(refUsage, refs),
-    "看 [doc] 和 [label][doc] 以及 [doc2][]，但 [见 <https://example.com/c>）] 要修。",
+    plainText(firstParagraph(refAst)),
+    "看 doc 和 label 以及 doc2，但 [见 https://example.com/c）] 要修。",
   );
 
-  const escapedPrefix = "\\https://example.com/a），`foo`";
-  const escapedAst = parse(escapedPrefix);
+  const escaped = parse("\\https://example.com/a），`foo`");
+  assert.deepEqual(linkUrls(escaped), ["https://example.com/a"]);
   assert.deepEqual(
-    collectNodes(escapedAst, (n) => n.type === RuleType.link).map((l) => l.target),
-    ["https://example.com/a"],
+    firstParagraph(escaped).children.map((node) => [node.type, plainText(node)]),
+    [
+      ["text", "\\"],
+      ["link", "https://example.com/a"],
+      ["text", "），"],
+      ["inlineCode", "foo"],
+    ],
   );
-  assert.equal(plainText(escapedAst), "\\https://example.com/a），foo");
-  assert.deepEqual(
-    collectNodes(escapedAst, (n) => n.type === RuleType.codeInline).map((c) => c.text),
-    ["foo"],
-  );
+  assert.equal(plainText(escaped), "\\https://example.com/a），foo");
 });
 
 test("GFM tables split bare URLs across cells and around CJK punctuation", () => {
@@ -301,26 +388,183 @@ test("GFM tables split bare URLs across cells and around CJK punctuation", () =>
     "| https://a.com/x），`foo` | https://b.com/y|https://c.com/z） |",
   ].join("\n");
   const ast = parse(md);
-  const links = collectNodes(ast, (n) => n.type === RuleType.link);
-  assert.deepEqual(
-    links.map((l) => l.target),
-    ["https://a.com/x", "https://b.com/y", "https://c.com/z"],
-  );
-  assert.deepEqual(
-    collectNodes(ast, (n) => n.type === RuleType.codeInline).map((c) => c.text),
-    ["foo"],
-  );
+  const tables = findAll(ast, "table");
+  assert.equal(tables.length, 1);
+  const rows = tables[0].children;
+  assert.deepEqual(rows.map((row) => row.children.length), [3, 3]);
+  assert.deepEqual(linkUrls(ast), ["https://a.com/x", "https://b.com/y", "https://c.com/z"]);
+  assert.deepEqual(inlineCodes(ast), ["foo"]);
+
+  const dataCells = rows[1].children;
+  assert.deepEqual(dataCells[0].children.map((node) => [node.type, plainText(node)]), [
+    ["link", "https://a.com/x"],
+    ["text", "），"],
+    ["inlineCode", "foo"],
+  ]);
+  assert.deepEqual(dataCells[1].children.map((node) => [node.type, plainText(node)]), [
+    ["link", "https://b.com/y"],
+  ]);
+  assert.deepEqual(dataCells[2].children.map((node) => [node.type, plainText(node)]), [
+    ["link", "https://c.com/z"],
+    ["text", "）"],
+  ]);
+  for (const link of findAll(ast, "link")) assert.equal(sliceOf(md, link), link.url);
 });
 
-test("streaming mode preserves unclosed inline code suppression without swallowing CJK punctuation into links", () => {
+test("streaming mode suppresses unclosed inline code without swallowing CJK punctuation into links", () => {
   const trailingUnclosed = parse("参考 https://example.com/a），`Aliyun_VA", { optimizeForStreaming: true });
-  assert.deepEqual(
-    collectNodes(trailingUnclosed, (n) => n.type === RuleType.link).map((l) => l.target),
-    ["https://example.com/a"],
-  );
+  assert.deepEqual(linkUrls(trailingUnclosed), ["https://example.com/a"]);
   assert.equal(plainText(trailingUnclosed), "参考 https://example.com/a），");
+  const trailingParagraph = firstParagraph(trailingUnclosed);
+  assert.deepEqual(trailingParagraph.children.map((node) => node.type), ["text", "link", "text"]);
+  assert.equal(trailingParagraph.children[2].value, "），");
 
   const unclosedBeforeUrl = parse("查看 `https://example.com/a），foo", { optimizeForStreaming: true });
-  assert.equal(collectNodes(unclosedBeforeUrl, (n) => n.type === RuleType.link).length, 0);
+  assert.equal(findAll(unclosedBeforeUrl, "link").length, 0);
   assert.equal(plainText(unclosedBeforeUrl), "查看 ");
+  assert.deepEqual(
+    firstParagraph(unclosedBeforeUrl).children.map((node) => [node.type, plainText(node)]),
+    [["text", "查看 "]],
+  );
+
+  const afterClosedCode = parse("code `ok` then `open", { optimizeForStreaming: true });
+  assert.deepEqual(inlineCodes(afterClosedCode), ["ok"]);
+  assert.equal(plainText(afterClosedCode), "code ok then ");
+  assert.equal(findAll(afterClosedCode, "link").length, 0);
+
+  const earlierBlock = parse("para one `open\n\npara two https://c.com", { optimizeForStreaming: true });
+  assert.deepEqual(linkUrls(earlierBlock), ["https://c.com"]);
+  assert.deepEqual(earlierBlock.children.map((node) => plainText(node)), [
+    "para one `open",
+    "para two https://c.com",
+  ]);
+
+  const quoted = parse("> quote `open", { optimizeForStreaming: true });
+  assert.equal(plainText(quoted), "quote ");
+
+  const table = parse("| a | b |\n| --- | --- |\n| x | `open", { optimizeForStreaming: true });
+  const tableRows = findAll(table, "table")[0].children;
+  assert.deepEqual(tableRows.map((row) => row.children.length), [2, 2]);
+  assert.equal(plainText(tableRows[1].children[0]), "x");
+  assert.equal(plainText(tableRows[1].children[1]), "");
+});
+
+test("footnotes and blockquotes parse GFM structures with bounded bare URLs", () => {
+  const footnoteMd = [
+    "见脚注[^u]。",
+    "",
+    "[^u]: 详情：https://example.com/note），`note_code`",
+  ].join("\n");
+  const footnoteAst = parse(footnoteMd);
+  assert.deepEqual(findAll(footnoteAst, "footnoteReference").map((node) => node.identifier), ["u"]);
+  const definition = findAll(footnoteAst, "footnoteDefinition")[0];
+  assert.equal(definition.identifier, "u");
+  assert.deepEqual(linkUrls(definition), ["https://example.com/note"]);
+  assert.deepEqual(inlineCodes(definition), ["note_code"]);
+  assert.deepEqual(
+    findAll(definition, "paragraph")[0].children.map((node) => [node.type, plainText(node)]),
+    [
+      ["text", "详情："],
+      ["link", "https://example.com/note"],
+      ["text", "），"],
+      ["inlineCode", "note_code"],
+    ],
+  );
+  assert.equal(sliceOf(footnoteMd, findAll(definition, "link")[0]), "https://example.com/note");
+
+  const quoteMd = [
+    "> 引用 https://example.com/a），`q`",
+    ">",
+    "> ```",
+    "> https://example.com/c），`baz`",
+    "> ```",
+  ].join("\n");
+  const quoteAst = parse(quoteMd);
+  const quote = findAll(quoteAst, "blockquote")[0];
+  assert.deepEqual(quote.children.map((node) => node.type), ["paragraph", "code"]);
+  assert.deepEqual(linkUrls(quote), ["https://example.com/a"]);
+  assert.deepEqual(inlineCodes(quote), ["q"]);
+  assert.equal(quote.children[1].value, "https://example.com/c），`baz`");
+  assert.equal(findAll(quote.children[1], "link").length, 0);
+});
+
+test("remark-math, raw HTML, and source positions are preserved for the rehype stage", () => {
+  const mathMd = [
+    "行内公式 $a+b$ 和块级：",
+    "",
+    "$$",
+    "https://example.com/math",
+    "$$",
+  ].join("\n");
+  const mathAst = parse(mathMd);
+  assert.deepEqual(findAll(mathAst, "inlineMath").map((node) => node.value), ["a+b"]);
+  assert.deepEqual(findAll(mathAst, "math").map((node) => node.value), ["https://example.com/math"]);
+  assert.equal(findAll(mathAst, "link").length, 0);
+
+  const htmlMd = [
+    "<details><summary>展开</summary>",
+    "",
+    "正文 https://example.com/body",
+    "",
+    "</details>",
+  ].join("\n");
+  const htmlAst = parse(htmlMd);
+  assert.deepEqual(findAll(htmlAst, "html").map((node) => node.value), [
+    "<details><summary>展开</summary>",
+    "</details>",
+  ]);
+  assert.deepEqual(linkUrls(htmlAst), ["https://example.com/body"]);
+
+  const unsafe = parse("<script>alert('x')</script>");
+  assert.deepEqual(findAll(unsafe, "html").map((node) => node.value), ["<script>alert('x')</script>"]);
+
+  const inlineHtml = parse("正文 <span>https://example.com</span>");
+  assert.deepEqual(findAll(inlineHtml, "html").map((node) => node.value), ["<span>", "</span>"]);
+  assert.deepEqual(linkUrls(inlineHtml), ["https://example.com"]);
+
+  const source = "第一段\n\n第二段 https://example.com/a），[见 https://example.com/b）]";
+  const positioned = parse(source);
+  assert.deepEqual(
+    positioned.children.map((node) => [node.type, node.position.start.offset, node.position.end.offset]),
+    [
+      ["paragraph", 0, 3],
+      ["paragraph", 5, source.length],
+    ],
+  );
+  const positionedLinks = findAll(positioned, "link");
+  assert.deepEqual(positionedLinks.map((node) => node.url), [
+    "https://example.com/a",
+    "https://example.com/b",
+  ]);
+  for (const link of positionedLinks) {
+    assert.equal(sliceOf(source, link), link.url);
+    assert.equal(link.children[0].position.start.offset, link.position.start.offset);
+    assert.equal(link.children[0].position.end.offset, link.position.end.offset);
+  }
+  assert.equal(positionedLinks[0].position.start.line, 3);
+  assert.equal(positionedLinks[0].position.start.column, 5);
+
+  const multiline = "[见\nhttps://example.com/a）]";
+  const multilineLink = findAll(parse(multiline), "link")[0];
+  assert.equal(multilineLink.position.start.line, 2);
+  assert.equal(multilineLink.position.start.column, 1);
+  assert.equal(sliceOf(multiline, multilineLink), "https://example.com/a");
+
+  const entity = "[见 &amp; https://example.com/a）]";
+  const entityLink = findAll(parse(entity), "link")[0];
+  assert.equal(sliceOf(entity, entityLink), "https://example.com/a");
+  assert.equal(entityLink.position.start.offset, entity.indexOf("https://"));
+
+  const streamSource = "参考 https://example.com/a），`Aliyun_VA";
+  const streamAst = parse(streamSource, { optimizeForStreaming: true });
+  const trailingText = firstParagraph(streamAst).children.at(-1);
+  assert.equal(trailingText.type, "text");
+  assert.equal(trailingText.value, "），");
+  assert.equal(trailingText.position.end.offset, streamSource.indexOf("`"));
+});
+
+test("GFM extensions remain enabled alongside custom URL parsing", () => {
+  const ast = parse("~~删除~~\n\n- [x] 完成\n- [ ] 待办");
+  assert.deepEqual(findAll(ast, "delete").map((node) => plainText(node)), ["删除"]);
+  assert.deepEqual(findAll(ast, "listItem").map((node) => node.checked), [true, false]);
 });
