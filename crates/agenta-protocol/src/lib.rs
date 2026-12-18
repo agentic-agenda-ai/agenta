@@ -1403,6 +1403,10 @@ pub struct MemberAssignment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub superseded_by_session_id: Option<Id>,
+    // Last persisted event before a reused conversation received this assignment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable, type = "number | null")]
+    pub reply_after_seq: Option<i64>,
 }
 
 impl MemberAssignment {
