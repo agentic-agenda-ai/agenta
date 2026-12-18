@@ -1047,3 +1047,92 @@ async fn artifact_read_capability_is_not_an_rpc_or_socket_credential() {
     );
     cleanup(state).await;
 }
+
+#[tokio::test]
+async fn artifact_frame_grant_cannot_escape_the_document_directory() {
+    use axum::{
+        body::Body,
+        http::{header, Request, StatusCode},
+    };
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+    use hmac::{Hmac, Mac};
+    use tower::ServiceExt;
+    let state = fixture().await;
+    let session = temporary_session(&state).await;
+    let root = PathBuf::from(session.worktree_path.as_ref().unwrap());
+    let dir = root.join("docs");
+    fs::create_dir_all(&dir).await.unwrap();
+    for name in [
+        "data.json",
+        "plot.svg",
+        "code.js",
+        "theme.css",
+        "second.html",
+        "private.md",
+        "../parent.json",
+    ] {
+        fs::write(dir.join(name), "test").await.unwrap();
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("parent.json"), dir.join("outside.json")).unwrap();
+    fs::write(dir.join("index.html"), vec![32; 700_000])
+        .await
+        .unwrap();
+    let encoded = B64.encode("docs/index.html");
+    let base = format!("/artifacts/{}/workspace/.preview/", session.id);
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(state.asset_token.as_bytes()).unwrap();
+    mac.update(format!("{base}{encoded}/").as_bytes());
+    let sig = B64.encode(mac.finalize().into_bytes());
+    let scope = format!("{base}{sig}/{encoded}/");
+    let router = crate::ws::router(state.clone());
+    let get = |url: String| {
+        router.clone().oneshot(
+            Request::get(url)
+                .header(header::HOST, "127.0.0.1:4719")
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let res = get(format!("{scope}index.html")).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[header::CONTENT_LENGTH], "700000");
+    let csp = res.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("sandbox allow-scripts; default-src 'none'"));
+    assert!(csp.contains(&format!("connect-src http://127.0.0.1:4719{scope};")));
+    assert!(!csp.contains(&state.asset_token) && !csp.contains("allow-same-origin"));
+    for name in ["data.json", "plot.svg", "code.js", "theme.css"] {
+        let res = get(format!("{scope}{name}")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        if name.ends_with(".svg") {
+            assert!(res.headers()[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap()
+                .ends_with("sandbox"));
+        }
+    }
+    for name in [
+        "..%2Fparent.json",
+        "outside.json",
+        "private.md",
+        "second.html",
+        "/etc/passwd",
+        "missing.json",
+    ] {
+        assert_eq!(
+            get(format!("{scope}{name}")).await.unwrap().status(),
+            StatusCode::NOT_FOUND,
+            "{name}"
+        );
+    }
+    let other = B64.encode("docs/second.html");
+    assert_eq!(
+        get(format!("{base}{sig}/{other}/second.html"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    cleanup(state).await;
+}

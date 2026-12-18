@@ -27,9 +27,17 @@ pub(super) async fn read(
     Query(query): Query<AssetQuery>,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
-    if query.token.as_deref() != Some(state.asset_token.as_str())
-        || !super::origin_allowed(&headers)
-    {
+    if !super::origin_allowed(&headers) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    if source == "workspace" && query.token.is_none() {
+        if let Some(scope) = path.strip_prefix(".preview/") {
+            return frame(&state, &session, scope, &headers)
+                .await
+                .ok_or(StatusCode::NOT_FOUND);
+        }
+    }
+    if query.token.as_deref() != Some(state.asset_token.as_str()) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     let source = match source.as_str() {
@@ -107,4 +115,53 @@ fn stream_file(
         h.insert(header::CONTENT_SECURITY_POLICY, SVG_POLICY.parse().unwrap());
     }
     Ok(response)
+}
+
+// The sandbox can see its location, so a URL must never carry the asset
+// token here. A MAC binds its resource prefix to exactly one session/document.
+async fn frame(
+    state: &AppState,
+    session: &str,
+    path: &str,
+    headers: &HeaderMap,
+) -> Option<Response> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    let (signature, rest) = path.split_once('/')?;
+    let (encoded, relative) = rest.split_once('/')?;
+    uuid::Uuid::parse_str(session).ok()?;
+    let grant = format!("/artifacts/{session}/workspace/.preview/{encoded}/");
+    let mut mac = Hmac::<Sha256>::new_from_slice(state.asset_token.as_bytes()).ok()?;
+    mac.update(grant.as_bytes());
+    mac.verify_slice(&B64.decode(signature).ok()?).ok()?;
+    let document = String::from_utf8(B64.decode(encoded).ok()?).ok()?;
+    let (file, mime) = conversation_artifacts::open_frame_resource(
+        state,
+        session,
+        document.into(),
+        relative.into(),
+    )
+    .await?;
+    let mut response = stream_file(file, mime, headers, MAX_IMAGE).ok()?;
+    let h = response.headers_mut();
+    // A sandbox without allow-same-origin issues credentialless Origin:null fetches.
+    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "null".parse().ok()?);
+    if mime.starts_with("text/html") {
+        let port = headers
+            .get(header::HOST)?
+            .to_str()
+            .ok()?
+            .strip_prefix("127.0.0.1:")?
+            .parse::<u16>()
+            .ok()?;
+        let scope = format!(
+            "http://127.0.0.1:{port}/artifacts/{session}/workspace/.preview/{signature}/{encoded}/"
+        );
+        let csp = format!("sandbox allow-scripts; default-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'; connect-src {scope}; img-src data: blob: {scope}; style-src 'unsafe-inline' {scope}; script-src 'unsafe-inline' {scope}; font-src data:; media-src data: blob:");
+        h.insert(header::CONTENT_SECURITY_POLICY, csp.parse().ok()?);
+        h.insert("x-dns-prefetch-control", "off".parse().ok()?);
+    }
+    Some(response)
 }

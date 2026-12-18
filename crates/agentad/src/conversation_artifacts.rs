@@ -633,6 +633,50 @@ fn workspace_file(root: &Path, requested: &str) -> Option<PathBuf> {
     file.is_file().then_some(file)
 }
 
+/// An HTML renderer receives a grant for one document, never a workspace
+/// token. Its subresources must remain below the document's real directory.
+pub(crate) async fn open_frame_resource(
+    state: &AppState,
+    session_id: &str,
+    document: PathBuf,
+    relative: PathBuf,
+) -> Option<(File, &'static str)> {
+    let session = state.store.get_session(session_id).await.ok()??;
+    tokio::task::spawn_blocking(move || {
+        let root = workspace_root(&session)?;
+        if ![&document, &relative]
+            .iter()
+            .all(|path| path.components().all(|c| matches!(c, Component::Normal(_))))
+        {
+            return None;
+        }
+        let html = workspace_file(&root, document.to_str()?)?;
+        if !matches!(
+            html.extension()?.to_str()?.to_ascii_lowercase().as_str(),
+            "htm" | "html"
+        ) {
+            return None;
+        }
+        let scope = html.parent()?;
+        let target = workspace_file(scope, relative.to_str()?)?;
+        let mime = if target == html {
+            "text/html; charset=utf-8"
+        } else if let Some(mime) = image_mime_type(&target) {
+            mime
+        } else {
+            match target.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+                "css" => "text/css; charset=utf-8",
+                "js" | "mjs" => "text/javascript; charset=utf-8",
+                "json" => "application/json",
+                _ => return None,
+            }
+        };
+        Some((open_canonical_file(&target)?, mime))
+    })
+    .await
+    .ok()?
+}
+
 fn workspace_artifacts(
     root: &Path,
     mut references: Vec<WorkspaceArtifactReference>,

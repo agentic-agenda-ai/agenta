@@ -122,6 +122,7 @@ dependencies = [
  "dirs",
  "fs2",
  "futures",
+ "hmac",
  "security-framework",
  "serde",
  "serde_json",
