@@ -41,6 +41,7 @@ pub(crate) async fn fixture_with_events() -> (AppState, mpsc::UnboundedReceiver<
         port: 0,
         mcp_bin: None,
         store,
+        asset_token: "test-asset".into(),
         auth_token: "test-token".to_string(),
         codex_source_home: home.join("codex-source"),
         runtimes: Default::default(),

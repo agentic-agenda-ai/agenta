@@ -20,6 +20,7 @@ pub struct AppState {
     pub store: Store,
     pub home: PathBuf,
     pub auth_token: String,
+    pub asset_token: String,
     /// The port the daemon actually bound. Agent tools call back through it.
     pub port: u16,
     /// The `agenta-mcp` bridge handed to each runtime, when it is installed.
@@ -97,6 +98,7 @@ impl AppState {
             store,
             home,
             auth_token,
+            asset_token: uuid::Uuid::new_v4().simple().to_string(),
             port,
             mcp_bin: resolve_mcp_bin(),
             codex_source_home,
@@ -155,6 +157,7 @@ impl AppState {
             &self.home.to_string_lossy(),
         )
         .await?;
+        bootstrap.asset_token = Some(self.asset_token.clone());
         bootstrap.sources = self.sources.read().await.clone();
         Ok(bootstrap)
     }

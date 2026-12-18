@@ -178,6 +178,7 @@ pub async fn snapshot(
     home: &str,
 ) -> Result<Bootstrap> {
     Ok(Bootstrap {
+        asset_token: None,
         codex_accounts: store.list_codex_accounts().await?,
         settings: store.settings(home).await?,
         agents: store.list_agents().await?,

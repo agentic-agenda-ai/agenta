@@ -2581,6 +2581,10 @@ pub struct Machine {
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct Bootstrap {
+    /// Read-only capability for local previews. Never used as RPC authorization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub asset_token: Option<String>,
     #[serde(default)]
     #[ts(as = "Option<Vec<CodexAccount>>", optional)]
     pub codex_accounts: Vec<CodexAccount>,
@@ -3504,6 +3508,12 @@ pub struct ListSessionArtifactsParams {
 pub struct ResolveSessionFileParams {
     pub session_id: Id,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub base_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub base_source: Option<ArtifactSource>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
