@@ -17,6 +17,7 @@ export type { CheckDelegationsParams } from "./CheckDelegationsParams";
 export type { ChiefReview } from "./ChiefReview";
 export type { ChiefReviewCheck } from "./ChiefReviewCheck";
 export type { ChiefReviewStatus } from "./ChiefReviewStatus";
+export type { CancelDelegationParams } from "./CancelDelegationParams";
 export type { DelegateParams } from "./DelegateParams";
 export type { Delegation } from "./Delegation";
 export type { MemberAssignment } from "./MemberAssignment";

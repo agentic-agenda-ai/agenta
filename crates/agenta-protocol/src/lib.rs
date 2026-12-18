@@ -1391,6 +1391,27 @@ pub struct MemberAssignment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub notify_lead: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub cancelled_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub cancel_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub taken_over_by_lead: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub superseded_by_session_id: Option<Id>,
+}
+
+impl MemberAssignment {
+    pub fn is_open(&self) -> bool {
+        self.accepted_at.is_none() && self.cancelled_at.is_none()
+    }
+    pub fn is_closed(&self) -> bool {
+        !self.is_open()
+    }
 }
 
 /// The member session is the durable identity of an assignment. All sessions
@@ -2367,6 +2388,9 @@ pub struct DelegateParams {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub target_session_id: Option<Id>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub replaces_assignment_id: Option<Id>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -2392,6 +2416,20 @@ pub struct SteerDelegationParams {
     #[serde(alias = "todoId")]
     pub assignment_id: Id,
     pub message: String,
+    #[serde(default)]
+    pub resume_failed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct CancelDelegationParams {
+    pub session_id: Id,
+    #[serde(alias = "todoId")]
+    pub assignment_id: Id,
+    pub reason: String,
+    #[serde(default)]
+    pub taken_over: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
