@@ -3452,7 +3452,7 @@ pub(super) fn initial_prompt(ctx: &RuntimeContext) -> Option<String> {
     if !ctx.initial_attachments.is_empty() {
         return Some(String::new());
     }
-    ctx.kickoff.clone()
+    ctx.kickoff.as_ref().map(|kickoff| kickoff.prompt.clone())
 }
 
 pub async fn conversation_catalog(

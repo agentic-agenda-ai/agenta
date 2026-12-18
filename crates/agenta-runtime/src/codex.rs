@@ -2656,7 +2656,7 @@ fn initial_message(ctx: &RuntimeContext) -> Option<String> {
     if !text.trim().is_empty() || !ctx.initial_attachments.is_empty() {
         Some(text.to_owned())
     } else {
-        ctx.kickoff.clone()
+        ctx.kickoff.as_ref().map(|kickoff| kickoff.prompt.clone())
     }
 }
 
@@ -5403,7 +5403,7 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
     async fn attachment_only_initial_message_uses_image_without_todo_prompt() {
         let cwd = std::env::temp_dir();
         let mut ctx = context(&cwd);
-        ctx.kickoff = Some("Todo prompt".to_owned());
+        ctx.kickoff = Some("Todo prompt".into());
         ctx.initial_prompt = Some(String::new());
         ctx.initial_attachments.push(image(&cwd));
 
@@ -5850,14 +5850,14 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
         let cwd = fixture_dir();
         tokio::fs::create_dir(&cwd).await.unwrap();
         let mut ctx = context(&cwd);
-        ctx.kickoff = Some("实现 additionalContext".to_owned());
+        ctx.kickoff = Some("实现 additionalContext".into());
         ctx.initial_prompt = None;
         ctx.context_notes = Some(context_notes_fixture());
 
         let prompt = initial_message(&ctx).unwrap();
         assert_eq!(
             prompt,
-            ctx.kickoff.as_deref().unwrap()
+            ctx.kickoff.as_ref().unwrap().prompt.as_str()
         );
         assert!(!prompt.contains("固定工具规则"));
         assert!(!prompt.contains("小组旧规则"));

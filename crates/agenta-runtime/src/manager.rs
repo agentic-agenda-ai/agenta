@@ -69,6 +69,21 @@ impl ContextNotes {
     }
 }
 
+/// The daemon prepares the user-visible first turn. Display metadata lets
+/// simulated drivers reflect an existing plan without loading domain entities.
+#[derive(Debug, Clone, Default)]
+pub struct SessionKickoff {
+    pub prompt: String,
+    pub title: String,
+    pub steps: Vec<(String, &'static str)>,
+}
+
+impl From<&str> for SessionKickoff {
+    fn from(prompt: &str) -> Self {
+        Self { prompt: prompt.into(), ..Default::default() }
+    }
+}
+
 /// Everything a runtime needs to start one session.
 #[derive(Debug, Clone)]
 pub struct RuntimeContext {
@@ -76,7 +91,7 @@ pub struct RuntimeContext {
     pub agent: Agent,
     /// Pre-built first-turn prompt for a brand-new Todo session. Restarts and
     /// resumed sessions must never replay it.
-    pub kickoff: Option<String>,
+    pub kickoff: Option<SessionKickoff>,
     pub workspace: Option<Workspace>,
     pub cwd: String,
     /// Who reviews Codex approval requests. Read again on every turn so a
@@ -681,7 +696,8 @@ impl RuntimeManager {
             } else if ctx.send_initial_prompt {
                 if let Some(kickoff) = ctx
                     .kickoff
-                    .as_deref()
+                    .as_ref()
+                    .map(|kickoff| kickoff.prompt.as_str())
                     .filter(|kickoff| !kickoff.trim().is_empty())
                 {
                     let mut notice =
@@ -1809,7 +1825,7 @@ done
                 created_at: chrono::Utc::now(),
                 updated_at: chrono::Utc::now(),
             },
-            kickoff: Some(todo.clone()),
+            kickoff: Some(todo.as_str().into()),
             workspace: None,
             cwd: "/tmp/maas".into(),
             approval_reviewer: ApprovalReviewer::User,

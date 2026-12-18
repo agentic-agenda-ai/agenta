@@ -207,7 +207,7 @@ async fn scenario_01_context_isolation_matrix() {
         let mut ctx = harness.context(&id);
         ctx.agent.system_prompt = "SYSTEM_PROMPT_LAYER".to_string();
         ctx.context_notes = Some(harness.context_notes());
-        ctx.kickoff = Some("KICKOFF_TASK_BODY".to_string());
+        ctx.kickoff = Some("KICKOFF_TASK_BODY".into());
         manager.start(ctx).await.unwrap();
 
         if kind == RuntimeKind::Fake {

@@ -1,5 +1,25 @@
 use agenta_protocol::{QuestionProtocol, RuntimeCapabilities, SourceKind, Todo};
 
+pub fn kickoff(todo: &Todo, cwd: &str) -> agenta_runtime::manager::SessionKickoff {
+    use agenta_protocol::StepStatus;
+    agenta_runtime::manager::SessionKickoff {
+        prompt: todo_prompt(todo, cwd),
+        title: todo.title.clone(),
+        steps: todo
+            .plan
+            .iter()
+            .map(|step| {
+                let status = match step.status {
+                    StepStatus::Done => "completed",
+                    StepStatus::Running => "inProgress",
+                    _ => "pending",
+                };
+                (step.title.clone(), status)
+            })
+            .collect(),
+    }
+}
+
 /// Build the first message for a brand-new Todo session.
 ///
 /// Keep this in one place: Codex and ACP both need the same context, and a

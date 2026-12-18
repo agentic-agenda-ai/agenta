@@ -3564,7 +3564,7 @@ pub(crate) async fn create_scoped_session_locked(
         agent,
         kickoff: todo
             .as_ref()
-            .map(|task| crate::session_prompt::todo_prompt(task, &cwd)),
+            .map(|task| crate::session_prompt::kickoff(task, &cwd)),
         workspace,
         cwd,
         approval_reviewer,
@@ -3749,6 +3749,7 @@ async fn ensure_memory_context_notice_locked(
     Ok(())
 }
 
+#[cfg(test)]
 async fn build_session_context_notes(
     state: &AppState,
     session: &Session,
@@ -4262,7 +4263,7 @@ async fn runtime_recovery_context_with_memories(
             agent,
             kickoff: todo
                 .as_ref()
-                .map(|task| crate::session_prompt::todo_prompt(task, &cwd)),
+                .map(|task| crate::session_prompt::kickoff(task, &cwd)),
             workspace,
             cwd,
             approval_reviewer: state

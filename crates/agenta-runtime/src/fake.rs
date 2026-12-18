@@ -1,7 +1,5 @@
+use crate::manager::{composer_event, status_event, RuntimeCommand, RuntimeContext};
 use crate::RuntimeEvents;
-use crate::manager::{
-    composer_event, status_event, RuntimeCommand, RuntimeContext,
-};
 use agenta_protocol::{
     ApprovalKind, ApprovalOption, ApprovalRequest, SessionEvent, SessionEventKind, SessionStatus,
 };
@@ -151,15 +149,33 @@ pub async fn run(
         context_notes: None,
     });
 
-    if let Some(prompt) = ctx.kickoff.as_deref().filter(|_| ctx.send_initial_prompt && initial.is_none()) {
-        assistant(&tx, &session_id,
-            &format!("收到：{}。我先确认完成标准和工作目录，然后把计划拆出来。", prompt.lines().next().unwrap_or_default()));
-        let steps = vec![
-            ("确认完成标准与工作目录", "completed"),
-            ("阅读相关代码与上下文", "inProgress"),
-            ("实现改动并跑测试", "pending"),
-            ("等你验收", "pending"),
-        ];
+    if let Some(start) = ctx
+        .kickoff
+        .as_ref()
+        .filter(|_| ctx.send_initial_prompt && initial.is_none())
+    {
+        assistant(
+            &tx,
+            &session_id,
+            &format!(
+                "收到：{}。我先确认完成标准和工作目录，然后把计划拆出来。",
+                start.title
+            ),
+        );
+        let steps = if start.steps.is_empty() {
+            vec![
+                ("确认完成标准与工作目录", "completed"),
+                ("阅读相关代码与上下文", "inProgress"),
+                ("实现改动并跑测试", "pending"),
+                ("等你验收", "pending"),
+            ]
+        } else {
+            start
+                .steps
+                .iter()
+                .map(|(title, status)| (title.as_str(), *status))
+                .collect()
+        };
         plan(&tx, &session_id, &steps);
         tool_started(
             &tx,
@@ -223,10 +239,25 @@ pub async fn run(
         };
         let Some(command) = command else { break };
         match command {
-            RuntimeCommand::Send { text, attachments, queue_id, event_data, .. } => {
+            RuntimeCommand::Send {
+                text,
+                attachments,
+                queue_id,
+                event_data,
+                ..
+            } => {
                 if record_user {
                     tx.begin_send();
-                    emit(&tx, crate::manager::user_message_event_with_data(&session_id, &text, &attachments, queue_id.as_deref(), event_data.as_ref()));
+                    emit(
+                        &tx,
+                        crate::manager::user_message_event_with_data(
+                            &session_id,
+                            &text,
+                            &attachments,
+                            queue_id.as_deref(),
+                            event_data.as_ref(),
+                        ),
+                    );
                 }
                 emit(&tx, status_event(&session_id, SessionStatus::Running));
                 let mut turn = SessionEvent::new(&session_id, 0, SessionEventKind::TurnStarted);

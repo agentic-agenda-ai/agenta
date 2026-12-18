@@ -7,8 +7,8 @@ import type { TodoStatus } from "./TodoStatus";
 /**
  * Only the current task and the session's already-authorized execution address.
  */
-export type TodoContext = { recentAnsweredQuestions: Array<AnsweredQuestionSummary>, sessionId: string, todoId: string, title: string, description: string, doneWhen: string, status: TodoStatus, needsMeReason: string | null, dueAt: string | null, progress: number, progressReport?: TodoProgressReport | null, assignmentProgress?: TodoProgressReport | null, updatedAt: string, agentId: string, groupId: string | null, groupName?: string | null, groupRules?: Array<string> | null, memberDuty?: string | null, groupMembers?: Array<string> | null, 
+export type TodoContext = { sessionId: string, todoId: string, title: string, description: string, doneWhen: string, status: TodoStatus, needsMeReason: string | null, dueAt: string | null, progress: number, progressReport?: TodoProgressReport | null, assignmentProgress?: TodoProgressReport | null, updatedAt: string, agentId: string, groupId: string | null, groupName?: string | null, groupRules?: Array<string> | null, memberDuty?: string | null, groupMembers?: Array<string> | null, 
 /**
  * Lead-only member defaults in groupMembers order.
  */
-groupMemberDetails?: Array<GroupMemberDetail> | null, workspaceId: string | null, cwd: string | null, };
+groupMemberDetails?: Array<GroupMemberDetail> | null, workspaceId: string | null, cwd: string | null, recentAnsweredQuestions: Array<AnsweredQuestionSummary>, };
