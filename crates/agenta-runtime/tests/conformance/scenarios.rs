@@ -211,7 +211,10 @@ async fn scenario_01_context_isolation_matrix() {
         manager.start(ctx).await.unwrap();
 
         if kind == RuntimeKind::Fake {
+            let request=events.wait_kind(SessionEventKind::ApprovalRequested).await;
             events.wait_status("waiting_approval").await;
+            manager.approve(&id,event_data(&request)["id"].as_str().unwrap().into(),"decline".into(),None).await.unwrap();
+            events.wait_status("waiting_input").await;
             assert!(events.seen.iter().any(|e| e.kind==SessionEventKind::Notice &&
                 e.text.as_deref().is_some_and(|text|text.contains("KICKOFF_TASK_BODY"))));
         } else {

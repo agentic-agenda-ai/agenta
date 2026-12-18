@@ -1035,7 +1035,7 @@ impl RuntimeManager {
         let sessions = self.sessions.read().await;
         sessions
             .get(session_id)
-            .map(|handle| !handle.events.retired() && !handle.join.is_finished())
+            .map(|handle| !handle.events.retired() && !handle.tx.is_closed() && !handle.join.is_finished())
             .unwrap_or(false)
     }
 
