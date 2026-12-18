@@ -2273,12 +2273,6 @@ pub struct Delegation {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub last_message: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable)]
-    pub last_reply_at: Option<DateTime<Utc>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable, type = "number | null")]
-    pub last_reply_seq: Option<i64>,
     /// More text from the same reply is available via a targeted check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
@@ -2311,6 +2305,12 @@ pub struct Delegation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub reused_session: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub last_reply_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable, type = "number | null")]
+    pub last_reply_seq: Option<i64>,
 }
 
 /// Where an outbound message is going. The destination decides which
@@ -2448,7 +2448,7 @@ pub struct CheckDelegationsParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub scope: Option<DelegationScope>,
-    /// Maximum closed items in recent or all, never limits open work.
+    // Maximum closed items in recent or all, never limits open work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub limit: Option<u32>,
