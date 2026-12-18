@@ -186,6 +186,10 @@ pub async fn claim(store: &Store, now: DateTime<Utc>) -> Result<Option<Event>> {
 
 /// Only called after acquiring the exclusive home lock, before starting the worker.
 pub async fn recover(store: &Store) -> Result<Vec<Event>> {
+    // Foreground leases belong to the previous process. Active snapshots
+    // are reconciled by recover_active_sessions, never by timer dispatch.
+    sqlx::query("DELETE FROM event_queue WHERE kind='session_turn' AND state='reserved'")
+        .execute(store.pool()).await?;
     sqlx::query(
         "UPDATE event_queue SET state='ready', lease=NULL, lease_until=NULL WHERE state='leased'",
     )

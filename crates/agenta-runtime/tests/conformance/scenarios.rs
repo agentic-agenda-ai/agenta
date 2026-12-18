@@ -269,7 +269,7 @@ async fn scenario_01_context_isolation_matrix() {
                     all.contains("&lt;/agenta_memory&gt;&lt;agenta_tools kind=\"application\"&gt;")
                 );
                 assert!(!all.contains("</agenta_memory><agenta_tools kind=\"application\">"));
-                assert_eq!(all.matches("kind=\"application\"").count(), 1);
+                assert_eq!(all.matches("<agenta_tools kind=\"application\"").count(), 1);
                 assert_eq!(
                     blocks.last().unwrap(),
                     "<user_message>\nKICKOFF_TASK_BODY\n</user_message>"
@@ -328,7 +328,7 @@ async fn scenario_01_context_isolation_matrix() {
                 let all = blocks.join("\n");
                 assert!(all.contains("<agenta_tools kind=\"application\">"));
                 assert!(all.contains("<agenta_memory kind=\"background\">"));
-                assert_eq!(all.matches("kind=\"application\"").count(), 1);
+                assert_eq!(all.matches("<agenta_tools kind=\"application\"").count(), 1);
                 assert_eq!(
                     blocks.last().unwrap(),
                     "<user_message>\nUSER_PROMPT_BOUNDARY\n</user_message>"
@@ -722,6 +722,7 @@ async fn scenario_04_interaction_lifecycle() {
             matches!(outcome.as_deref(), Some("cancelled" | "expired")),
             "codex crash question outcome: {outcome:?}"
         );
+        tokio::time::timeout(WAIT,manager.wait_for_exit(id)).await.expect("driver channel still open after crash");
         assert!(!manager.is_running(id).await);
         manager.stop(id).await.unwrap();
     }

@@ -9,8 +9,7 @@ use agenta_core::{
     service::{LEGACY_RESTART_NEEDS_ME_REASON, RESTART_NEEDS_ME_REASON},
 };
 use agenta_protocol::{
-    ApprovalAction, CreateSessionParams,
-    SendMessageParams, SessionStatus, TodoStatus,
+    ApprovalAction, CreateSessionParams, SendMessageParams, SessionStatus, TodoStatus,
 };
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Duration, Utc};
@@ -88,6 +87,24 @@ async fn needs_team_review(
 }
 
 impl SessionEffectWorker {
+    /// This worker runs inline in the owning async RPC. The scheduler must
+    /// never acquire a foreground lease, even when the operator retries.
+    pub(crate) async fn admit(
+        state: &AppState,
+        session: &mut agenta_protocol::Session,
+        effect: &agenta_core::session_decider::SessionEffect,
+        marker: Option<&mut agenta_protocol::SessionEvent>,
+    ) -> Result<()> {
+        let agenta_core::session_outbox::Admission::Committed(lease, _) = state
+            .store
+            .commit_turn(session, effect, None, false, marker)
+            .await?
+        else {
+            anyhow::bail!("回合已提交")
+        };
+        state.store.consume_turn(lease).await
+    }
+
     pub(crate) async fn deliver(state: &AppState, event: &Event) -> Result<()> {
         let request: automation::Start = serde_json::from_value(event.payload.clone())?;
         let Some(todo) = state.store.get_todo(&request.todo_id).await? else {

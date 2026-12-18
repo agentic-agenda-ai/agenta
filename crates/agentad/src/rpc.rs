@@ -2562,12 +2562,12 @@ async fn admit_turn_locked(
     } else {
         SessionCommand::StartOrSendTurn { at, automatic: automatic_resume }
     };
-    SessionDecider::apply(&mut starting, command).map_err(|e| conflict(e.0))?;
+    let effect=SessionDecider::admit(&mut starting, command).map_err(|e| conflict(e.0))?;
     let save = if let Some(restart_seq) = restart_seq {
         // Persist admission and the attempt together, before contacting the runtime.
-        record_restart_phase_locked(state, &mut starting, restart_seq, "continuing", None).await
+        record_restart_with_effect(state, &mut starting, restart_seq, "continuing", None, Some(&effect)).await
     } else {
-        state.store.save_session(&starting).await.map(|()| {
+        crate::session_effects::SessionEffectWorker::admit(state, &mut starting, &effect, None).await.map(|()| {
             state.broadcast(ServerEvent::SessionUpserted {
                 session: starting.clone(),
             });
@@ -2905,6 +2905,17 @@ async fn record_restart_phase_locked(
     phase: &str,
     error: Option<&str>,
 ) -> Result<(), RpcError> {
+    record_restart_with_effect(state,session,restart_seq,phase,error,None).await
+}
+
+async fn record_restart_with_effect(
+    state: &AppState,
+    session: &mut Session,
+    restart_seq: i64,
+    phase: &str,
+    error: Option<&str>,
+    effect: Option<&agenta_core::session_decider::SessionEffect>,
+) -> Result<(), RpcError> {
     let mut event = SessionEvent::new(&session.id, 0, SessionEventKind::Notice);
     event.text = Some(
         match phase {
@@ -2925,11 +2936,11 @@ async fn record_restart_phase_locked(
     if matches!(phase, "continuing" | "continuationFailed") {
         network_recovery::label_phase(state, &mut event, restart_seq, phase, error).await?;
     }
-    state
-        .store
-        .save_session_with_event(session, &mut event)
-        .await
-        .map_err(internal)?;
+    if let Some(effect)=effect {
+        crate::session_effects::SessionEffectWorker::admit(state,session,effect,Some(&mut event)).await.map_err(internal)?;
+    }else{
+        state.store.save_session_with_event(session,&mut event).await.map_err(internal)?;
+    }
     state.broadcast(ServerEvent::SessionEvent { event });
     state.broadcast(ServerEvent::SessionUpserted {
         session: session.clone(),
@@ -2992,8 +3003,8 @@ async fn restore_restarted_session(
             return Ok(());
         }
         conversation_queue::ensure_no_delivery(state, &session.id).await?;
-        SessionDecider::apply(&mut session, SessionCommand::StartOrSendTurn { at:Utc::now(), automatic:true }).map_err(internal)?;
-        record_restart_phase_locked(state, &mut session, restart_seq, "restoring", None).await?;
+        let effect=SessionDecider::admit(&mut session, SessionCommand::StartOrSendTurn { at:Utc::now(), automatic:true }).map_err(internal)?;
+        record_restart_with_effect(state, &mut session, restart_seq, "restoring", None,Some(&effect)).await?;
         match Box::pin(runtime_recovery_context(state, &session)).await {
             Ok(ctx) => state
                 .runtime_manager
@@ -3418,7 +3429,7 @@ pub(crate) async fn create_scoped_session_locked(
         reasoning_effort: resolved_reasoning_effort.clone(),
         codex_options: session_codex_options.clone(),
         acp_options: params.acp_options.clone(),
-        status: SessionStatus::Starting,
+        status: SessionStatus::WaitingInput,
         title,
         native_session_id: None,
         turn_id: None,
@@ -3436,6 +3447,7 @@ pub(crate) async fn create_scoped_session_locked(
         assignment_history: Vec::new(),
         default_approval_reviewer: agent.approval_reviewer,
     };
+    let effect=SessionDecider::admit(&mut session,SessionCommand::Create).map_err(internal)?;
     let has_custom_initial_prompt = params
         .initial_prompt
         .as_deref()
@@ -3465,41 +3477,24 @@ pub(crate) async fn create_scoped_session_locked(
         .map_err(internal)?;
     // Only the transaction winner can hand the initial prompt to the runtime.
     // If the daemon exits after committing, startup recovery exposes the interrupted session.
-    let saved = if inherited_project_group {
-        state
-            .store
-            .save_session_with_project_group(&session, request.as_ref())
-            .await
-            .map(|updated| {
-                if let Some(updated) = updated {
-                    state.broadcast(ServerEvent::TodoUpserted { todo: updated.clone() });
-                    todo = Some(updated);
-                    None
-                } else {
-                    request.as_ref()
-                }
-            })
-    } else {
-        match &request {
-            Some(request) => state
-                .store
-                .save_created("session", request, &session.id, &session)
-                .await
-                .map(|inserted| (!inserted).then_some(request)),
-            None => state.store.save_session(&session).await.map(|()| None),
+    use agenta_core::session_outbox::Admission;
+    let lease = match state.store.commit_turn(&mut session,&effect,request.as_ref(),inherited_project_group,None).await {
+        Ok(Admission::Committed(lease,updated))=>{
+            if let Some(updated)=updated {
+                state.broadcast(ServerEvent::TodoUpserted {todo:updated.clone()});
+                todo=Some(updated);
+            }
+            lease
         }
-    };
-    match saved {
-        Ok(None) => {}
-        Ok(Some(request)) => {
+        Ok(Admission::Replay)=>{
             attachments::remove_turn(&staged).await;
-            return created_object(state, "session", request).await;
+            return created_object(state,"session",request.as_ref().ok_or_else(||conflict("会话已创建"))?).await;
         }
-        Err(error) => {
+        Err(error)=>{
             attachments::remove_turn(&staged).await;
             return Err(internal(error));
         }
-    }
+    };
     if let Some(todo) = todo.as_ref().filter(|_| explicit_agent) {
         service::record_session_choice(&state.store, &session, todo).await.map_err(internal)?;
     }
@@ -3548,7 +3543,11 @@ pub(crate) async fn create_scoped_session_locked(
         runtime_env,
     };
     crate::conversation_checkpoints::begin(state, &session).await;
-    if let Err(error) = state.runtime_manager.start(context).await {
+    let start = async {
+        state.store.consume_turn(lease).await?;
+        state.runtime_manager.start(context).await
+    };
+    if let Err(error) = start.await {
         crate::conversation_checkpoints::discard(&session.id);
         attachments::remove_turn(&staged).await;
         let mut failed = session.clone();

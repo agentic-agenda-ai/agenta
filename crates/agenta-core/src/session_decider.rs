@@ -85,6 +85,8 @@ pub enum SessionCommand<'a> {
     },
     ApplyRuntimeEvent(&'a SessionEvent),
     InterruptTurn,
+    RestoreStatus(SessionStatus),
+    Create,
     DetachOnTodoDelete(DateTime<Utc>),
     Archive,
     RestoreIdle,
@@ -106,8 +108,44 @@ pub struct SessionDecision<'a> {
     pub outbox_effects: Vec<SessionEffect>,
 }
 
+fn turn_effect(
+    session: &Session,
+    previous: Option<SessionStatus>,
+    operation: &str,
+) -> SessionEffect {
+    SessionEffect {
+        key: format!(
+            "session-turn:{}:{}",
+            session.id,
+            session.updated_at.to_rfc3339()
+        ),
+        target: format!("session:{}", session.id),
+        payload: json!({"operation":operation,"previous":previous}),
+    }
+}
+
 pub struct SessionDecider;
 impl SessionDecider {
+    pub fn admit(
+        session: &mut Session,
+        cmd: SessionCommand<'_>,
+    ) -> Result<SessionEffect, DomainError> {
+        let mut result = Self::decide(
+            &SessionAggregate {
+                session,
+                todo: None,
+            },
+            cmd,
+            &session.runtime.capabilities(),
+        )?;
+        let effect = result
+            .outbox_effects
+            .pop()
+            .ok_or(DomainError("缺少回合意图"))?;
+        *session = result.updated_session;
+        Ok(effect)
+    }
+
     pub fn apply(session: &mut Session, command: SessionCommand<'_>) -> Result<(), DomainError> {
         let result = Self::decide(
             &SessionAggregate {
@@ -134,6 +172,13 @@ impl SessionDecider {
             SessionStatus::Starting | SessionStatus::Running | SessionStatus::WaitingApproval
         );
         match cmd {
+            Create => {
+                s.status = SessionStatus::Starting;
+                effects.push(turn_effect(&s, None, "create"));
+            }
+            RestoreStatus(status) => {
+                s.status = status;
+            }
             StartOrSendTurn { at, automatic } | ResumeTurn { at, automatic, .. } => {
                 if s.status == SessionStatus::Archived {
                     return Err(DomainError("会话已归档"));
@@ -151,6 +196,15 @@ impl SessionDecider {
                 }
                 s.status = SessionStatus::Starting;
                 s.updated_at = at;
+                effects.push(turn_effect(
+                    &s,
+                    Some(snapshot.session.status),
+                    if matches!(cmd, ResumeTurn { .. }) {
+                        "resume"
+                    } else {
+                        "send"
+                    },
+                ));
                 if !automatic {
                     s.last_turn_at = Some(s.last_turn_at.map_or(at, |prev| prev.max(at)));
                 }

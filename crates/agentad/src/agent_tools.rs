@@ -1525,7 +1525,7 @@ async fn reuse_member_session(
         restored.title = backup.title.clone();
         restored.last_turn_outcome = backup.last_turn_outcome;
         restored.unread = backup.unread;
-        restored.status = backup.status;
+        agenta_core::session_decider::SessionDecider::apply(&mut restored, agenta_core::session_decider::SessionCommand::RestoreStatus(backup.status)).map_err(internal)?;
         restored.updated_at = backup.updated_at;
         state.store.save_session(&restored).await.map_err(internal)?;
         state.broadcast(ServerEvent::SessionUpserted { session: restored });

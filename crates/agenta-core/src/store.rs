@@ -734,32 +734,6 @@ impl Store {
         self.put("session", &session.id, session).await
     }
 
-    /// Pin a project-derived group when an unassigned Todo is first launched.
-    /// Callback authorization can then compare the saved assignment to the
-    /// session even if the project default changes while the session is open.
-    pub async fn save_session_with_project_group(
-        &self,
-        session: &Session,
-        request: Option<&CreateRequest>,
-    ) -> Result<Option<Todo>> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if let Some(request) = request {
-            if !Self::reserve_creation(&mut tx, "session", request, &session.id).await? {
-                tx.commit().await?;
-                return Ok(None);
-            }
-        }
-        let id = session.todo_id.as_deref().context("会话缺少 Todo")?;
-        let mut todo = Self::get_todo_on(&mut *tx, id).await?.context("Todo 不存在")?;
-        ensure!(todo.group_id.is_none() && !todo.assignee_is_explicit, "Todo 分配已变更");
-        todo.group_id.clone_from(&session.group_id);
-        todo.updated_at = Utc::now();
-        Self::save_todo_on(&mut tx, &todo).await?;
-        Self::put_on(&mut *tx, "session", &session.id, session).await?;
-        tx.commit().await?;
-        Ok(Some(todo))
-    }
-
     pub async fn session_approval_reviewer(&self, session: &Session) -> Result<ApprovalReviewer> {
         if let Some(preset) = session
             .codex_options
