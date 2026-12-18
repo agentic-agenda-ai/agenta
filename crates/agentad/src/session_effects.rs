@@ -9,7 +9,7 @@ use agenta_core::{
     service::{LEGACY_RESTART_NEEDS_ME_REASON, RESTART_NEEDS_ME_REASON},
 };
 use agenta_protocol::{
-    ApprovalAction, BackgroundLaunchWindow, BackgroundLimits, CreateSessionParams,
+    ApprovalAction, CreateSessionParams,
     SendMessageParams, SessionStatus, TodoStatus,
 };
 use anyhow::{anyhow, Result};

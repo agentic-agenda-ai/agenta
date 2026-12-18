@@ -1485,3 +1485,111 @@ async fn deferred_timer_keeps_its_place_while_answer_waits_for_resume_and_depend
     consumer.abort();
     cleanup(state).await;
 }
+
+#[tokio::test]
+async fn failed_question_origin_gets_the_answer_once_or_a_visible_retry() {
+    for block in [false, true] {
+        let (state, events) = fixture_with_events().await;
+        let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+        let mut updates = state.broadcast_tx.subscribe();
+        let todo = start_todo(&state).await;
+        let mut origin = idle_session(&state, &mut updates, &todo, "First turn").await;
+        let request = dispatch(
+            &state,
+            "session.askUser",
+            Some(json!({
+                "sessionId":origin.id,"question":"Which release?"
+            })),
+        )
+        .await
+        .unwrap();
+        let id = request["id"].as_str().unwrap();
+        let key = format!("question:{id}");
+        let original_runtime = origin.runtime;
+        state.runtime_manager.stop(&origin.id).await.unwrap();
+        origin.status = SessionStatus::Failed;
+        origin.turn_id = None;
+        origin.native_session_id = None;
+        if block {
+            origin.runtime = RuntimeKind::Codex;
+        }
+        state.store.save_session(&origin).await.unwrap();
+        dispatch(
+            &state,
+            "approval.resolve",
+            Some(json!({"id":id,"decision":"answer","feedback":"Use release 71"})),
+        )
+        .await
+        .unwrap();
+        let mut held = saved_todo(&state, &todo).await;
+        held.status = TodoStatus::NeedsMe;
+        held.needs_me_reason = Some(agenta_core::service::SESSION_FAILED_REASON.into());
+        state.store.save_todo(&held).await.unwrap();
+        assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+        if block {
+            assert_eq!(delivery(&state, &key).await.0, "failed");
+            let timeline = state.store.list_events(&origin.id, None).await.unwrap();
+            let notice = timeline
+                .iter()
+                .filter(|e| e.kind == SessionEventKind::Notice)
+                .find_map(|e| e.data.as_ref()?.get("undeliveredQuestionAnswer"))
+                .unwrap();
+            assert_eq!(notice["actionId"], id);
+            assert_eq!(notice["answer"], "Use release 71");
+            assert!(notice["error"].as_str().unwrap().contains("运行时标识"));
+            let mut restored = state.store.get_session(&origin.id).await.unwrap().unwrap();
+            restored.runtime = original_runtime;
+            state.store.save_session(&restored).await.unwrap();
+            let context = dispatch(
+                &state,
+                "session.getTodoContext",
+                Some(json!({"sessionId":origin.id})),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                context["recentAnsweredQuestions"][0]["deliveryState"],
+                "failed"
+            );
+            held.needs_me_reason = Some(agenta_core::answers::LEGACY_HOLD.into());
+            state.store.save_todo(&held).await.unwrap();
+            Box::pin(dispatch(
+                &state,
+                "session.resume",
+                Some(json!({"sessionId":origin.id})),
+            ))
+            .await
+            .unwrap();
+        }
+        wait_for_callback(&mut updates, &origin, "Use release 71").await;
+        assert_eq!(delivery(&state, &key).await.0, "done");
+        assert!(!scheduler::deliver_next_for_test(&state).await.unwrap());
+        assert_ne!(saved_todo(&state, &todo).await.status, TodoStatus::NeedsMe);
+        let context = dispatch(
+            &state,
+            "session.getTodoContext",
+            Some(json!({"sessionId":origin.id})),
+        )
+        .await
+        .unwrap();
+        let qa = &context["recentAnsweredQuestions"][0];
+        assert_eq!(qa["answer"], "Use release 71");
+        assert_eq!(qa["deliveryState"], "delivered");
+        assert!(
+            agenta_core::answers::recent(&state.store, &todo.id, Some(&origin.id), true)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let events = state.store.list_events(&origin.id, None).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| agenta_core::answers::carries_answer(e))
+                .count(),
+            1
+        );
+        consumer.abort();
+        cleanup(state).await;
+    }
+}

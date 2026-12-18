@@ -985,7 +985,7 @@ async fn scenario_05_permission_switch_matrix() {
         let err = manager
             .start_permission_switch(ctx, "accept-edits".to_string())
             .await
-            .unwrap_err();
+            .err().expect("switch without native thread");
         assert!(format!("{err:#}").contains("原生 ID"), "{err:#}");
     }
 
