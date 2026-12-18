@@ -2836,6 +2836,10 @@ pub enum DshPermissionMode {
     Default,
     AcceptEdits,
     FullAccess,
+    // Native DSH launch presets are distinct from legacy ACP mode ids.
+    ReadOnly,
+    WorkspaceWrite,
+    DangerFullAccess,
 }
 
 impl DshPermissionMode {
@@ -2844,6 +2848,9 @@ impl DshPermissionMode {
             Self::Default => "default",
             Self::AcceptEdits => "accept-edits",
             Self::FullAccess => "full-access",
+            Self::ReadOnly => "read-only",
+            Self::WorkspaceWrite => "workspace-write",
+            Self::DangerFullAccess => "danger-full-access",
         }
     }
 }
