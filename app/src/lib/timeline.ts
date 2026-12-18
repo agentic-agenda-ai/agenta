@@ -941,6 +941,7 @@ export const agentaOutcomeLabels = {
   sending: "发送中",
   unconfirmed: "发送状态未确认",
   empty: "暂无分工",
+  settled: "无未结案分工",
   missing: "未找到分工",
 };
 
@@ -1003,7 +1004,20 @@ function assignmentSubject(agent: unknown, title: unknown) {
 
 // Match the bridge's receipt headers only. The rest can contain arbitrary member replies,
 // paths and quoted instructions, including words such as "失败" and "已排队".
-const assignmentHeader = /^- \[(?:[未已]采纳|已取消|组长接管|\S+ \d+%)\] (.+?) · ([^·\r\n]+?)(?: · (?:assignment_id=|Todo ID: )(\S+))?$/gm;
+// Closed history rows may append a timestamp and/or cancellation reason after the id.
+const assignmentHeader = /^- \[(?:[未已]采纳|已取消|组长接管|\S+ \d+%)\] (.+?) · ([^·\r\n]+?)(?: · (?:assignment_id=|Todo ID: )(\S+)(?: · [^\r\n]+)?)?$/gm;
+const settledHistoryDetail = /^当前没有未结案分工\s*[（(](?:另有\s*)?([^；;。）)\r\n]+)/;
+
+function settledHistoryTotal(receipt: string) {
+  const detail = receipt.match(settledHistoryDetail)?.[1];
+  if (!detail) return 0;
+  let total = 0;
+  for (const [, count] of detail.matchAll(/(\d+)\s*项/g)) {
+    const value = Number(count);
+    if (Number.isSafeInteger(value)) total += value;
+  }
+  return total;
+}
 const steerHeaders = [
   ["paused", /^(.+?) 的会话已中断，队列保持暂停/],
   ["paused", /^(.+?) 的消息队列已暂停。/],
@@ -1035,6 +1049,10 @@ function describeAgentaTool(tool: ToolEntry, label: string, assignments: Map<str
         tool.title = assignmentSubject(agent ?? created?.[1] ?? args.agent, args.title ?? title);
       } else if (receipt.startsWith("当前 Todo 还没有成员分工。")) {
         action.outcome = "empty";
+      } else if (receipt.startsWith("当前没有未结案分工")) {
+        action.outcome = "settled";
+        const total = settledHistoryTotal(receipt);
+        if (total > 0) tool.title = t("{0} 项历史已结案", total);
       } else if (receipt.startsWith("未找到这项分工，")) {
         action.outcome = "missing";
       } else {

@@ -301,6 +301,107 @@ test("checks use the returned assignments and never treat member text or session
   assert.match(transcript([done("check_delegations", "当前 Todo 还没有成员分工。")], "waiting_input"), /暂无分工/);
 });
 
+test("settled checks collapse history to an accurate count without exposing the receipt", () => {
+  const receipt = "当前没有未结案分工（另有 66 项已采纳、4 项组长接管；如需回看历史请传 scope=\"recent\"，或指定 assignment_id 查看单条详情）。";
+  const [tool] = buildTimeline([done("check_delegations", receipt)], "inline");
+  assert.equal(tool.agenta.label, "检查分工");
+  assert.equal(tool.agenta.outcome, "settled");
+  assert.equal(tool.title, "70 项历史已结案");
+  const html = transcript([done("check_delegations", receipt)], "waiting_input");
+  assert.match(html, /检查分工[\s\S]*70 项历史已结案[\s\S]*无未结案分工/);
+  assert.doesNotMatch(html, /70 项分工|66 项|4 项|组长接管|scope|recent|assignment_id|如需回看/);
+
+  const mixed = "当前没有未结案分工（另有 66 项已采纳、2 项已取消、4 项组长接管、1 项旧版已结案；如需回看历史请传 scope=\"recent\"，或指定 assignment_id 查看单条详情）。";
+  const [all] = buildTimeline([done("check_delegations", mixed)], "inline");
+  assert.equal(all.title, "73 项历史已结案");
+  const [bare] = buildTimeline([done("check_delegations", "当前没有未结案分工。")], "inline");
+  assert.equal(bare.agenta.outcome, "settled");
+  assert.equal(bare.title, "");
+});
+
+test("single-line closed history rows stay addressable without leaking timestamps or reasons", () => {
+  const closed = [
+    "- [已采纳] 核验回归用例 · Agenta 质量 · assignment_id=" + assignment + " · 2026-12-17 15:22",
+    "- [已取消] 清理临时脚本 · 设计员 · assignment_id=closed-cancelled · 2026-12-16 09:05 · 原因：模型持续满载",
+    "- [组长接管] 接管检查 · 测试员 · assignment_id=closed-taken · 2026-12-15 08:00（含此前 2 轮历史）",
+    "- [已取消] 调试 token=private · agent-123 · assignment_id=private-id · 2026-12-14 07:00 · 原因：/Users/private",
+  ].join("\n");
+  const [check, accepted, cancelled, taken, hidden] = buildTimeline([
+    done("check_delegations", closed),
+    { kind: "turn_completed" }, { kind: "turn_started" },
+    start("accept_delegation", { assignment_id: assignment }, "accept-first"),
+    start("cancel_delegation", { assignment_id: "closed-cancelled" }, "cancel-first"),
+    start("cancel_delegation", { assignment_id: "closed-taken" }, "cancel-second"),
+    start("accept_delegation", { assignment_id: "private-id" }, "accept-private"),
+  ], "inline");
+  assert.equal(check.title, "4 项分工");
+  assert.equal(check.agenta.outcome, undefined);
+  assert.equal(accepted.title, "Agenta 质量 · 核验回归用例");
+  assert.equal(cancelled.title, "设计员 · 清理临时脚本");
+  assert.equal(taken.title, "测试员 · 接管检查");
+  assert.equal(hidden.title, "");
+  const html = transcript([done("check_delegations", closed)], "waiting_input");
+  assert.match(html, /检查分工[\s\S]*4 项分工/);
+  assert.doesNotMatch(html, /2026-12-1|原因|模型持续满载|含此前|assignment_id|closed-cancelled|closed-taken|private|token=|b0000000/);
+
+  const [single] = buildTimeline([done("check_delegations", closed.split("\n")[0])], "inline");
+  assert.equal(single.title, "Agenta 质量 · 核验回归用例");
+});
+
+test("legacy 70-row delegation lists keep their original count and id mapping", () => {
+  const legacy = Array.from({ length: 70 }, (_, index) =>
+    `- [已采纳] 历史任务 ${index + 1} · 成员 ${index + 1} · assignment_id=legacy-${index + 1}`).join("\n");
+  const [check] = buildTimeline([done("check_delegations", legacy)], "inline");
+  assert.equal(check.agenta.outcome, undefined);
+  assert.equal(check.title, "70 项分工");
+  const html = transcript([done("check_delegations", legacy)], "waiting_input");
+  assert.match(html, /检查分工[\s\S]*70 项分工/);
+  assert.doesNotMatch(html, /历史任务|assignment_id|legacy-1|无未结案分工/);
+  const [, follow] = buildTimeline([
+    done("check_delegations", legacy),
+    start("accept_delegation", { assignment_id: "legacy-70" }),
+  ], "inline");
+  assert.equal(follow.title, "成员 70 · 历史任务 70");
+  const history = "- [已采纳] 复核发布 · Agenta 质量（含此前 2 轮历史分工） · assignment_id=legacy-history";
+  const [, followHistory] = buildTimeline([
+    done("check_delegations", history),
+    start("accept_delegation", { assignment_id: "legacy-history" }),
+  ], "inline");
+  assert.ok(followHistory.title.endsWith(" · 复核发布"));
+});
+
+test("open lists with hidden closed history count only the visible assignments", () => {
+  const receipt = header + "\n  会话：running\n" +
+    "- [未采纳] 核实设计 · 设计员 · assignment_id=open-second\n  会话：waiting_input\n" +
+    "另有 66 项已采纳、4 项组长接管 未展开（传 scope=\"recent\" 查看最近历史，或指定 assignment_id 查单条详情）。";
+  const [tool] = buildTimeline([done("check_delegations", receipt)], "inline");
+  assert.equal(tool.title, "2 项分工");
+  assert.equal(tool.agenta.outcome, undefined);
+  const html = transcript([done("check_delegations", receipt)], "waiting_input");
+  assert.match(html, /检查分工[\s\S]*2 项分工/);
+  assert.doesNotMatch(html, /70 项|66 项|组长接管|未展开|scope|assignment_id/);
+
+  const [single] = buildTimeline([done("check_delegations", header + "\n  会话：running\n" +
+    "另有 66 项已采纳、4 项组长接管 未展开（传 scope=\"recent\" 查看最近历史，或指定 assignment_id 查单条详情）。")], "inline");
+  assert.equal(single.title, "Agenta 质量 · 核验回归用例");
+});
+
+test("settled assignment outcome and history count have English translations", () => {
+  const en = JSON.parse(readFileSync(new URL("../src/lib/messages.en.json", import.meta.url), "utf8"));
+  for (const key of ["无未结案分工", "{0} 项历史已结案"]) {
+    assert.ok(en[key], `missing English translation for ${key}`);
+  }
+  globalThis.__agentaTestLanguage = "en";
+  try {
+    const settled = "当前没有未结案分工（另有 66 项已采纳、4 项组长接管；如需回看历史请传 scope=\"recent\"，或指定 assignment_id 查看单条详情）。";
+    const html = transcript([done("check_delegations", settled)], "waiting_input");
+    assert.match(html, /Check assignments[\s\S]*70 closed in history[\s\S]*No open assignments/);
+    assert.doesNotMatch(html, /无未结案分工|项历史已结案|70 项分工|assignment_id/);
+  } finally {
+    delete globalThis.__agentaTestLanguage;
+  }
+});
+
 test("guidance reflects each bridge receipt without implying delivery or exposing the instructions", () => {
   const begin = start("steer_delegation", { assignment_id: assignment, message: "私有说明，已排队" });
   for (const [reply, state] of [

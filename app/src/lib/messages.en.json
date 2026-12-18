@@ -2444,6 +2444,8 @@
   "队列已暂停": "Queue paused",
   "发送状态未确认": "Sending status unconfirmed",
   "暂无分工": "No assignments yet",
+  "无未结案分工": "No open assignments",
+  "{0} 项历史已结案": "{0} closed in history",
   "未找到分工": "Assignment not found",
   "调用完成": "Call completed",
   "工具回执": "Tool response",

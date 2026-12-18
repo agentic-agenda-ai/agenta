@@ -2744,6 +2744,23 @@ async function run() {
     await click(openedTabs, "Project transcript");
     await shows(".transcript-rows", "请按 加粗 和 inline_code 检查");
     log("CONV-SKILL-TRANSCRIPT");
+    await page(() => {
+      const fixture = window.fixture;
+      fixture.event("user_message", {}, { text: "查看分工" }, false);
+      fixture.event("tool_completed", {
+        itemId: "settled-delegations",
+        result: { content: [{ type: "text", text: '当前没有未结案分工（另有 66 项已采纳、4 项组长接管；如需回看历史请传 scope="recent"，或指定 assignment_id 查看单条详情）。' }] },
+      }, { tool: "agenta/check_delegations", title: "check_delegations", status: "completed" }, false);
+      fixture.resyncHistory();
+    });
+    await shows(".transcript-rows", "无未结案分工");
+    assert.ok(await page(() => {
+      const subject = [...document.querySelectorAll(".transcript-milestone-subject")]
+        .find(node => node.textContent === "70 项历史已结案");
+      return subject?.clientWidth > 0 && subject.scrollWidth <= subject.clientWidth + 1 &&
+        !subject.parentElement.innerText.includes("assignment_id");
+    }));
+    log("CONV-DELEGATIONS-SETTLED");
     const legacyHandoff = "This session was recorded with model `gpt-before` but is resuming with `gpt-after`. "
       + "Consider switching back to `gpt-before` as it may affect Codex performance.";
     const warning = legacyHandoff + " Check the runtime configuration.";
