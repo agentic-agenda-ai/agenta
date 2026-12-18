@@ -1,4 +1,4 @@
-import { artifactLabel, disambiguateArtifactLabels } from "../../lib/conversation-artifacts";
+import { artifactKey, artifactLabel, disambiguateArtifactLabels } from "../../lib/conversation-artifacts";
 import {
   CircleCheckIcon,
   CircleXIcon,
@@ -233,6 +233,7 @@ export function ChatTabStrip({
             const key = keys[position];
             const selected = key === selectedKey;
             const label = labelFor(tab);
+            const hint = tab.kind === "artifact" ? hints.get(artifactKey(tab.artifact)) : undefined;
             const primary = tab.kind === "session" && tab.sessionId === initialSessionId;
             const closable = canCloseTab
               ? canCloseTab(tab)
@@ -398,7 +399,10 @@ export function ChatTabStrip({
                         <MessageSquareIcon className="conversation-tab-icon" />
                       )}
                     </span>
-                    <span className="conversation-tab-label">{label}</span>
+                    <span className="conversation-tab-label">{tab.kind === "artifact" ? tab.artifact.title : label}</span>
+                    {hint && <small className="artifact-tab-hint">
+                      {hint.length <= 24 ? hint : hint.slice(0, 11) + "…" + hint.slice(-12)}
+                    </small>}
                     {hasDraft ? (
                       <span className="conversation-tab-draft-badge" title={t("有未发送的草稿")} aria-label={t("草稿")}>
                         <PencilIcon className="size-2.5" aria-hidden="true" />

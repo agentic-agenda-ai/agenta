@@ -1356,3 +1356,13 @@
 .conversation-overview-recent .artifact-pin, .artifact-pin { width: 28px; margin-inline-end: 0; }
 .artifact-pin[aria-pressed="true"] { color: var(--text-accent-strong); background: var(--accent-soft); }
 .conversation-overview-recent li > button:first-child { min-width: 0; flex: 1; }
+
+/* Directory hints need their own space even when the filename uses all 16ch. */
+.artifact-tab-hint {
+  flex: none;
+  margin-inline-start: 6px;
+  color: var(--t3-contrast-muted-foreground);
+  font-size: 11px;
+  font-weight: 400;
+  white-space: nowrap;
+}
