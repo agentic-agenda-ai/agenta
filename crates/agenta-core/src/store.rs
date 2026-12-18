@@ -1123,6 +1123,9 @@ impl Store {
         for event in events {
             ensure!(session.id == event.session_id, "会话事件 ID 不匹配");
             Self::append_event_on(conn, event).await?;
+            if event.kind == agenta_protocol::SessionEventKind::UserMessage {
+                crate::answers::acknowledge_on(conn, event).await?;
+            }
             session.event_count += 1;
             session.last_event_at = Some(event.created_at);
         }

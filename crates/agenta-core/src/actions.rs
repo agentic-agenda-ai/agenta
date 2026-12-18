@@ -653,35 +653,20 @@ async fn resolve_question_on(
             },
         )?;
         Store::save_todo_on(conn, &todo).await?;
-        Some(todo)
+        Some(todo.clone())
     } else {
         None
     };
-    let prompt = format!(
-        "用户已回答你在这段会话提出的问题（{}）。\n\n问题\n{}\n\n答复\n{answer}",
-        action.id, action.detail
-    );
-    let question_text = action.detail.clone();
-    let action_id = action.id.clone();
+    use crate::session_decider::{SessionAggregate,SessionCommand,SessionDecider};
+    let decision = SessionDecider::decide(
+        &SessionAggregate { session:&session, todo:Some(&todo) },
+        SessionCommand::ResolveInteraction { action_id:&action.id, question:&action.detail, answer },
+        &session.runtime.capabilities(),
+    )?;
     let action = finish_on(conn, &action.id, answer, false).await?;
-    automation::enqueue_on(
-        conn,
-        &format!("question:{}", action.id),
-        &format!("todo:{todo_id}"),
-        "start",
-        &json!({
-            "todoId": todo_id,
-            "sessionId": action.session_id,
-            "followup": true,
-            "prompt": prompt,
-            "questionAnswer": {
-                "actionId": action_id,
-                "question": question_text,
-                "answer": answer,
-            },
-        }),
-    )
-    .await?;
+    for effect in decision.outbox_effects {
+        automation::enqueue_on(conn, &effect.key, &effect.target, "start", &effect.payload).await?;
+    }
     Ok(ActionResolution {
         action,
         todo: updated,

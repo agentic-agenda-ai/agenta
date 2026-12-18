@@ -541,26 +541,9 @@ impl TurnEnd {
     }
 
     pub fn apply(self, session: &mut Session) {
-        session.pending_approval = None;
-        session.turn_id = None;
-        session.last_turn_outcome = match self {
-            Self::Finished(outcome) => Some(outcome),
-            _ => None,
-        };
-        session.status = match self {
-            Self::Superseded => SessionStatus::Starting,
-            Self::WaitingQuestion | Self::Finished(SessionTurnOutcome::Completed) => {
-                session.unread = true;
-                SessionStatus::WaitingInput
-            }
-            Self::Finished(SessionTurnOutcome::Failed) => {
-                session.unread = true;
-                SessionStatus::Failed
-            }
-            Self::Finished(SessionTurnOutcome::Interrupted) => SessionStatus::Interrupted,
-            Self::Other => session.status,
-        };
+        crate::session_decider::SessionDecider::finish(session, self);
     }
+
 }
 
 async fn persisted_turn_end_on(
@@ -729,7 +712,7 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
             SessionStatus::Starting | SessionStatus::Running | SessionStatus::WaitingApproval
         );
         let mut turn_id = if active {
-            session.turn_id.take()
+            session.turn_id.clone()
         } else {
             if session.status != SessionStatus::WaitingInput
                 || session.pending_approval.is_some()
@@ -765,35 +748,18 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
         } else {
             None
         };
-        let outcome = if let Some((_, receipt)) = end {
-            receipt.apply(&mut session);
-            match receipt {
-                TurnEnd::Finished(SessionTurnOutcome::Completed) => "completed",
-                TurnEnd::Finished(SessionTurnOutcome::Failed) => "failed",
-                TurnEnd::Finished(SessionTurnOutcome::Interrupted) => "interrupted",
-                TurnEnd::WaitingQuestion => "waiting_question",
-                TurnEnd::Superseded => {
-                    // A superseding prompt needs a live runtime to take over.
-                    session.status = SessionStatus::Interrupted;
-                    session.last_turn_outcome = Some(SessionTurnOutcome::Interrupted);
-                    "interrupted"
-                }
-                TurnEnd::Other => {
-                    session.status = SessionStatus::WaitingInput;
-                    session.unread = true;
-                    "ended"
-                }
-            }
-        } else {
-            session.last_turn_outcome = None;
-            session.unread = true;
-            if answer_seq.is_some() {
-                session.status = SessionStatus::WaitingInput;
-                "answered"
-            } else {
-                session.status = SessionStatus::Interrupted;
-                "unknown"
-            }
+        use crate::session_decider::{SessionCommand, SessionDecider};
+        SessionDecider::apply(&mut session, SessionCommand::Recover {
+            receipt: end.map(|(_,receipt)| receipt), final_answer: answer_seq.is_some(),
+        })?;
+        let outcome = match end.map(|(_,receipt)| receipt) {
+            Some(TurnEnd::Finished(SessionTurnOutcome::Completed)) => "completed",
+            Some(TurnEnd::Finished(SessionTurnOutcome::Failed)) => "failed",
+            Some(TurnEnd::Finished(SessionTurnOutcome::Interrupted) | TurnEnd::Superseded) => "interrupted",
+            Some(TurnEnd::WaitingQuestion) => "waiting_question",
+            Some(TurnEnd::Other) => "ended",
+            None if answer_seq.is_some() => "answered",
+            None => "unknown",
         };
         let mut event = SessionEvent::new(&session.id, 0, SessionEventKind::Notice);
         event.text = Some(
@@ -1008,12 +974,13 @@ async fn check_session_scope(
     Ok(None)
 }
 
+pub use crate::session_decider::{can_deliver_followup, FollowupDeliveryKind};
+
 pub async fn allows_native_recovery(store: &Store, session: &Session) -> Result<bool> {
-    if session.runtime == RuntimeKind::Fake
-        || !matches!(session.status, SessionStatus::Failed | SessionStatus::Interrupted)
-        || session.pending_approval.is_some()
+    let caps = session.runtime.capabilities();
+    if !caps.resume || !matches!(session.status, SessionStatus::Failed | SessionStatus::Interrupted)
         || session.turn_id.is_some()
-        || session.native_session_id.as_deref().is_none_or(|id| id.trim().is_empty())
+        || can_deliver_followup(session, &caps, FollowupDeliveryKind::RestartFollowup, false).is_err()
     {
         return Ok(false);
     }

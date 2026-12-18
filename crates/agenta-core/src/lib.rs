@@ -12,6 +12,8 @@ pub mod projects;
 pub mod reminders;
 pub mod routines;
 pub mod service;
+pub mod session_decider;
+pub mod answers;
 pub mod store;
 pub mod source_projects;
 

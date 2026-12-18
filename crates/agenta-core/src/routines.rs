@@ -464,6 +464,7 @@ fn first_line(value: &str, limit: usize) -> String {
 
 #[derive(Default)]
 pub struct Changes {
+    pub failed_answer: Option<(agenta_protocol::Session, agenta_protocol::SessionEvent)>,
     pub routines: Vec<Routine>,
     pub todos: Vec<Todo>,
     pub inbox: Vec<InboxItem>,
@@ -687,6 +688,11 @@ pub async fn finish(
     let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
     if !automation::finish_on(&mut tx, event, Some(reason)).await? {
         return Ok(changes);
+    }
+    changes.failed_answer = crate::answers::failed_on(&mut tx, event, reason).await?;
+    if changes.failed_answer.is_some() {
+        sqlx::query("UPDATE event_queue SET payload=json_set(payload,'$.answerError',?) WHERE key=?")
+            .bind(reason).bind(&event.key).execute(&mut *tx).await?;
     }
     if let Some(id) = event.payload.get("routineId").and_then(|v| v.as_str()) {
         if let Some(mut routine) = get(&mut tx, id).await? {
