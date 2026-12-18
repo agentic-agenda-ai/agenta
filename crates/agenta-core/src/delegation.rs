@@ -3,10 +3,13 @@
 //! Children created by earlier versions keep their original lifecycle.
 use crate::{actions, Store};
 mod cancellation;
-pub use cancellation::{cancel_on, Cancellation, Cancelled};
+mod query;
 use agenta_protocol::{Delegation, PendingAction, Session, SessionStatus, Todo, TodoStatus};
 use anyhow::{ensure, Context, Result};
+pub use cancellation::{cancel_on, Cancellation, Cancelled};
 use chrono::{DateTime, Utc};
+pub use query::{query_delegations, QueryOptions};
+use std::collections::HashMap;
 
 /// How much of the member's last message the lead sees. Enough to judge a
 /// conclusion, small enough that a status check stays cheap.
@@ -59,7 +62,8 @@ pub async fn save_member_reply(
         "start",
         &serde_json::json!({
             "todoId": todo, "sessionId": lead, "followup": true, "leadMessageSeq": after,
-            "prompt": "Agenta 自动跟进 · 成员已回复。请用 check_delegations 查看这条 Todo 的全部分工，核对交付和测试证据。需要补充时指导原成员，核实后逐份采纳。整合并验证后再向用户提交验收。"
+            "memberSessionId": member.id,
+            "prompt": "Agenta 自动跟进 · 成员已回复。请用 check_delegations 查看这条 Todo 的未结案分工，核对交付和测试证据。需要补充时指导原成员，核实后逐份采纳。整合并验证后再向用户提交验收。"
         }),
     )
     .await?;
@@ -100,6 +104,32 @@ pub async fn summary(store: &Store, todo: Todo) -> Result<Delegation> {
     .unwrap_or_else(|| "未分配".to_string());
     let sessions = store.sessions_for_todo(&todo.id).await?;
     let pending = actions::pending_for_todo(store, &todo.id).await?;
+    let pending = pending_titles(pending);
+    let session = child_session(&todo, &sessions, &pending);
+    describe(
+        store,
+        todo,
+        session,
+        agent_name,
+        &pending,
+        Some((0, LAST_MESSAGE_CHARS)),
+    )
+    .await
+}
+
+fn pending_titles(actions: Vec<agenta_protocol::PendingAction>) -> HashMap<String, String> {
+    let mut titles = HashMap::new();
+    for action in actions {
+        titles.entry(action.session_id).or_insert(action.title);
+    }
+    titles
+}
+
+fn child_session<'a>(
+    todo: &Todo,
+    sessions: &'a [Session],
+    pending: &HashMap<String, String>,
+) -> Option<&'a Session> {
     // Only prefer the recorded conversation within the current assignee's group.
     // Older delegations and unavailable targets retain the original ranking.
     let detail = todo
@@ -111,7 +141,7 @@ pub async fn summary(store: &Store, todo: Todo) -> Result<Delegation> {
     let target = detail
         .as_ref()
         .and_then(|data| data["targetSessionId"].as_str());
-    let session = sessions
+    sessions
         .iter()
         .filter(|s| {
             s.status != SessionStatus::Archived
@@ -121,7 +151,7 @@ pub async fn summary(store: &Store, todo: Todo) -> Result<Delegation> {
         .max_by_key(|s| {
             let waiting = s.pending_approval.is_some()
                 || s.status == SessionStatus::WaitingApproval
-                || pending.iter().any(|action| action.session_id == s.id);
+                || pending.contains_key(&s.id);
             let running = matches!(s.status, SessionStatus::Starting | SessionStatus::Running);
             (
                 s.status != SessionStatus::Completed && target == Some(s.id.as_str()),
@@ -130,8 +160,7 @@ pub async fn summary(store: &Store, todo: Todo) -> Result<Delegation> {
                 s.status != SessionStatus::Completed,
                 s.created_at,
             )
-        });
-    describe(store, todo, session, agent_name, &pending).await
+        })
 }
 
 pub async fn assignments(store: &Store, todo: &Todo) -> Result<Vec<Session>> {
@@ -158,7 +187,15 @@ pub async fn assignment_summary(
         .map(|a| a.name)
         .unwrap_or_else(|| "已移除的成员".into());
     let pending = actions::pending_for_todo(store, &todo.id).await?;
-    describe(store, todo.clone(), Some(session), name, &pending).await
+    describe(
+        store,
+        todo.clone(),
+        Some(session),
+        name,
+        &pending_titles(pending),
+        Some((0, LAST_MESSAGE_CHARS)),
+    )
+    .await
 }
 
 async fn describe(
@@ -166,22 +203,20 @@ async fn describe(
     todo: Todo,
     session: Option<&Session>,
     agent_name: String,
-    pending: &[PendingAction],
+    pending: &HashMap<String, String>,
+    page: Option<(u32, usize)>,
 ) -> Result<Delegation> {
-    let (last_message, next_message_offset) = match session {
-        Some(session) => reply_page(store, &session.id, 0, LAST_MESSAGE_CHARS).await?,
-        None => (None, None),
+    let reply = match (session, page) {
+        (Some(session), Some((offset, limit))) => {
+            reply_page(store, &session.id, offset, limit).await?
+        }
+        _ => ReplyPage::default(),
     };
     let pending_approval = session.filter(|_| todo.status.is_open()).and_then(|s| {
         s.pending_approval
             .as_ref()
             .map(|a| a.title.clone())
-            .or_else(|| {
-                pending
-                    .iter()
-                    .find(|a| a.session_id == s.id)
-                    .map(|a| a.title.clone())
-            })
+            .or_else(|| pending.get(&s.id).cloned())
     });
     Ok(Delegation {
         assignment: session.and_then(|s| s.assignment.clone()),
@@ -197,8 +232,10 @@ async fn describe(
             .map(|s| s.model.clone())
             .filter(|model| !model.trim().is_empty()),
         steer_status: None,
-        last_message,
-        next_message_offset,
+        last_message: reply.text,
+        last_reply_at: reply.at,
+        last_reply_seq: reply.seq,
+        next_message_offset: reply.next,
         pending_approval,
         branch: session.and_then(|s| s.branch.clone()),
         worktree_path: session.and_then(|s| s.worktree_path.clone()),
@@ -209,11 +246,22 @@ async fn describe(
 pub async fn expand_reply(store: &Store, item: &mut Delegation, offset: u32) -> Result<()> {
     if let Some(id) = &item.session_id {
         if item.next_message_offset.is_some() || offset > 0 {
-            (item.last_message, item.next_message_offset) =
-                reply_page(store, id, offset, REPLY_PAGE_CHARS).await?;
+            let reply = reply_page(store, id, offset, REPLY_PAGE_CHARS).await?;
+            item.last_message = reply.text;
+            item.last_reply_at = reply.at;
+            item.last_reply_seq = reply.seq;
+            item.next_message_offset = reply.next;
         }
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct ReplyPage {
+    text: Option<String>,
+    next: Option<u32>,
+    at: Option<DateTime<Utc>>,
+    seq: Option<i64>,
 }
 
 async fn reply_page(
@@ -221,11 +269,11 @@ async fn reply_page(
     session_id: &str,
     offset: u32,
     limit: usize,
-) -> Result<(Option<String>, Option<u32>)> {
+) -> Result<ReplyPage> {
     // Steer and accept hold the daemon's session lock. Avoid loading every
     // token from the transcript, and don't report a conclusion that was undone.
-    let text: Option<String> = sqlx::query_scalar(
-        "SELECT json_extract(e.data, '$.text') FROM session_events e
+    let row: Option<(String,i64,Option<String>)> = sqlx::query_as(
+        "SELECT json_extract(e.data, '$.text'), e.seq, json_extract(e.data, '$.createdAt') FROM session_events e
          WHERE e.session_id=? AND json_extract(e.data, '$.kind')='assistant_message'
            AND trim(json_extract(e.data, '$.text'), char(9,10,13,32)) != ''
            AND NOT EXISTS (
@@ -237,13 +285,18 @@ async fn reply_page(
     .bind(session_id)
     .fetch_optional(store.pool())
     .await?;
-    let Some(text) = text else {
-        return Ok((None, None));
+    let Some((text, seq, at)) = row else {
+        return Ok(ReplyPage::default());
     };
     let mut chars = text.trim().chars().skip(offset as usize);
     let page: String = chars.by_ref().take(limit).collect();
     let next = chars.next().and_then(|_| offset.checked_add(limit as u32));
-    Ok((Some(page), next))
+    Ok(ReplyPage {
+        text: Some(page),
+        next,
+        at: at.and_then(|s| s.parse().ok()),
+        seq: Some(seq),
+    })
 }
 
 /// Adopt one contribution without closing the shared Todo, clearing other
@@ -439,6 +492,7 @@ mod tests {
 
         let summary = summaries(&store, &parent.id).await.unwrap();
         assert_eq!(summary.len(), 1);
+        assert_eq!(summary[0].last_reply_seq, Some(3));
         assert_eq!(summary[0].agent_name, "小查");
         assert_eq!(summary[0].session_id.as_deref(), Some(session.id.as_str()));
         assert_eq!(summary[0].session_runtime, Some(RuntimeKind::Dsh));
@@ -551,11 +605,9 @@ mod tests {
         assert!(err.to_string().contains("不是当前 Todo 委派出去的"));
     }
 
-    #[tokio::test]
-    async fn adopt_marks_the_assignment_and_cancels_only_its_followup() {
-        let store = store().await;
+    async fn assignment_fixture(store: &Store) -> (Todo, Session) {
         let parent = service::create_todo(
-            &store,
+            store,
             CreateTodoParams {
                 title: "排查缓存".into(),
                 ..Default::default()
@@ -563,7 +615,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let member_agent = agent(&store, "小查").await;
+        let member_agent = agent(store, "小查").await;
         let now = Utc::now();
         let session = Session {
             id: crate::new_id(),
@@ -612,6 +664,111 @@ mod tests {
             assignment_history: Vec::new(),
             default_approval_reviewer: Default::default(),
         };
+        (parent, session)
+    }
+
+    #[tokio::test]
+    async fn query_bounds_history_before_reading_replies_and_never_hides_open_work() {
+        use agenta_protocol::{DelegationCounts, DelegationScope::*};
+        let store = store().await;
+        let (parent, mut member) = assignment_fixture(&store).await;
+        let now = Utc::now();
+        for i in 0..70 {
+            member.id = format!("closed-{i:02}");
+            let work = member.assignment.as_mut().unwrap();
+            let closed = now - chrono::Duration::seconds(i);
+            work.accepted_at = (i < 66).then_some(closed);
+            work.cancelled_at = (i >= 66).then_some(closed);
+            work.taken_over_by_lead = (i >= 66).then_some(true);
+            store.save_session(&member).await.unwrap();
+        }
+        let mut event =
+            agenta_protocol::SessionEvent::new("closed-00", 0, SessionEventKind::AssistantMessage);
+        event.text = Some(format!("{}末尾", "测🌟".repeat(4000)));
+        store.append_event(&mut event).await.unwrap();
+        let query = |opts| query_delegations(&store, &parent, opts);
+        let empty = query(QueryOptions::default()).await.unwrap();
+        assert!(empty.items.is_empty());
+        assert_eq!(empty.hidden_closed, 70);
+        let work = member.assignment.as_mut().unwrap();
+        work.cancelled_at = None;
+        work.taken_over_by_lead = None;
+        for (id, status) in [
+            ("z", SessionStatus::Failed),
+            ("y", SessionStatus::WaitingInput),
+            ("a", SessionStatus::Running),
+        ] {
+            member.id = id.into();
+            member.status = status;
+            member.updated_at = member.updated_at + chrono::Duration::seconds(1);
+            store.save_session(&member).await.unwrap();
+            let mut reply =
+                agenta_protocol::SessionEvent::new(id, 0, SessionEventKind::AssistantMessage);
+            reply.text = Some("测".repeat(301));
+            store.append_event(&mut reply).await.unwrap();
+        }
+        for (scope, limit, returned) in [
+            (Open, None, 0),
+            (Recent, Some(5), 5),
+            (Recent, None, 10),
+            (All, None, 50),
+        ] {
+            let list = query(QueryOptions {
+                scope,
+                limit,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                list.counts,
+                DelegationCounts {
+                    open: 3,
+                    accepted: 66,
+                    taken_over: 4,
+                    ..Default::default()
+                }
+            );
+            assert_eq!(list.hidden_closed, 70 - returned);
+            assert!(list.has_more_closed);
+            assert_eq!(list.items.len(), 3 + returned as usize);
+            for (item, id) in list.items[..3].iter().zip(["z", "y", "a"]) {
+                assert_eq!(item.session_id.as_deref(), Some(id));
+                assert_eq!(item.last_message.as_ref().unwrap().chars().count(), 300);
+                assert_eq!(item.next_message_offset, Some(300));
+                assert!(item.last_reply_at.is_some() && item.last_reply_seq.is_some());
+            }
+            for (i, item) in list.items[3..].iter().enumerate() {
+                assert_eq!(item.session_id.as_ref().unwrap(), &format!("closed-{i:02}"));
+                assert!(
+                    item.last_message.is_none()
+                        && item.next_message_offset.is_none()
+                        && item.last_reply_seq.is_none()
+                );
+            }
+        }
+        for (offset, len, next) in [(0, 8000, Some(8000)), (8000, 2, None)] {
+            let detail = query(QueryOptions {
+                assignment_id: Some("closed-00"),
+                message_offset: offset,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            assert_eq!(detail.items.len(), 1);
+            let item = &detail.items[0];
+            assert_eq!(item.last_message.as_ref().unwrap().chars().count(), len);
+            assert_eq!(item.next_message_offset, next);
+            assert_eq!(item.last_reply_seq, Some(event.seq));
+            assert_eq!(item.last_reply_at, Some(event.created_at));
+        }
+    }
+
+    #[tokio::test]
+    async fn adopt_marks_the_assignment_and_cancels_only_its_followup() {
+        let store = store().await;
+        let (parent, session) = assignment_fixture(&store).await;
+        let now = Utc::now();
         store.save_session(&session).await.unwrap();
         let followup = crate::routines::save_followup(
             &store,

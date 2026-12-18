@@ -42,4 +42,4 @@ assignmentHistory?: Array<MemberAssignment>,
  * True when delegation.create dispatched into an existing idle conversation
  * instead of opening a new session.
  */
-reusedSession?: boolean | null, };
+reusedSession?: boolean | null, lastReplyAt?: string | null, lastReplySeq?: number | null, };

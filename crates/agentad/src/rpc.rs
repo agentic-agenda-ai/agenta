@@ -397,9 +397,12 @@ async fn dispatch_inner(
             let delegation = Box::pin(crate::agent_tools::delegate(state, parse(params)?)).await?;
             to_value(delegation)
         }
+        "delegation.query" => {
+            to_value(Box::pin(crate::agent_tools::query_delegations(state, parse(params)?)).await?)
+        }
         "delegation.list" => {
             let delegations =
-                crate::agent_tools::check_delegations(state, parse(params)?).await?;
+                Box::pin(crate::agent_tools::check_delegations(state, parse(params)?)).await?;
             to_value(delegations)
         }
         "delegation.steer" => {

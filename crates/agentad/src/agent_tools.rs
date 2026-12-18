@@ -1441,6 +1441,8 @@ async fn delegate_inner(
         session_model: Some(session.model).filter(|model| !model.trim().is_empty()),
         steer_status: None,
         last_message: None,
+        last_reply_seq: None,
+        last_reply_at: None,
         next_message_offset: None,
         pending_approval: None,
         branch: session.branch,
@@ -1643,46 +1645,35 @@ pub(crate) async fn check_delegations(
     state: &AppState,
     params: CheckDelegationsParams,
 ) -> Result<Vec<Delegation>, RpcError> {
+    let mut params = params;
+    if params.assignment_id.is_none() && params.scope.is_none() {
+        params.scope = Some(agenta_protocol::DelegationScope::All);
+    }
+    Ok(query_delegations(state, params).await?.items)
+}
+
+pub(crate) async fn query_delegations(
+    state: &AppState,
+    params: CheckDelegationsParams,
+) -> Result<agenta_protocol::DelegationListResult, RpcError> {
     let scope = load_scope(state, &params.session_id).await?;
     let parent = require_todo(&scope)?;
     require_lead(state, &scope).await?;
     if params.message_offset.is_some() && params.assignment_id.is_none() {
         return Err(invalid_params("读取后续内容时请指定分工 ID"));
     }
-    let mut summaries = agenta_core::delegation::summaries(&state.store, &parent.id)
-        .await
-        .map_err(internal)?;
-    summaries.retain(|summary| {
-        summary.todo.group_id == parent.group_id
-            && params
-                .assignment_id
-                .as_ref()
-                .is_none_or(|id| id == &summary.todo.id)
-    });
-    for session in agenta_core::delegation::assignments(&state.store, parent)
-        .await
-        .map_err(internal)?
-    {
-        if params
-            .assignment_id
-            .as_ref()
-            .is_none_or(|id| id == &session.id)
-        {
-            summaries.push(
-                agenta_core::delegation::assignment_summary(&state.store, parent, &session)
-                    .await
-                    .map_err(internal)?,
-            );
-        }
+    if params.limit.is_some_and(|limit| !(1..=50).contains(&limit)) {
+        return Err(invalid_params("limit 必须在 1 到 50 之间"));
     }
-    // Only page an already authorized result. Never read an arbitrary supplied session ID.
-    if params.assignment_id.is_some() {
-        for summary in &mut summaries {
-            agenta_core::delegation::expand_reply(&state.store, summary, params.message_offset.unwrap_or_default())
-                .await.map_err(internal)?;
-        }
-    }
-    Ok(summaries)
+    let opts = agenta_core::delegation::QueryOptions {
+        scope: params.scope.unwrap_or_default(),
+        limit: params.limit,
+        assignment_id: params.assignment_id.as_deref(),
+        message_offset: params.message_offset.unwrap_or_default(),
+    };
+    agenta_core::delegation::query_delegations(&state.store, parent, opts)
+        .await
+        .map_err(internal)
 }
 
 pub(crate) async fn steer_delegation(

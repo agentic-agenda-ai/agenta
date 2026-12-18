@@ -2420,3 +2420,62 @@ async fn handoff_to_group_lead_attaches_ungrouped_session_to_todo_group() {
     consumer.abort();
     cleanup(state).await;
 }
+
+#[tokio::test]
+async fn scoped_queries_validate_paging_and_include_only_authorized_legacy_children() {
+    let state = fixture().await;
+    let (group, lead) = team(&state, "Lead", vec![]).await;
+    let (parent, leader) = lead_session(&state, &group, &lead).await;
+    let query = |mut params: Value| {
+        params["sessionId"] = json!(leader.id);
+        dispatch(&state, "delegation.query", Some(params))
+    };
+    for invalid in [
+        json!({"limit":0}),
+        json!({"limit":51}),
+        json!({"scope":"unknown"}),
+        json!({"messageOffset":1}),
+    ] {
+        assert_eq!(query(invalid).await.unwrap_err().code, -32602);
+    }
+    let mut child = parent.clone();
+    child.parent_id = Some(parent.id.clone());
+    child.id = new_id();
+    state.store.save_todo(&child).await.unwrap();
+    child.id = new_id();
+    child.status = agenta_protocol::TodoStatus::Done;
+    state.store.save_todo(&child).await.unwrap();
+    let done = child.id.clone();
+    child.id = new_id();
+    child.group_id = None;
+    state.store.save_todo(&child).await.unwrap();
+    let open = query(json!({})).await.unwrap();
+    assert_eq!(open["scope"], "open");
+    assert_eq!(open["counts"]["legacyOpen"], 1);
+    assert_eq!(open["counts"]["legacyClosed"], 1);
+    assert_eq!(open["items"].as_array().unwrap().len(), 1);
+    assert_eq!(open["hiddenClosed"], 1);
+    assert_eq!(open["hasMoreClosed"], true);
+    for (scope, limit) in [("recent", 1), ("all", 50)] {
+        let list = query(json!({"scope":scope,"limit":limit})).await.unwrap();
+        assert_eq!(list["items"][1]["todo"]["id"], done);
+        assert_eq!(list["hasMoreClosed"], false);
+    }
+    let old = dispatch(
+        &state,
+        "delegation.list",
+        Some(json!({"sessionId":leader.id})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(old.as_array().unwrap().len(), 2);
+    assert_eq!(
+        query(json!({"todoId":done})).await.unwrap()["items"][0]["todo"]["id"],
+        done
+    );
+    assert_eq!(
+        query(json!({"assignmentId":child.id})).await.unwrap()["items"],
+        json!([])
+    );
+    cleanup(state).await;
+}
