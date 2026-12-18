@@ -258,3 +258,6 @@ export type { ModelCatalogMode } from "./ModelCatalogMode";
 export type { InteractionDurability } from "./InteractionDurability";
 export type { InteractionRequest } from "./InteractionRequest";
 export type { AnsweredQuestionSummary } from "./AnsweredQuestionSummary";
+export type { ArtifactRole } from "./ArtifactRole";
+export type { PinArtifactParams } from "./PinArtifactParams";
+export type { ListTodoArtifactsParams } from "./ListTodoArtifactsParams";

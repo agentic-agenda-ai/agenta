@@ -2662,6 +2662,11 @@ pub enum ServerEvent {
     TodoRemoved { id: Id },
     SessionUpserted { session: Session },
     SessionEvent { event: SessionEvent },
+    ArtifactsChanged {
+        #[serde(rename = "sessionId")]
+        #[ts(rename = "sessionId")]
+        session_id: Id,
+    },
     ConversationQueueChanged {
         #[serde(rename = "sessionId")]
         #[ts(rename = "sessionId")]
@@ -3468,10 +3473,55 @@ pub enum ArtifactFormat {
     Image,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum ArtifactRole {
+    #[default]
+    Referenced,
+    Produced,
+    Deliverable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct PinArtifactParams {
+    pub session_id: Id,
+    pub source: ArtifactSource,
+    pub path: String,
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ListTodoArtifactsParams {
+    pub todo_id: Id,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct ConversationArtifact {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session_id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agent_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session_title: Option<String>,
+    #[serde(default)]
+    pub role: ArtifactRole,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default = "default_true")]
+    pub exists: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub created_at: Option<DateTime<Utc>>,
     pub source: ArtifactSource,
     pub format: ArtifactFormat,
     pub path: String,
