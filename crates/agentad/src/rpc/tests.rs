@@ -1681,6 +1681,83 @@ async fn capture_create_rolls_back_receipt_and_remembers_deleted_todo() {
 }
 
 #[tokio::test]
+async fn explicit_empty_profile_and_duties_survive_create_and_edit() {
+    let state = fixture().await;
+    let (team, _) = team(&state, "Lead", vec![]).await;
+    let agent = dispatch(
+        &state,
+        "agent.create",
+        Some(json!({
+            "name": "Reader", "runtime": "fake", "model": "fake", "title": ""
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(agent["title"], "");
+    let group = dispatch(
+        &state,
+        "group.create",
+        Some(json!({
+            "name": "Review", "leadAgentId": team.lead_agent_id, "leadDuty": "",
+            "members": [{"agentId": agent["id"], "duty": ""}]
+        })),
+    )
+    .await
+    .unwrap();
+    let members: Vec<_> = state
+        .store
+        .list_memberships()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.group_id == group["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(members.len(), 2);
+    for m in &members {
+        assert!(m.duty.is_empty());
+        dispatch(
+            &state,
+            "membership.update",
+            Some(json!({
+                "membershipId": m.id, "duty": "Review changes"
+            })),
+        )
+        .await
+        .unwrap();
+    }
+    dispatch(
+        &state,
+        "group.update",
+        Some(json!({
+            "groupId": group["id"], "leadDuty": "",
+            "members": [{"agentId": agent["id"]}]
+        })),
+    )
+    .await
+    .unwrap();
+    let edited = state.store.list_memberships().await.unwrap();
+    for m in members {
+        let saved = edited.iter().find(|entry| entry.id == m.id).unwrap();
+        if saved.role == MembershipRole::Lead {
+            assert!(saved.duty.is_empty());
+        } else {
+            assert_eq!(saved.duty, "Review changes");
+            let cleared = dispatch(
+                &state,
+                "membership.update",
+                Some(json!({
+                    "membershipId": saved.id, "duty": " "
+                })),
+            )
+            .await
+            .unwrap();
+            assert_eq!(cleared["duty"], "");
+        }
+    }
+    cleanup(state).await;
+}
+
+#[tokio::test]
 async fn group_permissions_intersect_agent_permissions_and_inject_context_notes() {
     let state = fixture().await;
     let agent_value = dispatch(

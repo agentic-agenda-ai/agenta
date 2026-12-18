@@ -4648,11 +4648,8 @@ async fn handle_agent_create(state: &AppState, params: Option<Value>) -> Result<
         .unwrap_or_default();
     let reasoning_effort =
         reasoning_effort.or_else(|| params.effort.map(|eff| eff.as_str().to_string()));
-    let title = params
-        .title
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Agent".to_string());
+    // Omitted fields retain legacy defaults. An explicitly blank summary stays blank.
+    let title = params.title.as_deref().unwrap_or("Agent").trim().to_string();
     let color = params
         .color
         .map(|c| c.trim().to_string())
@@ -4967,7 +4964,6 @@ async fn handle_group_create(state: &AppState, params: Option<Value>) -> Result<
         .as_deref()
         .or_else(|| lead_from_members.and_then(|member| member.duty.as_deref()))
         .map(str::trim)
-        .filter(|duty| !duty.is_empty())
         .unwrap_or("组长：拆解、执行、验收")
         .to_string();
     let lead_extra_skills = params
@@ -4989,7 +4985,7 @@ async fn handle_group_create(state: &AppState, params: Option<Value>) -> Result<
             continue;
         }
         let mut membership = default_group_member(member.agent_id, &group.id);
-        if let Some(duty) = member.duty.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+        if let Some(duty) = member.duty.as_deref().map(str::trim) {
             membership.duty = duty.to_string();
         }
         if let Some(extra_skills) = member.extra_skills {
@@ -5135,12 +5131,7 @@ async fn handle_group_update(state: &AppState, params: Option<Value>) -> Result<
             .find(|m| m.group_id == group.id && m.agent_id == group.lead_agent_id)
         {
             if let Some(duty) = params.lead_duty.as_deref() {
-                let duty = duty.trim();
-                lead_membership.duty = if duty.is_empty() {
-                    "组长：拆解、执行、验收".to_string()
-                } else {
-                    duty.to_string()
-                };
+                lead_membership.duty = duty.trim().to_string();
             }
             if let Some(extra_skills) = params.lead_extra_skills.as_ref() {
                 lead_membership.extra_skills = extra_skills.clone();
@@ -5175,12 +5166,7 @@ async fn handle_group_update(state: &AppState, params: Option<Value>) -> Result<
                 {
                     if params.lead_duty.is_none() {
                         if let Some(duty) = lead_override.duty.as_deref() {
-                            let duty = duty.trim();
-                            lead_m.duty = if duty.is_empty() {
-                                "组长：拆解、执行、验收".to_string()
-                            } else {
-                                duty.to_string()
-                            };
+                            lead_m.duty = duty.trim().to_string();
                         }
                     }
                     if params.lead_extra_skills.is_none() {
@@ -5217,12 +5203,7 @@ async fn handle_group_update(state: &AppState, params: Option<Value>) -> Result<
             {
                 let mut changed = false;
                 if let Some(duty) = input.duty {
-                    let duty = duty.trim();
-                    existing.duty = if duty.is_empty() {
-                        "成员".to_string()
-                    } else {
-                        duty.to_string()
-                    };
+                    existing.duty = duty.trim().to_string();
                     changed = true;
                 }
                 if let Some(extra) = input.extra_skills {
@@ -5238,8 +5219,7 @@ async fn handle_group_update(state: &AppState, params: Option<Value>) -> Result<
                 }
             } else {
                 let mut membership = default_group_member(input.agent_id, &group.id);
-                if let Some(duty) = input.duty.as_deref().map(str::trim).filter(|d| !d.is_empty())
-                {
+                if let Some(duty) = input.duty.as_deref().map(str::trim) {
                     membership.duty = duty.to_string();
                 }
                 if let Some(extra) = input.extra_skills {
@@ -5308,16 +5288,7 @@ async fn handle_membership_update(
         .find(|m| m.id == params.membership_id)
         .ok_or_else(|| not_found("成员关系不存在"))?;
     if let Some(duty) = params.duty {
-        let duty = duty.trim().to_string();
-        membership.duty = if duty.is_empty() {
-            if membership.role == MembershipRole::Lead {
-                "组长：拆解、执行、验收".to_string()
-            } else {
-                "成员".to_string()
-            }
-        } else {
-            duty
-        };
+        membership.duty = duty.trim().to_string();
     }
     if let Some(extra_skills) = params.extra_skills {
         membership.extra_skills = extra_skills;
