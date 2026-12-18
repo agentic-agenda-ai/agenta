@@ -72,6 +72,21 @@ impl Store {
         .await?)
     }
 
+    pub async fn artifact_registrations(
+        &self,
+        id: &str,
+        end: i64,
+    ) -> Result<Vec<(i64, String, Option<String>, DateTime<Utc>)>> {
+        Ok(sqlx::query_as(
+            "SELECT seq,path,title,created_at FROM session_artifact_registrations
+              WHERE session_id=? AND seq<=? ORDER BY seq",
+        )
+        .bind(id)
+        .bind(end)
+        .fetch_all(self.pool())
+        .await?)
+    }
+
     // Path resolution is done outside the write transaction. A competing reader may have
     // already replayed this range, including a delete or rewind. Never replay it twice.
     pub async fn apply_artifacts(
@@ -100,6 +115,17 @@ impl Store {
         for change in changes {
             match change {
                 ArtifactChange::Seen(seq, a) => {
+                    // A registration is not a chat event. Preserve its original relative
+                    // path and title so a later delete can be undone on history restore.
+                    if range.is_none()
+                        && a.source == ArtifactSource::Workspace
+                        && a.role == ArtifactRole::Deliverable
+                    {
+                        sqlx::query("INSERT INTO session_artifact_registrations(session_id,seq,path,title,created_at)
+                            VALUES(?,?,?,?,?) ON CONFLICT(session_id,seq,path) DO UPDATE SET title=COALESCE(excluded.title,title)")
+                            .bind(id).bind(seq).bind(&a.path).bind(&a.title).bind(a.created_at)
+                            .execute(&mut *tx).await?;
+                    }
                     let role = match a.role {
                         ArtifactRole::Referenced => "referenced",
                         ArtifactRole::Produced => "produced",

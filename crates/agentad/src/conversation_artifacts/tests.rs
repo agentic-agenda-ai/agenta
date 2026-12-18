@@ -1097,3 +1097,65 @@ async fn registry_backfills_long_history_and_preserves_pins_across_restart() {
     state.store.save_session(&second).await.unwrap();
     assert_eq!(todo().await.unwrap().as_array().unwrap().len(), 3);
 }
+
+#[tokio::test]
+async fn restored_checkout_replays_registration_and_old_absolute_path() {
+    use crate::rpc::{dispatch, tests::fixture_with_events};
+    use agenta_protocol::{Effort, SessionEvent, SessionEventKind as Kind};
+    use serde_json::json;
+    let (state, _events) = fixture_with_events().await;
+    let fixture = Fixture(state.home.canonicalize().unwrap());
+    let agent =
+        agenta_core::service::default_agent(RuntimeKind::Fake, "fake", Effort::Medium, "Test");
+    state.store.save_agent(&agent).await.unwrap();
+    let mut session: Session = serde_json::from_value(
+        dispatch(
+            &state,
+            "session.create",
+            Some(json!({
+                "agentId":agent.id,"temporaryWorkspace":true
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let original = workspace_root(&session).unwrap();
+    for name in ["a.md", "b.md"] {
+        fs::write(original.join(name), "old").unwrap();
+    }
+    let mut write = SessionEvent::new(&session.id, 0, Kind::FileChange);
+    write.data = Some(json!({"changes":[{"path":original.join("a.md"),"kind":"add"}]}));
+    state.store.append_event(&mut write).await.unwrap();
+    register(&state, &session.id, "b.md", Some("主报告".into()))
+        .await
+        .unwrap();
+    let mut delete = SessionEvent::new(&session.id, 0, Kind::FileChange);
+    delete.data =
+        Some(json!({"changes":[{"path":"a.md","kind":"delete"},{"path":"b.md","kind":"delete"}]}));
+    state.store.append_event(&mut delete).await.unwrap();
+    let list = || {
+        dispatch(
+            &state,
+            "session.artifacts",
+            Some(json!({"sessionId":session.id})),
+        )
+    };
+    assert_eq!(list().await.unwrap(), json!([]));
+    let mut marker = SessionEvent::new(&session.id, 0, Kind::Notice);
+    marker.data = Some(
+        json!({"historyRewind":{"afterSeq":write.seq,"beforeSeq":delete.seq,"previousRoot":original}}),
+    );
+    for name in ["a.md", "b.md"] {
+        fs::remove_file(original.join(name)).unwrap();
+        fixture.write(&format!("restored/{name}"), "restored");
+    }
+    session.worktree_path = Some(fixture.0.join("restored").to_str().unwrap().to_owned());
+    state.store.save_session(&session).await.unwrap();
+    state.store.append_event(&mut marker).await.unwrap();
+    let results = list().await.unwrap();
+    assert_eq!(results[0]["title"], "主报告");
+    assert_eq!(results[0]["role"], "deliverable");
+    assert_eq!(results[1]["path"], "a.md");
+    assert_eq!(results[1]["role"], "produced");
+}

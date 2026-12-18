@@ -58,13 +58,25 @@ fn changes_for(
     root: &Path,
     start: DateTime<Utc>,
     events: Vec<SessionEvent>,
+    roots: &[(i64, PathBuf)],
 ) -> Vec<ArtifactChange> {
     let mut changes = Vec::new();
     for event in events {
         let data = event.data.as_ref().unwrap_or(&serde_json::Value::Null);
+        let original = roots.iter().find(|(seq, _)| *seq > event.seq);
+        let rebase = |raw: &str| -> String {
+            let path = Path::new(raw);
+            original
+                .and_then(|(_, old)| path.strip_prefix(old).ok())
+                .and_then(Path::to_str)
+                .unwrap_or(raw)
+                .to_owned()
+        };
         let mut add = |raw: &str, written: bool| {
-            let file = workspace_file(root, raw)?;
-            indexed_format(&file)?;
+            let file = workspace_file(root, &rebase(raw))?;
+            if event.kind != SessionEventKind::ApprovalRequested {
+                indexed_format(&file)?;
+            }
             let modified: DateTime<Utc> = file.metadata().ok()?.modified().ok()?.into();
             changes.push(ArtifactChange::Seen(
                 event.seq,
@@ -78,7 +90,10 @@ fn changes_for(
                     } else {
                         ArtifactRole::Referenced
                     },
-                    title: None,
+                    title: event
+                        .title
+                        .clone()
+                        .filter(|_| event.kind == SessionEventKind::ApprovalRequested),
                     pinned: false,
                     created_at: event.created_at,
                     updated_at: event.created_at,
@@ -87,6 +102,11 @@ fn changes_for(
             Some(())
         };
         match event.kind {
+            SessionEventKind::ApprovalRequested if data["registeredPath"].is_string() => {
+                if let Some(path) = data["registeredPath"].as_str() {
+                    add(path, false);
+                }
+            }
             SessionEventKind::AssistantMessage | SessionEventKind::ApprovalRequested => {
                 for path in links(event.text.as_deref().unwrap_or_default()) {
                     add(&path, false);
@@ -105,8 +125,8 @@ fn changes_for(
                         .or_else(|| change["kind"]["type"].as_str());
                     if kind == Some("delete") {
                         // A deleted leaf cannot be canonicalized. Normalize only within the root.
-                        let path = Path::new(raw);
-                        let rel = path.strip_prefix(root).unwrap_or(path);
+                        let path = PathBuf::from(rebase(raw));
+                        let rel = path.strip_prefix(root).unwrap_or(&path);
                         if let Some(candidate) = lexical_candidate(root, root, rel) {
                             if let Some(path) =
                                 workspace_relative(root, &candidate).and_then(Path::to_str)
@@ -159,19 +179,36 @@ async fn catch_up(state: &AppState, session: &Session) -> anyhow::Result<()> {
                 event.text = Some(detail);
                 events.push(event);
             }
+            for (seq, path, title, at) in state.store.artifact_registrations(id, end).await? {
+                let mut event = SessionEvent::new(id, seq, SessionEventKind::ApprovalRequested);
+                event.created_at = at;
+                event.title = title;
+                event.data = Some(serde_json::json!({"registeredPath":path}));
+                events.push(event);
+            }
             events.sort_by_key(|e| e.seq);
         }
         let dir = root.clone();
         let changes = tokio::task::spawn_blocking(move || {
             let Some(after) = rewind else {
-                return changes_for(&dir, start, events);
+                return changes_for(&dir, start, events, &[]);
             };
+            let roots: Vec<_> = events
+                .iter()
+                .filter_map(|e| {
+                    crate::conversation_history::rewind_range(e)?;
+                    Some((
+                        e.seq,
+                        PathBuf::from(e.data.as_ref()?["historyRewind"]["previousRoot"].as_str()?),
+                    ))
+                })
+                .collect();
             let visible = crate::conversation_history::visible_events(&events)
                 .into_iter()
                 .cloned()
                 .collect();
             let mut changes = vec![ArtifactChange::Rewind(after)];
-            changes.extend(changes_for(&dir, start, visible));
+            changes.extend(changes_for(&dir, start, visible, &roots));
             changes
         })
         .await?;

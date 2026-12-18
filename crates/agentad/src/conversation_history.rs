@@ -138,6 +138,11 @@ where
 
     let mut session = source.clone();
     if let Some(worktree) = &restored {
+        // Map historical absolute file references into the restored checkout without
+        // opening anything from the old worktree.
+        if let Some(data) = marker.data.as_mut() {
+            data["historyRewind"]["previousRoot"] = json!(source.worktree_path);
+        }
         session.worktree_path = Some(worktree.path.clone());
         session.branch.clone_from(&worktree.branch);
     }

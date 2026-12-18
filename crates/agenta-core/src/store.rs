@@ -139,6 +139,10 @@ impl Store {
             )",
             "CREATE INDEX IF NOT EXISTS idx_session_artifacts_todo
                 ON session_artifacts(todo_id,pinned DESC,updated_at DESC)",
+            "CREATE TABLE IF NOT EXISTS session_artifact_registrations (
+                session_id TEXT NOT NULL, seq INTEGER NOT NULL, path TEXT NOT NULL,
+                title TEXT, created_at TEXT NOT NULL, PRIMARY KEY(session_id,seq,path)
+            )",
             "CREATE TABLE IF NOT EXISTS session_artifact_index_state (
                 session_id TEXT PRIMARY KEY, indexed_seq INTEGER NOT NULL DEFAULT 0
             )",
@@ -1018,6 +1022,8 @@ impl Store {
             .await?;
         sqlx::query("DELETE FROM session_artifacts WHERE session_id = ?")
             .bind(id).execute(&mut *conn).await?;
+        sqlx::query("DELETE FROM session_artifact_registrations WHERE session_id = ?")
+            .bind(id).execute(&mut *conn).await?;
         sqlx::query("DELETE FROM session_artifact_index_state WHERE session_id = ?")
             .bind(id).execute(&mut *conn).await?;
         sqlx::query("DELETE FROM session_events WHERE session_id = ?")
@@ -1333,6 +1339,7 @@ impl Store {
             "DELETE FROM todo_shares",
             "DELETE FROM lark_result_starts",
             "DELETE FROM session_artifacts",
+            "DELETE FROM session_artifact_registrations",
             "DELETE FROM session_artifact_index_state",
             "DELETE FROM session_events",
             "DELETE FROM entities",
