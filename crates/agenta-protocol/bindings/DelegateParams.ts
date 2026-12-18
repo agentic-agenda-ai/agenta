@@ -12,4 +12,4 @@ freshSession?: boolean | null,
 /**
  * Reuse this exact member session. Ignored when fresh_session is true.
  */
-targetSessionId?: string | null, };
+targetSessionId?: string | null, replacesAssignmentId?: string | null, };
