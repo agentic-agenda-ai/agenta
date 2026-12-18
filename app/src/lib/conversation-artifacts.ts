@@ -1,44 +1,59 @@
-import type { Nodes } from "mdast";
-import type { SessionEvent, WorkspaceArtifactReference } from "../protocol";
-import { conversationFileTarget } from "./conversation-links";
-import { parseConversationMarkdown } from "./conversation-markdown";
-import type { FileChange } from "./timeline";
+import type { ConversationArtifact } from "../protocol/index.ts";
 
-function collectFileTargets(nodes: readonly Nodes[], add: (path: string) => void) {
-  for (const node of nodes) {
-    if (node.type === "link" || node.type === "image" || node.type === "inlineCode") {
-      const inline = node.type === "inlineCode";
-      const path = conversationFileTarget((inline ? node.value : node.url) ?? "", !inline);
-      if (!path) continue;
-      try {
-        const local = /^file:\/\/\//i.test(path) ? decodeURIComponent(new URL(path).pathname) : path;
-        add(local.replace(/:\d+(?::\d+)?$/, ""));
-      } catch {
-        // A malformed file URL has no usable local path.
-      }
-    } else if ("children" in node && Array.isArray(node.children)) {
-      collectFileTargets(node.children, add);
-    }
-  }
+export function artifactKey({ sessionId, source, path }: ConversationArtifact) {
+  return JSON.stringify([sessionId ?? "", source, path]);
 }
 
-export function workspaceArtifactReferences(events: readonly SessionEvent[]): WorkspaceArtifactReference[] {
-  const files = new Map<string, WorkspaceArtifactReference>();
-  for (const event of events) {
-    const add = (path: string) => files.set(path, { path, updatedAt: event.createdAt });
-    if (event.kind === "assistant_message" && event.text) {
-      collectFileTargets(parseConversationMarkdown(event.text).children, add);
-    } else if (event.kind === "file_change" && (!event.status || event.status === "completed")) {
-      const changes = (event.data as { changes?: FileChange[] } | null)?.changes;
-      if (!Array.isArray(changes)) continue;
-      for (const change of changes) {
-        if (typeof change?.path !== "string") continue;
-        const kind = typeof change.kind === "string" ? change.kind
-          : (change.kind as { type?: string } | null)?.type;
-        if (kind === "delete") files.delete(change.path);
-        else add(change.path);
+// Keep the server's first-seen order within each tier. Old daemons return unclassified items.
+export function artifactGroups(items: readonly ConversationArtifact[]) {
+  const primary: ConversationArtifact[] = [];
+  const references: ConversationArtifact[] = [];
+  for (const item of items) {
+    (item.role === "referenced" && !item.pinned ? references : primary).push(item);
+  }
+  return { primary, references };
+}
+
+// Count parent suffixes once. Equal paths in separate worktrees need an owner hint too.
+export function disambiguateArtifactLabels(items: readonly ConversationArtifact[]) {
+  const labels = new Map<string, string>();
+  const grouped = new Map<string, ConversationArtifact[]>();
+  for (const item of items) {
+    const group = grouped.get(item.title) ?? [];
+    group.push(item);
+    grouped.set(item.title, group);
+  }
+  for (const group of grouped.values()) {
+    if (group.length < 2) continue;
+    const counts = new Map<string, number>();
+    const paths = group.map(({ path }) => {
+      const parts = path.split("/").slice(0, -1);
+      const suffixes = parts.map((_, i) => parts.slice(-i - 1).join("/"));
+      for (const suffix of suffixes) counts.set(suffix, (counts.get(suffix) ?? 0) + 1);
+      return { suffixes, dir: parts.join("/") || "." };
+    });
+    for (const [i, item] of group.entries()) {
+      const { suffixes, dir } = paths[i];
+      const unique = suffixes.find(s => counts.get(s) === 1);
+      const same = group.filter((_, j) => paths[j].dir === dir);
+      let hint = unique ?? (dir === "." ? "./" : "./" + dir);
+      if (same.length > 1) {
+        const owner = item.sessionId ?? "";
+        const rest = same.filter(other => other !== item && other.sessionId !== owner);
+        let n = 6;
+        while (n < owner.length && rest.some(a => a.sessionId?.slice(0, n) === owner.slice(0, n))) n++;
+        const includeSource = same.some(a => a !== item && a.sessionId === item.sessionId);
+        const includeName = same.some(a => a !== item && a.sessionId === item.sessionId && a.source === item.source);
+        hint = [dir === "." ? "" : dir, item.agentName, owner.slice(0, n),
+          includeSource && item.source, includeName && item.path.split("/").at(-1)].filter(Boolean).join(" · ");
       }
+      labels.set(artifactKey(item), hint);
     }
   }
-  return Array.from(files.values());
+  return labels;
+}
+
+export function artifactLabel(item: ConversationArtifact, labels: Map<string, string>) {
+  const hint = labels.get(artifactKey(item));
+  return hint ? `${item.title} · ${hint}` : item.title;
 }

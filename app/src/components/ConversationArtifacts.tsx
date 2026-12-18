@@ -7,7 +7,6 @@ import {
   useContext,
   useCallback,
   useEffect,
-  useEffectEvent,
   useId,
   useLayoutEffect,
   useMemo,
@@ -45,7 +44,9 @@ import { copyTextWithFeedback } from "../lib/clipboard";
 import { cn } from "../lib/cn";
 import { interfaceLanguage, usePreferences } from "../lib/preferences";
 import { matchesShortcut, shortcutAria, shortcutLabel } from "../lib/shortcuts";
-import { workspaceArtifactReferences } from "../lib/conversation-artifacts";
+import { artifactKey, artifactLabel, disambiguateArtifactLabels } from "../lib/conversation-artifacts";
+import { useArtifactRegistry } from "./useArtifactRegistry";
+import { ArtifactRegistryList } from "./ArtifactRegistryList";
 import { assignmentOrigin } from "../lib/teamTasks";
 import {
   closeConversationTab,
@@ -70,7 +71,6 @@ import { ArtifactFileIcon } from "./ArtifactFileIcon";
 import type {
   ConversationArtifact,
   ConversationArtifactPreview,
-  ListSessionArtifactsParams,
   ReadSessionArtifactParams,
   ResolveSessionFileParams,
   Session,
@@ -81,15 +81,13 @@ import { ChatTabStrip, sessionNavigationIndicator } from "./chat/ChatTabStrip";
 import { ThreadFindBar } from "./chat/ThreadFindBar";
 import { Markdown } from "./Markdown";
 import { ConversationFilesDialog } from "./ConversationFiles";
-import { visibleConversationEvents } from "./useConversationActions";
+
 import "./conversation-artifacts.css";
 
 // Kept on the workspace API; ChatTabStrip imports the module directly to avoid a cycle.
 export { ArtifactFileIcon };
 
-export function artifactKey({ source, path }: ConversationArtifact) {
-  return `${source}:${path}`;
-}
+export { artifactKey };
 
 function assignmentSignals(
   assignments: readonly Session[],
@@ -115,87 +113,6 @@ function assignmentSignals(
     counts.approval ? { state: "waiting_approval", label: t("{0} 项待审批", counts.approval) } : undefined,
     counts.attention ? { state: "failed", label: t("{0} 项需处理", counts.attention) } : undefined,
   ].filter((signal): signal is { state: string; label: string } => Boolean(signal));
-}
-
-type ArtifactIndex = {
-  sessionId: string;
-  artifacts?: ConversationArtifact[];
-  failed?: boolean;
-};
-
-function useConversationArtifacts(session: Session | undefined, open: boolean) {
-  const { bootstrap, connection, eventsBySession, rpc } = useApp();
-  const [index, setIndex] = useState<ArtifactIndex>();
-  const [retry, setRetry] = useState(0);
-  const sessionId = session?.id;
-  const runtime = session?.runtime;
-  const worktree = session?.worktreePath;
-  const nativeId = session?.nativeSessionId;
-  const providerSessionFiles = usesReconnectPermissionSwitch(
-    runtimeCapabilities(runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, session?.codexAccountId),
-  );
-  const available = Boolean(worktree || (providerSessionFiles && nativeId));
-  const events = sessionId ? eventsBySession[sessionId] : undefined;
-  const readWorkspaceFiles = useEffectEvent(() =>
-    workspaceArtifactReferences(visibleConversationEvents(events) ?? []),
-  );
-
-  let revision = 0;
-  for (let i = (events?.length ?? 0) - 1; events && i >= 0; i -= 1) {
-    const event = events[i];
-    if (
-      event.kind === "assistant_message" ||
-      event.kind === "file_change" ||
-      event.kind === "turn_completed" ||
-      (event.kind === "tool_completed" && providerSessionFiles) ||
-      (event.kind === "notice" && (event.data as { historyRewind?: unknown } | null)?.historyRewind)
-    ) {
-      revision = event.seq;
-      break;
-    }
-  }
-
-  useEffect(() => {
-    if (!open || !sessionId || !available || connection !== "online") return;
-    let active = true;
-    const timer = window.setTimeout(() => {
-      const params: ListSessionArtifactsParams = {
-        sessionId,
-        workspaceFiles: worktree ? readWorkspaceFiles() : [],
-      };
-      void rpc<ConversationArtifact[]>("session.artifacts", params, { quiet: true })
-        .then((result) => {
-          if (active) setIndex({ sessionId, artifacts: result });
-        })
-        .catch(() => {
-          if (active) {
-            setIndex((current) => ({
-              sessionId,
-              artifacts: current?.sessionId === sessionId ? current.artifacts : undefined,
-              failed: true,
-            }));
-          }
-        });
-    }, 150);
-    return () => {
-      active = false;
-      window.clearTimeout(timer);
-    };
-  }, [available, connection, nativeId, open, revision, rpc, sessionId, retry, worktree]);
-
-  const current = index?.sessionId === sessionId ? index : undefined;
-  const status = current?.failed
-    ? "无法读取产物列表"
-    : current?.artifacts || !available
-      ? "这段对话还没有产物。"
-      : connection === "online"
-        ? "正在读取文件…"
-        : "当前不可用";
-  return {
-    artifacts: available ? (current?.artifacts ?? []) : [],
-    status: t(status),
-    retry: current?.failed && connection === "online" ? () => setRetry((value) => value + 1) : undefined,
-  };
 }
 
 function useCopyArtifactPath() {
@@ -226,6 +143,7 @@ function useCopyArtifactPath() {
 }
 
 type ConversationWorkspace = {
+  pin: ReturnType<typeof useArtifactRegistry>["pin"];
   artifacts: ConversationArtifact[];
   status: string;
   activeArtifact?: string;
@@ -794,10 +712,12 @@ function TabbedConversationWorkspace({
     row.scrollIntoView({ block: "nearest" });
   }, [activeOriginId, expandedAssignmentGroups, overviewOpen, owner?.assignment, owner?.id]);
 
-  const { artifacts, status, retry } = useConversationArtifacts(
+  const registry = useArtifactRegistry(
     owner,
     overviewOpen || active?.kind === "artifact" || active?.kind === "artifacts",
+    overviewOpen || active?.kind === "artifacts" ? todoId ?? undefined : undefined,
   );
+  const { artifacts, status, pin } = registry;
   const ownerId = owner?.id;
   const openTab = tabs.open;
   const closeTab = useCallback(
@@ -878,9 +798,10 @@ function TabbedConversationWorkspace({
 
   const openArtifact = useCallback(
     (artifact: ConversationArtifact) => {
-      if (ownerId) openTab({ kind: "artifact", sessionId: ownerId, artifact });
+      const id = artifact.sessionId ?? ownerId;
+      if (id) selectTab({ kind: "artifact", sessionId: id, artifact });
     },
-    [openTab, ownerId],
+    [selectTab, ownerId],
   );
   const openFile = useOpenConversationFile(owner, tabs.activeKey, openArtifact);
 
@@ -1344,35 +1265,9 @@ function TabbedConversationWorkspace({
               {t("产物")}
               {artifacts.length ? <span>{artifacts.length}</span> : null}
             </h3>
-            {artifacts.slice(0, 4).map((artifact) => (
-              <div key={artifactKey(artifact)} className="conversation-nav-artifact-row">
-                <button
-                  type="button"
-                  className="conversation-nav-artifact-main"
-                  title={artifact.path}
-                  onClick={() =>
-                    selectFromOverview({ kind: "artifact", sessionId: owner.id, artifact })
-                  }
-                >
-                  <ArtifactFileIcon
-                    artifact={artifact}
-                    className="conversation-nav-icon"
-                    size={15}
-                  />
-                  <span>{artifact.title}</span>
-                </button>
-                <button
-                  type="button"
-                  className="conversation-nav-action-btn"
-                  data-action="copy-path"
-                  aria-label={t("复制路径")}
-                  title={t("复制路径")}
-                  onClick={() => void copyArtifactPath(artifact, owner.id)}
-                >
-                  <CopyIcon className="size-3.5" aria-hidden="true" />
-                </button>
-              </div>
-            ))}
+            <ArtifactRegistryList compact registry={registry} sessions={sessions}
+              onOpen={artifact => selectFromOverview({ kind: "artifact", sessionId: artifact.sessionId ?? owner.id, artifact })}
+              onCopy={copyArtifactPath} />
             <button
               type="button"
               onClick={() => selectFromOverview({ kind: "artifacts", sessionId: owner.id })}
@@ -1439,6 +1334,7 @@ function TabbedConversationWorkspace({
       <ConversationWorkspaceContext.Provider
         value={{
           artifacts,
+          pin,
           status,
           openArtifact,
           openFile,
@@ -1499,9 +1395,8 @@ function TabbedConversationWorkspace({
         {active?.kind === "artifacts" && owner ? (
           <ConversationArtifactIndex
             session={owner}
-            artifacts={artifacts}
-            status={status}
-            retry={retry}
+            sessions={sessions}
+            registry={registry}
             onOpen={openArtifact}
             onOpenFile={openFile}
           />
@@ -1581,9 +1476,10 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
   const [findFocusId, setFindFocusId] = useState(0);
   const current = reader?.sessionId === sessionId ? reader : undefined;
   const activeArtifact = current?.active;
+  const hints = disambiguateArtifactLabels(current?.tabs ?? []);
   const reading = Boolean(activeArtifact);
   const renderedHeading = typeof heading === "function" ? heading(null) : heading;
-  const { artifacts, status, retry } = useConversationArtifacts(
+  const { artifacts, status, pin } = useArtifactRegistry(
     session,
     Boolean(activeArtifact || (sessionId && overviewSession === sessionId)),
   );
@@ -1661,6 +1557,7 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
       <ConversationWorkspaceContext.Provider
         value={{
           artifacts,
+          pin,
           status,
           openArtifact,
           openFile,
@@ -1707,7 +1604,7 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
                       aria-pressed={key === activeArtifact}
                       onClick={() => updateReader((state) => ({ ...state, active: key }))}
                     >
-                      {artifact.title}
+                      {artifactLabel(artifact, hints)}
                     </button>
                     <button
                       type="button"
@@ -1763,16 +1660,14 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
 
 function ConversationArtifactIndex({
   session,
-  artifacts,
-  status,
-  retry,
+  sessions,
+  registry,
   onOpen,
   onOpenFile,
 }: {
   session: Session;
-  artifacts: ConversationArtifact[];
-  status: string;
-  retry?: () => void;
+  sessions: readonly Session[];
+  registry: ReturnType<typeof useArtifactRegistry>;
   onOpen: (artifact: ConversationArtifact) => void;
   onOpenFile?: (path: string) => void;
 }) {
@@ -1789,37 +1684,7 @@ function ConversationArtifactIndex({
           {t("浏览工作区文件")}
         </button>
       ) : null}
-      {artifacts.length ? (
-        <ul>
-          {artifacts.map((artifact) => (
-            <li key={artifactKey(artifact)}>
-              <button type="button" onClick={() => onOpen(artifact)}>
-                <ArtifactFileIcon artifact={artifact} className="conversation-nav-icon" size={16} />
-                <span>
-                  <strong>{artifact.title}</strong>
-                  <small>{artifact.path}</small>
-                </span>
-              </button>
-              <button
-                type="button"
-                className="conversation-artifact-index-copy"
-                aria-label={t("复制路径")}
-                title={t("复制路径")}
-                onClick={() => void copyArtifactPath(artifact, session.id)}
-              >
-                <CopyIcon className="size-3.5" aria-hidden="true" />
-              </button>
-            </li>
-          ))}
-        </ul>
-      ) : (
-        <p role="status">{status}</p>
-      )}
-      {retry ? (
-        <button type="button" className="ghost-button" onClick={retry}>
-          {t("重试")}
-        </button>
-      ) : null}
+      <ArtifactRegistryList registry={registry} sessions={sessions} onOpen={onOpen} onCopy={copyArtifactPath} />
       {filesOpen ? (
         <ConversationFilesDialog
           session={session}

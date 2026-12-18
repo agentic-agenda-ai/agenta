@@ -1,3 +1,4 @@
+import { artifactLabel, disambiguateArtifactLabels } from "../../lib/conversation-artifacts";
 import {
   CircleCheckIcon,
   CircleXIcon,
@@ -176,8 +177,9 @@ export function ChatTabStrip({
 
   const hasDraftTabs = tabs.some((tab) => tab.kind === "draft");
 
+  const hints = disambiguateArtifactLabels(tabs.flatMap(tab => tab.kind === "artifact" ? [tab.artifact] : []));
   const labelFor = (tab: ConversationTab) => {
-    if (tab.kind === "artifact") return tab.artifact.title;
+    if (tab.kind === "artifact") return artifactLabel(tab.artifact, hints);
     if (tab.kind === "draft") return tab.title || t("新会话");
     if (tab.kind === "session") {
       const matched = sessions.find((entry) => entry.id === tab.sessionId);

@@ -144,7 +144,13 @@ function installFixture() {
     createdAt: at, updatedAt: at,
   };
   const extraEvents = new Map();
+  const reports = ["alpha", "beta"].map((dir, i) => ({
+    sessionId: i ? "many-member-16" : "many-member-15", agentName: "Author " + dir,
+    source: "workspace", format: "markdown", path: dir + "/REPORT.md", title: "REPORT.md",
+    role: "produced", exists: true, pinned: false, updatedAt: at,
+  }));
   const snapshot = {
+    assetToken: "fixture-only",
     settings: { onboarded: true, theme: "dark", inputCommands: [] },
     agents: [
       { id: origin.agentId, name: "Actual executor", runtime: "fake", model: "fake-smart" },
@@ -688,6 +694,16 @@ function installFixture() {
           emit({ type: "bootstrap", bootstrap: snapshot });
           return reply({ ok: true });
         }
+        case "todo.artifacts":
+          return reply(params.todoId === "many-assignments" ? [
+            ...reports, { ...reports[0], title: "old.md", path: "old.md", role: "referenced", pinned: false },
+          ] : []);
+        case "session.pinArtifact": {
+          const row = reports.find(a => a.sessionId === params.sessionId && a.path === params.path);
+          if (!row) return fail("Missing artifact owner");
+          row.pinned = params.pinned;
+          return reply(null);
+        }
         case "session.artifacts":
           return reply(params.sessionId === "many-member-15" ? [{
             source: "workspace", format: "markdown", path: "reports/member-15.md",
@@ -697,6 +713,9 @@ function installFixture() {
           if (params.sessionId !== origin.id || params.path !== "reports/acceptance.md") return fail("文件不可用");
           return reply({ source: "workspace", format: "markdown", path: params.path, title: "acceptance.md", updatedAt: at });
         case "session.artifactPreview":
+          if (reports.some(a => a.sessionId === params.sessionId && a.path === params.path)) {
+            return reply({ content: "# Report\n\n![diagram](./fig.svg)", truncated: false });
+          }
           if (params.sessionId === "many-member-15" && params.source === "workspace" &&
               params.path === "reports/member-15.md") {
             return reply({ content: "# Member 15 report\n\nOpened from the middle assignment.", truncated: false });
@@ -746,15 +765,26 @@ async function run() {
   writeFileSync(preload, `(${installFixture})()`);
   const window = new BrowserWindow({ show: false, width: 1200, height: 780,
     webPreferences: { preload, contextIsolation: false, backgroundThrottling: false } });
+  const images = require("node:http").createServer((req, res) => {
+    const url = new URL(req.url, "http://localhost");
+    const dir = url.pathname.includes("/many-member-15/") ? "alpha" : "beta";
+    if (url.searchParams.get("basePath") !== dir + "/REPORT.md" || !url.pathname.endsWith("/fig.svg")) {
+      res.writeHead(404); res.end(); return;
+    }
+    res.writeHead(200, { "Content-Type": "image/svg+xml", "Content-Security-Policy": "sandbox" });
+    res.end('<svg xmlns="http://www.w3.org/2000/svg" width="30" height="24"></svg>');
+  });
+  await new Promise(resolve => images.listen(0, "127.0.0.1", resolve));
+  const port = String(images.address().port);
   window.webContents.session.webRequest.onBeforeRequest(({ url }, respond) => {
-    respond({ cancel: /^(https?|wss?):/.test(url) });
+    respond({ cancel: /^(https?|wss?):/.test(url) && !url.startsWith(`http://127.0.0.1:${port}/artifacts/`) });
   });
   const errors = [];
   window.webContents.on("console-message", ({ level, message }) => {
     if (level === "error") errors.push(message);
   });
   try {
-    await window.loadFile(join(outDir, "index.html"), { query: { port: "1" } });
+    await window.loadFile(join(outDir, "index.html"), { query: { port } });
     const page = (fn, ...args) => window.webContents.executeJavaScript(`(${fn})(...${JSON.stringify(args)})`);
     async function until(fn, ...args) {
       for (let attempt = 0; attempt < 100; attempt++) {
@@ -3429,9 +3459,30 @@ async function run() {
     assert.equal(await page((selector) => Boolean(document.querySelector(selector)), autoMember), true,
       "Clicking an unread tab makes it persistent after the unread flag clears");
 
+    await openNavigator();
+    await click(".conversation-navigator:popover-open button", "查看全部产物");
+    const panel = ".conversation-artifact-index";
+    await click(panel + " .artifact-scope button", "本 Todo 全部");
+    await shows(panel + " .artifact-dir", "alpha");
+    await shows(panel, "beta");
+    assert.equal(await page(() => document.querySelector(".conversation-artifact-index details").open), false);
+    await click(panel + " li:first-child .artifact-pin");
+    await until(() => Boolean(document.querySelector('.conversation-artifact-index .artifact-pin[aria-pressed="true"]')));
+    for (const [dir, id] of [["alpha", "many-member-15"], ["beta", "many-member-16"]]) {
+      if (dir === "beta") await click('.conversation-reader-tab[data-tab-kind="artifacts"] button[role="tab"]');
+      await click(panel + " li > button:first-child", dir);
+      await until((sid) => [...document.querySelectorAll(".conversation-reader-page:not([hidden]) .md-inline-image")]
+        .some(img => img.src.includes("/" + sid + "/") && img.complete && img.naturalWidth > 0), id);
+    }
+    await shows(".conversation-navigator-tabs", "alpha");
+    await shows(".conversation-navigator-tabs", "beta");
+    assert.equal(await page(() => window.todoDetailFixture.calls.some(c =>
+      c.method === "session.artifacts" && c.params.workspaceFiles !== undefined)), false);
+    console.log("PASS: Todo artifact scopes, pin, shortest parent hints, distinct sessions and decoded local images");
     assert.deepEqual(errors, []);
     console.log("PASS: TASK-001–017, multi-session side-by-side drafts, chief review evidence, and existing Todo flows");
   } finally {
+    images.close();
     window.destroy();
   }
 }

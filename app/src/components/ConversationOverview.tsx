@@ -1,3 +1,5 @@
+import { artifactGroups, artifactLabel, disambiguateArtifactLabels } from "../lib/conversation-artifacts";
+import { ArtifactPin } from "./ArtifactRegistryList";
 import { useId, useRef, useState } from "react";
 import { FolderOpenIcon, PaperclipIcon } from "lucide-react";
 import { t } from "../lib/i18n";
@@ -28,10 +30,28 @@ export function ConversationOverview({ session, onOpenChanges, actions }: {
   const [open, setOpen] = useState(false);
   const [filesOpen, setFilesOpen] = useState(false);
   const [showAll, setShowAll] = useState(false);
-  const { artifacts, status, activeArtifact, onOverviewToggle, openArtifact, showExecution, toggleExecution } = useConversationWorkspace();
+  const { artifacts, pin, status, activeArtifact, onOverviewToggle, openArtifact, showExecution, toggleExecution } = useConversationWorkspace();
   const canBrowseFiles = session.worktreePath && window.agenta?.listSessionFiles;
-  const displayed = showAll ? artifacts : artifacts.slice(0, recentLimit);
+  const { primary, references } = artifactGroups(artifacts);
+  const displayed = showAll ? primary : primary.slice(0, recentLimit);
+  const hints = disambiguateArtifactLabels(artifacts);
 
+  const row = (artifact: typeof artifacts[number]) => {
+    const key = artifactKey(artifact);
+    return (
+      <li key={key} className="conversation-nav-artifact-row">
+        <button type="button" title={artifact.path} disabled={artifact.exists === false} aria-current={key === activeArtifact ? "true" : undefined}
+          onClick={() => {
+            openArtifact(artifact);
+            panel.current?.hidePopover();
+          }}>
+          <ArtifactFileIcon artifact={artifact} className="conversation-nav-icon" size={14} />
+          <span className="conversation-file-name">{artifactLabel(artifact, hints)}{artifact.exists === false && " · " + t("文件已移动或删除")}</span>
+        </button>
+        <ArtifactPin item={artifact} pin={pin} />
+      </li>
+    );
+  };
   return (
     <>
       <button ref={trigger} type="button" className="ghost-button conversation-overview-trigger"
@@ -76,24 +96,14 @@ export function ConversationOverview({ session, onOpenChanges, actions }: {
           <h3>{t("产物")}{artifacts.length > 0 ? <span>{artifacts.length}</span> : null}</h3>
           {displayed.length > 0 ? (
             <ul id={artifactsId} className="conversation-overview-recent">
-              {displayed.map((artifact) => {
-                const key = artifactKey(artifact);
-                return (
-                  <li key={key}>
-                    <button type="button" title={artifact.path} aria-current={key === activeArtifact ? "true" : undefined}
-                      onClick={() => {
-                        openArtifact(artifact);
-                        panel.current?.hidePopover();
-                      }}>
-                      <ArtifactFileIcon artifact={artifact} className="conversation-nav-icon" size={14} />
-                      <span className="conversation-file-name">{artifact.title}</span>
-                    </button>
-                  </li>
-                );
-              })}
+              {displayed.map(row)}
             </ul>
-          ) : <p className="conversation-overview-status" role="status">{status}</p>}
-          {artifacts.length > recentLimit ? (
+          ) : references.length ? null : <p className="conversation-overview-status" role="status">{status}</p>}
+          {references.length > 0 && <details className="artifact-references">
+            <summary>{t("提及的参考文件")} · {references.length}</summary>
+            <ul className="conversation-overview-recent">{references.map(row)}</ul>
+          </details>}
+          {primary.length > recentLimit ? (
             <button type="button" className="ghost-button conversation-overview-all" aria-expanded={showAll}
               aria-controls={artifactsId} onClick={() => setShowAll(!showAll)}>
               {t(showAll ? "收起产物列表" : "查看全部产物")}
