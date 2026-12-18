@@ -328,8 +328,7 @@ async fn scenario_01_context_isolation_matrix() {
             } else {
                 let blocks = acp_prompt_blocks(&requests[1]);
                 let all = blocks.join("\n");
-                assert!(blocks[0].contains("<agenta_persona kind=\"background\">"));
-                assert!(blocks[0].contains("SYSTEM_PROMPT_LAYER"));
+                assert!(!all.contains("SYSTEM_PROMPT_LAYER"), "do not repeat persona on followup");
                 assert!(all.contains("<agenta_tools kind=\"application\">"));
                 assert!(all.contains("<agenta_memory kind=\"background\">"));
                 assert_eq!(all.matches("<agenta_tools kind=\"application\"").count(), 1);

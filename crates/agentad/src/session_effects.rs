@@ -1,3 +1,4 @@
+use crate::rpc::TurnInput;
 use crate::scheduler::{
     finish, notify_background_changed, INTERRUPTED_DISPATCH_REASON, UNCONFIRMED_DISPATCH_REASON,
 };
@@ -11,6 +12,7 @@ use agenta_core::{
 use agenta_protocol::{
     ApprovalAction, CreateSessionParams, SendMessageParams, SessionStatus, TodoStatus,
 };
+use agenta_protocol::{ApprovalReviewer, RpcError, Session};
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Duration, Utc};
 
@@ -87,6 +89,55 @@ async fn needs_team_review(
 }
 
 impl SessionEffectWorker {
+    pub(crate) async fn send_admitted_turn(
+        state: &AppState,
+        session: &Session,
+        reservation: &agenta_runtime::manager::SendReservation,
+        input: TurnInput,
+        staged: Vec<agenta_runtime::manager::RuntimeAttachment>,
+        reviewer: ApprovalReviewer,
+    ) -> Result<(), RpcError> {
+        match input {
+            TurnInput::Message {
+                text,
+                context_notes,
+                event_data,
+            } => {
+                state
+                    .runtime_manager
+                    .send_reserved_with_metadata(
+                        &session.id,
+                        reservation,
+                        text,
+                        staged,
+                        session.codex_options.clone(),
+                        None,
+                        reviewer,
+                        event_data,
+                        context_notes,
+                    )
+                    .await
+            }
+            TurnInput::Resume {
+                native_session_id,
+                restart_seq,
+            } => {
+                state
+                    .runtime_manager
+                    .resume_reserved(
+                        &session.id,
+                        reservation,
+                        native_session_id,
+                        session.codex_options.clone(),
+                        reviewer,
+                        restart_seq,
+                    )
+                    .await
+            }
+        }
+        .map_err(rpc::internal)
+    }
+
     /// This worker runs inline in the owning async RPC. The scheduler must
     /// never acquire a foreground lease, even when the operator retries.
     pub(crate) async fn admit(

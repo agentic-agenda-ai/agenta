@@ -571,7 +571,7 @@ pub async fn resolve(
         "请通过问题答复入口回答提问"
     );
     let resolution = if matches!(action.action, ApprovalAction::AskUser) {
-        resolve_question_on(&mut tx, action, params.feedback.as_deref()).await?
+        resolve_question_on(&mut tx, action, params.feedback.as_deref(), now).await?
     } else if matches!(action.action, ApprovalAction::TodoComplete) {
         resolve_todo_completion_on(
             &mut tx, action, params.feedback.as_deref(), now,
@@ -616,6 +616,7 @@ async fn resolve_question_on(
     conn: &mut SqliteConnection,
     action: PendingAction,
     answer: Option<&str>,
+    now: DateTime<Utc>,
 ) -> Result<ActionResolution> {
     let answer = answer
         .map(str::trim)
@@ -630,39 +631,25 @@ async fn resolve_question_on(
         Store::get_on(&mut *conn, "session", &action.session_id)
             .await?
             .context("原会话已删除")?;
-    ensure!(
-        session.todo_id.as_deref() == Some(todo_id)
-            && !matches!(
-                session.status,
-                agenta_protocol::SessionStatus::Archived
-                    | agenta_protocol::SessionStatus::Completed
-            ),
-        "原会话已不可用"
-    );
-    let mut todo = todo_on(conn, todo_id).await?;
+    let todo = todo_on(conn, todo_id).await?;
     ensure!(todo.status.is_open(), "Todo 已完成或归档");
-    let updated = if todo.needs_me_reason.as_deref() == Some(pending_reason(&action).as_str()) {
-        let reason = next_pending_reason_on(&mut *conn, todo_id).await?;
-        service::apply_todo_update(
-            &mut todo,
-            UpdateTodoParams {
-                id: todo_id.to_string(),
-                clear_needs_me: Some(reason.is_none()),
-                needs_me_reason: reason,
-                ..Default::default()
-            },
-        )?;
-        Store::save_todo_on(conn, &todo).await?;
-        Some(todo.clone())
-    } else {
-        None
-    };
-    use crate::session_decider::{SessionAggregate,SessionCommand,SessionDecider};
+    use crate::session_decider::{SessionAggregate, SessionCommand, SessionDecider};
     let decision = SessionDecider::decide(
-        &SessionAggregate { session:&session, todo:Some(&todo) },
-        SessionCommand::ResolveInteraction { action_id:&action.id, question:&action.detail, answer },
+        &SessionAggregate { session: &session, todo: Some(&todo) },
+        SessionCommand::ResolveInteraction {
+            action_id: &action.id,
+            question: &action.detail,
+            answer,
+            current_reason: &pending_reason(&action),
+            remaining_reason: next_pending_reason_on(&mut *conn, todo_id).await?,
+            at: now,
+        },
         &session.runtime.capabilities(),
     )?;
+    let updated = decision.updated_todo;
+    if let Some(todo) = &updated {
+        Store::save_todo_on(conn, todo).await?;
+    }
     let action = finish_on(conn, &action.id, answer, false).await?;
     for effect in decision.outbox_effects {
         automation::enqueue_on(conn, &effect.key, &effect.target, "start", &effect.payload).await?;

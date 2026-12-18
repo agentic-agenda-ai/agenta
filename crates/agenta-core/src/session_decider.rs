@@ -82,6 +82,9 @@ pub enum SessionCommand<'a> {
         action_id: &'a str,
         question: &'a str,
         answer: &'a str,
+        current_reason: &'a str,
+        remaining_reason: Option<String>,
+        at: DateTime<Utc>,
     },
     ApplyRuntimeEvent(&'a SessionEvent),
     InterruptTurn,
@@ -165,6 +168,7 @@ impl SessionDecider {
     ) -> Result<SessionDecision<'a>, DomainError> {
         use SessionCommand::*;
         let mut s = snapshot.session.clone();
+        let mut updated_todo = None;
         let mut effects = Vec::new();
         let mut events = Vec::new();
         let active = matches!(
@@ -216,6 +220,9 @@ impl SessionDecider {
                 action_id,
                 question,
                 answer,
+                current_reason,
+                remaining_reason,
+                at,
             } => {
                 let todo = snapshot
                     .todo
@@ -226,10 +233,26 @@ impl SessionDecider {
                 {
                     return Err(DomainError("无法提交答复"));
                 }
-                effects.push(SessionEffect{key:format!("question:{action_id}"),target:format!("todo:{}",todo.id),payload:json!({
-                "todoId":todo.id,"sessionId":s.id,"followup":true,"prompt":answer_prompt(action_id,question,answer),
-                "questionAnswer":{"actionId":action_id,"question":question,"answer":answer}
-            })});
+                if todo.needs_me_reason.as_deref() == Some(current_reason) {
+                    let mut next = todo.clone();
+                    next.needs_me_reason = remaining_reason;
+                    if next.needs_me_reason.is_none()
+                        && next.status == agenta_protocol::TodoStatus::NeedsMe
+                    {
+                        next.status = agenta_protocol::TodoStatus::InProgress;
+                    }
+                    next.updated_at = at;
+                    updated_todo = Some(next);
+                }
+                effects.push(SessionEffect {
+                    key: format!("question:{action_id}"),
+                    target: format!("todo:{}", todo.id),
+                    payload: json!({
+                        "todoId": todo.id, "sessionId": s.id, "followup": true,
+                        "prompt": answer_prompt(action_id, question, answer),
+                        "questionAnswer": {"actionId": action_id, "question": question, "answer": answer}
+                    }),
+                });
             }
             ApplyRuntimeEvent(event) => {
                 if event.session_id != s.id {
@@ -305,7 +328,7 @@ impl SessionDecider {
         }
         Ok(SessionDecision {
             updated_session: s,
-            updated_todo: None,
+            updated_todo,
             persisted_events: events,
             outbox_effects: effects,
         })

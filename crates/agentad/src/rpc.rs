@@ -1,3 +1,4 @@
+use crate::session_effects::SessionEffectWorker;
 use agenta_core::session_decider::{SessionCommand, SessionDecider};
 use crate::{
     attachments,
@@ -2377,7 +2378,7 @@ struct AdmittedSend {
     reviewer: ApprovalReviewer,
 }
 
-enum TurnInput {
+pub(crate) enum TurnInput {
     Message {
         text: String,
         context_notes: Option<ContextNotes>,
@@ -2564,7 +2565,7 @@ async fn admit_turn_locked(
         // Persist admission and the attempt together, before contacting the runtime.
         record_restart_with_effect(state, &mut starting, restart_seq, "continuing", None, Some(&effect)).await
     } else {
-        crate::session_effects::SessionEffectWorker::admit(state, &mut starting, &effect, None).await.map(|()| {
+        SessionEffectWorker::admit(state, &mut starting, &effect, None).await.map(|()| {
             state.broadcast(ServerEvent::SessionUpserted {
                 session: starting.clone(),
             });
@@ -2626,46 +2627,6 @@ async fn admit_turn_locked(
     }
 }
 
-async fn send_admitted_turn(
-    state: &AppState,
-    session: &Session,
-    reservation: &agenta_runtime::manager::SendReservation,
-    input: TurnInput,
-    staged: Vec<agenta_runtime::manager::RuntimeAttachment>,
-    reviewer: ApprovalReviewer,
-) -> Result<(), RpcError> {
-    match input {
-        TurnInput::Message {
-            text,
-            context_notes,
-            event_data,
-        } => {
-            state.runtime_manager.send_reserved_with_metadata(
-                &session.id,
-                reservation,
-                text,
-                staged,
-                session.codex_options.clone(),
-                None,
-                reviewer,
-                event_data,
-                context_notes,
-            ).await
-        }
-        TurnInput::Resume { native_session_id, restart_seq } => {
-            state.runtime_manager.resume_reserved(
-                &session.id,
-                reservation,
-                native_session_id,
-                session.codex_options.clone(),
-                reviewer,
-                restart_seq,
-            ).await
-        }
-    }
-    .map_err(internal)
-}
-
 async fn deliver_admitted_send_unlocked(
     state: &AppState,
     admitted: AdmittedSend,
@@ -2695,7 +2656,7 @@ async fn deliver_admitted_send_unlocked(
         if let Some(seq) = restart_seq {
             network_recovery::before_send(state, &admitted.session.id, seq).await?;
         }
-        send_admitted_turn(
+        SessionEffectWorker::send_admitted_turn(
             state,
             &admitted.session,
             &admitted.reservation,
@@ -2807,7 +2768,7 @@ async fn send_session_with_metadata_locked_inner(
         &admitted.session,
     ))
     .await;
-    let result = send_admitted_turn(
+    let result = SessionEffectWorker::send_admitted_turn(
         state,
         &admitted.session,
         &admitted.reservation,
@@ -2934,7 +2895,7 @@ async fn record_restart_with_effect(
         network_recovery::label_phase(state, &mut event, restart_seq, phase, error).await?;
     }
     if let Some(effect)=effect {
-        crate::session_effects::SessionEffectWorker::admit(state,session,effect,Some(&mut event)).await.map_err(internal)?;
+        SessionEffectWorker::admit(state,session,effect,Some(&mut event)).await.map_err(internal)?;
     }else{
         state.store.save_session_with_event(session,&mut event).await.map_err(internal)?;
     }
