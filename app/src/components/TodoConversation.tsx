@@ -48,6 +48,13 @@ import {
 } from "../lib/antigravityPermissions";
 import { findSessionMemoryContext, formatMemoryScopeSummary, selectSessionInjectedMemories } from "../lib/memoryContext";
 import { useApp } from "../state";
+import {
+  runtimeCapabilities,
+  usesAcpConfigOptions,
+  usesNativeTurnOptions,
+} from "../lib/runtimeCapabilities";
+import { readUndeliveredQuestionAnswers } from "../lib/undeliveredAnswers";
+import { isInteractionResolved } from "../lib/interactions";
 import { SessionConversation, type SessionConversationProps } from "./SessionConversation";
 import { ConversationFilesDialog } from "./ConversationFiles";
 import { ModalBackdrop } from "./ui";
@@ -58,7 +65,7 @@ import { ComposerAgentPicker, ComposerModelPicker } from "./ComposerModelPicker"
 import { RuntimeIcon } from "./RuntimeIcon";
 import { activeTurnPermissionPreset, codexPermissionLabels, isCodexPermissionPreset, reasoningName, useCodexComposer } from "./useCodexComposer";
 import { readChoicePreferences, removeChoicePreferences, useAcpConversation, writeChoicePreferences } from "./useAcpConversation";
-import { configuredEffort, decodeModelIdentity, formatModelTitle, normalizeEffort, pickEffortForModel, resolveRuntimeModels, runtimesForAccount } from "../lib/model-favorites";
+import { configuredEffort, decodeModelIdentity, formatModelTitle, normalizeEffort, pickEffortForModel, resolveRuntimeModels, RUNTIME_ORDER, runtimesForAccount } from "../lib/model-favorites";
 import { ConversationPrompt, type ComposerKeyDownEvent, type ConversationPromptHandle } from "./ConversationPrompt";
 import { inlineComposerTrigger, insertSkill } from "../lib/skillMentions";
 import { useConversationSkills } from "./useConversationSkills";
@@ -328,20 +335,6 @@ function readComposerMetadata(events: SessionEvent[] | undefined, sessionId: str
   return metadata;
 }
 
-function decodeModel(runtime: RuntimeKind | undefined, id: string): { model: string; provider?: string } {
-  if (runtime === "dsh" && id.startsWith("[")) {
-    try {
-      const pair: unknown = JSON.parse(id);
-      if (Array.isArray(pair) && pair.length === 2 && typeof pair[0] === "string" && typeof pair[1] === "string") {
-        return { model: pair[1], provider: pair[0] || undefined };
-      }
-    } catch {
-      // Keep the reported identifier if it isn't a provider/model pair.
-    }
-  }
-  return { model: id };
-}
-
 function modelProviderLabel(provider?: string) {
   if (provider === "deepseek-account") return t("DeepSeek 账号");
   if (provider === "aicolate") return "Aicolate";
@@ -366,18 +359,20 @@ function useConversationDetails({ session, draftAgent, events }: ConversationIde
   const info = runtimesForAccount(bootstrap?.runtimes ?? [], bootstrap?.codexAccounts, configured?.codexAccountId)
     .find((entry) => entry.kind === runtime);
   const modelId = metadata.model?.trim() || configured?.model?.trim() || "";
-  const decoded = decodeModel(runtime, modelId);
+  const decoded = decodeModelIdentity(runtime, modelId);
   const provider = metadata.modelProvider?.trim() || decoded.provider;
   const catalogModel = info?.models.find((model) => model.id === modelId) ?? info?.models.find((model) => {
-    const candidate = decodeModel(runtime, model.id);
+    const candidate = decodeModelIdentity(runtime, model.id);
     return candidate.model === decoded.model && (!candidate.provider || candidate.provider === provider);
   });
-  const acp = runtime === "dsh" || runtime === "antigravity";
+  const acp = usesAcpConfigOptions(runtimeCapabilities(
+    runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, configured?.codexAccountId,
+  ));
   const effort = catalogModel?.efforts.length === 0
     ? undefined
     : normalizeEffort(metadata.effort) ?? normalizeEffort(session?.reasoningEffort) ?? (!session || !acp ? configuredEffort(configured) : undefined);
   const name = catalogModel?.name || decoded.model;
-  const model = runtime === "dsh" ? modelDisplayName(decoded.model, name, provider) : name;
+  const model = modelDisplayName(decoded.model, name, provider);
   const identity = { runtime, model, provider, effort };
   return { identity, metadata, modelId, images: metadata.images ?? info?.capabilities.images, models: info?.models ?? [] };
 }
@@ -690,6 +685,11 @@ function SessionComposer(props: ConversationComposerProps) {
   );
   const question = activeQuestion(events, session);
   const textOnlyQuestion = Boolean(question && isTextOnlyQuestion(question));
+  const undeliveredAnswers = useMemo(
+    () => readUndeliveredQuestionAnswers(events, session?.id),
+    [events, session?.id],
+  );
+  const hasUndeliveredAnswers = undeliveredAnswers.length > 0;
   const allowedWorkspaceId = session?.workspaceId ?? reviewWorkspaceId;
   const accountId = (session ?? effectiveAgent)?.codexAccountId;
   const account = bootstrap?.codexAccounts?.find((entry) => entry.id === accountId);
@@ -736,6 +736,12 @@ function SessionComposer(props: ConversationComposerProps) {
   const effectiveRuntime = session
     ? session.runtime
     : activeDraftTarget?.runtime ?? draftAgent?.runtime;
+  const capabilities = useMemo(
+    () => runtimeCapabilities(effectiveRuntime, bootstrap?.runtimes, bootstrap?.codexAccounts, accountId),
+    [effectiveRuntime, bootstrap?.runtimes, bootstrap?.codexAccounts, accountId],
+  );
+  const nativeTurnOptions = usesNativeTurnOptions(capabilities);
+  const acp = usesAcpConfigOptions(capabilities);
   const sendFailure = useSendFailure(draftKey);
   const { latestFailure, deliveredSeq } = useMemo(() => latestSendOutcome(events), [events]);
   const localFailure = sendFailure.localFailure && sendFailure.localFailure.afterSeq >= deliveredSeq
@@ -754,13 +760,12 @@ function SessionComposer(props: ConversationComposerProps) {
     "Antigravity 需要登录。",
     "Antigravity 需要登录，消息尚未发送。",
   ].includes(rawFailureDetail) ? t(rawFailureDetail) : undefined;
-  const codex = effectiveRuntime === "codex";
-  const acp = effectiveRuntime === "dsh" || effectiveRuntime === "antigravity";
-  const codexCatalogModels = scopedRuntimes.find((entry) => entry.kind === "codex")?.models ?? [];
-  const codexSetup = useCodexComposer(session, effectiveAgent, codexCatalogModels, reviewWorkspaceId, preferAgentPreset, {
-    standalone, discover: codex && connected && session?.status !== "starting" && (!session || events !== undefined), groupId,
+  const nativeCatalogModels = scopedRuntimes.find((entry) => entry.kind === effectiveRuntime)?.models ?? [];
+  const codexSetup = useCodexComposer(session, effectiveAgent, nativeCatalogModels, reviewWorkspaceId, preferAgentPreset, {
+    standalone, discover: nativeTurnOptions && connected && session?.status !== "starting" && (!session || events !== undefined), groupId,
     reported: session?.status === "interrupted" || session?.status === "failed" ? undefined : metadata.permissionPresets,
     reportedModes: metadata.permissionModes,
+    capabilities,
   });
   const acpSetup = useAcpConversation(session, effectiveAgent, events, reviewWorkspaceId, todoId, groupId, connected, preferAgentPreset, effectiveRuntime, Boolean(pendingQuestion));
   const { options: settings } = codexSetup;
@@ -769,7 +774,7 @@ function SessionComposer(props: ConversationComposerProps) {
   const [approvalReviewer, setApprovalReviewer] = useState<ApprovalReviewer | undefined>(undefined);
   useEffect(() => {
     setApprovalReviewer(undefined);
-    if (!sessionId || !codex) return;
+    if (!sessionId || !nativeTurnOptions) return;
     let cancelled = false;
     void rpc<ApprovalReviewer>("session.getApprovalReviewer", { sessionId })
       .then((value) => {
@@ -779,7 +784,7 @@ function SessionComposer(props: ConversationComposerProps) {
     return () => {
       cancelled = true;
     };
-  }, [sessionId, codex, session?.agentId]);
+  }, [sessionId, nativeTurnOptions, session?.agentId]);
   const liveAcpChoices = acp
     ? (session ? metadata.modelChoices : acpSetup.catalog?.modelChoices)
     : undefined;
@@ -806,9 +811,9 @@ function SessionComposer(props: ConversationComposerProps) {
     [unifiedModels, effectiveRuntime],
   );
   const activeModelId = session
-    ? (codex ? (settings.model ?? session.model) : session.model)
+    ? (nativeTurnOptions ? (settings.model ?? session.model) : session.model)
     : (activeDraftTarget?.modelId
-        ?? (codex ? settings.model : undefined)
+        ?? (nativeTurnOptions ? settings.model : undefined)
         ?? (acp ? acpSetup.model : undefined)
         ?? (draftAgent?.runtime === effectiveRuntime ? draftAgent?.model : fallbackRuntimeModel?.id)
         ?? fallbackRuntimeModel?.id);
@@ -828,14 +833,14 @@ function SessionComposer(props: ConversationComposerProps) {
   const rememberedAcpEffort = liveAcpModelId === activeModelId
     ? acpSetup.choices.find((choice) => choice.configId === liveAcpEffort?.id)?.value : undefined;
   const rawPreferredEffort = session
-    ? (codex
+    ? (nativeTurnOptions
         ? normalizeEffort(settings.reasoningEffort) ?? normalizeEffort(session.reasoningEffort) ?? normalizeEffort(metadata.effort) ?? session.effort
         : hasLiveAcpOptions && liveAcpModelId === activeModelId
           ? currentAcpEffort
           : currentAcpEffort ?? normalizeEffort(session.reasoningEffort) ?? normalizeEffort(metadata.effort) ?? session.effort)
     : (activeDraftTarget
         ? activeDraftTarget.effort
-        : (codex ? normalizeEffort(settings.reasoningEffort) : rememberedAcpEffort) ?? configuredEffort(draftAgent));
+        : (nativeTurnOptions ? normalizeEffort(settings.reasoningEffort) : rememberedAcpEffort) ?? configuredEffort(draftAgent));
   const selectedEffort = activeModelEntry
     ? (activeModelEntry.efforts.length === 0
         ? undefined
@@ -843,7 +848,7 @@ function SessionComposer(props: ConversationComposerProps) {
             ? rawPreferredEffort
             : pickEffortForModel(activeModelEntry, rawPreferredEffort)))
     : normalizeEffort(rawPreferredEffort);
-  const supportsFast = codex && selectedModel?.codexFast === true;
+  const supportsFast = nativeTurnOptions && selectedModel?.codexFast === true;
   const selectedFast = supportsFast
     ? (activeDraftTarget?.fast !== undefined
         ? activeDraftTarget.fast
@@ -858,10 +863,9 @@ function SessionComposer(props: ConversationComposerProps) {
       fast: draftOverride.fast,
     } : undefined);
   }, [draftOverride, onDraftOverrideChange, session, targetDraftKey]);
-  const activeRuntimeImages = scopedRuntimes.find((entry) => entry.kind === effectiveRuntime)?.capabilities.images;
   const images = session?.runtime === effectiveRuntime
-    ? (metadata.images ?? activeRuntimeImages)
-    : activeRuntimeImages;
+    ? (metadata.images ?? capabilities.images)
+    : capabilities.images;
   const [acpActive, setAcpActive] = useState<boolean>();
   const [fileReferenceOpen, setFileReferenceOpen] = useState(false);
   const [codexCatalog, setCodexCatalog] = useState<ComposerCommand[]>();
@@ -1001,13 +1005,13 @@ function SessionComposer(props: ConversationComposerProps) {
     paletteSearch.current?.focus({ preventScroll: true });
   }, [panel, searchablePanel]);
   useEffect(() => {
-    if (!codex || metadata.commands || !connected) return;
+    if (!nativeTurnOptions || metadata.commands || !connected) return;
     let current = true;
     void rpc<ComposerCommand[]>("runtime.codexCommands").then((commands) => {
       if (current) setCodexCatalog(commands);
     }).catch(() => {});
     return () => { current = false; };
-  }, [codex, connected, metadata.commands, rpc]);
+  }, [nativeTurnOptions, connected, metadata.commands, rpc]);
   useEffect(() => {
     if (panel !== "branches") return;
     const scope = session ? { sessionId: session.id } : { workspaceId: reviewWorkspaceId };
@@ -1030,7 +1034,7 @@ function SessionComposer(props: ConversationComposerProps) {
   }, [acp, connected, hasAcpCatalog, rpc, session?.id, session?.status]);
 
   const draftAcpCommands = !standalone || acp ? acpSetup.catalog?.commands : undefined;
-  const nativeCommands = metadata.commands ?? (codex ? codexCatalog : draftAcpCommands) ?? noCommands;
+  const nativeCommands = metadata.commands ?? (nativeTurnOptions ? codexCatalog : draftAcpCommands) ?? noCommands;
   const editingLocked = submitting || switchingTarget || codexSetup.saving || acpSetup.pending;
   const busy = editingLocked || sending;
   const canChooseModel = unifiedModels.length > 0;
@@ -1049,8 +1053,8 @@ function SessionComposer(props: ConversationComposerProps) {
     ?? (activeModelId ? formatModelTitle(effectiveRuntime, activeModelId, identity.model, identity.provider).title : identity.model);
   const activeProviderLabel = activeModelEntry?.provider ? modelProviderLabel(activeModelEntry.provider) : modelProviderLabel(identity.provider);
   const effortName = selectedEffort ? reasoningName(selectedEffort) : undefined;
-  const nativePermissions = codex ? codexSetup.permissionPresets ?? [] : [];
-  const checkingCodexPermissions = codex && connected && Boolean(session?.agentId ?? effectiveAgent?.id)
+  const nativePermissions = nativeTurnOptions ? codexSetup.permissionPresets ?? [] : [];
+  const checkingCodexPermissions = nativeTurnOptions && connected && Boolean(session?.agentId ?? effectiveAgent?.id)
     && codexSetup.permissionPresets === undefined;
   const pendingPermissionPreset = checkingCodexPermissions ? settings.permissionPreset : undefined;
   const codexPresetOrder: readonly CodexPermissionPreset[] = [
@@ -1068,8 +1072,8 @@ function SessionComposer(props: ConversationComposerProps) {
       nativePermissions.includes(preset) &&
       (preset !== "read-only" || !hasT3CodexPresets || settings.permissionPreset === "read-only"),
   );
-  const hasCodexNativePermissions = codex && orderedNativePermissions.length > 0;
-  const legacyPermissions = !codex || standalone || hasCodexNativePermissions || checkingCodexPermissions
+  const hasCodexNativePermissions = nativeTurnOptions && orderedNativePermissions.length > 0;
+  const legacyPermissions = !nativeTurnOptions || standalone || hasCodexNativePermissions || checkingCodexPermissions
     ? []
     : metadata.permissionModes ?? [];
   const activePermissionMode = settings.permissionMode ?? metadata.permissionMode ?? legacyPermissions[0] ?? "";
@@ -1085,15 +1089,15 @@ function SessionComposer(props: ConversationComposerProps) {
   const effectivePermissionLimits = effectivePermissions(effectiveAgent, permissionGroup);
   const permissionRestriction = permissionRestrictionSummary(effectivePermissionLimits);
   const activeTurnPermission = useMemo(
-    () => activeTurnPermissionPreset(session, events),
-    [events, session?.id, session?.runtime, session?.turnId],
+    () => activeTurnPermissionPreset(session, events, capabilities),
+    [events, session?.id, session?.runtime, session?.turnId, capabilities],
   );
   const turnInProgress = Boolean(session && (session.status === "running" || session.status === "waiting_approval"));
   const blockingPermissionInteraction = Boolean(question)
     || Boolean(session?.pendingApproval && session.pendingApproval.kind !== "command" && session.pendingApproval.kind !== "file_change");
-  const permissionBlocked = codex && turnInProgress && blockingPermissionInteraction;
+  const permissionBlocked = nativeTurnOptions && turnInProgress && blockingPermissionInteraction;
   const canAutoRestart = Boolean(
-    codex && hasCodexNativePermissions && session && turnInProgress && !stopping && !permissionBlocked
+    nativeTurnOptions && hasCodexNativePermissions && session && turnInProgress && !stopping && !permissionBlocked
     && session.nativeSessionId?.trim() && session.turnId,
   );
   const knownPermissionLabel = hasCodexNativePermissions
@@ -1143,8 +1147,11 @@ function SessionComposer(props: ConversationComposerProps) {
   }, [metadata.runtimeLimit?.kind, resetAt, quotaClock]);
   const { runningSendBehavior, composerSendKey, shortcuts } = usePreferences();
   const sendKeys = composerShortcuts[composerSendKey];
-  const steerTurnId = useMemo(() => steerableTurnId(session, events, stopping), [session, events, stopping]);
-  const canSteerCodex = Boolean(steerTurnId && codex);
+  const steerTurnId = useMemo(
+    () => steerableTurnId(session, events, stopping, capabilities),
+    [session, events, stopping, capabilities],
+  );
+  const canSteerNative = Boolean(steerTurnId && capabilities.midTurnSteer);
   const canSteerAcp = Boolean(steerTurnId && acp);
   const liveSendState = useRef({ steerTurnId, runtimeBusy, queue, status: session?.status, stopping });
   useLayoutEffect(() => {
@@ -1193,7 +1200,7 @@ function SessionComposer(props: ConversationComposerProps) {
   );
   const chosenOption = nativeOptions.find((option) => option.id === activeNativeOption);
   const acpMode = nativeOptions.find((option) => option.category === "mode");
-  const acpModeDisabled = effectiveRuntime === "antigravity" || effectiveRuntime === "dsh" ? offline : modelDisabled;
+  const acpModeDisabled = acp ? offline : modelDisabled;
   const selectOptionValue = (configId: string, currentValue: string | undefined) =>
     acpSetup.choices.find((choice) => choice.configId === configId)?.value ?? currentValue ?? "";
   const acpModeTitle = acpMode
@@ -1212,7 +1219,7 @@ function SessionComposer(props: ConversationComposerProps) {
     option.category === "mode"
       ? nativeModeDescription(choice, { existingSession: Boolean(session) })
       : choice.description ? t(choice.description) : undefined;
-  const hasAcpModePermission = Boolean(!codex && acpMode && (
+  const hasAcpModePermission = Boolean(!nativeTurnOptions && acpMode && (
     acpMode.id === DSH_LAUNCH_PERMISSION ||
     acpMode.choices.length > 1 ||
     acpMode.choices.some((choice) => choice.value === NATIVE_FULL_ACCESS)
@@ -1220,7 +1227,7 @@ function SessionComposer(props: ConversationComposerProps) {
   const acpPermissionMode = hasAcpModePermission ? acpMode : undefined;
   const rawBasePermissionValue = hasCodexNativePermissions
     ? savedNativePreset ?? pendingPermissionPreset ?? ""
-    : codex
+    : nativeTurnOptions
       ? pendingPermissionPreset ?? activePermissionMode
       : acpPermissionMode
         ? selectedAcpModeValue
@@ -1230,7 +1237,7 @@ function SessionComposer(props: ConversationComposerProps) {
   const basePermissionValue = rawBasePermissionValue || (session ? "" : "default");
   // A running turn's actual permission wins over the saved next-turn value,
   // so a failed or interrupted switch stays truthful and can be retried.
-  const activeTurnKnown = codex && hasCodexNativePermissions && turnInProgress
+  const activeTurnKnown = nativeTurnOptions && hasCodexNativePermissions && turnInProgress
     && activeTurnPermission.kind !== "unknown";
   const activePermissionValue = activeTurnKnown
     ? activeTurnPermission.kind === "preset" ? activeTurnPermission.preset : "default"
@@ -1259,7 +1266,7 @@ function SessionComposer(props: ConversationComposerProps) {
         description: t(codexPresetDescription(preset)),
         icon: iconForPermissionMode(preset),
       }))
-    : !hasCodexNativePermissions && codex && legacyPermissions.length > 1
+    : !hasCodexNativePermissions && nativeTurnOptions && legacyPermissions.length > 1
       ? legacyPermissions.map((mode) => ({
           value: mode,
           label: permissionName(mode),
@@ -1295,7 +1302,7 @@ function SessionComposer(props: ConversationComposerProps) {
           })
         : [];
   const effectivePermissionTitle = permissionTitle;
-  const basePermissionDisplayLabel = !codex && acpPermissionMode
+  const basePermissionDisplayLabel = !nativeTurnOptions && acpPermissionMode
     ? (() => {
         if (!rawBasePermissionValue) {
           return session ? (acpPermissionMode.locked ? t("权限未记录") : t("未记录")) : t("运行时默认");
@@ -1310,12 +1317,12 @@ function SessionComposer(props: ConversationComposerProps) {
       ? t(codexPermissionLabels[activeTurnPermission.preset])
       : t("默认")
     : basePermissionDisplayLabel;
-  const permissionDisabled = busy || !connected || permissionBlocked || (!codex && Boolean(acpModeDisabled));
+  const permissionDisabled = busy || !connected || permissionBlocked || (!nativeTurnOptions && Boolean(acpModeDisabled));
   const permissionMenuDisabled = checkingCodexPermissions || (!acpPermissionMode?.locked && permissionDisabled);
-  const permissionDisabledTitle = codex
+  const permissionDisabledTitle = nativeTurnOptions
     ? offline ?? (codexSetup.saving ? t("正在切换权限…") : permissionBlocked ? t("请先处理当前审批或提问") : undefined)
     : offline ?? (acpSetup.pending ? t("正在切换权限…") : undefined);
-  const acpPermissionHint = !codex && acpPermissionMode
+  const acpPermissionHint = !nativeTurnOptions && acpPermissionMode
     ? (() => {
         if (acpPermissionMode.locked) {
           return acpPermissionMode.lockedReason
@@ -1330,7 +1337,7 @@ function SessionComposer(props: ConversationComposerProps) {
     : undefined;
   const permissionHint = canAutoRestart ? t("切换权限会中断当前工具并自动继续。") : acpPermissionHint;
   const permissionNotice = permissionRestriction;
-  const showPermissionMenu = checkingCodexPermissions || (codex
+  const showPermissionMenu = checkingCodexPermissions || (nativeTurnOptions
     ? permissionOptions.length > 1
     : Boolean(acpPermissionMode && permissionOptions.length > 0));
 
@@ -1352,13 +1359,13 @@ function SessionComposer(props: ConversationComposerProps) {
   }
 
   async function handleSelectUnifiedPermission(value: string) {
-    if (!codex && acpPermissionMode?.locked) return false;
+    if (!nativeTurnOptions && acpPermissionMode?.locked) return false;
     const selectedOption = permissionOptions.find((option) => option.value === value);
     if (permissionDisabled || (permissionSwitchLock.current && permissionSwitchLock.current.sessionId === sessionId)
       || !selectedOption) return false;
     if (value === activePermissionValue) return true;
     if (selectedOption.disabled) return false;
-    if (!codex) {
+    if (!nativeTurnOptions) {
       return acpPermissionMode ? handleSelectAcpOption(acpPermissionMode.id, value) : false;
     }
     const token = ++permissionSwitchSeq.current;
@@ -1384,13 +1391,13 @@ function SessionComposer(props: ConversationComposerProps) {
     .filter((command) => !command.name.startsWith("$"))
     .map((command) => {
       const section = providerName;
-      if (codex && command.name === "review") return {
+      if (nativeTurnOptions && command.name === "review") return {
         id: "review", title: t("代码审查"), command: "/review", icon: "review", submenu: true,
         section, description: t("审查未提交改动或与基准分支比较"),
         disabled: !reviewAllowed || runtimeBusy || busy || !connected,
         disabledReason: !reviewAllowed ? t("需要 Git 工作区") : offline ?? waitForTurn,
       };
-      if (codex && command.name === "compact") return {
+      if (nativeTurnOptions && command.name === "compact") return {
         id: "compact", title: t("压缩上下文"), command: "/compact", icon: "compact",
         section, description: t(command.description), disabled: !session || runtimeBusy || busy || !connected,
         disabledReason: !session ? t("有对话内容后可用") : offline ?? waitForTurn,
@@ -1447,7 +1454,7 @@ function SessionComposer(props: ConversationComposerProps) {
       disabled: permissionDisabled,
       disabledReason: permissionDisabledTitle,
     }] : []),
-    ...(codex && session && !hasCodexNativePermissions ? [{
+    ...(nativeTurnOptions && session && !hasCodexNativePermissions ? [{
       id: "reviewer", title: t("命令审批"), icon: "status" as const, submenu: true,
       detail: t(approvalReviewerLabel[approvalReviewer ?? session.defaultApprovalReviewer]),
       disabled: runtimeBusy || busy || !connected,
@@ -1457,7 +1464,7 @@ function SessionComposer(props: ConversationComposerProps) {
   ];
   const codexClientCommands = ["model", "status", "permissions"];
   const rootItems: ComposerPaletteItem[] = [
-    ...appActions.filter((item) => !standalone || item.id === "acpMode" || (codex && codexClientCommands.includes(item.id))).map((item) => ({
+    ...appActions.filter((item) => !standalone || item.id === "acpMode" || (nativeTurnOptions && codexClientCommands.includes(item.id))).map((item) => ({
       ...item, section: standalone ? providerName : "Agenta",
       command: nativeCommands.some((command) => `/${command.name}` === item.command) ? undefined : item.command,
     })),
@@ -1485,7 +1492,7 @@ function SessionComposer(props: ConversationComposerProps) {
       ...(effectiveAgent ? [{ id: "agent", title: t("承担 Agent"), detail: effectiveAgent.name, disabled: true }] : []),
       { id: "runtime", title: t("运行时"), detail: providerName, disabled: true },
       { id: "activeModel", title: t("模型"), detail: session ? (activeModelName || identity.model) : activeModelName, disabled: true },
-      ...(codex && session && modelId && activeModelId !== modelId ? [{
+      ...(nativeTurnOptions && session && modelId && activeModelId !== modelId ? [{
         id: "nextModel", title: t("下轮模型"), detail: activeModelName, disabled: true,
       }] : []),
       { id: "effort", title: t("思考强度"), detail: effortName, disabled: true },
@@ -1527,7 +1534,7 @@ function SessionComposer(props: ConversationComposerProps) {
           limit.resetsAt ? t("{0} 重置", dateTime(new Date(limit.resetsAt * 1000).toISOString())) : undefined].filter(Boolean).join(" · "),
         disabled: true,
       })),
-      ...(codex && session ? [{
+      ...(nativeTurnOptions && session ? [{
         id: "compact",
         title: t("压缩上下文"),
         command: "/compact",
@@ -1617,7 +1624,7 @@ function SessionComposer(props: ConversationComposerProps) {
         stash.draft.context.length ? t("{0} 项引用", stash.draft.context.length) : "",
       ].filter(Boolean).join(" · ")
     : "";
-  const draftCompact = !session && codex && /^\/compact(?:\s|$)/.test(typed);
+  const draftCompact = !session && nativeTurnOptions && /^\/compact(?:\s|$)/.test(typed);
   const queueNext = Boolean(session) && shouldQueueFollowup(runtimeBusy, queue, session?.status);
   const canCompose = canSubmit && !submitBlock && draftReady && connected && !busy && !stopping && !resuming;
   const canSend = canCompose && hasDraft && typed !== "/" && !draftCompact;
@@ -1625,8 +1632,11 @@ function SessionComposer(props: ConversationComposerProps) {
   const canStartTodo = showTodoStart && canCompose;
   const showStop = session && displayBusy && (!hasDraft || stopping);
   const showResume = !displayBusy && !hasDraft && Boolean(session?.nativeSessionId?.trim()) &&
-    !session?.pendingApproval && (session?.status === "interrupted" || session?.status === "failed");
-  const resumeLabel = t(resuming ? "正在恢复原会话…" : recovery?.kind === "scheduled" ? "立即继续" : "继续原会话");
+    !session?.pendingApproval && (session?.status === "interrupted"
+      || (session?.status === "failed" && capabilities.resumeFromFailed));
+  const resumeLabel = t(resuming ? "正在恢复原会话…"
+    : hasUndeliveredAnswers ? "带未送达答复继续"
+    : recovery?.kind === "scheduled" ? "立即继续" : "继续原会话");
   const commandItem = rootItems.find((item) => item.command === typed ||
     (item.id.startsWith("provider:") && item.title === typed));
   const runCommand = commandItem && !(commandItem.disabled && (runtimeBusy || queue?.sendingId) &&
@@ -1641,11 +1651,11 @@ function SessionComposer(props: ConversationComposerProps) {
   const sendLabels = {
     message: t("发送消息"),
     queue: t(queue?.paused ? "加入消息队列" : "发送到下一轮"),
-    steer: t(codex ? "追加到当前回合" : "打断当前回合，立即发送"),
+    steer: t(capabilities.midTurnSteer ? "追加到当前回合" : "打断当前回合，立即发送"),
   };
   const queueHint = t("排队下一轮");
-  const steerHint = t(canSteerCodex ? "追加当前轮" : "打断并立即发送");
-  const runningPlaceholder = canSteerCodex || canSteerAcp
+  const steerHint = t(canSteerNative ? "追加当前轮" : "打断并立即发送");
+  const runningPlaceholder = canSteerNative || canSteerAcp
     ? t("运行中：{0} {1}，{2} {3}…", shortcutLabel(sendKeys.send),
       runningSendBehavior === "immediate" ? steerHint : queueHint, shortcutLabel(sendKeys.alternate),
       runningSendBehavior === "immediate" ? queueHint : steerHint)
@@ -1880,7 +1890,7 @@ function SessionComposer(props: ConversationComposerProps) {
       const draftFast = supportsFast
         ? (activeDraftTarget?.fast ?? settings.fast ?? undefined)
         : false;
-      const codexOptions = !session && codex && (Object.keys(settings).length || activeDraftTarget)
+      const codexOptions = !session && nativeTurnOptions && (Object.keys(settings).length || activeDraftTarget)
         ? {
             ...settings,
             planMode: undefined,
@@ -1912,7 +1922,7 @@ function SessionComposer(props: ConversationComposerProps) {
         return;
       }
       const latest = liveSendState.current;
-      if (steer && (!steerTurnId || (!codex && latest.steerTurnId !== steerTurnId))) {
+      if (steer && (!steerTurnId || (!capabilities.midTurnSteer && latest.steerTurnId !== steerTurnId))) {
         handleSyncFailure();
         recordFailure(undefined, t("当前回合已变更，消息仍在输入框。"));
         return;
@@ -1986,7 +1996,7 @@ function SessionComposer(props: ConversationComposerProps) {
       if (!sentOk) {
         const sendError = typeof result === "object" && result?.error ? result.error : undefined;
         handleSyncFailure();
-        recordFailure(sendError, steer && codex ? t("消息仍在输入框。") : undefined);
+        recordFailure(sendError, steer && capabilities.midTurnSteer ? t("消息仍在输入框。") : undefined);
         return;
       }
       const queued = willQueue || (typeof result === "object" && Boolean(result.queue));
@@ -2003,7 +2013,7 @@ function SessionComposer(props: ConversationComposerProps) {
         Array.isArray(result.queue.messages)
       ) {
         applyQueue(session.id, result.queue);
-        if (steer && codex && mounted.current) {
+        if (steer && capabilities.midTurnSteer && mounted.current) {
           toast(t("Codex 目标回合已变更，消息已加入队列。"));
           void queueRequest("session.queue").catch(() => {});
         }
@@ -2150,13 +2160,16 @@ function SessionComposer(props: ConversationComposerProps) {
         while (pendingTargetRef.current && mounted.current) {
           const nextTarget = pendingTargetRef.current;
           pendingTargetRef.current = null;
+          const nextCapabilities = runtimeCapabilities(
+            nextTarget.runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, accountId,
+          );
           const next = await rpc<Session>("session.configureTarget", {
             sessionId,
             runtime: nextTarget.runtime,
             model: nextTarget.modelId,
             reasoningEffort: nextTarget.effort ?? null,
             clearReasoningEffort: nextTarget.effort === undefined,
-            fast: nextTarget.runtime === "codex" ? (nextTarget.fast ?? null) : null,
+            fast: usesNativeTurnOptions(nextCapabilities) ? (nextTarget.fast ?? null) : null,
           });
           latest = next;
           if (mounted.current) setSwitchedSession(next);
@@ -2180,21 +2193,23 @@ function SessionComposer(props: ConversationComposerProps) {
     effort?: string;
     fast?: boolean;
   }) {
+    const targetCapabilities = runtimeCapabilities(runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, accountId);
+    const targetNativeTurnOptions = usesNativeTurnOptions(targetCapabilities);
     const targetModel = unifiedModels.find((entry) => entry.runtime === runtime && entry.id === modelId);
-    const targetSupportsFast = runtime === "codex" && targetModel?.codexFast === true;
-    const nextFast = runtime === "codex"
+    const targetSupportsFast = targetNativeTurnOptions && targetModel?.codexFast === true;
+    const nextFast = targetNativeTurnOptions
       ? (targetSupportsFast ? (fast ?? settings.fast ?? undefined) : false)
       : undefined;
     if (!session) {
       setDraftOverride({ key: targetDraftKey, runtime, modelId, effort, fast: nextFast });
-      if (runtime === "codex") {
+      if (targetNativeTurnOptions) {
         void codexSetup.update({
           ...settings,
           model: modelId,
           reasoningEffort: effort,
           fast: nextFast,
         });
-      } else if ((runtime === "dsh" || runtime === "antigravity") && modelId !== acpSetup.model) {
+      } else if (usesAcpConfigOptions(targetCapabilities) && modelId !== acpSetup.model) {
         void acpSetup.chooseModel(modelId);
       }
       return;
@@ -2234,8 +2249,9 @@ function SessionComposer(props: ConversationComposerProps) {
     if (workspaceTargetDefaultKey) {
       writeChoicePreferences(workspaceTargetDefaultKey, { runtime, modelId, effort });
     }
-    if (runtime === "codex") codexSetup.saveProjectDefault(modelId);
-    else if (runtime === "dsh" || runtime === "antigravity") acpSetup.saveProjectDefault(modelId);
+    const targetCapabilities = runtimeCapabilities(runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, accountId);
+    if (usesNativeTurnOptions(targetCapabilities)) codexSetup.saveProjectDefault(modelId);
+    else if (usesAcpConfigOptions(targetCapabilities)) acpSetup.saveProjectDefault(modelId);
     setWorkspaceDefaultVersion((v) => v + 1);
     toast(t("已保存工作区默认模型"), "success");
   }
@@ -2245,7 +2261,9 @@ function SessionComposer(props: ConversationComposerProps) {
     if (workspaceTargetDefaultKey) removeChoicePreferences(workspaceTargetDefaultKey);
     codexSetup.clearProjectDefault();
     acpSetup.clearProjectDefault();
-    for (const rt of ["dsh", "antigravity"] as const) {
+    for (const rt of RUNTIME_ORDER.filter((kind) => usesAcpConfigOptions(
+      runtimeCapabilities(kind, bootstrap?.runtimes, bootstrap?.codexAccounts, accountId),
+    ))) {
       removeChoicePreferences(`agenta.acp.default:${rt}:${effectiveAgent.id}:${allowedWorkspaceId}`);
     }
     setDraftOverride(undefined);
@@ -2575,7 +2593,8 @@ function SessionComposer(props: ConversationComposerProps) {
                 {!runtimeBusy && !metadata.runtimeLimit.willRetry && resetAt <= quotaClock ? (
                   <button type="button" className="ghost-button" disabled={!connected || busy}
                     onClick={() => void transmit(metadata.runtimeLimit?.kind === "context" ? "/compact" : "Continue from where you paused.", "command")}>
-                    {t(metadata.runtimeLimit.kind === "context" ? "压缩上下文" : "继续执行")}
+                    {t(metadata.runtimeLimit.kind === "context" ? "压缩上下文"
+                      : hasUndeliveredAnswers ? "带未送达答复继续" : "继续执行")}
                   </button>
                 ) : null}
               </ComposerBanner.Root>
@@ -2869,7 +2888,7 @@ function SessionComposer(props: ConversationComposerProps) {
               aria-haspopup="dialog" aria-expanded={pickerOpen === "agent"}
               onClick={(event) => pickerOpen === "agent" ? closePicker() : openPicker("agent", event.currentTarget)}>
               <span className="composer-agent-dot" style={{ background: effectiveAgent.color || "#0a84ff" }} aria-hidden="true" />
-              <span title={effectiveAgent.name}>{effectiveAgent.name}{codex && account ? ` · ${account.name}` : ""}</span>
+              <span title={effectiveAgent.name}>{effectiveAgent.name}{nativeTurnOptions && account ? ` · ${account.name}` : ""}</span>
               <ChevronDownIcon className="size-3 opacity-60 shrink-0" aria-hidden="true" />
             </button>
           ) : null}
@@ -2914,10 +2933,10 @@ function SessionComposer(props: ConversationComposerProps) {
               <span className="composer-model-trigger-name" title={activeModelName || t("选择模型")}>
                 {activeModelName || t("选择模型")}
               </span>
-              {effortName || (codex && selectedFast) ? (
+              {effortName || (nativeTurnOptions && selectedFast) ? (
                 <span className="composer-model-trigger-traits">
                   {effortName ? <span>{effortName}</span> : null}
-                  {codex && selectedFast ? <FastBolt filled /> : null}
+                  {nativeTurnOptions && selectedFast ? <FastBolt filled /> : null}
                 </span>
               ) : null}
             </button>
@@ -2964,10 +2983,15 @@ function SessionComposer(props: ConversationComposerProps) {
             </button>
           ) : showResume ? (
             <button type="button" className="composer-resume" aria-label={resumeLabel} data-tooltip={offline ?? resumeLabel}
-              aria-busy={resuming || undefined} disabled={!canCompose} onClick={() => void resumeConversation()}>
+              aria-busy={resuming || undefined} disabled={!canCompose}
+              onClick={() => {
+                if (hasUndeliveredAnswers) void transmit("Continue from where you paused.", "command");
+                else void resumeConversation();
+              }}>
               {resuming ? <LoaderCircleIcon className="size-4 animate-spin" aria-hidden="true" />
                 : <PlayIcon className="size-4 fill-current" aria-hidden="true" />}
-              <span>{t(resuming ? "恢复中" : recovery?.kind === "scheduled" ? "立即继续" : "继续")}</span>
+              <span>{t(resuming ? "恢复中" : hasUndeliveredAnswers ? "带未送达答复继续"
+                : recovery?.kind === "scheduled" ? "立即继续" : "继续")}</span>
             </button>
           ) : (
             <ComposerSendButton action={primarySendAction} alternate={alternateSendAction} labels={sendLabels} keys={sendKeys}
@@ -3140,6 +3164,7 @@ function DraftImageLightbox({ file, onClose }: { file: File; onClose: () => void
 
 type ConversationApprovalProps = {
   session: Session;
+  events?: SessionEvent[];
   requester?: string;
   busy?: boolean;
   onApprove: (
@@ -3151,9 +3176,9 @@ type ConversationApprovalProps = {
 };
 
 export function ConversationApproval(props: ConversationApprovalProps) {
-  const { session } = props;
+  const { session, events } = props;
   const pending = session.pendingApproval;
-  if (!pending) return null;
+  if (!pending || isInteractionResolved(events, session.id, pending.id)) return null;
   return <PendingConversationApproval key={`${session.id}:${pending.id}`} pending={pending} {...props} />;
 }
 

@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { formatEffortLabel, runtimeLabel, runtimeStatusLabel } from "../lib/format";
 import { t } from "../lib/i18n";
 import type { Bootstrap, RuntimeInfo, RuntimeKind, UpdateSettingsParams } from "../protocol";
+import { runtimeCapabilities, supportsAccountIsolation, usesNativeTurnOptions } from "../lib/runtimeCapabilities";
 import { useApp } from "../state";
 import { RuntimeIcon } from "./RuntimeIcon";
 import { matchesModel } from "../lib/model-favorites";
@@ -298,7 +299,8 @@ export function RuntimesView() {
   const [search, setSearch] = useState("");
   const base = runtimes.find((entry) => entry.kind === selectedKind) ?? runtimes[0];
   const accounts = bootstrap?.codexAccounts ?? [];
-  const account = base?.kind === "codex" ? accounts.find((entry) => entry.id === accountId) : undefined;
+  const account = base && supportsAccountIsolation(runtimeCapabilities(base.kind, runtimes, bootstrap?.codexAccounts))
+    ? accounts.find((entry) => entry.id === accountId) : undefined;
   const selected = account?.runtime ?? base;
   const agents = bootstrap?.agents.filter((agent) =>
     agent.runtime === selected?.kind && (agent.codexAccountId || "") === (account?.id ?? "")) ?? [];
@@ -356,7 +358,8 @@ export function RuntimesView() {
     await rpc("settings.update", params);
     await Promise.all([
       rpc("app.detectRuntimes", {}),
-      ...(runtime === "codex" ? accounts.map(({ id }) => rpc("runtime.refreshCodex", { accountId: id })) : []),
+      ...(supportsAccountIsolation(runtimeCapabilities(runtime, runtimes, bootstrap?.codexAccounts))
+        ? accounts.map(({ id }) => rpc("runtime.refreshCodex", { accountId: id })) : []),
     ]);
     await refresh();
     toast(t("代理与环境变量已保存并重新检测"), "success");
@@ -408,7 +411,7 @@ export function RuntimesView() {
             </SettingsStatus>
           }
         >
-          {selected.kind === "codex" ? (
+          {supportsAccountIsolation(runtimeCapabilities(selected.kind, runtimes, bootstrap?.codexAccounts)) ? (
             <div className="settings-entity-block codex-account-block">
               <div className="account-identity">
                 <h3>{t("Codex 账号")}</h3>
@@ -448,7 +451,7 @@ export function RuntimesView() {
             <div className="runtime-catalog-heading">
               <h3>{t("模型目录")}</h3>
               <span className="settings-row-meta" aria-live="polite">{selected.authStatus === "authentication_required" ? null : search ? `${models.length} / ${selected.models.length}` : selected.models.length}</span>
-              {selected.kind === "codex" ? <>
+              {usesNativeTurnOptions(runtimeCapabilities(selected.kind, runtimes, bootstrap?.codexAccounts)) ? <>
                 {selected.modelSource === "live" ? <span className="runtime-source">{t("实时查询")}</span> : null}
                 {selected.modelSource === "cache" ? <span className="catalog-warning">{t("本地缓存")}</span> : null}
                 <RefreshCodexButton accountId={account?.id} disabled={detecting || removing} withLabel />

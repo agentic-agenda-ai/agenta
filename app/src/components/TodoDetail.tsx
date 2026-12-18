@@ -40,6 +40,8 @@ import {
   todoStatusLabel,
 } from "../lib/format";
 import { localDateTimeInput } from "../lib/schedule";
+import { runtimeCapabilities } from "../lib/runtimeCapabilities";
+import { readUndeliveredQuestionAnswers } from "../lib/undeliveredAnswers";
 import { draftDoneWhen, isAutoDoneWhen, priorityToQuadrant, summarizeTodoTitle } from "../lib/todos";
 import { copyTextWithFeedback } from "../lib/clipboard";
 import { todoHandoffMarkdown } from "../lib/todoHandoff";
@@ -348,7 +350,9 @@ export function TodoDetail({
   // ACP choices arrive with the session snapshot. Only native question events need replay.
   const questionHistories = (tab === "sessions" || tab === "relationships")
     ? currentSessions.filter((session) => session.assignment && !session.assignment.acceptedAt &&
-      session.groupId === todo.groupId && !session.pendingApproval && session.runtime === "codex" &&
+      session.groupId === todo.groupId && !session.pendingApproval &&
+      runtimeCapabilities(session.runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, session.codexAccountId)
+        .questionProtocol === "native_blocking_rpc" &&
       (session.status === "starting" || session.status === "running"))
       .map((session) => session.id).sort().join(",")
     : "";
@@ -1093,11 +1097,13 @@ export function TodoDetail({
         void refresh().catch(() => {});
         return { ok: true as const, queue };
       }
-      const codexSteer = session.runtime === "codex" && Boolean(input.expectedTurnId);
+      const midTurnSteer = runtimeCapabilities(
+        session.runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, session.codexAccountId,
+      ).midTurnSteer && Boolean(input.expectedTurnId);
       const delivery = await rpc<{ queue?: import("../protocol").ConversationQueue }>(
         input.expectedTurnId ? "session.steer" : "session.send",
         { sessionId: session.id, text: value, attachments, expectedTurnId: input.expectedTurnId,
-          ...(codexSteer ? { queueIfUnavailable: true } : {}) },
+          ...(midTurnSteer ? { queueIfUnavailable: true } : {}) },
         { quiet: true },
       );
       if (delivery?.queue) {
@@ -1234,7 +1240,12 @@ export function TodoDetail({
     setResumingSessionId(session.id);
     setUpdateError(undefined);
     try {
-      await rpc("session.resume", { sessionId: session.id }, { quiet: true });
+      const undelivered = readUndeliveredQuestionAnswers(eventsBySession[session.id], session.id).length > 0;
+      if (undelivered) {
+        await rpc("session.send", { sessionId: session.id, text: "Continue from where you paused." }, { quiet: true });
+      } else {
+        await rpc("session.resume", { sessionId: session.id }, { quiet: true });
+      }
       await refresh().catch(() => {});
     } catch (error) {
       setUpdateError(error instanceof Error ? t(error.message) : t("恢复原会话失败"));
@@ -1355,6 +1366,8 @@ export function TodoDetail({
     const resuming = session && (resumingSessionId === session.id ||
       (restartAttention && session.status === "starting"));
     const phase = session && restartAttention ? latestRestartRecoveryPhase(eventsBySession[session.id]) : undefined;
+    const hasUndeliveredAnswers = Boolean(session &&
+      readUndeliveredQuestionAnswers(eventsBySession[session.id], session.id).length > 0);
     const reason = resuming
       ? t(phase === "continuing" && resumingSessionId !== session.id ? "正在自动续跑原会话…" : "正在恢复原会话…")
       : phase === "restored" ? t("原会话已恢复，上轮执行仍待确认")
@@ -1371,7 +1384,8 @@ export function TodoDetail({
           {session?.nativeSessionId && (session.status === "interrupted" || session.status === "failed") ? (
             <button type="button" className="primary-button" disabled={!online || detailBusy || !!startBlock}
               title={startBlock} onClick={() => void resumeInterruptedSession(session)}>
-              <Play size={13} aria-hidden="true" />{t(phase === "restored" ? "继续执行上轮" : "恢复原会话")}
+              <Play size={13} aria-hidden="true" />{t(hasUndeliveredAnswers ? "带未送达答复继续"
+                : phase === "restored" ? "继续执行上轮" : "恢复原会话")}
             </button>
           ) : null}
           {session && overview ? (
@@ -1876,7 +1890,7 @@ export function TodoDetail({
         ) : null}
 
         {tab === "sessions" && pending && displayedSession ? (
-          <ConversationApproval session={displayedSession} requester={approvalRequester(displayedSession)}
+          <ConversationApproval session={displayedSession} events={events} requester={approvalRequester(displayedSession)}
             busy={!online || detailBusy} onApprove={onApprove} />
         ) : null}
 

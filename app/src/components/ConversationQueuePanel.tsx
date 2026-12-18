@@ -20,6 +20,7 @@ import {
 import { copyTextWithFeedback } from "../lib/clipboard";
 import { t } from "../lib/i18n";
 import { usePreferences } from "../lib/preferences";
+import { runtimeCapabilities } from "../lib/runtimeCapabilities";
 import { matchesShortcut } from "../lib/shortcuts";
 import { attachmentPreviewType, canPreviewAttachment, decodeTranscriptAttachment } from "../lib/transcriptAttachment";
 import type { ConversationQueue, QueuedAttachment, QueuedConversationMessage, Session } from "../protocol";
@@ -333,8 +334,11 @@ export function ConversationQueuePanel({
   stopping: boolean;
   recoverEdit: (text: string) => boolean;
 }) {
-  const { toast } = useApp();
+  const { bootstrap, toast } = useApp();
   const { shortcuts: { editQueued, sendQueued } } = usePreferences();
+  const midTurnSteer = runtimeCapabilities(
+    session.runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, session.codexAccountId,
+  ).midTurnSteer;
   const [editing, setEditing] = useState<EditingQueueItem>();
   const [editError, setEditError] = useState("");
   const [draggingFiles, setDraggingFiles] = useState(false);
@@ -362,14 +366,14 @@ export function ConversationQueuePanel({
         setEditError("");
       }
     } catch (error) {
-      if (method === "session.queueSendNow" && session.runtime === "codex" && error instanceof Error) {
+      if (method === "session.queueSendNow" && midTurnSteer && error instanceof Error) {
         setSendError(error.message);
       }
     } finally {
       requestInFlight.current = false;
       setSaving(false);
     }
-  }, [online, request, session.runtime]);
+  }, [midTurnSteer, online, request]);
 
   const saveEdit = useCallback(async (draft: EditingQueueItem) => {
     if (
@@ -416,9 +420,9 @@ export function ConversationQueuePanel({
     if (!canSendNow || queue.sendingId || isOptimistic(entry)) return;
     void apply("session.queueSendNow", {
       id: entry.id,
-      ...(session.runtime === "codex" ? { expectedTurnId: steerTurnId ?? null } : {}),
+      ...(midTurnSteer ? { expectedTurnId: steerTurnId ?? null } : {}),
     });
-  }, [apply, canSendNow, queue.sendingId, session.runtime, steerTurnId]);
+  }, [apply, canSendNow, midTurnSteer, queue.sendingId, steerTurnId]);
 
   const beginEdit = useCallback((entry: QueuedConversationMessage) => {
     if (editing && isQueueEditingDirty(editing)) {

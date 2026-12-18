@@ -24,6 +24,7 @@ import type {
 import { RpcClient, type ConnectionStatus } from "./lib/rpc";
 import { historyRequest, mergeEvents, readOlder } from "./lib/historyPage";
 import { hideTodos, latestWorkRecord, mergeWorkSnapshot } from "./lib/workSnapshot";
+import { normalizeBootstrapCapabilities, normalizeRuntimeInfo } from "./lib/runtimeCapabilities";
 
 export type ToastLevel = "info" | "success" | "warning" | "error";
 
@@ -146,7 +147,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     let pushed: Bootstrap | undefined;
     const stop = clientRef.current?.onEvent((event) => {
       if (event.type === "bootstrap") {
-        pushed = event.bootstrap;
+        pushed = normalizeBootstrapCapabilities(event.bootstrap);
         changes.length = 0;
         sessionChanges.length = 0;
       } else if (event.type === "todoRemoved") {
@@ -165,7 +166,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
     });
     try {
-      const data = await request();
+      const data = normalizeBootstrapCapabilities(await request());
       const base = pushed
         ? {
             ...data,
@@ -348,7 +349,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const offEvent = client.onEvent((event: ServerEvent) => {
       switch (event.type) {
         case "bootstrap":
-          setBootstrap((current) => mergeWorkSnapshot(current, event.bootstrap));
+          setBootstrap((current) => mergeWorkSnapshot(current, normalizeBootstrapCapabilities(event.bootstrap)));
           break;
         case "todoUpserted":
           setBootstrap((current) =>
@@ -414,7 +415,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           break;
         case "runtimes":
           setBootstrap((current) =>
-            current ? { ...current, runtimes: event.runtimes } : current,
+            current ? { ...current, runtimes: event.runtimes.map(normalizeRuntimeInfo) } : current,
           );
           break;
         case "sources":

@@ -22,8 +22,23 @@ export type QuestionAnswerMeta = {
   answer: string;
 };
 
+export type UndeliveredQuestionAnswerMeta = {
+  actionId?: string;
+  question: string;
+  answer: string;
+  error?: string;
+};
+
 type TimelineSource = { seq: number; at: string };
-type AssistantMessage = TimelineSource & { kind: "assistant"; text: string; sourceSeqs: number[]; finalSeq?: number; keepVisible?: boolean; interrupted?: boolean };
+type AssistantMessage = TimelineSource & {
+  kind: "assistant";
+  text: string;
+  sourceSeqs: number[];
+  finalSeq?: number;
+  keepVisible?: boolean;
+  interrupted?: boolean;
+  midTurnAsync?: boolean;
+};
 export type TimelineMessage =
   | AssistantMessage
   | (TimelineSource & {
@@ -62,6 +77,7 @@ type FeedbackEntry = TimelineSource & {
   detail?: string;
   kickoff?: boolean;
   memoryContext?: MemoryContextInfo;
+  undeliveredQuestionAnswer?: UndeliveredQuestionAnswerMeta;
   scheduledFollowup?: boolean;
   turnInterrupted?: boolean;
   noticeTone?: "warning" | "success" | "info";
@@ -1113,6 +1129,8 @@ function approvalResult(decision: string, option?: ApprovalOption): string {
     case "cancelled":
     case "abort":
       return t("已取消审批");
+    case "expired":
+      return t("审批已失效");
     default:
       return t("审批已处理");
   }
@@ -1225,6 +1243,9 @@ export function buildTimeline(
     if (event.kind === "assistant_delta" || event.kind === "assistant_message") {
       let text = event.text ?? "";
       const complete = event.kind === "assistant_message";
+      // A Codex async mid-turn message is commentary while the turn keeps
+      // running; it must not become the final answer that enables continuing.
+      const midTurnAsync = complete && data.midTurnAsync === true;
       let item = assistantItems.get(itemId);
       if (inline && !itemId && item) {
         // ACP sends one final message even when activity separates its reply segments.
@@ -1251,7 +1272,12 @@ export function buildTimeline(
       item.entry.sourceSeqs.push(event.seq);
       if (complete) {
         if (text.trim()) item.entry.text = text;
-        item.entry.finalSeq = event.seq;
+        if (midTurnAsync) {
+          item.entry.midTurnAsync = true;
+          delete item.entry.finalSeq;
+        } else {
+          item.entry.finalSeq = event.seq;
+        }
         item.complete = true;
         if (!itemId) {
           assistantItems.delete(undefined);
@@ -1326,6 +1352,17 @@ function parseQuestionAnswer(
     actionId: match[1],
     question: match[2].trim(),
     answer: match[3],
+  };
+}
+
+function parseUndeliveredQuestionAnswer(value: unknown): UndeliveredQuestionAnswerMeta | undefined {
+  const raw = asRecord(value);
+  if (!raw || typeof raw.answer !== "string" || !raw.answer.trim()) return undefined;
+  return {
+    actionId: typeof raw.actionId === "string" ? raw.actionId : undefined,
+    question: typeof raw.question === "string" ? raw.question : "",
+    answer: raw.answer,
+    error: typeof raw.error === "string" ? raw.error : undefined,
   };
 }
 
@@ -1598,6 +1635,17 @@ function parseQuestionAnswer(
         const memoryContext = parseMemoryContext(data.memoryContext);
         if (memoryContext) {
           entries.push({ kind: "notice", text: event.text ?? "", memoryContext, ...source });
+          break;
+        }
+        const undeliveredQuestionAnswer = parseUndeliveredQuestionAnswer(data.undeliveredQuestionAnswer);
+        if (undeliveredQuestionAnswer) {
+          entries.push({
+            kind: "notice",
+            text: event.text ?? "",
+            undeliveredQuestionAnswer,
+            noticeTone: "warning",
+            ...source,
+          });
           break;
         }
         const kickoff = data.kickoffPrompt === true ? true : undefined;

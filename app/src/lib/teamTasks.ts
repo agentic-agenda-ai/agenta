@@ -1,5 +1,6 @@
 import type { Group, PendingAction, Session, SessionEvent, Todo } from "../protocol";
 import { findPendingQuestion, isBlockingQuestion } from "../components/conversation-composer-state";
+import { runtimeCapabilities, usesNativeBlockingQuestions } from "./runtimeCapabilities";
 
 export type DelegationProvenance = {
   sourceAgentId: string;
@@ -105,7 +106,8 @@ export function assignmentLastActivityAt(session: Session, actions?: readonly Pe
 }
 
 function assignmentNativeQuestion(session: Session, events: readonly SessionEvent[]): SessionEvent | undefined {
-  if (session.runtime !== "codex" || (session.status !== "starting" && session.status !== "running")) return;
+  if (!usesNativeBlockingQuestions(runtimeCapabilities(session.runtime))
+    || (session.status !== "starting" && session.status !== "running")) return;
   let turnId = session.turnId;
   let first = 0;
   for (let index = events.length - 1; index >= 0; index--) {

@@ -7,6 +7,7 @@ import {
   shouldQueueFollowup,
   steerableTurnId,
 } from "../src/components/conversation-composer-state.ts";
+import { runtimeCapabilities } from "../src/lib/runtimeCapabilities.ts";
 
 const emptyQueue = { messages: [], paused: false, sendingId: null, error: null };
 const queued = { ...emptyQueue, messages: [{ id: "queued", text: "Older prompt", attachmentNames: [] }] };
@@ -76,6 +77,79 @@ test("Codex steer follows the session turn and ignores completion from another t
   assert.equal(steerableTurnId(codex, [current, finished], false), undefined);
   assert.equal(steerableTurnId(codex, [current, started("next", 5)], false), undefined);
   assert.equal(steerableTurnId({ ...codex, turnId: "next", eventCount: 6 }, [finished, started("next", 5)], false), "next");
+});
+
+test("steering follows runtime capabilities instead of runtime names", () => {
+  const running = { ...session, runtime: "codex", status: "running", turnId: "turn-1" };
+  assert.equal(steerableTurnId(running, [], false, { ...runtimeCapabilities("codex"), midTurnSteer: false }), undefined);
+  const antigravity = { ...running, runtime: "antigravity" };
+  assert.equal(steerableTurnId(antigravity, [], false, runtimeCapabilities("antigravity")), "acp-interrupt");
+  assert.equal(steerableTurnId(antigravity, [], false, { ...runtimeCapabilities("antigravity"), midTurnSteer: true }), "turn-1");
+});
+
+test("expired interaction resolutions clear native questions", () => {
+  const asked = {
+    sessionId: session.id,
+    kind: "question_requested",
+    data: {
+      requestId: "q1",
+      turnId: session.turnId,
+      interaction: { id: "q1", durability: "ephemeral_rpc", state: "opened" },
+    },
+  };
+  assert.equal(findPendingQuestion([asked], session), asked);
+  const expired = {
+    sessionId: session.id,
+    kind: "question_resolved",
+    data: {
+      requestId: "q1",
+      outcome: "expired",
+      interaction: { id: "q1", durability: "ephemeral_rpc", state: "resolved", outcome: "expired" },
+    },
+  };
+  assert.equal(findPendingQuestion([asked, expired], session), undefined);
+
+  // The resolution may be attached to any existing event and reference the
+  // interaction id rather than the provider request id.
+  const askedWithInteraction = {
+    sessionId: session.id,
+    kind: "question_requested",
+    data: {
+      requestId: "provider-2",
+      turnId: session.turnId,
+      interaction: { id: "interaction-2", durability: "ephemeral_rpc", state: "opened" },
+    },
+  };
+  const resolvedElsewhere = {
+    sessionId: session.id,
+    kind: "status",
+    status: "failed",
+    data: { interaction: { id: "interaction-2", durability: "ephemeral_rpc", state: "resolved", outcome: "expired" } },
+  };
+  assert.equal(findPendingQuestion([askedWithInteraction, resolvedElsewhere], session), undefined);
+  assert.equal(findPendingQuestion([askedWithInteraction, { ...resolvedElsewhere, sessionId: "other" }], session), askedWithInteraction);
+});
+
+test("a daemon restart expires native questions without an explicit resolution event", () => {
+  const asked = {
+    sessionId: session.id,
+    kind: "question_requested",
+    data: { requestId: "q-before-restart", turnId: session.turnId },
+  };
+  const restart = { sessionId: session.id, kind: "notice", data: { interruption: "daemonRestart" } };
+  assert.equal(findPendingQuestion([asked, restart], session), undefined);
+  const askedAfter = {
+    sessionId: session.id,
+    kind: "question_requested",
+    data: { requestId: "q-after-restart", turnId: session.turnId },
+  };
+  assert.equal(findPendingQuestion([asked, restart, askedAfter], session), askedAfter);
+  const promptQuestion = {
+    sessionId: session.id,
+    kind: "question_requested",
+    data: { requestId: "prompt-q", turnId: session.turnId, delivery: "prompt", blocking: true },
+  };
+  assert.equal(findPendingQuestion([promptQuestion, restart], { id: session.id, turnId: null }), promptQuestion);
 });
 
 test("prompt-delivered ACP questions survive waitingQuestion turn_completed and clear on resolution or new turn", () => {

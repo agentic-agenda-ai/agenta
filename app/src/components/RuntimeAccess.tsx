@@ -2,12 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import { FolderOpenIcon, LogOutIcon, ExternalLinkIcon } from "lucide-react";
 import { t } from "../lib/i18n";
 import { runtimeLabel } from "../lib/format";
+import { runtimeCapabilities, supportsAccountIsolation } from "../lib/runtimeCapabilities";
 import { useApp } from "../state";
 import type { RuntimeInfo, RuntimeSettings, RuntimeAuthState, RuntimeAuthLoginParams, RuntimeKind } from "../protocol";
 import { ChoiceSelect } from "./ChoiceControls";
 import { SettingsDisclosure } from "./SettingsPage";
 
-const methods = {
+const methods: Partial<Record<RuntimeKind, Array<[string, string]>>> = {
   codex: [["chatgpt", "ChatGPT"], ["apiKey", "OpenAI API 密钥"]],
   antigravity: [["oauth-personal", "Google 个人账号"], ["oauth-business", "Gemini Enterprise"],
     ["gemini-api-key", "Gemini API 密钥"], ["agent-platform", "Agent Platform"]],
@@ -32,7 +33,7 @@ export function useRuntimeAuth() {
       const { auth } = event;
       seen.add(auth.runtime);
       setStates((prev) => ({ ...prev, [auth.runtime]: auth }));
-      if (auth.runtime === "codex" && auth.authUrl && auth.authUrl !== lastUrl.current) {
+      if (supportsAccountIsolation(runtimeCapabilities(auth.runtime)) && auth.authUrl && auth.authUrl !== lastUrl.current) {
         lastUrl.current = auth.authUrl;
         openLogin(auth.authUrl);
       }
@@ -69,7 +70,7 @@ export function RuntimeAccess({ runtime, config, accountId, accountName, auth, d
 }) {
   const { rpc, toast } = useApp();
   const kind = runtime.kind;
-  const choices = kind === "fake" || kind === "dsh" ? [] : methods[kind];
+  const choices = methods[kind] ?? [];
   const [method, setMethod] = useState(config?.authMethod || choices[0]?.[0] || "");
   const [key, setKey] = useState("");
   const [project, setProject] = useState(config?.gcpProject ?? "");

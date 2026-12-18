@@ -16,6 +16,14 @@ import {
   permissionRestrictionSummary,
 } from "../lib/antigravityPermissions";
 import { approvalReviewerLabel, effortBucket, formatEffortLabel, runtimeLabel } from "../lib/format";
+import {
+  runtimeCapabilities,
+  supportsAccountIsolation,
+  usesAcpConfigOptions,
+  usesLaunchOnlyPermissionSwitch,
+  usesNativeTurnOptions,
+  usesReconnectPermissionSwitch,
+} from "../lib/runtimeCapabilities";
 import type { NativeCatalog, NativeOption } from "./useAcpConversation";
 import { AddGroupIcon, GroupBadge, UnsetIcon } from "./choiceIcons";
 import { ChoiceSelect, ToggleSwitch, type ChoiceOption } from "./ChoiceControls";
@@ -83,8 +91,9 @@ const AGENT_ANTIGRAVITY_MODES = new Set(["default", "accept-edits", "auto", "ful
 const AGENT_DSH_MODES = new Set<string>(["default", "accept-edits", "full-access", ...DSH_LAUNCH_PRESETS]);
 
 function useAgentModeChoices(agent: Agent | undefined, runtime: RuntimeKind, enabled: boolean) {
-  const { rpc } = useApp();
-  const supported = runtime === "antigravity" || runtime === "dsh";
+  const { rpc, bootstrap } = useApp();
+  const capabilities = runtimeCapabilities(runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, agent?.codexAccountId);
+  const supported = usesAcpConfigOptions(capabilities);
   const key = agent && supported ? JSON.stringify([agent.id, runtime, agent.updatedAt]) : undefined;
   const [state, setState] = useState<{ key: string; choices: NativeOption["choices"] }>();
   useEffect(() => {
@@ -111,17 +120,20 @@ function useAgentModeChoices(agent: Agent | undefined, runtime: RuntimeKind, ena
       if (active) setState({ key, choices: [] });
     });
     return () => { active = false; };
-  }, [agent, enabled, key, rpc, runtime, state?.key]);
+  }, [agent, enabled, key, rpc, runtime, state?.key, supported]);
   return state && state.key === key ? state.choices : undefined;
 }
 
 function agentDefaultModeOptions<Value extends string = string>(
   choices: NativeOption["choices"] | undefined,
-  runtime: RuntimeKind,
+  capabilities: ReturnType<typeof runtimeCapabilities>,
   permissions: AgentPermissions,
 ): ChoiceOption<Value>[] {
   if (!choices) return [];
-  const allowed = runtime === "antigravity" ? AGENT_ANTIGRAVITY_MODES : AGENT_DSH_MODES;
+  const allowed = usesLaunchOnlyPermissionSwitch(capabilities)
+    ? AGENT_DSH_MODES
+    : usesReconnectPermissionSwitch(capabilities) ? AGENT_ANTIGRAVITY_MODES : undefined;
+  if (!allowed) return [];
   return choices.flatMap((choice) => {
     if (!allowed.has(choice.value)) return [];
     const restricted = !acpModeAllowedByPermissions(choice.value, permissions);
@@ -320,16 +332,17 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
     canNetwork: agent.permissions?.canNetwork === true,
     allowedMachines: Array.isArray(agent.permissions?.allowedMachines) ? agent.permissions.allowedMachines : [],
   };
+  const capabilities = runtimeCapabilities(agent.runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, agent.codexAccountId);
   const modeChoices = useAgentModeChoices(agent, agent.runtime, connection === "online");
-  const defaultModeOptions = agentDefaultModeOptions(modeChoices, agent.runtime, permissions);
-  const savedDefaultMode = agent.runtime === "antigravity"
-    ? agent.antigravityPermissionMode
-    : agent.runtime === "dsh" ? agent.dshPermissionMode : undefined;
+  const defaultModeOptions = agentDefaultModeOptions(modeChoices, capabilities, permissions);
+  const savedDefaultMode = usesLaunchOnlyPermissionSwitch(capabilities)
+    ? agent.dshPermissionMode
+    : usesReconnectPermissionSwitch(capabilities) ? agent.antigravityPermissionMode : undefined;
   const savedDefaultChoice = defaultModeOptions.find((choice) => choice.value === savedDefaultMode);
   const hasDefaultModes = defaultModeOptions.length > 0;
   const savedDefaultUnsupported = Boolean(savedDefaultMode && hasDefaultModes && !savedDefaultChoice);
   const savedDefaultRestricted = Boolean(savedDefaultMode && savedDefaultChoice?.disabled);
-  const dshLaunchModes = agent.runtime === "dsh" && Boolean(modeChoices?.some((choice) => isDshLaunchPreset(choice.value)));
+  const dshLaunchModes = usesLaunchOnlyPermissionSwitch(capabilities) && Boolean(modeChoices?.some((choice) => isDshLaunchPreset(choice.value)));
   const supportsNativeFullAccess = Boolean(modeChoices?.some((choice) => choice.value === NATIVE_FULL_ACCESS));
   const restriction = permissionRestrictionSummary(permissions);
   const memberships = (bootstrap?.memberships ?? []).filter((entry) => entry.agentId === agent.id);
@@ -388,7 +401,7 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
               <span>{runtimeLabel[agent.runtime]}</span>
             </span>
           </dd>
-          {agent.runtime === "codex" ? <>
+          {supportsAccountIsolation(capabilities) ? <>
             <dt>{t("Codex 账号")}</dt>
             <dd>{agent.codexAccountId
               ? bootstrap?.codexAccounts?.find((a) => a.id === agent.codexAccountId)?.name ?? t("账号不可用")
@@ -398,13 +411,13 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
           <dd><code>{agent.model}</code></dd>
           <dt>{t("思考强度")}</dt>
           <dd>{formatEffortLabel(agent.reasoningEffort ?? agent.effort)}</dd>
-          {agent.runtime === "codex" ? (
+          {usesNativeTurnOptions(capabilities) ? (
             <>
               <dt>{t("命令审批")}</dt>
               <dd>{t(approvalReviewerLabel[agent.approvalReviewer])}</dd>
             </>
           ) : null}
-          {(agent.runtime === "antigravity" || agent.runtime === "dsh") && hasDefaultModes ? (
+          {(usesReconnectPermissionSwitch(capabilities) || usesLaunchOnlyPermissionSwitch(capabilities)) && hasDefaultModes ? (
             <>
               <dt>{t("默认审批模式")}</dt>
               <dd>{savedDefaultUnsupported
@@ -413,7 +426,7 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
             </>
           ) : null}
         </dl>
-        {agent.runtime === "codex" ? (
+        {usesNativeTurnOptions(capabilities) ? (
           <p className="agent-permission-note settings-row-meta">{t("控制 Codex 执行命令时的审批方式；新建会话时沿用，单个会话可在对话里改。")}</p>
         ) : null}
         {hasDefaultModes && savedDefaultUnsupported ? (
@@ -681,27 +694,30 @@ export function AgentFormModal({
   const [skills, setSkills] = useState<string[]>(agent?.skills ?? []);
   const [inheritGlobalMemory, setInheritGlobalMemory] = useState(agent?.inheritGlobalMemory ?? true);
   const [saving, setSaving] = useState(false);
+  const capabilities = runtimeCapabilities(runtime, runtimes, bootstrap?.codexAccounts, accountId);
+  const reconnectPermissionSwitch = usesReconnectPermissionSwitch(capabilities);
+  const launchOnlyPermissionSwitch = usesLaunchOnlyPermissionSwitch(capabilities);
   // The catalog RPC requires an existing id even when creating the first DSH Agent.
-  const probeAgent = agent ?? (runtime === "dsh"
+  const probeAgent = agent ?? (launchOnlyPermissionSwitch
     ? bootstrap?.agents.find((entry) => entry.id === bootstrap.settings.defaultAgentId) ?? bootstrap?.agents[0]
     : undefined);
   const modeChoices = useAgentModeChoices(probeAgent, runtime, connection === "online");
   const antigravityDefaultOptions = agentDefaultModeOptions<AntigravityPermissionMode>(
-    runtime === "antigravity" ? modeChoices : undefined, runtime, permissions,
+    reconnectPermissionSwitch ? modeChoices : undefined, capabilities, permissions,
   );
   const dshDefaultOptions = agentDefaultModeOptions<DshPermissionMode>(
-    runtime === "dsh" ? modeChoices : undefined, runtime, permissions,
+    launchOnlyPermissionSwitch ? modeChoices : undefined, capabilities, permissions,
   );
   const hasDefaultModeSelector = antigravityDefaultOptions.length > 0 || dshDefaultOptions.length > 0;
   const selectedAntigravityMode = selectedAgentDefaultMode(antigravityDefaultOptions, antigravityPermissionMode);
   const selectedDshMode = selectedAgentDefaultMode(dshDefaultOptions, dshPermissionMode);
   const antigravitySelectOptions = agentDefaultModeSelectOptions(antigravityDefaultOptions, selectedAntigravityMode);
   const dshSelectOptions = agentDefaultModeSelectOptions(dshDefaultOptions, selectedDshMode);
-  const dshLaunchModes = runtime === "dsh" && Boolean(modeChoices?.some((choice) => isDshLaunchPreset(choice.value)));
+  const dshLaunchModes = launchOnlyPermissionSwitch && Boolean(modeChoices?.some((choice) => isDshLaunchPreset(choice.value)));
   const supportsNativeFullAccess = Boolean(modeChoices?.some((choice) => choice.value === NATIVE_FULL_ACCESS));
   const restriction = permissionRestrictionSummary(permissions);
 
-  const selectedRuntime = runtime === "codex" && accountId
+  const selectedRuntime = supportsAccountIsolation(capabilities) && accountId
     ? bootstrap?.codexAccounts?.find((account) => account.id === accountId)?.runtime
     : runtimes.find((entry) => entry.kind === runtime);
   const runtimeOptions: { value: RuntimeKind; label: string; disabled?: boolean }[] =
@@ -753,7 +769,8 @@ export function AgentFormModal({
 
   function changeAccount(id: string, account?: CodexAccount) {
     setAccountId(id);
-    const models = (account?.runtime ?? runtimes.find((entry) => entry.kind === "codex"))?.models ?? [];
+    const models = (account?.runtime ?? runtimes.find((entry) =>
+      supportsAccountIsolation(runtimeCapabilities(entry.kind, runtimes, bootstrap?.codexAccounts))))?.models ?? [];
     const next = models.find((entry) => entry.id === model) ?? models.find((entry) => entry.isDefault) ?? models[0];
     setModel(next?.id ?? "");
     setReasoningEffort(next?.efforts.includes(activeEffort) ? activeEffort : next?.defaultEffort ?? next?.efforts[0] ?? "medium");
@@ -773,10 +790,10 @@ export function AgentFormModal({
     setSaving(true);
     try {
       const modeChoicesKnown = Boolean(modeChoices?.length);
-      const selectedAntigravityDefault: AntigravityPermissionMode | undefined = runtime === "antigravity"
+      const selectedAntigravityDefault: AntigravityPermissionMode | undefined = reconnectPermissionSwitch
         ? (modeChoicesKnown ? (selectedAntigravityMode || undefined) : antigravityPermissionMode)
         : undefined;
-      const selectedDshDefault: DshPermissionMode | undefined = runtime === "dsh"
+      const selectedDshDefault: DshPermissionMode | undefined = launchOnlyPermissionSwitch
         ? (modeChoicesKnown ? (selectedDshMode || undefined) : dshPermissionMode)
         : undefined;
       const payload = {
@@ -785,11 +802,11 @@ export function AgentFormModal({
         description: description.trim(),
         color,
         runtime,
-        codexAccountId: runtime === "codex" ? accountId : undefined,
+        codexAccountId: supportsAccountIsolation(capabilities) ? accountId : undefined,
         model: model.trim(),
         effort: effortBucket(activeEffort),
         reasoningEffort: activeEffort,
-        approvalReviewer: runtime === "codex" ? approvalReviewer : ("user" as const),
+        approvalReviewer: usesNativeTurnOptions(capabilities) ? approvalReviewer : ("user" as const),
         antigravityPermissionMode: selectedAntigravityDefault,
         dshPermissionMode: selectedDshDefault,
         systemPrompt: systemPrompt.trim(),
@@ -890,7 +907,7 @@ export function AgentFormModal({
             onChange={changeRuntime}
           />
         </div>
-        {runtime === "codex" ? (
+        {supportsAccountIsolation(capabilities) ? (
           <div>
             <div className="field-label">{t("Codex 账号")}</div>
             <CodexAccountSelect value={accountId} onChange={changeAccount} disabled={saving} />
@@ -910,7 +927,7 @@ export function AgentFormModal({
             onChange={setReasoningEffort}
           />
         </div>
-        {runtime === "codex" ? (
+        {usesNativeTurnOptions(capabilities) ? (
           <>
             <div>
               <div className="field-label" id="agent-reviewer-label">{t("命令审批方式")}</div>
@@ -930,11 +947,11 @@ export function AgentFormModal({
             </p>
           </>
         ) : null}
-        {(runtime === "antigravity" || runtime === "dsh") && hasDefaultModeSelector ? (
+        {(reconnectPermissionSwitch || launchOnlyPermissionSwitch) && hasDefaultModeSelector ? (
           <>
             <div>
               <div className="field-label" id={`${runtime}-permission-label`}>{t("默认审批模式")}</div>
-              {runtime === "antigravity" ? (
+              {reconnectPermissionSwitch ? (
                 <ChoiceSelect
                   aria-labelledby={`${runtime}-permission-label`}
                   aria-describedby={`${fieldId}-${runtime}-permission-help`}
@@ -961,7 +978,7 @@ export function AgentFormModal({
             </p>
           </>
         ) : null}
-        {(runtime === "antigravity" || runtime === "dsh") && supportsNativeFullAccess ? (
+        {(reconnectPermissionSwitch || launchOnlyPermissionSwitch) && supportsNativeFullAccess ? (
           <p className="agent-form-help">{t("原生完全访问可在空闲会话底栏切换，不作为 Agent 默认值。")}</p>
         ) : null}
       </div>

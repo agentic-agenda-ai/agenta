@@ -3,6 +3,7 @@ import { CheckIcon, ChevronsUpDownIcon, RefreshCwIcon, SearchIcon } from "lucide
 import { useState } from "react";
 import { t } from "../lib/i18n";
 import { matchesModel } from "../lib/model-favorites";
+import { runtimeCapabilities, usesNativeTurnOptions } from "../lib/runtimeCapabilities";
 import type { CodexAccountParams, ModelInfo, RuntimeInfo } from "../protocol";
 import { useApp } from "../state";
 import "./model-controls.css";
@@ -47,7 +48,7 @@ export function ModelSelect({ runtime, accountId, labelId, value, onChange, disa
 }) {
   const models = runtime?.models ?? [];
   const selected = models.find((model) => model.id === value);
-  const isCodex = runtime?.kind === "codex";
+  const isCodex = usesNativeTurnOptions(runtimeCapabilities(runtime?.kind, runtime ? [runtime] : undefined));
   return (
     <div className="catalog-choice">
       <div className="catalog-choice-line">
@@ -89,7 +90,7 @@ export function ModelSelect({ runtime, accountId, labelId, value, onChange, disa
         )}
         {isCodex ? <RefreshCodexButton accountId={accountId} disabled={disabled} /> : null}
       </div>
-      {isCodex && runtime.modelSource && runtime.modelSource !== "live"
+      {isCodex && runtime?.modelSource && runtime.modelSource !== "live"
         ? <small className="catalog-warning">{t(runtime.modelSource === "cache" ? "正在使用本地缓存" : "未读取到模型，请刷新或输入模型 ID")}</small>
         : value && models.length > 0 && !selected
           ? <small className="catalog-warning">{t("当前模型未在目录中列出")}</small> : null}

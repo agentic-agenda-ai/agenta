@@ -521,7 +521,7 @@ const ConversationLog = memo(function ConversationLog({
           key={entry.seq}
           entry={entry}
           skillLinks={skillLinks}
-          streaming={entry.kind === "assistant" && entry.finalSeq === undefined && workActive}
+          streaming={entry.kind === "assistant" && entry.finalSeq === undefined && !entry.midTurnAsync && workActive}
           sessionId={sessionId}
           preview={preview}
           isTarget={entry.seq === anchorSeq}
@@ -1586,6 +1586,34 @@ const TimelineRow = memo(function TimelineRow({
           </p>
         </div>
       </details>
+    );
+  }
+  if (entry.kind === "notice" && entry.undeliveredQuestionAnswer) {
+    const qa = entry.undeliveredQuestionAnswer;
+    const details = [
+      qa.question.trim() && `${t("问题")}：${qa.question.trim()}`,
+      qa.answer.trim() && `${t("答复")}：${qa.answer.trim()}`,
+    ].filter(Boolean).join("\n");
+    if (view === "inline") {
+      return (
+        <Milestone
+          icon={<TriangleAlertIcon className="size-3.5 text-warning-foreground" aria-hidden="true" />}
+          label={t("问题答复未送达")}
+          tone="notice"
+          noticeTone="warning"
+          view={view}
+          renderBody={() => (
+            <ActivityOutput text={[entry.text.trim(), details].filter(Boolean).join("\n\n")} label={t("未送达答复")} />
+          )}
+        />
+      );
+    }
+    return (
+      <div className="event notice">
+        <span className="event-time">{clockTime(entry.at)}</span>
+        {entry.text}
+        {details ? <div style={{ whiteSpace: "pre-wrap" }}>{details}</div> : null}
+      </div>
     );
   }
   if (entry.kind === "notice" && entry.kickoff) {

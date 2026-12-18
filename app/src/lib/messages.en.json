@@ -2593,5 +2593,11 @@
   "开始时间": "Start time",
   "结束时间": "End time",
   "请填写开始和结束时间": "Enter a start and end time.",
-  "开始和结束时间不能相同": "Start and end times must be different."
+  "开始和结束时间不能相同": "Start and end times must be different.",
+  "带未送达答复继续": "Continue with undelivered answers",
+  "问题答复未送达": "Question answer was not delivered",
+  "未送达答复": "Undelivered answer",
+  "问题": "Question",
+  "答复": "Answer",
+  "审批已失效": "Approval expired"
 }

@@ -191,16 +191,24 @@ export function Onboarding() {
   }
 
   function installTip(runtime: RuntimeKind) {
-    if (runtime === "codex") {
+    const tips: Partial<Record<RuntimeKind, { command?: string; message?: string }>> = {
+      codex: { command: "npm i -g @openai/codex" },
+      antigravity: { message: "未安装 Antigravity CLI。请先安装本机 Antigravity CLI / ACP 入口，或在下方手动指定可执行文件路径。" },
+      dsh: { message: "未安装 DSH CLI。请先安装并配置本机 dsh CLI，或在下方手动指定可执行文件路径。" },
+    };
+    const tip = tips[runtime];
+    if (!tip) return null;
+    const { command, message } = tip;
+    if (command) {
       return (
         <div className="onboarding-install-tip">
           <span>{t("未安装 Codex CLI。可在终端执行：")}</span>
           <div className="onboarding-install-command">
-            <code>npm i -g @openai/codex</code>
+            <code>{command}</code>
             <button
               type="button"
               className="ghost-button"
-              onClick={() => void copyTextWithFeedback("npm i -g @openai/codex", toast)}
+              onClick={() => void copyTextWithFeedback(command, toast)}
             >
               <CopyIcon size={14} aria-hidden="true" />
               {t("复制")}
@@ -209,21 +217,7 @@ export function Onboarding() {
         </div>
       );
     }
-    if (runtime === "antigravity") {
-      return (
-        <div className="onboarding-install-tip">
-          {t("未安装 Antigravity CLI。请先安装本机 Antigravity CLI / ACP 入口，或在下方手动指定可执行文件路径。")}
-        </div>
-      );
-    }
-    if (runtime === "dsh") {
-      return (
-        <div className="onboarding-install-tip">
-          {t("未安装 DSH CLI。请先安装并配置本机 dsh CLI，或在下方手动指定可执行文件路径。")}
-        </div>
-      );
-    }
-    return null;
+    return <div className="onboarding-install-tip">{t(message ?? "")}</div>;
   }
 
   return (

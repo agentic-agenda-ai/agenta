@@ -73,6 +73,7 @@ import type {
   ResolveSessionFileParams,
   Session,
 } from "../protocol";
+import { runtimeCapabilities, usesReconnectPermissionSwitch } from "../lib/runtimeCapabilities";
 import { useApp } from "../state";
 import { ChatTabStrip, sessionNavigationIndicator } from "./chat/ChatTabStrip";
 import { ThreadFindBar } from "./chat/ThreadFindBar";
@@ -121,14 +122,17 @@ type ArtifactIndex = {
 };
 
 function useConversationArtifacts(session: Session | undefined, open: boolean) {
-  const { connection, eventsBySession, rpc } = useApp();
+  const { bootstrap, connection, eventsBySession, rpc } = useApp();
   const [index, setIndex] = useState<ArtifactIndex>();
   const [retry, setRetry] = useState(0);
   const sessionId = session?.id;
   const runtime = session?.runtime;
   const worktree = session?.worktreePath;
   const nativeId = session?.nativeSessionId;
-  const available = Boolean(worktree || (runtime === "antigravity" && nativeId));
+  const providerSessionFiles = usesReconnectPermissionSwitch(
+    runtimeCapabilities(runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, session?.codexAccountId),
+  );
+  const available = Boolean(worktree || (providerSessionFiles && nativeId));
   const events = sessionId ? eventsBySession[sessionId] : undefined;
   const readWorkspaceFiles = useEffectEvent(() =>
     workspaceArtifactReferences(visibleConversationEvents(events) ?? []),
@@ -141,7 +145,7 @@ function useConversationArtifacts(session: Session | undefined, open: boolean) {
       event.kind === "assistant_message" ||
       event.kind === "file_change" ||
       event.kind === "turn_completed" ||
-      (event.kind === "tool_completed" && runtime === "antigravity") ||
+      (event.kind === "tool_completed" && providerSessionFiles) ||
       (event.kind === "notice" && (event.data as { historyRewind?: unknown } | null)?.historyRewind)
     ) {
       revision = event.seq;
@@ -247,7 +251,7 @@ export function useOpenConversationFile(
   activeTab: string | undefined,
   openArtifact: (artifact: ConversationArtifact) => void,
 ) {
-  const { rpc, toast } = useApp();
+  const { bootstrap, rpc, toast } = useApp();
   const requests = useRef<{ latestPath?: string; pending: Set<string> }>({ pending: new Set() });
   const failureToastUntil = useRef(new Map<string, number>());
   const sessionId = session?.id;
@@ -295,7 +299,10 @@ export function useOpenConversationFile(
     },
     [openArtifact, rpc, sessionId, toast],
   );
-  return session?.worktreePath || (session?.runtime === "antigravity" && session.nativeSessionId)
+  const providerSessionFiles = usesReconnectPermissionSwitch(
+    runtimeCapabilities(session?.runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, session?.codexAccountId),
+  );
+  return session?.worktreePath || (providerSessionFiles && session?.nativeSessionId)
     ? openFile
     : undefined;
 }

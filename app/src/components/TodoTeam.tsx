@@ -76,7 +76,8 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
     if (!events) return;
     for (let i = events.length - 1; i >= 0; i--) {
       const e = events[i];
-      if (e.kind === "assistant_message" && e.text?.trim()) return e;
+      if (e.kind === "assistant_message" && e.text?.trim()
+        && (e.data as { midTurnAsync?: unknown } | null)?.midTurnAsync !== true) return e;
       if (e.kind === "user_message") break;
     }
   }, [events]);

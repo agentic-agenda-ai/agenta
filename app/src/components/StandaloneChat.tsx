@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../lib/i18n";
 import { groupAllowsWorkspace, groupIsWorkspaceRestricted, runtimeLabel } from "../lib/format";
 import { selectSessionInjectedMemories } from "../lib/memoryContext";
+import { runtimeCapabilities } from "../lib/runtimeCapabilities";
 import { summarizeTodoTitle } from "../lib/todos";
 import { useAddWorkspace } from "../lib/useAddWorkspace";
 import type { CreateSessionParams, RuntimeKind, Session, Todo, Workspace } from "../protocol";
@@ -143,11 +144,13 @@ export default function StandaloneChat({
           void refresh().catch(() => {});
           return { ok: true as const, queue };
         }
-        const codexSteer = session.runtime === "codex" && Boolean(input.expectedTurnId);
+        const midTurnSteer = runtimeCapabilities(
+          session.runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, session.codexAccountId,
+        ).midTurnSteer && Boolean(input.expectedTurnId);
         const delivery = await rpc<{ queue?: import("../protocol").ConversationQueue }>(
           input.expectedTurnId ? "session.steer" : "session.send",
           { sessionId: session.id, text: value, attachments, expectedTurnId: input.expectedTurnId,
-            ...(codexSteer ? { queueIfUnavailable: true } : {}) },
+            ...(midTurnSteer ? { queueIfUnavailable: true } : {}) },
           { quiet: true },
         );
         if (delivery?.queue) {
@@ -368,7 +371,7 @@ export default function StandaloneChat({
             {historyFeedback}
           </>
         )}
-        {session?.pendingApproval && !archived ? <ConversationApproval session={session} onApprove={approve} /> : null}
+        {session?.pendingApproval && !archived ? <ConversationApproval session={session} events={events} onApprove={approve} /> : null}
         {!session && !workspaceAllowed ? <p className="capture-error" role="alert">{t("当前小组无法使用这个工作区，请更换小组或工作区。")}</p> : null}
         {archived ? <p className="standalone-archive-message" role="status">{t("已归档，恢复后可继续对话。")}</p> : <ConversationComposer
           standalone={independent} contextControl={directoryControl}

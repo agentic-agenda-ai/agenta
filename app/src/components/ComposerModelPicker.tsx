@@ -18,6 +18,7 @@ import {
   type UnifiedModelChoice,
 } from "../lib/model-favorites";
 import type { Agent, CodexAccount, RuntimeInfo, RuntimeKind } from "../protocol";
+import { runtimeCapabilities, supportsAccountIsolation, usesNativeTurnOptions } from "../lib/runtimeCapabilities";
 import { cn } from "../lib/cn";
 import { reasoningName } from "./useCodexComposer";
 import { RuntimeIcon } from "./RuntimeIcon";
@@ -162,7 +163,15 @@ export function ComposerModelPicker({
     () => effectiveRuntime && effectiveModelId ? resolveModelChoice(models, effectiveRuntime, effectiveModelId) : undefined,
     [effectiveRuntime, effectiveModelId, models],
   );
-  const effectiveFast = catalogSelection?.runtime === "codex" && catalogSelection.codexFast === true
+  const runtimeByKind = useMemo(
+    () => new Map(runtimes.map((entry) => [entry.kind, entry])),
+    [runtimes],
+  );
+  const capabilitiesFor = (kind: RuntimeKind | undefined) => runtimeCapabilities(kind, runtimes);
+  const refreshKind = runtimes.find((entry) =>
+    usesNativeTurnOptions(runtimeCapabilities(entry.kind, runtimes)))?.kind;
+  const effectiveFast = catalogSelection?.codexFast === true
+    && usesNativeTurnOptions(capabilitiesFor(catalogSelection.runtime))
     ? (optimisticTarget?.fast ?? codexFast)
     : false;
   const activeModel = useMemo(() => {
@@ -187,10 +196,6 @@ export function ComposerModelPicker({
   const favoriteModels = useMemo(() => favorites.map(({ runtime, modelId }) =>
     modelByKey.get(modelKey(runtime, modelId)) ?? unavailableModel(runtime, modelId),
   ), [favorites, modelByKey]);
-  const runtimeByKind = useMemo(
-    () => new Map(runtimes.map((entry) => [entry.kind, entry])),
-    [runtimes],
-  );
 
   const query = search.trim();
   const visibleModels = useMemo(() => {
@@ -254,7 +259,7 @@ export function ComposerModelPicker({
     if (isSession && runtimeBusy && model.runtime !== sessionRuntime) {
       return t("当前回合结束后可切换运行时");
     }
-    if (isSession && runtimeBusy && model.runtime !== "codex") {
+    if (isSession && runtimeBusy && !usesNativeTurnOptions(capabilitiesFor(model.runtime))) {
       return t("当前回合结束后可用");
     }
     return undefined;
@@ -263,14 +268,13 @@ export function ComposerModelPicker({
   function handleSelectModel(model: UnifiedModelChoice, chosenEffort?: string) {
     if (modelBlockedReason(model) || (chosenEffort !== undefined && !model.efforts.includes(chosenEffort))) return;
     const effort = chosenEffort ?? pickEffortForModel(model, effectiveEffort);
-    const nextFast =
-      model.runtime === "codex"
-        ? model.codexFast
-          ? effectiveRuntime === "codex"
-            ? effectiveFast
-            : false
+    const nextFast = usesNativeTurnOptions(capabilitiesFor(model.runtime))
+      ? model.codexFast
+        ? usesNativeTurnOptions(capabilitiesFor(effectiveRuntime))
+          ? effectiveFast
           : false
-        : undefined;
+        : false
+      : undefined;
     const nextTarget = {
       runtime: model.runtime,
       modelId: model.id,
@@ -289,7 +293,8 @@ export function ComposerModelPicker({
   }
 
   function handleSelectFast(nextFast: boolean) {
-    if (!activeModel || activeModel.runtime !== "codex" || modelBlockedReason(activeModel)) return;
+    if (!activeModel || !usesNativeTurnOptions(capabilitiesFor(activeModel.runtime)) || !activeModel.codexFast
+      || modelBlockedReason(activeModel)) return;
     if (nextFast === effectiveFast || (nextFast && !activeModel.codexFast)) return;
     const nextTarget = {
       runtime: activeModel.runtime,
@@ -410,8 +415,10 @@ export function ComposerModelPicker({
     }));
   }, [effectivePermissions, permissionName, permissionOptions]);
 
-  const showSpeedControl =
-    catalogSelection?.runtime === "codex" && catalogSelection.codexFast === true;
+  const showSpeedControl = catalogSelection?.codexFast === true
+    && usesNativeTurnOptions(capabilitiesFor(catalogSelection.runtime));
+  const railRuntime = railTab === "favorites" ? undefined : runtimeByKind.get(railTab);
+  const railRefreshable = Boolean(railTab !== "favorites" && railTab === refreshKind);
 
   return (
     <div
@@ -502,14 +509,14 @@ export function ComposerModelPicker({
                 <XIcon className="size-3.5" aria-hidden="true" />
               </button>
             ) : null}
-            {runtimeByKind.has("codex") && (query || railTab === "codex" || railTab === "favorites") ? (
+            {refreshKind && (query || railRefreshable || railTab === "favorites") ? (
               refreshControl
             ) : null}
           </div>
-          {railTab === "codex" && (accountName || runtimeByKind.get("codex")?.modelSource === "cache") ? (
+          {railRefreshable && (accountName || railRuntime?.modelSource === "cache") ? (
             <div className="picker-catalog-note">
               {accountName ?? t("默认账号")}
-              {runtimeByKind.get("codex")?.modelSource === "cache" ? ` · ${t("本地缓存")}` : ""}
+              {railRuntime?.modelSource === "cache" ? ` · ${t("本地缓存")}` : ""}
             </div>
           ) : null}
           <div ref={modelList} id={listId} className="picker-model-list" role="listbox" aria-label={t("模型列表")}>
@@ -788,7 +795,7 @@ export function ComposerAgentPicker({
           const active = agent.id === activeAgentId;
           const accountId = active ? activeAccountId : agent.codexAccountId;
           const account = accounts?.find((entry) => entry.id === accountId);
-          const runtime = agent.runtime === "codex" && accountId
+          const runtime = supportsAccountIsolation(runtimeCapabilities(agent.runtime, runtimes)) && accountId
             ? account?.runtime : runtimes?.find((entry) => entry.kind === agent.runtime);
           const catalogEntry = runtime?.models.find((model) => model.id === agent.model);
           const modelTitle = formatModelTitle(agent.runtime, agent.model, catalogEntry?.name ?? agent.model).title;

@@ -1,4 +1,6 @@
 import type { CodexAccount, ModelInfo, RuntimeInfo, RuntimeKind } from "../protocol";
+// @ts-expect-error This module is loaded directly by Node tests, which require the .ts extension.
+import { runtimeCapabilities, supportsAccountIsolation } from "./runtimeCapabilities.ts";
 
 export type FavoriteModelRef = {
   runtime: RuntimeKind;
@@ -34,10 +36,10 @@ const aicolateModelLabels = new Map([
 export const RUNTIME_ORDER: RuntimeKind[] = ["codex", "antigravity", "dsh", "fake"];
 
 export function decodeModelIdentity(
-  runtime: RuntimeKind | undefined,
+  _runtime: RuntimeKind | undefined,
   id: string,
 ): { model: string; provider?: string } {
-  if (runtime === "dsh" && id.startsWith("[")) {
+  if (id.startsWith("[")) {
     try {
       const pair: unknown = JSON.parse(id);
       if (
@@ -75,7 +77,7 @@ export function resolveModelChoice(
   modelId: string,
 ): UnifiedModelChoice | undefined {
   const exact = models.find((entry) => entry.runtime === runtime && entry.id === modelId);
-  if (exact || runtime !== "dsh") return exact;
+  if (exact) return exact;
 
   const identity = decodeModelIdentity(runtime, modelId);
   const matches = models.filter((entry) => {
@@ -132,7 +134,8 @@ export function runtimesForAccount(
   if (!id) return runtimes;
   const account = accounts?.find((item) => item.id === id);
   // Never substitute the default account's models during a profile change or removal.
-  const other = runtimes.filter((item) => item.kind !== "codex");
+  const other = runtimes.filter((item) =>
+    !supportsAccountIsolation(runtimeCapabilities(item.kind, runtimes, accounts)));
   return account ? [account.runtime, ...other] : other;
 }
 

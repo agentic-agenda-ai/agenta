@@ -243,3 +243,12 @@ test("ignores assistant entries before the first displayed user message", () => 
     { seq: 1, prompt: "", reply: "", at: at(1) },
   ]);
 });
+
+test("mid-turn async commentary is not treated as the closing reply", () => {
+  const commentary = { ...assistant(2, "先查一下"), midTurnAsync: true };
+  assert.equal(conversationTurns([user(1, { text: "问" }), commentary])[0].reply, "");
+  assert.equal(
+    conversationTurns([user(1, { text: "问" }), commentary, assistant(3, "最终回复")])[0].reply,
+    "最终回复",
+  );
+});

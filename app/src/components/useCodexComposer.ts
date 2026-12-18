@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import type { Agent, CodexPermissionPreset, CodexTurnOptions, ModelInfo, Session, SessionEvent } from "../protocol";
+import type { Agent, CodexPermissionPreset, CodexTurnOptions, ModelInfo, RuntimeCapabilities, Session, SessionEvent } from "../protocol";
 import { configuredEffort } from "../lib/model-favorites";
+import { runtimeCapabilities, usesNativeTurnOptions } from "../lib/runtimeCapabilities";
 import { useApp } from "../state";
 import { readChoicePreferences, removeChoicePreferences, writeChoicePreferences } from "./useAcpConversation";
 
@@ -39,8 +40,11 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 export function activeTurnPermissionPreset(
   session: Pick<Session, "id" | "runtime" | "turnId"> | undefined,
   events: readonly SessionEvent[] | undefined,
+  capabilities?: RuntimeCapabilities,
 ): ActiveTurnPermission {
-  if (!session || session.runtime !== "codex" || !session.turnId || !events) return { kind: "unknown" };
+  if (!session || !usesNativeTurnOptions(capabilities ?? runtimeCapabilities(session.runtime)) || !session.turnId || !events) {
+    return { kind: "unknown" };
+  }
   for (let index = events.length - 1; index >= 0; index--) {
     const event = events[index];
     if (event.sessionId !== session.id || event.kind !== "turn_started") continue;
@@ -73,6 +77,7 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
     groupId?: string;
     reported?: CodexPermissionPreset[];
     reportedModes?: string[];
+    capabilities?: RuntimeCapabilities;
   }) {
   const { rpc } = useApp();
   const scope = session?.workspaceId ?? workspaceId;
@@ -190,9 +195,10 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
     }
     const target = session;
     const expectedTurnId = target.turnId?.trim() || undefined;
+    const capabilities = permissions.capabilities ?? runtimeCapabilities(target.runtime);
     const restartTurn = Boolean(
       request.restartTurn && isCodexPermissionPreset(mode)
-      && target.runtime === "codex" && target.nativeSessionId?.trim() && expectedTurnId
+      && usesNativeTurnOptions(capabilities) && target.nativeSessionId?.trim() && expectedTurnId
       && (target.status === "running" || target.status === "waiting_approval"),
     );
     const token = ++requestSeq.current;

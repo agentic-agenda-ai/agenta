@@ -1,29 +1,43 @@
-import type { ConversationQueue, Session, SessionEvent } from "../protocol";
+import type { ConversationQueue, RuntimeCapabilities, Session, SessionEvent } from "../protocol";
+// @ts-expect-error This module is loaded directly by Node tests, which require the .ts extension.
+import { runtimeCapabilities, usesAcpConfigOptions } from "../lib/runtimeCapabilities.ts";
+// @ts-expect-error This module is loaded directly by Node tests, which require the .ts extension.
+import { readInteraction } from "../lib/interactions.ts";
 
 export function shouldQueueFollowup(runtimeBusy: boolean, queue: ConversationQueue | undefined, status?: Session["status"]) {
   if (!runtimeBusy && status === "interrupted" && queue?.paused && !queue.sendingId) return false;
   return runtimeBusy || Boolean(queue?.sendingId || queue?.messages.length);
 }
 
-export function steerableTurnId(session: Session | undefined, events: readonly SessionEvent[] = [], stopping: boolean) {
+export function steerableTurnId(
+  session: Session | undefined,
+  events: readonly SessionEvent[] = [],
+  stopping: boolean,
+  capabilities?: RuntimeCapabilities,
+) {
   if (stopping || session?.status !== "running" || session.pendingApproval) return undefined;
-  if (session.runtime === "antigravity" || session.runtime === "dsh") return "acp-interrupt";
-  if (session.runtime !== "codex" || !session.turnId) return undefined;
-  // A completion can reach the transcript before the corresponding session update.
-  for (let index = events.length - 1; index >= 0; index--) {
-    const event = events[index];
-    if (event.sessionId !== session.id || (event.kind !== "turn_completed" && event.kind !== "turn_started")) continue;
-    const id = (event.data as { turn?: { id?: unknown } } | null)?.turn?.id;
-    if (id === session.turnId) return event.kind === "turn_started" ? session.turnId : undefined;
-    if (event.kind === "turn_started" && event.seq > session.eventCount && typeof id === "string") return undefined;
+  const caps = capabilities ?? runtimeCapabilities(session.runtime);
+  if (caps.midTurnSteer) {
+    if (!session.turnId) return undefined;
+    // A completion can reach the transcript before the corresponding session update.
+    for (let index = events.length - 1; index >= 0; index--) {
+      const event = events[index];
+      if (event.sessionId !== session.id || (event.kind !== "turn_completed" && event.kind !== "turn_started")) continue;
+      const id = (event.data as { turn?: { id?: unknown } } | null)?.turn?.id;
+      if (id === session.turnId) return event.kind === "turn_started" ? session.turnId : undefined;
+      if (event.kind === "turn_started" && event.seq > session.eventCount && typeof id === "string") return undefined;
+    }
+    return session.turnId;
   }
-  return session.turnId;
+  if (caps.interrupt && usesAcpConfigOptions(caps)) return "acp-interrupt";
+  return undefined;
 }
 
 export function findPendingQuestion(events: readonly SessionEvent[], session: Pick<Session, "id" | "turnId">) {
   const resolved = new Set<string>();
   const skippedMediaTurns = new Set<string>();
   let crossedWaitingCompletion = false;
+  let expiredByRestart = false;
   for (let index = events.length - 1; index >= 0; index--) {
     const event = events[index];
     if (event.sessionId !== session.id) continue;
@@ -33,8 +47,18 @@ export function findPendingQuestion(events: readonly SessionEvent[], session: Pi
       delivery?: unknown;
       waitingQuestion?: unknown;
       mediaRejected?: unknown;
+      interruption?: unknown;
       turn?: { id?: unknown };
     } | null;
+    const interaction = readInteraction(event.data);
+    if (interaction?.state === "resolved") resolved.add(interaction.id);
+    // Native questions are bound to the runtime process. A daemon restart
+    // closes every older ephemeral question even if an older daemon omitted
+    // the explicit InteractionResolved event.
+    if (event.kind === "notice" && data?.interruption === "daemonRestart") {
+      expiredByRestart = true;
+      continue;
+    }
     if (event.kind === "turn_started") {
       const startedTurnId = data?.turn?.id ?? data?.turnId;
       if (typeof startedTurnId === "string" && skippedMediaTurns.has(startedTurnId)) continue;
@@ -52,14 +76,24 @@ export function findPendingQuestion(events: readonly SessionEvent[], session: Pi
         }
         break;
       }
-    } else if (typeof data?.requestId === "string") {
-      if (event.kind === "question_resolved") resolved.add(data.requestId);
-      if (event.kind === "question_requested" && !resolved.has(data.requestId)) {
+    } else if (typeof data?.requestId === "string" || interaction?.id) {
+      const requestId = typeof data?.requestId === "string" ? data.requestId : interaction!.id;
+      if (event.kind === "question_resolved") {
+        resolved.add(requestId);
+        if (interaction?.id) resolved.add(interaction.id);
+      }
+      if (
+        event.kind === "question_requested"
+        && !(expiredByRestart && !isPromptDeliveredQuestion(event) && interaction?.durability !== "durable")
+        && !resolved.has(requestId)
+        && !(interaction?.id && resolved.has(interaction.id))
+        && interaction?.state !== "resolved"
+      ) {
         if (crossedWaitingCompletion) {
           if (isPromptDeliveredQuestion(event)) return event;
           continue;
         }
-        if (!session.turnId || typeof data.turnId !== "string" || data.turnId === session.turnId) return event;
+        if (!session.turnId || typeof data?.turnId !== "string" || data?.turnId === session.turnId) return event;
       }
     }
   }

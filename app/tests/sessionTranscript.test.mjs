@@ -88,6 +88,62 @@ test("streamed messages keep their first sequence through interleaving, replay, 
   }
 });
 
+test("mid-turn async assistant messages are never treated as final answers", () => {
+  const commentary = event(3, "assistant_message", {
+    text: "Still checking...",
+    data: { itemId: "async", turnId: "t1", phase: "commentary", delivery: "async", midTurnAsync: true },
+  });
+  const events = [
+    event(1, "user_message", { text: "Check" }),
+    event(2, "turn_started", { data: { turn: { id: "t1" } } }),
+    commentary,
+    event(4, "turn_completed", { status: "completed", data: { turn: { id: "t1" } } }),
+  ];
+  for (const view of ["conversation", "inline", "execution"]) {
+    const assistant = buildTimeline(events, view).find((row) => row.kind === "assistant");
+    assert.ok(assistant, view);
+    assert.equal(assistant.text, "Still checking...");
+    assert.equal(assistant.finalSeq, undefined);
+    assert.equal(assistant.midTurnAsync, true);
+  }
+  const withFinal = [
+    ...events.slice(0, 3),
+    event(4, "assistant_message", { text: "Done.", data: { itemId: "final", turnId: "t1", phase: "final_answer" } }),
+    event(5, "turn_completed", { status: "completed", data: { turn: { id: "t1" } } }),
+  ];
+  const timeline = buildTimeline(withFinal, "conversation");
+  assert.deepEqual(
+    timeline.filter((row) => row.kind === "assistant").map((row) => [row.text, row.finalSeq]),
+    [["Still checking...", undefined], ["Done.", 4]],
+  );
+});
+
+test("an undelivered question answer notice keeps its answer visible", () => {
+  const events = [
+    event(1, "notice", {
+      text: "问题答复未送达。原会话已中断或失败",
+      data: {
+        undeliveredQuestionAnswer: {
+          actionId: "action-1",
+          question: "要发布吗？",
+          answer: "先不发布",
+          error: "原会话已中断或失败",
+        },
+      },
+    }),
+  ];
+  const inline = buildTimeline(events, "inline");
+  assert.equal(inline.length, 1);
+  assert.equal(inline[0].kind, "notice");
+  assert.equal(inline[0].noticeTone, "warning");
+  assert.deepEqual(inline[0].undeliveredQuestionAnswer, {
+    actionId: "action-1",
+    question: "要发布吗？",
+    answer: "先不发布",
+    error: "原会话已中断或失败",
+  });
+});
+
 test("a fake-runtime final message without an item ID still resolves to the streamed message", () => {
   const timeline = buildTimeline([
     event(1, "assistant_delta", { text: "Working", data: { itemId: "fake" } }),

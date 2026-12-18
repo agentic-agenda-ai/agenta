@@ -156,7 +156,7 @@ export function conversationTurns(timeline: readonly TimelineEntry[]): Conversat
           return reply = "";
         },
       });
-    } else if (entry.kind === "assistant") {
+    } else if (entry.kind === "assistant" && !entry.midTurnAsync) {
       replies?.push(entry.text);
     }
   }
