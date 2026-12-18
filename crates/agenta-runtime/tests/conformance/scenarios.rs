@@ -211,26 +211,9 @@ async fn scenario_01_context_isolation_matrix() {
         manager.start(ctx).await.unwrap();
 
         if kind == RuntimeKind::Fake {
-            let first = events
-                .wait_for("fake kickoff or input", |event| {
-                    event.kind == SessionEventKind::TurnCompleted
-                        || is_status(event, "waiting_input")
-                })
-                .await;
-            if is_status(&first, "waiting_input") {
-                manager
-                    .send(
-                        &id,
-                        "KICKOFF_TASK_BODY".to_string(),
-                        vec![],
-                        None,
-                        None,
-                        ApprovalReviewer::User,
-                    )
-                    .await
-                    .unwrap();
-                events.wait_turn_completed().await;
-            }
+            events.wait_status("waiting_approval").await;
+            assert!(events.seen.iter().any(|e| e.kind==SessionEventKind::Notice &&
+                e.text.as_deref().is_some_and(|text|text.contains("KICKOFF_TASK_BODY"))));
         } else {
             events.wait_turn_completed().await;
         }

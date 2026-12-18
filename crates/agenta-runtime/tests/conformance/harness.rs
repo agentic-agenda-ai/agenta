@@ -115,7 +115,7 @@ while IFS= read -r request; do
         printf '"}}}\n'
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
         pending_prompt_id=""
-      elif [ "$scenario" = "late_foreign" ]; then
+      elif [ "$scenario" = "late_foreign" ] && [ "$prompt_count" -eq 2 ]; then
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-other","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"LATE_FOREIGN"}}}}\n'
         while [ ! -f "$finish_file" ]; do sleep 0.02; done
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok-%s"}}}}\n' "$prompt_count"
@@ -455,13 +455,6 @@ impl Events {
         }
     }
 
-    pub async fn next(&mut self) -> Option<RuntimeEvent> {
-        let delivery = self.rx.recv().await?;
-        delivery.applied();
-        self.seen.push(delivery.event.clone());
-        Some(delivery)
-    }
-
     pub async fn wait_for(
         &mut self,
         what: &str,
@@ -481,7 +474,7 @@ impl Events {
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}, last events: {:?}", self.seen.iter().rev().take(4).map(|e|(&e.session_id,e.kind,e.status.as_deref())).collect::<Vec<_>>()))
     }
 
     pub async fn wait_status(&mut self, status: &str) -> SessionEvent {

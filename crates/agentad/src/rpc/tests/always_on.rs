@@ -1362,9 +1362,9 @@ async fn retry_requeues_only_the_confirmed_failure_once_and_never_replays_a_hand
     let (_, failed) = queue_timer(&state, &origin, "Retry exactly once").await;
     let (_, uncertain) = queue_timer(&state, &origin, "Do not replay this").await;
 
-    // The scheduler rejects delivery before reserving a handoff when the
-    // addressed conversation is interrupted.
-    origin.status = SessionStatus::Interrupted;
+    // A targeted timer can now continue Interrupted. Failed requires a user
+    // response or restart, so it still exercises rejection before handoff.
+    origin.status = SessionStatus::Failed;
     state.store.save_session(&origin).await.unwrap();
     assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
     let history = background(&state, &todo).await;

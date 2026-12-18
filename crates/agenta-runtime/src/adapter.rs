@@ -327,13 +327,7 @@ mod tests {
         registry.insert(Arc::new(StubAdapter));
         let adapter = registry.get(RuntimeKind::Fake).unwrap();
         assert!(adapter.capabilities().images);
-        assert!(
-            !registry
-                .get(RuntimeKind::Codex)
-                .unwrap()
-                .capabilities()
-                .images
-        );
+        assert_eq!(registry.get(RuntimeKind::Codex).unwrap().capabilities(), RuntimeKind::Codex.capabilities());
     }
 
     #[test]

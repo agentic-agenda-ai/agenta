@@ -253,6 +253,7 @@ impl std::fmt::Display for SteerError {
 impl std::error::Error for SteerError {}
 
 struct SessionHandle {
+    permission_switch: agenta_protocol::PermissionSwitchMode,
     tx: mpsc::Sender<RuntimeCommand>,
     join: JoinHandle<()>,
     events: RuntimeEvents,
@@ -647,6 +648,7 @@ impl RuntimeManager {
         // Start RPCs return before native setup completes. Waiting for the
         // ready handshake in the spawned task bounds a hung new-session setup
         // without blocking the caller. Fake has no setup handshake to guard.
+        let permission_switch = adapter.capabilities().permission_switch;
         let wait_ready = adapter.waits_for_ready(require_resume);
         let setup_timeout = self.setup_timeout_for(adapter.as_ref(), require_resume, restart_only);
         let events = if let Some(stager) = switch_stager {
@@ -774,6 +776,7 @@ impl RuntimeManager {
         sessions.insert(
             handle_id,
             SessionHandle {
+                permission_switch,
                 tx: cmd_tx,
                 join,
                 events: events.clone(),
@@ -1095,6 +1098,13 @@ impl RuntimeManager {
                 .get(session_id)
                 .filter(|h| !h.events.retired())
                 .ok_or_else(|| anyhow!("会话没有在运行：{session_id}"))?;
+            if handle.permission_switch == agenta_protocol::PermissionSwitchMode::LaunchOnly
+                && (matches!(&command, RuntimeCommand::ConfigurePermissions { .. })
+                    || matches!(&command, RuntimeCommand::ConfigureAcpOption { config_id, .. }
+                        if matches!(config_id.as_str(), "mode" | acp::DSH_LAUNCH_PERMISSION)))
+            {
+                return Err(anyhow!("权限模式仅可在创建会话时选择"));
+            }
             (handle.tx.clone(), handle.events.clone())
         };
         let is_send = matches!(command, RuntimeCommand::Send { .. } | RuntimeCommand::Resume { .. });

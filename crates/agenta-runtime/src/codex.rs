@@ -4188,7 +4188,9 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
         assert_eq!(resolved.kind, SessionEventKind::QuestionResolved);
         assert_eq!(
             resolved.data.unwrap(),
-            json!({"requestId": request_id, "outcome": "answered"})
+            json!({"requestId": request_id, "outcome": "answered", "interaction": {
+                "id": request_id, "state":"resolved","durability":"ephemeral_rpc","outcome":"answered"
+            }})
         );
         assert!(events.try_recv().is_err());
         assert!(!client.has_blocking_question());
@@ -4294,7 +4296,9 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
         assert_eq!(first.kind, SessionEventKind::QuestionResolved);
         assert_eq!(
             first.data.unwrap(),
-            json!({"requestId": ids[0], "outcome": "cancelled"})
+            json!({"requestId": ids[0], "outcome": "cancelled", "interaction": {
+                "id": ids[0], "state":"resolved","durability":"ephemeral_rpc","outcome":"cancelled"
+            }})
         );
 
         client
@@ -4312,7 +4316,9 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
         assert_eq!(second.kind, SessionEventKind::QuestionResolved);
         assert_eq!(
             second.data.unwrap(),
-            json!({"requestId": ids[1], "outcome": "cancelled"})
+            json!({"requestId": ids[1], "outcome": "cancelled", "interaction": {
+                "id": ids[1], "state":"resolved","durability":"ephemeral_rpc","outcome":"cancelled"
+            }})
         );
         assert_eq!(
             events.try_recv().unwrap().kind,
