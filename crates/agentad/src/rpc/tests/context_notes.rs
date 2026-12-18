@@ -137,6 +137,46 @@ fn assert_no_tools(notes: &ContextNotes) {
     assert!(notes.entries.iter().all(|entry| entry.key != "agenta_tools"));
 }
 
+async fn save_agent_profile(
+    state: &AppState,
+    agent_id: &str,
+    title: &str,
+    description: &str,
+    system_prompt: &str,
+) -> Agent {
+    let mut agent = state.store.get_agent(agent_id).await.unwrap().unwrap();
+    agent.title = title.into();
+    agent.description = description.into();
+    agent.system_prompt = system_prompt.into();
+    state.store.save_agent(&agent).await.unwrap();
+    agent
+}
+
+async fn save_membership_duty(state: &AppState, group_id: &str, agent_id: &str, duty: &str) {
+    let mut membership = state
+        .store
+        .list_memberships()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.group_id == group_id && m.agent_id == agent_id)
+        .expect("membership should exist");
+    membership.duty = duty.into();
+    state.store.save_membership(&membership).await.unwrap();
+}
+
+fn assert_display_fields_absent(notes: &ContextNotes, markers: &[&str]) {
+    for marker in markers {
+        for entry in &notes.entries {
+            assert!(
+                !entry.text.contains(*marker),
+                "display-only marker {marker} leaked into {}",
+                entry.key
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn first_turn_context_notes_separate_trusted_rules_from_editable_data() {
     let state = fixture().await;
@@ -543,5 +583,204 @@ async fn direct_send_admission_carries_structured_group_update_notes() {
         TurnInput::Resume { .. } => panic!("expected a message admission"),
     }
     admitted.reservation.reject();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn group_context_excludes_display_fields_for_lead_and_member() {
+    let state = fixture().await;
+    let (mut group, lead, worker) = group_with_member(&state).await;
+    let idle = member(&state, &group, "Idle").await;
+
+    group.description = "DISPLAY_GROUP_DESC_41a7".into();
+    group.rules = vec!["INJECT_RULE_9c1d 只做只读审查".into()];
+    state.store.save_group(&group).await.unwrap();
+    let _ = save_agent_profile(
+        &state,
+        &lead.agent_id,
+        "DISPLAY_LEAD_TITLE_52b8",
+        "DISPLAY_LEAD_DESC_63c9",
+        "INJECT_LEAD_PERSONA_74da",
+    )
+    .await;
+    let worker = save_agent_profile(
+        &state,
+        &worker.id,
+        "DISPLAY_WORKER_TITLE_85eb",
+        "DISPLAY_WORKER_DESC_96fc",
+        "INJECT_WORKER_PERSONA_a70d",
+    )
+    .await;
+    let idle = save_agent_profile(
+        &state,
+        &idle.id,
+        "DISPLAY_IDLE_TITLE_b81e",
+        "DISPLAY_IDLE_DESC_c92f",
+        "INJECT_IDLE_PERSONA_da30",
+    )
+    .await;
+    save_membership_duty(&state, &group.id, &lead.agent_id, "INJECT_LEAD_DUTY_e14b").await;
+    save_membership_duty(&state, &group.id, &worker.id, "INJECT_WORKER_DUTY_f25c").await;
+
+    let display_markers = [
+        "DISPLAY_GROUP_DESC_41a7",
+        "DISPLAY_LEAD_TITLE_52b8",
+        "DISPLAY_LEAD_DESC_63c9",
+        "DISPLAY_WORKER_TITLE_85eb",
+        "DISPLAY_WORKER_DESC_96fc",
+        "DISPLAY_IDLE_TITLE_b81e",
+        "DISPLAY_IDLE_DESC_c92f",
+    ];
+    let (lead_todo, lead_session) =
+        synced_session(&state, &group, &lead.agent_id, "Lead context", RuntimeKind::Dsh).await;
+    let (_, member_session) =
+        synced_session(&state, &group, &worker.id, "Member context", RuntimeKind::Dsh).await;
+
+    let lead_agent = session_agent(&state, &lead_session).await;
+    let lead_notes = full_notes(&state, &lead_session, &lead_agent, Some(&lead_todo), true)
+        .await
+        .notes
+        .expect("lead first-turn notes");
+    let lead_group = entry(&lead_notes, "agenta_group");
+    assert!(!lead_group.trusted);
+    assert!(lead_group.text.contains("身份：组长"));
+    assert!(lead_group.text.contains("你的职责：INJECT_LEAD_DUTY_e14b"));
+    assert!(lead_group.text.contains("小组规则：\n- INJECT_RULE_9c1d 只做只读审查"));
+    assert!(lead_group.text.contains(&format!(
+        "- {}（INJECT_WORKER_DUTY_f25c） · agentId={} · runtime={} · model={}",
+        worker.name,
+        worker.id,
+        worker.runtime.as_str(),
+        worker.model
+    )));
+    assert!(lead_group.text.contains(&format!(
+        "- {} · agentId={} · runtime={} · model={}",
+        idle.name,
+        idle.id,
+        idle.runtime.as_str(),
+        idle.model
+    )));
+    assert!(!lead_group.text.contains(&format!("{}（", idle.name)));
+    assert_display_fields_absent(&lead_notes, &display_markers);
+
+    let member_agent = session_agent(&state, &member_session).await;
+    let member_notes = full_notes(&state, &member_session, &member_agent, None, true)
+        .await
+        .notes
+        .expect("member first-turn notes");
+    let member_group = entry(&member_notes, "agenta_group");
+    assert!(!member_group.trusted);
+    assert!(member_group.text.contains("身份：成员"));
+    assert!(member_group.text.contains("你的职责：INJECT_WORKER_DUTY_f25c"));
+    assert!(member_group.text.contains("小组规则：\n- INJECT_RULE_9c1d 只做只读审查"));
+    assert!(!member_group.text.contains("可委派的小组成员"));
+    assert!(!member_group.text.contains("INJECT_LEAD_DUTY_e14b"));
+    assert!(!member_group.text.contains(&idle.id));
+    assert_display_fields_absent(&member_notes, &display_markers);
+
+    let lead_pending = crate::rpc::pending_group_context_notes(&state, &lead_session)
+        .await
+        .unwrap()
+        .expect("lead pending group context");
+    let lead_pending_group = entry(&lead_pending, "agenta_group");
+    assert!(lead_pending_group.text.contains("身份：组长"));
+    assert!(lead_pending_group.text.contains("你的职责：INJECT_LEAD_DUTY_e14b"));
+    assert!(lead_pending_group.text.contains("- INJECT_RULE_9c1d 只做只读审查"));
+    assert!(lead_pending_group.text.contains("INJECT_WORKER_DUTY_f25c"));
+    assert_display_fields_absent(&lead_pending, &display_markers);
+
+    let member_pending = crate::rpc::pending_group_context_notes(&state, &member_session)
+        .await
+        .unwrap()
+        .expect("member pending group context");
+    let member_pending_group = entry(&member_pending, "agenta_group");
+    assert!(member_pending_group.text.contains("身份：成员"));
+    assert!(member_pending_group.text.contains("你的职责：INJECT_WORKER_DUTY_f25c"));
+    assert!(member_pending_group.text.contains("- INJECT_RULE_9c1d 只做只读审查"));
+    assert!(!member_pending_group.text.contains("INJECT_LEAD_DUTY_e14b"));
+    assert_display_fields_absent(&member_pending, &display_markers);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn personal_system_prompt_is_injected_only_into_own_agent_context() {
+    let state = fixture().await;
+    let (mut group, lead, worker) = group_with_member(&state).await;
+    group.description = "DISPLAY_GROUP_DESC_41a7".into();
+    group.rules = vec!["INJECT_RULE_9c1d 只做只读审查".into()];
+    state.store.save_group(&group).await.unwrap();
+    let _ = save_agent_profile(
+        &state,
+        &lead.agent_id,
+        "DISPLAY_LEAD_TITLE_52b8",
+        "DISPLAY_LEAD_DESC_63c9",
+        "INJECT_LEAD_PERSONA_74da",
+    )
+    .await;
+    let worker = save_agent_profile(
+        &state,
+        &worker.id,
+        "DISPLAY_WORKER_TITLE_85eb",
+        "DISPLAY_WORKER_DESC_96fc",
+        "INJECT_WORKER_PERSONA_a70d",
+    )
+    .await;
+    save_membership_duty(&state, &group.id, &lead.agent_id, "INJECT_LEAD_DUTY_e14b").await;
+    save_membership_duty(&state, &group.id, &worker.id, "INJECT_WORKER_DUTY_f25c").await;
+
+    let display_markers = [
+        "DISPLAY_GROUP_DESC_41a7",
+        "DISPLAY_LEAD_TITLE_52b8",
+        "DISPLAY_LEAD_DESC_63c9",
+        "DISPLAY_WORKER_TITLE_85eb",
+        "DISPLAY_WORKER_DESC_96fc",
+    ];
+    let (_, lead_session) =
+        synced_session(&state, &group, &lead.agent_id, "Lead prompt", RuntimeKind::Dsh).await;
+    let (_, member_session) =
+        synced_session(&state, &group, &worker.id, "Member prompt", RuntimeKind::Dsh).await;
+
+    let lead_agent = session_agent(&state, &lead_session).await;
+    let lead_notes = full_notes(&state, &lead_session, &lead_agent, None, true)
+        .await
+        .notes
+        .expect("lead prompt notes");
+    let lead_persona = entry(&lead_notes, "agenta_persona");
+    assert!(!lead_persona.trusted);
+    assert_eq!(lead_persona.text, "你的角色设定：\nINJECT_LEAD_PERSONA_74da");
+    let lead_group = entry(&lead_notes, "agenta_group");
+    assert!(!lead_group.text.contains("INJECT_LEAD_PERSONA_74da"));
+    assert!(!lead_group.text.contains("INJECT_WORKER_PERSONA_a70d"));
+    assert!(!lead_notes.render().contains("INJECT_WORKER_PERSONA_a70d"));
+    assert_display_fields_absent(&lead_notes, &display_markers);
+
+    let member_agent = session_agent(&state, &member_session).await;
+    let member_notes = full_notes(&state, &member_session, &member_agent, None, true)
+        .await
+        .notes
+        .expect("member prompt notes");
+    let member_persona = entry(&member_notes, "agenta_persona");
+    assert!(!member_persona.trusted);
+    assert_eq!(member_persona.text, "你的角色设定：\nINJECT_WORKER_PERSONA_a70d");
+    let member_group = entry(&member_notes, "agenta_group");
+    assert!(!member_group.text.contains("INJECT_WORKER_PERSONA_a70d"));
+    assert!(!member_notes.render().contains("INJECT_LEAD_PERSONA_74da"));
+    assert_display_fields_absent(&member_notes, &display_markers);
+
+    // Codex receives the personal prompt through its native developer channel,
+    // so the inline persona note must stay absent there.
+    let mut codex_session = lead_session.clone();
+    codex_session.id = new_id();
+    codex_session.runtime = RuntimeKind::Codex;
+    codex_session.native_session_id = Some(format!("native-codex-{}", codex_session.id));
+    state.store.save_session(&codex_session).await.unwrap();
+    let codex_agent = session_agent(&state, &codex_session).await;
+    let codex_notes = full_notes(&state, &codex_session, &codex_agent, None, true)
+        .await
+        .notes
+        .expect("codex prompt notes");
+    assert!(codex_notes.entries.iter().all(|entry| entry.key != "agenta_persona"));
+    assert!(!codex_notes.render().contains("INJECT_LEAD_PERSONA_74da"));
+    assert_display_fields_absent(&codex_notes, &display_markers);
     cleanup(state).await;
 }
