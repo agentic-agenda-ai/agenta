@@ -37,6 +37,25 @@ function installFixture() {
     { source: "workspace", path: "fixture-long-artifact-image.png", title: "Fixture long image artifact with a deliberately verbose title", format: "image", updatedAt: at, sizeBytes: 22 },
     { source: "workspace", path: "fixture-long-artifact-binary.bin", title: "Fixture long binary artifact with a deliberately verbose title", format: "file", updatedAt: at, sizeBytes: 22 },
   ];
+  const htmlContent = [
+    "<!doctype html>",
+    "<button id=\"fixture-counter\" type=\"button\">Fixture HTML counter 0</button>",
+    "<script>",
+    "  let count = 0;",
+    "  const button = document.getElementById('fixture-counter');",
+    "  button.addEventListener('click', () => {",
+    "    count += 1;",
+    "    button.textContent = 'Fixture HTML counter ' + count;",
+    "    parent.postMessage({ type: 'fixture-html-click', count }, '*');",
+    "  });",
+    "  addEventListener('message', (event) => {",
+    "    if (event.data === 'fixture-html-click') button.click();",
+    "  });",
+    "  parent.postMessage({ type: 'fixture-html-ready' }, '*');",
+    "</script>",
+  ].join("\n");
+  const htmlArtifact = { source: "workspace", path: "interactive.html", title: "Interactive HTML report", format: "text", updatedAt: at, sizeBytes: htmlContent.length };
+  const htmArtifact = { source: "workspace", path: "legacy.htm", title: "Legacy HTM report", format: "text", updatedAt: at, sizeBytes: htmlContent.length };
   const fixture = window.fixture = {
     calls: [], unexpected: [], fileReplies: [],
     overflowArtifactTitles: overflowArtifacts.map((entry) => entry.title),
@@ -146,12 +165,14 @@ function installFixture() {
         case "session.search":
           search.pending.push({ query: params.query, reply });
           return;
-        case "session.artifacts": return reply([artifact, ...overflowArtifacts]);
+        case "session.artifacts": return reply([artifact, ...overflowArtifacts, htmlArtifact, htmArtifact]);
         case "session.artifactLocation":
           return reply(params.source === "antigravity"
             ? "/fixture/antigravity/" + params.path
             : "/fixture/worktree/" + params.path);
         case "session.resolveFile":
+          if (params.path === "interactive.html") return reply(htmlArtifact);
+          if (params.path === "legacy.htm") return reply(htmArtifact);
           if (params.path === "/tmp/fixture-report.md" || params.path === "missing.md") {
             fixture.fileReplies.push((message) => message
               ? emit({ error: { message } })
@@ -159,7 +180,10 @@ function installFixture() {
             return;
           }
           return reply(params.path === "report.md:2:3" ? { ...artifact, line: 2, column: 3 } : artifact);
-        case "session.artifactPreview": return reply({ content: "Fixture report preview\nSecond line of fixture report", truncated: false });
+        case "session.artifactPreview": return reply({
+          content: /\.html?$/i.test(params.path) ? htmlContent : "Fixture report preview\nSecond line of fixture report",
+          truncated: false,
+        });
         case "session.changeSources": return reply({ git: true, baseBranch: "main", branches: ["main"], commits: [], turns: [] });
         case "session.diff":
         case "session.changes": return reply({
@@ -616,7 +640,8 @@ async function run() {
     await page(() => {
       window.fixture.pushActivity({ kind: "assistant_message", createdAt: window.fixture.turnTime(52),
         text: "The fixture finished. [Generated report](report.md) · [Report line](report.md#L2C3) · " +
-          "[Temporary report](/tmp/fixture-report.md) · [Missing report](missing.md)" });
+          "[Temporary report](/tmp/fixture-report.md) · [Missing report](missing.md) · " +
+          "[Interactive report](interactive.html) · [Legacy report](legacy.htm)" });
       window.fixture.pushActivity({ kind: "turn_completed", status: "completed", createdAt: window.fixture.turnTime(55),
         data: { turnId: "live" } },
         { status: "waiting_input", turnId: null });
@@ -877,6 +902,57 @@ async function run() {
     await click(`${tabs}[aria-label="关闭标签 产物"]`);
     await absent(`${pane} .conversation-navigator-tabs`);
     console.log("Repeated Markdown file clicks share a lookup, suppress duplicate errors, and can retry successfully");
+
+    await page(() => {
+      window.fixture.htmlMessages = [];
+      window.addEventListener("message", (event) => {
+        if (typeof event.data?.type === "string" && event.data.type.startsWith("fixture-html-")) {
+          window.fixture.htmlMessages.push(event.data);
+        }
+      });
+    });
+    const htmlFrame = `${pane} .conversation-artifact-preview iframe.conversation-artifact-html`;
+    const htmlFrameVisible = () => until((selector) => [...document.querySelectorAll(selector)]
+      .some((entry) => entry.checkVisibility({ visibilityProperty: true })), htmlFrame);
+    const htmlButton = (label) => `${pane} .conversation-artifact-preview button[aria-label="${label}"]`;
+    await click(`${pane} .transcript-message .conversation-file-link`, "Interactive report");
+    await htmlFrameVisible();
+    assert.equal(await page((selector) => document.querySelector(selector)?.getAttribute("sandbox"), htmlFrame), "allow-scripts");
+    assert.deepEqual(await page((pane) => {
+      const preview = document.querySelector(`${pane} .conversation-artifact-preview`);
+      return ["预览", "源码", "在浏览器中打开"].map((label) =>
+        preview.querySelectorAll(`button[aria-label="${label}"]`).length);
+    }, pane), [1, 1, 1]);
+    await until(() => window.fixture.htmlMessages.some((entry) => entry.type === "fixture-html-ready"));
+    await page((selector) => {
+      document.querySelector(selector).contentWindow.postMessage("fixture-html-click", "*");
+    }, htmlFrame);
+    await until(() => window.fixture.htmlMessages.some((entry) => entry.type === "fixture-html-click" && entry.count === 1));
+    await click(htmlButton("源码"));
+    await until((selector) => ![...document.querySelectorAll(selector)]
+      .some((entry) => entry.checkVisibility({ visibilityProperty: true })), htmlFrame);
+    await shows(`${pane} .conversation-artifact-preview`, "Fixture HTML counter");
+    await click(htmlButton("预览"));
+    await htmlFrameVisible();
+    assert.equal(await page((selector) => document.querySelector(selector)?.getAttribute("sandbox"), htmlFrame), "allow-scripts");
+    await page((selector) => {
+      document.querySelector(selector).contentWindow.postMessage("fixture-html-click", "*");
+    }, htmlFrame);
+    await until(() => window.fixture.htmlMessages.some((entry) => entry.type === "fixture-html-click" && entry.count === 2));
+    await click(htmlButton("在浏览器中打开"));
+    await until(() => window.fixture.calls.some((entry) => entry.method === "openSessionArtifact" &&
+      entry.params.action === "browser"));
+    assert.deepEqual((await calls("openSessionArtifact")).at(-1), {
+      sessionId: "standalone", source: "workspace", path: "interactive.html", action: "browser",
+    });
+    await click(`${tabs}[aria-label="关闭标签 Interactive HTML report"]`);
+    await absent(`${pane} .conversation-navigator-tabs`);
+    await click(`${pane} .transcript-message .conversation-file-link`, "Legacy report");
+    await htmlFrameVisible();
+    assert.equal(await page((selector) => document.querySelector(selector)?.getAttribute("sandbox"), htmlFrame), "allow-scripts");
+    await click(`${tabs}[aria-label="关闭标签 Legacy HTM report"]`);
+    await absent(`${pane} .conversation-navigator-tabs`);
+    console.log("Standalone HTML artifacts preview in a sandboxed iframe, toggle source/preview, and open in browser");
 
     await openMenu(chatRow, true);
     assert.deepEqual(await menuLabels(), conversationMenuLabels);
