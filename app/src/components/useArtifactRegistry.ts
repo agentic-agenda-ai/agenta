@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useState } from "react";
 import type { ConversationArtifact, PinArtifactParams, Session } from "../protocol";
 import { t } from "../lib/i18n";
+import { runtimeCapabilities, usesReconnectPermissionSwitch } from "../lib/runtimeCapabilities";
 import { useApp } from "../state";
 
 type Index = { id: string; items?: ConversationArtifact[]; failed?: boolean };
@@ -17,19 +18,35 @@ export function useArtifactRegistry(session: Session | undefined, open: boolean,
   const members = todoId ? JSON.stringify(bootstrap?.sessions.filter(s =>
     s.todoId === todoId && s.status !== "archived").map(s => s.id).sort() ?? []) : "";
 
+  const hasNativeFiles = useEffectEvent((target: string) => {
+    const owner = target === id ? session : bootstrap?.sessions.find(entry => entry.id === target);
+    return !!owner?.nativeSessionId && usesReconnectPermissionSwitch(
+      runtimeCapabilities(owner.runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, owner.codexAccountId),
+    );
+  });
+
   useEffect(() => {
     if (!id || !open || !online) return;
     const scope = new Set<string>(members ? JSON.parse(members) : []);
     scope.add(id);
     let timer: number | undefined;
     const off = onEvent(event => {
-      const target = event.type === "artifactsChanged" ? event.sessionId
-        : event.type === "sessionEvent" && event.event.kind === "turn_completed" ? event.event.sessionId
-        : undefined;
-      if (!target || !scope.has(target) || timer !== undefined) return;
+      if (timer !== undefined) return;
+      if (event.type === "artifactsChanged") {
+        if (!scope.has(event.sessionId)) return;
+      } else if (event.type === "sessionEvent") {
+        const { kind, sessionId } = event.event;
+        if (!scope.has(sessionId) || (kind !== "turn_completed" &&
+          !(kind === "tool_completed" && hasNativeFiles(sessionId)))) return;
+      } else return;
       timer = window.setTimeout(() => { timer = undefined; retry(); }, 160);
     });
-    return () => { off(); window.clearTimeout(timer); };
+    window.addEventListener("focus", retry);
+    return () => {
+      off();
+      window.removeEventListener("focus", retry);
+      window.clearTimeout(timer);
+    };
   }, [open, id, online, onEvent, members, retry]);
 
   useEffect(() => {

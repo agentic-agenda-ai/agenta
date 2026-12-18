@@ -1355,5 +1355,4 @@
 .artifact-row-text .artifact-missing { color: var(--danger); }
 .conversation-overview-recent .artifact-pin, .artifact-pin { width: 28px; margin-inline-end: 0; }
 .artifact-pin[aria-pressed="true"] { color: var(--text-accent-strong); background: var(--accent-soft); }
-.artifact-pin[aria-pressed="true"]:not(:hover) svg path:first-child { opacity: .75; }
 .conversation-overview-recent li > button:first-child { min-width: 0; flex: 1; }
