@@ -395,7 +395,21 @@ export const Markdown = memo(function Markdown({
   const doc = useMemo<MarkdownDocumentContext>(() => ({ mode: "chat", sessionId, onOpenFile, ...documentContext }),
     [documentContext, sessionId, onOpenFile]);
   const previous = useRef<DocumentRender | undefined>(undefined);
-  const result = useMemo(() => compileDocument(text, !!streaming, streaming ? previous.current : undefined), [text, streaming]);
+  // A pair of $skill mentions must not turn the intervening prose into math.
+  // Escape only known mentions, preserving literal code and the saved source.
+  const source = useMemo(() => {
+    if (!skillLinks || !text.includes("$")) return text;
+    const ranges = skillMentionRanges(text, skillLinks.names);
+    if (!ranges.length) return text;
+    let start = 0;
+    const chunks = ranges.map(({ from }) => {
+      const prefix = text.slice(start, from);
+      start = from;
+      return prefix + "\\";
+    });
+    return chunks.join("") + text.slice(start);
+  }, [text, skillLinks]);
+  const result = useMemo(() => compileDocument(source, !!streaming, streaming ? previous.current : undefined), [source, streaming]);
   useEffect(() => { previous.current = streaming ? result : undefined; }, [streaming, result]);
   const rendered = useMemo(() => renderMarkdown(result.blocks, scope, doc, streaming ? text : undefined, skillLinks),
     [result, scope, doc, streaming, text, skillLinks]);

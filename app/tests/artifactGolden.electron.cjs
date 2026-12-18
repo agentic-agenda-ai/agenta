@@ -879,22 +879,16 @@ async function run() {
         assert.equal(safety.scripts, 0);
         assert.equal(safety.unsafe, undefined);
         const clicked = await page(() => {
-          const link = [...document.querySelectorAll(".conversation-artifact-preview .md .conversation-file-link")]
-            .find((node) => String(node.getAttribute("title") ?? "").startsWith("file://"));
-          if (!link) return false;
-          link.click();
-          return true;
+          const links = [...document.querySelectorAll(".conversation-artifact-preview .md .conversation-file-link")]
+            .filter(node => node.title.startsWith("file://"));
+          for (const link of links) link.click();
+          return links.map(node => node.title);
         });
-        if (clicked) {
-          await until((basePath) => window.artifactGolden.calls.some((call) =>
-            call.method === "session.resolveFile" &&
-            call.params?.basePath === basePath &&
-            String(call.params?.path ?? "").startsWith("file://")), OPTIONAL_REPORT_PATH);
-          const call = (await resolveCalls())
-            .find((params) => params.basePath === OPTIONAL_REPORT_PATH && String(params.path).startsWith("file://"));
-          assert.ok(call, "expected file:// resolveFile with the document base");
-          assert.equal(call.baseSource, "workspace");
-        }
+        assert.ok(clicked.length >= (optionalReport.content.match(/\]\(file:\/\//g) ?? []).length);
+        const calls = (await resolveCalls()).filter(params => params.basePath === OPTIONAL_REPORT_PATH &&
+          params.baseSource === "workspace");
+        for (const target of clicked) assert.ok(calls.some(params => params.path === target));
+        console.log("Verified file links:", clicked.length);
       });
     }
 
