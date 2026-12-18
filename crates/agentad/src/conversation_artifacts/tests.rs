@@ -299,6 +299,10 @@ fn antigravity_reports_are_user_facing_and_bound_to_the_native_session() {
     assert_eq!(artifacts[0].title, "first report");
     assert_eq!(artifacts[0].path, "first_report.md");
 
+    let mut saved = registry::row(&artifacts[0], agenta_protocol::ArtifactRole::Deliverable, None);
+    saved.updated_at = at(1);
+    let latest = registry::materialize(None, Some(&root), vec![saved], vec![]);
+    assert_eq!(latest[0].updated_at, artifacts[0].updated_at);
     let workspace = fixture.0.join("work");
     fixture.write("work/first_report.md", "# Workspace copy");
     let resolve_link =
@@ -1069,6 +1073,15 @@ async fn registry_backfills_long_history_and_preserves_pins_across_restart() {
     assert_eq!(items[0]["pinned"], true);
     assert_eq!(items[0]["exists"], false);
     assert_eq!(items[0]["role"], "deliverable");
+    // The delete removed written.md from the index. Restoring the earlier
+    // checkpoint must rehydrate it, but not the already rewound gone.html.
+    let mut restore = SessionEvent::new(&s.id, 0, Kind::Notice);
+    restore.data = Some(json!({"historyRewind":{"afterSeq":marker.seq,"beforeSeq":deletion.seq}}));
+    state.store.append_event(&mut restore).await.unwrap();
+    let restored = list(state.clone()).await;
+    assert_eq!(role(&restored, "written.md"), "produced");
+    assert_eq!(restored.as_array().unwrap().len(), 3);
+    assert!(restored.as_array().unwrap().iter().all(|a| a["path"] != "gone.html"));
     let mut second = s.clone();
     second.id = "second".into();
     state.store.save_session(&second).await.unwrap();
@@ -1077,10 +1090,10 @@ async fn registry_backfills_long_history_and_preserves_pins_across_restart() {
         .unwrap();
     let todo = || dispatch(&state, "todo.artifacts", Some(json!({"todoId":"multi"})));
     let all = todo().await.unwrap();
-    assert_eq!(all.as_array().unwrap().len(), 3);
+    assert_eq!(all.as_array().unwrap().len(), 4);
     assert_eq!(all[1]["sessionId"], "second");
     assert_eq!(all[1]["agentName"], agent.name);
     second.status = SessionStatus::Archived;
     state.store.save_session(&second).await.unwrap();
-    assert_eq!(todo().await.unwrap().as_array().unwrap().len(), 2);
+    assert_eq!(todo().await.unwrap().as_array().unwrap().len(), 3);
 }

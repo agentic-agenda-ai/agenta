@@ -319,7 +319,7 @@ pub(crate) async fn validate_scope(
     }
 }
 
-fn rewind_range(event: &SessionEvent) -> Option<(i64, i64)> {
+pub(crate) fn rewind_range(event: &SessionEvent) -> Option<(i64, i64)> {
     if event.kind != SessionEventKind::Notice {
         return None;
     }

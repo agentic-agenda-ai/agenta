@@ -31,7 +31,7 @@ fn source_name(source: ArtifactSource) -> &'static str {
 impl Store {
     pub async fn artifact_range(&self, id: &str) -> Result<(i64, i64)> {
         Ok(sqlx::query_as(
-            "SELECT COALESCE((SELECT indexed_seq FROM session_artifact_index_state WHERE session_id=?1),0),
+            "SELECT COALESCE((SELECT indexed_seq FROM session_artifact_index_state WHERE session_id=?1),-1),
                     COALESCE((SELECT MAX(seq) FROM session_events WHERE session_id=?1),0)",
         ).bind(id).fetch_one(self.pool()).await?)
     }
@@ -49,6 +49,27 @@ impl Store {
              ORDER BY seq",
         ).bind(id).bind(from).bind(through).fetch_all(self.pool()).await?;
         rows.iter().map(|s| Ok(serde_json::from_str(s)?)).collect()
+    }
+
+    // Old completion requests were persisted outside the event log. Locate each
+    // at its historical position so later rewinds and deletes also apply to them.
+    pub async fn historical_deliveries(
+        &self,
+        id: &str,
+        end: i64,
+    ) -> Result<Vec<(i64, i64, String)>> {
+        Ok(sqlx::query_as(
+            "SELECT COALESCE((SELECT MAX(e.seq) FROM session_events e
+                WHERE e.session_id=p.session_id AND e.seq<=?
+                AND julianday(e.created_at)<=julianday(p.created_at/1000.0,'unixepoch')),0),
+                p.created_at,p.detail FROM pending_actions p
+             WHERE p.session_id=? AND json_extract(p.action,'$.kind')='todoComplete'
+             ORDER BY p.created_at",
+        )
+        .bind(end)
+        .bind(id)
+        .fetch_all(self.pool())
+        .await?)
     }
 
     // Path resolution is done outside the write transaction. A competing reader may have

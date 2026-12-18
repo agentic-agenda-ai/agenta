@@ -191,6 +191,16 @@ async fn standalone_session_without_a_todo_can_register_artifacts() {
     .unwrap();
     assert_eq!(artifact.path, "notes/summary.md");
     assert_eq!(artifact.title, "摘要");
+    let mut session = session;
+    for status in [SessionStatus::Archived, SessionStatus::Completed] {
+        session.status = status;
+        state.store.save_session(&session).await.unwrap();
+        assert!(register_artifact(&state, RegisterArtifactParams {
+            session_id: session.id.clone(),
+            path: "notes/summary.md".into(),
+            title: None,
+        }).await.is_err());
+    }
     cleanup(state).await;
 }
 
@@ -300,6 +310,11 @@ async fn todo_complete_request_registers_links_from_its_detail_as_deliverables()
     .unwrap();
     assert_eq!(action["status"], "pending");
 
+    // Recreate the legacy database state where only the acceptance details existed.
+    for table in ["session_artifacts", "session_artifact_index_state"] {
+        sqlx::query(&format!("DELETE FROM {table} WHERE session_id=?"))
+            .bind(&leader.id).execute(state.store.pool()).await.unwrap();
+    }
     let listed = dispatch(
         &state,
         "session.artifacts",

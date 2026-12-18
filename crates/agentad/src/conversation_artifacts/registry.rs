@@ -71,7 +71,9 @@ fn changes_for(
                 IndexedArtifact {
                     source: ArtifactSource::Workspace,
                     path: file.strip_prefix(root).ok()?.to_str()?.into(),
-                    role: if written || modified >= start {
+                    role: if event.kind == SessionEventKind::ApprovalRequested {
+                        ArtifactRole::Deliverable
+                    } else if written || modified >= start {
                         ArtifactRole::Produced
                     } else {
                         ArtifactRole::Referenced
@@ -85,7 +87,7 @@ fn changes_for(
             Some(())
         };
         match event.kind {
-            SessionEventKind::AssistantMessage => {
+            SessionEventKind::AssistantMessage | SessionEventKind::ApprovalRequested => {
                 for path in links(event.text.as_deref().unwrap_or_default()) {
                     add(&path, false);
                 }
@@ -118,11 +120,6 @@ fn changes_for(
                 }
                 changes.extend(deleted);
             }
-            SessionEventKind::Notice => {
-                if let Some(after) = data["historyRewind"]["afterSeq"].as_i64() {
-                    changes.push(ArtifactChange::Rewind(after));
-                }
-            }
             _ => {}
         }
     }
@@ -141,9 +138,43 @@ async fn catch_up(state: &AppState, session: &Session) -> anyhow::Result<()> {
     };
     let start = session.created_at;
     while from < end {
-        let events = state.store.artifact_events(id, from, end).await?;
+        let mut events = state.store.artifact_events(id, from, end).await?;
+        let rewind = events
+            .iter()
+            .filter_map(crate::conversation_history::rewind_range)
+            .map(|(after, _)| after)
+            .min();
+        // Rewinding a deletion can restore a file whose row no longer exists.
+        // Only on that rare path reproject the full filtered audit log.
+        if rewind.is_some() && from > 0 {
+            events = state.store.artifact_events(id, 0, end).await?;
+        }
+        if from < 0 || rewind.is_some() {
+            for (seq, millis, detail) in state.store.historical_deliveries(id, end).await? {
+                let Some(at) = DateTime::from_timestamp_millis(millis) else {
+                    continue;
+                };
+                let mut event = SessionEvent::new(id, seq, SessionEventKind::ApprovalRequested);
+                event.created_at = at;
+                event.text = Some(detail);
+                events.push(event);
+            }
+            events.sort_by_key(|e| e.seq);
+        }
         let dir = root.clone();
-        let changes = tokio::task::spawn_blocking(move || changes_for(&dir, start, events)).await?;
+        let changes = tokio::task::spawn_blocking(move || {
+            let Some(after) = rewind else {
+                return changes_for(&dir, start, events);
+            };
+            let visible = crate::conversation_history::visible_events(&events)
+                .into_iter()
+                .cloned()
+                .collect();
+            let mut changes = vec![ArtifactChange::Rewind(after)];
+            changes.extend(changes_for(&dir, start, visible));
+            changes
+        })
+        .await?;
         if state
             .store
             .apply_artifacts(id, Some((from, end)), &changes)
@@ -172,7 +203,11 @@ pub(crate) fn index_after_event(state: &AppState, session: &Session) {
     });
 }
 
-fn row(a: &ConversationArtifact, role: ArtifactRole, title: Option<String>) -> IndexedArtifact {
+pub(super) fn row(
+    a: &ConversationArtifact,
+    role: ArtifactRole,
+    title: Option<String>,
+) -> IndexedArtifact {
     IndexedArtifact {
         source: a.source,
         path: a.path.clone(),
@@ -239,7 +274,7 @@ pub(crate) async fn register_report_links(state: &AppState, session_id: &str, de
     }
 }
 
-fn materialize(
+pub(super) fn materialize(
     root: Option<&Path>,
     native: Option<&Path>,
     rows: Vec<IndexedArtifact>,
@@ -279,7 +314,11 @@ fn materialize(
         }
         a.pinned = entry.pinned;
         a.role = entry.role;
-        a.updated_at = entry.updated_at;
+        // Use the live file/sidecar revision for preview invalidation. Ranking
+        // exclusively uses created_at, so editing a file never moves the row.
+        if !a.exists {
+            a.updated_at = entry.updated_at;
+        }
         a.created_at = Some(entry.created_at);
         result.push(a);
     }

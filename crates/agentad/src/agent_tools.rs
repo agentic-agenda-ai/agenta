@@ -94,15 +94,17 @@ pub(crate) async fn validate_member_session(
     Ok(())
 }
 
+fn validate_open_session(session: &Session) -> Result<(), RpcError> {
+    if matches!(session.status, SessionStatus::Archived | SessionStatus::Completed) {
+        return Err(conflict("当前会话的任务授权已变更"));
+    }
+    Ok(())
+}
+
 async fn validate_handoff(state: &AppState, scope: &SessionScope, reply: bool) -> Result<(), RpcError> {
     let todo = require_todo(scope)?;
     let session = &scope.session;
-    if matches!(
-        session.status,
-        agenta_protocol::SessionStatus::Archived | agenta_protocol::SessionStatus::Completed
-    ) {
-        return Err(conflict("当前会话的任务授权已变更"));
-    }
+    validate_open_session(session)?;
     let block = if reply {
         service::reply_scope_block(&state.store, session, todo).await
     } else {
@@ -780,6 +782,8 @@ pub(crate) async fn register_artifact(
     let scope = load_scope(state, &params.session_id).await?;
     if scope.todo.is_some() {
         validate_handoff(state, &scope, false).await?;
+    } else {
+        validate_open_session(&scope.session)?;
     }
     let path = params.path.trim();
     if path.is_empty() {
