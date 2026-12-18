@@ -108,6 +108,8 @@ test("expired interaction resolutions clear native questions", () => {
     },
   };
   assert.equal(findPendingQuestion([asked, expired], session), undefined);
+  const unrelated = { ...expired, kind: "approval_resolved" };
+  assert.equal(findPendingQuestion([asked, unrelated], session), asked);
 
   // The resolution may be attached to any existing event and reference the
   // interaction id rather than the provider request id.

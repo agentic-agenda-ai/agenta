@@ -2125,8 +2125,6 @@ pub struct GroupMemberDetail {
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct TodoContext {
-    #[serde(default)]
-    pub recent_answered_questions: Vec<AnsweredQuestionSummary>,
     pub session_id: Id,
     pub todo_id: Id,
     pub title: String,
@@ -2163,6 +2161,8 @@ pub struct TodoContext {
     pub group_member_details: Option<Vec<GroupMemberDetail>>,
     pub workspace_id: Option<Id>,
     pub cwd: Option<String>,
+    #[serde(default)]
+    pub recent_answered_questions: Vec<AnsweredQuestionSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
