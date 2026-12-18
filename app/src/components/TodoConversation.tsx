@@ -380,7 +380,7 @@ function useConversationDetails({ session, draftAgent, events }: ConversationIde
 function ConversationIdentityLabel({ runtime, model, provider, effort }: ReturnType<typeof useConversationDetails>["identity"]) {
   if (!runtime) return null;
   const effortName = effort && reasoningName(effort);
-  const providerName = modelProviderLabel(provider) ?? t(runtime === "fake" ? "本地模拟" : "提供方未报告");
+  const providerName = modelProviderLabel(provider) ?? t(runtimeCapabilities(runtime).modelCatalogSource === "static" ? "本地模拟" : "提供方未报告");
   const details = [runtimeLabel[runtime], model, providerName, effortName].filter(Boolean).join(" · ");
   const description = [
     `${t("运行时")} ${runtimeLabel[runtime]}`,
@@ -1631,9 +1631,13 @@ function SessionComposer(props: ConversationComposerProps) {
   const showTodoStart = Boolean(todoId && !session && !hasDraft);
   const canStartTodo = showTodoStart && canCompose;
   const showStop = session && displayBusy && (!hasDraft || stopping);
-  const showResume = !displayBusy && !hasDraft && Boolean(session?.nativeSessionId?.trim()) &&
-    !session?.pendingApproval && (session?.status === "interrupted"
-      || (session?.status === "failed" && capabilities.resumeFromFailed));
+  // A missing native ID can be the reason delivery failed. An explicit
+  // retry sends a new user message and lets the daemon recheck ownership.
+  const retryAnswer = hasUndeliveredAnswers && !question && (session?.status === "failed"
+    || session?.status === "interrupted" || session?.status === "waiting_input");
+  const showResume = !displayBusy && !hasDraft && !session?.pendingApproval &&
+    (retryAnswer || (Boolean(session?.nativeSessionId?.trim()) && (session?.status === "interrupted"
+      || (session?.status === "failed" && capabilities.resumeFromFailed))));
   const resumeLabel = t(resuming ? "正在恢复原会话…"
     : hasUndeliveredAnswers ? "带未送达答复继续"
     : recovery?.kind === "scheduled" ? "立即继续" : "继续原会话");
@@ -2432,6 +2436,11 @@ function SessionComposer(props: ConversationComposerProps) {
     }
   }
 
+  function continueConversation() {
+    if (retryAnswer) return transmit("Continue from where you paused.", "command");
+    return resumeConversation();
+  }
+
   async function resumeConversation() {
     if (!session || !showResume || !canCompose || sendingNow.current) return;
     sendingNow.current = true;
@@ -2529,7 +2538,7 @@ function SessionComposer(props: ConversationComposerProps) {
     if (fromPrompt && (matchesShortcut(event, sendKeys.send) || alternateKey)) {
       event.preventDefault();
       if (!event.repeat) {
-        if (showResume) void resumeConversation();
+        if (showResume) void continueConversation();
         else send(alternateKey ? alternateSendAction : undefined);
       }
     }
@@ -2984,10 +2993,7 @@ function SessionComposer(props: ConversationComposerProps) {
           ) : showResume ? (
             <button type="button" className="composer-resume" aria-label={resumeLabel} data-tooltip={offline ?? resumeLabel}
               aria-busy={resuming || undefined} disabled={!canCompose}
-              onClick={() => {
-                if (hasUndeliveredAnswers) void transmit("Continue from where you paused.", "command");
-                else void resumeConversation();
-              }}>
+              onClick={() => void continueConversation()}>
               {resuming ? <LoaderCircleIcon className="size-4 animate-spin" aria-hidden="true" />
                 : <PlayIcon className="size-4 fill-current" aria-hidden="true" />}
               <span>{t(resuming ? "恢复中" : hasUndeliveredAnswers ? "带未送达答复继续"
@@ -3178,7 +3184,7 @@ type ConversationApprovalProps = {
 export function ConversationApproval(props: ConversationApprovalProps) {
   const { session, events } = props;
   const pending = session.pendingApproval;
-  if (!pending || isInteractionResolved(events, session.id, pending.id)) return null;
+  if (!pending || isInteractionResolved(events, session.id, pending.id, "approval")) return null;
   return <PendingConversationApproval key={`${session.id}:${pending.id}`} pending={pending} {...props} />;
 }
 

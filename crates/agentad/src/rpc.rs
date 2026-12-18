@@ -776,7 +776,9 @@ async fn dispatch_inner(
                 .await
                 .map_err(internal)?
                 .ok_or_else(|| not_found("会话不存在"))?;
-            if !session.runtime.capabilities().mid_turn_steer && !session.runtime.capabilities().acp_options() {
+            if !session.runtime.capabilities().mid_turn_steer
+                && !session.runtime.capabilities().acp_options()
+            {
                 return Err(conflict("当前运行时不支持运行中立即发送"));
             }
             let codex = session.runtime.capabilities().mid_turn_steer;
@@ -1527,8 +1529,10 @@ async fn dispatch_inner(
                 .map(serde_json::from_value::<RuntimeKind>)
                 .transpose()
                 .map_err(|error| invalid_params(error.to_string()))?;
-            let account_id = params.as_ref().and_then(|v| v["codexAccountId"].as_str())
-                .filter(|_| runtime.is_some_and(|kind|kind.capabilities().isolated_account()));
+            let account_id = params
+                .as_ref()
+                .and_then(|v| v["codexAccountId"].as_str())
+                .filter(|_| runtime.is_some_and(|kind| kind.capabilities().isolated_account()));
             let source = codex_accounts::source_home(state, account_id).await?;
             let skills = tokio::task::spawn_blocking(move || {
                 agenta_runtime::skill_catalog::list(runtime, &source)
@@ -2008,7 +2012,8 @@ pub(crate) async fn interrupt_session_locked(
             _ => None,
         };
         if session.status == SessionStatus::Starting
-            && (anchor.is_none() || (session.runtime.capabilities().mid_turn_steer && turn_id.is_none()))
+            && (anchor.is_none()
+                || (session.runtime.capabilities().mid_turn_steer && turn_id.is_none()))
         {
             // An unpersisted start has no safe turn ID. Retire it so queued events
             // cannot revive it after the cancellation has committed.
@@ -2463,16 +2468,25 @@ async fn attach_failed_answers(
     if answers.is_empty(){return Ok(())}
     let todo = state.store.get_todo(session.todo_id.as_deref().unwrap_or_default()).await.map_err(internal)?
         .ok_or_else(|| conflict("原 Todo 已不可用"))?;
-    if let Some(reason)=service::session_scope_block(&state.store,session,&todo).await.map_err(internal)? {
+    if let Some(reason) = service::session_scope_block(&state.store, session, &todo)
+        .await
+        .map_err(internal)?
+    {
         return Err(conflict(reason));
     }
-    let mut items=Vec::new();
+    let mut items = Vec::new();
     for qa in answers.into_iter().rev() {
         params.text.push_str("\n\n");
-        params.text.push_str(&agenta_core::session_decider::answer_prompt(&qa.action_id,&qa.question,&qa.answer));
+        params
+            .text
+            .push_str(&agenta_core::session_decider::answer_prompt(
+                &qa.action_id,
+                &qa.question,
+                &qa.answer,
+            ));
         items.push(json!({"actionId":qa.action_id,"question":qa.question,"answer":qa.answer}));
     }
-    metadata.get_or_insert_with(|| json!({}))["questionAnswers"]=Value::Array(items);
+    metadata.get_or_insert_with(|| json!({}))["questionAnswers"] = Value::Array(items);
     Ok(())
 }
 
@@ -2556,20 +2570,38 @@ async fn admit_turn_locked(
     let mut starting = session.clone();
     let at = Utc::now();
     let command = if resuming {
-        SessionCommand::ResumeTurn { at, automatic: automatic_resume, live: state.runtime_manager.is_running(&session.id).await }
+        SessionCommand::ResumeTurn {
+            at,
+            automatic: automatic_resume,
+            live: state.runtime_manager.is_running(&session.id).await,
+        }
     } else {
-        SessionCommand::StartOrSendTurn { at, automatic: automatic_resume }
+        SessionCommand::StartOrSendTurn {
+            at,
+            automatic: automatic_resume,
+        }
     };
-    let effect=SessionDecider::admit(&mut starting, command).map_err(|e| conflict(e.0))?;
+    let effect = SessionDecider::admit(&mut starting, command).map_err(|e| conflict(e.0))?;
     let save = if let Some(restart_seq) = restart_seq {
         // Persist admission and the attempt together, before contacting the runtime.
-        record_restart_with_effect(state, &mut starting, restart_seq, "continuing", None, Some(&effect)).await
+        record_restart_with_effect(
+            state,
+            &mut starting,
+            restart_seq,
+            "continuing",
+            None,
+            Some(&effect),
+        )
+        .await
     } else {
-        SessionEffectWorker::admit(state, &mut starting, &effect, None).await.map(|()| {
-            state.broadcast(ServerEvent::SessionUpserted {
-                session: starting.clone(),
-            });
-        }).map_err(internal)
+        SessionEffectWorker::admit(state, &mut starting, &effect, None)
+            .await
+            .map(|()| {
+                state.broadcast(ServerEvent::SessionUpserted {
+                    session: starting.clone(),
+                });
+            })
+            .map_err(internal)
     };
     if let Err(error) = save {
         attachments::remove_turn(&staged).await;
@@ -2806,11 +2838,22 @@ async fn admit_resume_locked(
     }
     let caps = session.runtime.capabilities();
     let live = state.runtime_manager.is_running(&session.id).await;
-    service::can_deliver_followup(&session, &caps, service::FollowupDeliveryKind::RestartFollowup, live)
-        .map_err(|_| conflict("没有可恢复的原生会话，请在 Agenta 检查原会话"))?;
-    if !caps.requires_native_session_id || (restart_seq.is_none() &&
-        (!pending_answer_replay(state, &session).await?.is_empty()
-         || (live && session.native_session_id.as_deref().is_none_or(|id| id.trim().is_empty())))) {
+    service::can_deliver_followup(
+        &session,
+        &caps,
+        service::FollowupDeliveryKind::RestartFollowup,
+        live,
+    )
+    .map_err(|_| conflict("没有可恢复的原生会话，请在 Agenta 检查原会话"))?;
+    if !caps.requires_native_session_id
+        || (restart_seq.is_none()
+            && (!pending_answer_replay(state, &session).await?.is_empty()
+                || (live
+                    && session
+                        .native_session_id
+                        .as_deref()
+                        .is_none_or(|id| id.trim().is_empty()))))
+    {
         return Box::pin(admit_send_locked(
             state,
             SendMessageParams {
@@ -2863,7 +2906,7 @@ async fn record_restart_phase_locked(
     phase: &str,
     error: Option<&str>,
 ) -> Result<(), RpcError> {
-    record_restart_with_effect(state,session,restart_seq,phase,error,None).await
+    record_restart_with_effect(state, session, restart_seq, phase, error, None).await
 }
 
 async fn record_restart_with_effect(
@@ -2894,10 +2937,16 @@ async fn record_restart_with_effect(
     if matches!(phase, "continuing" | "continuationFailed") {
         network_recovery::label_phase(state, &mut event, restart_seq, phase, error).await?;
     }
-    if let Some(effect)=effect {
-        SessionEffectWorker::admit(state,session,effect,Some(&mut event)).await.map_err(internal)?;
-    }else{
-        state.store.save_session_with_event(session,&mut event).await.map_err(internal)?;
+    if let Some(effect) = effect {
+        SessionEffectWorker::admit(state, session, effect, Some(&mut event))
+            .await
+            .map_err(internal)?;
+    } else {
+        state
+            .store
+            .save_session_with_event(session, &mut event)
+            .await
+            .map_err(internal)?;
     }
     state.broadcast(ServerEvent::SessionEvent { event });
     state.broadcast(ServerEvent::SessionUpserted {
@@ -2958,8 +3007,23 @@ async fn restore_restarted_session(
             return Ok(());
         }
         conversation_queue::ensure_no_delivery(state, &session.id).await?;
-        let effect=SessionDecider::admit(&mut session, SessionCommand::StartOrSendTurn { at:Utc::now(), automatic:true }).map_err(internal)?;
-        record_restart_with_effect(state, &mut session, restart_seq, "restoring", None,Some(&effect)).await?;
+        let effect = SessionDecider::admit(
+            &mut session,
+            SessionCommand::StartOrSendTurn {
+                at: Utc::now(),
+                automatic: true,
+            },
+        )
+        .map_err(internal)?;
+        record_restart_with_effect(
+            state,
+            &mut session,
+            restart_seq,
+            "restoring",
+            None,
+            Some(&effect),
+        )
+        .await?;
         match Box::pin(runtime_recovery_context(state, &session)).await {
             Ok(ctx) => state
                 .runtime_manager
@@ -2996,7 +3060,8 @@ async fn restore_restarted_session(
             };
             let finishing_attach = !cancelled && session.status == SessionStatus::Starting;
             if finishing_attach {
-                SessionDecider::apply(&mut session, SessionCommand::InterruptTurn).map_err(internal)?;
+                SessionDecider::apply(&mut session, SessionCommand::InterruptTurn)
+                    .map_err(internal)?;
             }
             record_restart_phase_locked(state, &mut session, restart_seq, phase, error).await?;
             if finishing_attach {
@@ -3196,8 +3261,14 @@ pub(crate) async fn create_scoped_session_locked(
         return Err(invalid_params("目标运行时当前不可用"));
     }
     agent.runtime = target_runtime;
-    let codex_source_home = codex_accounts::source_home(state, agent.codex_account_id.as_deref()
-        .filter(|_| agent.runtime.capabilities().isolated_account())).await?;
+    let codex_source_home = codex_accounts::source_home(
+        state,
+        agent
+            .codex_account_id
+            .as_deref()
+            .filter(|_| agent.runtime.capabilities().isolated_account()),
+    )
+    .await?;
     let is_acp = agent.runtime.capabilities().acp_options();
     let requested_model = params
         .model_override
@@ -3399,7 +3470,7 @@ pub(crate) async fn create_scoped_session_locked(
         assignment_history: Vec::new(),
         default_approval_reviewer: agent.approval_reviewer,
     };
-    let effect=SessionDecider::admit(&mut session,SessionCommand::Create).map_err(internal)?;
+    let effect = SessionDecider::admit(&mut session, SessionCommand::Create).map_err(internal)?;
     let has_custom_initial_prompt = params
         .initial_prompt
         .as_deref()
@@ -3430,19 +3501,36 @@ pub(crate) async fn create_scoped_session_locked(
     // Only the transaction winner can hand the initial prompt to the runtime.
     // If the daemon exits after committing, startup recovery exposes the interrupted session.
     use agenta_core::session_outbox::Admission;
-    let lease = match state.store.commit_turn(&mut session,&effect,request.as_ref(),inherited_project_group,None).await {
-        Ok(Admission::Committed(lease,updated))=>{
-            if let Some(updated)=updated {
-                state.broadcast(ServerEvent::TodoUpserted {todo:updated.clone()});
-                todo=Some(updated);
+    let lease = match state
+        .store
+        .commit_turn(
+            &mut session,
+            &effect,
+            request.as_ref(),
+            inherited_project_group,
+            None,
+        )
+        .await
+    {
+        Ok(Admission::Committed(lease, updated)) => {
+            if let Some(updated) = updated {
+                state.broadcast(ServerEvent::TodoUpserted {
+                    todo: updated.clone(),
+                });
+                todo = Some(updated);
             }
             lease
         }
-        Ok(Admission::Replay)=>{
+        Ok(Admission::Replay) => {
             attachments::remove_turn(&staged).await;
-            return created_object(state,"session",request.as_ref().ok_or_else(||conflict("会话已创建"))?).await;
+            return created_object(
+                state,
+                "session",
+                request.as_ref().ok_or_else(|| conflict("会话已创建"))?,
+            )
+            .await;
         }
-        Err(error)=>{
+        Err(error) => {
             attachments::remove_turn(&staged).await;
             return Err(internal(error));
         }
@@ -3462,15 +3550,21 @@ pub(crate) async fn create_scoped_session_locked(
 
     let runtime_env = state.runtime_env_for(agent.runtime).await;
     let initial_antigravity_permission_mode = agent.antigravity_permission_mode.filter(|_| {
-        agent.runtime.capabilities().permission_switch == PermissionSwitchMode::ReconnectSameSession && !shared && !runtime_changed
+        agent.runtime.capabilities().permission_switch == PermissionSwitchMode::ReconnectSameSession
+            && !shared
+            && !runtime_changed
     });
     let initial_dsh_permission_mode = agent.dsh_permission_mode.filter(|_| {
-        agent.runtime.capabilities().permission_switch == PermissionSwitchMode::LaunchOnly && !shared && !runtime_changed
+        agent.runtime.capabilities().permission_switch == PermissionSwitchMode::LaunchOnly
+            && !shared
+            && !runtime_changed
     });
     let context = RuntimeContext {
         session_id: session.id.clone(),
         agent,
-        kickoff: todo.as_ref().map(|task| crate::session_prompt::todo_prompt(task, &cwd)),
+        kickoff: todo
+            .as_ref()
+            .map(|task| crate::session_prompt::todo_prompt(task, &cwd)),
         workspace,
         cwd,
         approval_reviewer,
@@ -3954,7 +4048,11 @@ async fn build_codex_reconnect_context_notes(
     agent: &Agent,
     todo: Option<&Todo>,
 ) -> Result<SessionContextNotes, RpcError> {
-    if agent.runtime.capabilities().context_injection != ContextInjectionMode::NativeAdditionalContext || todo.is_none() || state.mcp_bin.is_none() {
+    if agent.runtime.capabilities().context_injection
+        != ContextInjectionMode::NativeAdditionalContext
+        || todo.is_none()
+        || state.mcp_bin.is_none()
+    {
         return Ok(SessionContextNotes::default());
     }
     let group = match session.group_id.as_deref() {
@@ -4017,7 +4115,8 @@ pub(crate) async fn ensure_runtime_started_with_resume(
     if state.runtime_manager.is_running(&session.id).await {
         return Ok(());
     }
-    let require_original = require_original && session.runtime.capabilities().requires_native_session_id;
+    let require_original =
+        require_original && session.runtime.capabilities().requires_native_session_id;
     let has_native_session = session
         .native_session_id
         .as_deref()
@@ -4066,8 +4165,14 @@ async fn runtime_recovery_context_with_memories(
         recovery_agent(&state.store, &session.agent_id, session.group_id.as_deref()).await?;
     agent.runtime = session.runtime;
     agent.codex_account_id.clone_from(&session.codex_account_id);
-    let codex_source_home = codex_accounts::source_home(state, agent.codex_account_id.as_deref()
-        .filter(|_| agent.runtime.capabilities().isolated_account())).await?;
+    let codex_source_home = codex_accounts::source_home(
+        state,
+        agent
+            .codex_account_id
+            .as_deref()
+            .filter(|_| agent.runtime.capabilities().isolated_account()),
+    )
+    .await?;
     agent.model.clone_from(&session.model);
     agent.effort = session.effort;
     agent.reasoning_effort = session.reasoning_effort.clone();
@@ -4151,38 +4256,47 @@ async fn runtime_recovery_context_with_memories(
         && session.native_session_id.is_none()
         && !session.model.trim().is_empty();
     let runtime_env = state.runtime_env_for(agent.runtime).await;
-    Ok((RuntimeContext {
-        session_id: session.id.clone(),
-        agent,
-        kickoff: todo.as_ref().map(|task| crate::session_prompt::todo_prompt(task, &cwd)),
-        workspace,
-        cwd,
-        approval_reviewer: state
-            .store
-            .session_approval_reviewer(session)
-            .await
-            .map_err(internal)?,
-        codex_source_home,
-        agenta_home: state.home.clone(),
-        mcp: if shared { None } else { state.mcp_bridge(session.assignment.is_some()) },
-        resume_session_id: session.native_session_id.clone(),
-        send_initial_prompt: false,
-        initial_prompt: None,
-        initial_attachments: Vec::new(),
-        require_acp_model,
-        acp_options: crate::conversation_provider::sanitize_acp_options(
-            session.acp_options.clone(),
-        )
-        .unwrap_or_default(),
-        initial_antigravity_permission_mode: None,
-        initial_dsh_permission_mode: None,
-        effort_override: session.reasoning_effort.clone(),
-        history_context,
-        context_notes: context_notes.notes,
-        permission_mode,
-        codex_options: session.codex_options.clone(),
-        runtime_env,
-    }, context_notes.memory_items))
+    Ok((
+        RuntimeContext {
+            session_id: session.id.clone(),
+            agent,
+            kickoff: todo
+                .as_ref()
+                .map(|task| crate::session_prompt::todo_prompt(task, &cwd)),
+            workspace,
+            cwd,
+            approval_reviewer: state
+                .store
+                .session_approval_reviewer(session)
+                .await
+                .map_err(internal)?,
+            codex_source_home,
+            agenta_home: state.home.clone(),
+            mcp: if shared {
+                None
+            } else {
+                state.mcp_bridge(session.assignment.is_some())
+            },
+            resume_session_id: session.native_session_id.clone(),
+            send_initial_prompt: false,
+            initial_prompt: None,
+            initial_attachments: Vec::new(),
+            require_acp_model,
+            acp_options: crate::conversation_provider::sanitize_acp_options(
+                session.acp_options.clone(),
+            )
+            .unwrap_or_default(),
+            initial_antigravity_permission_mode: None,
+            initial_dsh_permission_mode: None,
+            effort_override: session.reasoning_effort.clone(),
+            history_context,
+            context_notes: context_notes.notes,
+            permission_mode,
+            codex_options: session.codex_options.clone(),
+            runtime_env,
+        },
+        context_notes.memory_items,
+    ))
 }
 
 #[cfg(test)]
@@ -4466,7 +4580,8 @@ async fn handle_todo_delete(state: &AppState, params: Option<Value>) -> Result<V
             session.worktree_path = None;
             session.branch = None;
         }
-        SessionDecider::apply(session, SessionCommand::DetachOnTodoDelete(Utc::now())).map_err(internal)?;
+        SessionDecider::apply(session, SessionCommand::DetachOnTodoDelete(Utc::now()))
+            .map_err(internal)?;
     }
     let children = state.store.delete_todo_and_detach(&params.id, &sessions).await.map_err(internal)?;
     for session in sessions {
@@ -4491,13 +4606,19 @@ async fn handle_agent_create(state: &AppState, params: Option<Value>) -> Result<
         return Err(invalid_params("模型不能为空"));
     }
     let reviewer = params.approval_reviewer.unwrap_or_default();
-    if !params.runtime.capabilities().native_turn_options() && reviewer == ApprovalReviewer::AutoReview {
+    if !params.runtime.capabilities().native_turn_options()
+        && reviewer == ApprovalReviewer::AutoReview
+    {
         return Err(invalid_params("自动审查仅适用于 Codex"));
     }
-    if params.runtime.capabilities().permission_switch != PermissionSwitchMode::ReconnectSameSession && params.antigravity_permission_mode.is_some() {
+    if params.runtime.capabilities().permission_switch != PermissionSwitchMode::ReconnectSameSession
+        && params.antigravity_permission_mode.is_some()
+    {
         return Err(invalid_params("此默认权限模式仅适用于 Antigravity"));
     }
-    if params.runtime.capabilities().permission_switch != PermissionSwitchMode::LaunchOnly && params.dsh_permission_mode.is_some() {
+    if params.runtime.capabilities().permission_switch != PermissionSwitchMode::LaunchOnly
+        && params.dsh_permission_mode.is_some()
+    {
         return Err(invalid_params("此默认权限模式仅适用于 DeepSeek Harness"));
     }
     let reasoning_effort =
@@ -4616,7 +4737,9 @@ async fn handle_agent_update(state: &AppState, params: Option<Value>) -> Result<
         }
     }
     if let Some(reviewer) = params.approval_reviewer {
-        if !agent.runtime.capabilities().native_turn_options() && reviewer == ApprovalReviewer::AutoReview {
+        if !agent.runtime.capabilities().native_turn_options()
+            && reviewer == ApprovalReviewer::AutoReview
+        {
             return Err(invalid_params("自动审查仅适用于 Codex"));
         }
         agent.approval_reviewer = reviewer;
@@ -4625,11 +4748,15 @@ async fn handle_agent_update(state: &AppState, params: Option<Value>) -> Result<
         agent.approval_reviewer = ApprovalReviewer::User;
     }
     if let Some(mode) = params.antigravity_permission_mode {
-        if agent.runtime.capabilities().permission_switch != PermissionSwitchMode::ReconnectSameSession {
+        if agent.runtime.capabilities().permission_switch
+            != PermissionSwitchMode::ReconnectSameSession
+        {
             return Err(invalid_params("此默认权限模式仅适用于 Antigravity"));
         }
         agent.antigravity_permission_mode = Some(mode);
-    } else if agent.runtime.capabilities().permission_switch != PermissionSwitchMode::ReconnectSameSession {
+    } else if agent.runtime.capabilities().permission_switch
+        != PermissionSwitchMode::ReconnectSameSession
+    {
         agent.antigravity_permission_mode = None;
     }
     if let Some(mode) = params.dsh_permission_mode {

@@ -1304,6 +1304,24 @@ async function run() {
     assert.equal(await count("session.send"), sendsBeforeResume);
     log("CONV-INTERRUPTED-RESUME");
 
+    await page(() => {
+      window.fixture.update({ status: "failed", nativeSessionId: null });
+      window.fixture.event("notice", { undeliveredQuestionAnswer: {
+        actionId: "receipt", question: "选择哪个版本", answer: "71", error: "缺少运行时标识",
+      } });
+    });
+    await shows(".composer-resume", "带未送达答复继续");
+    await click(".composer-resume");
+    await until((before) => window.fixture.calls.filter(c => c.method === "session.send").length > before,
+      sendsBeforeResume);
+    assert.equal((await lastCall("session.send")).text, "Continue from where you paused.");
+    await page(() => {
+      window.fixture.event("user_message", { questionAnswers: [{ actionId: "receipt" }] });
+      window.fixture.update({ status: "waiting_input" });
+    });
+    await onlyComposerAction('.send-button[data-action="message"]');
+    log("CONV-RETRY-UNDELIVERED");
+
     // CONV-RICH-LIST: Codex-style WYSIWYG ordered list indentation and 1./2. sublist renumbering
     await page((selector) => document.querySelector(selector)?.focus(), field);
     await page(() => { document.execCommand("insertText", false, "1. "); });

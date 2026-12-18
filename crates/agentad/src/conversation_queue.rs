@@ -6,8 +6,8 @@ use crate::{
 use agenta_core::Store;
 use agenta_protocol::{
     CodexTurnOptions, ConversationQueue, QueuedAttachment, QueuedConversationMessage, RpcError,
-    SendMessageParams, ServerEvent, Session, SessionEvent, SessionEventKind,
-    SessionStatus, UploadAttachment,
+    SendMessageParams, ServerEvent, Session, SessionEvent, SessionEventKind, SessionStatus,
+    UploadAttachment,
 };
 use agenta_runtime::manager::{RuntimeAttachment, SteerError};
 use serde::{Deserialize, Serialize};
@@ -455,7 +455,14 @@ async fn deliver(
     if !steer {
         return deliver_prompt(state, session, queue, index).await;
     }
-    let entry = begin_delivery(state, session, queue, index, session.runtime.capabilities().mid_turn_steer).await?;
+    let entry = begin_delivery(
+        state,
+        session,
+        queue,
+        index,
+        session.runtime.capabilities().mid_turn_steer,
+    )
+    .await?;
     let state = state.clone();
     let session = session.clone();
     // The event pump must stay available while Codex acknowledges the steer.
@@ -549,10 +556,18 @@ async fn deliver_prompt(state: &AppState, session: &Session, queue: &mut Queue, 
         let reservation = state.runtime_manager.reserve_send(&session.id).await.map_err(internal)?;
         let mut starting = session.clone();
         use agenta_core::session_decider::{SessionCommand, SessionDecider};
-        let effect=SessionDecider::admit(&mut starting, SessionCommand::StartOrSendTurn {
-            at: chrono::Utc::now(), automatic: true,
-        }).map_err(internal)?;
-        if let Err(error) = crate::session_effects::SessionEffectWorker::admit(state,&mut starting,&effect,None).await {
+        let effect = SessionDecider::admit(
+            &mut starting,
+            SessionCommand::StartOrSendTurn {
+                at: chrono::Utc::now(),
+                automatic: true,
+            },
+        )
+        .map_err(internal)?;
+        if let Err(error) =
+            crate::session_effects::SessionEffectWorker::admit(state, &mut starting, &effect, None)
+                .await
+        {
             reservation.reject();
             return Err(internal(error));
         }
@@ -614,7 +629,11 @@ async fn fail_delivery(
     pause_with_error(state, session_id, &mut queue, error).await?;
     let mut session = get_session(state, session_id).await?;
     if session.status == SessionStatus::Starting && session.pending_approval.is_none() {
-        agenta_core::session_decider::SessionDecider::apply(&mut session, agenta_core::session_decider::SessionCommand::RestoreStatus(previous)).map_err(internal)?;
+        agenta_core::session_decider::SessionDecider::apply(
+            &mut session,
+            agenta_core::session_decider::SessionCommand::RestoreStatus(previous),
+        )
+        .map_err(internal)?;
         session.updated_at = chrono::Utc::now();
         state.store.save_session(&session).await.map_err(internal)?;
         state.broadcast(ServerEvent::SessionUpserted { session });

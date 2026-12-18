@@ -236,7 +236,7 @@ export function defaultFavoritesForRuntimes(
   models: readonly UnifiedModelChoice[],
 ): FavoriteModelRef[] {
   return RUNTIME_ORDER.flatMap((runtime) => {
-    if (runtime === "fake") return [];
+    if (runtimeCapabilities(runtime).modelCatalogSource === "static") return [];
     const available = models.filter((model) => model.runtime === runtime);
     const preferred = available.find((model) => model.isDefault) ?? available[0];
     return preferred ? [{ runtime, modelId: preferred.id }] : [];

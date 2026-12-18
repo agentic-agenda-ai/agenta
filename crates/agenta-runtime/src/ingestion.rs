@@ -32,7 +32,7 @@ pub fn is_expiry_event(event: &SessionEvent) -> bool {
 const MAX_SEEN_NOTICES: usize = 512;
 const MAX_RESOLVED_INTERACTIONS: usize = 512;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum NativeInteractionKind {
     Approval,
     Question,
@@ -63,11 +63,11 @@ struct IngestionState {
     notice_order: VecDeque<NoticeKey>,
     /// Native interactions currently open, in the order they were surfaced.
     pending: Vec<PendingInteraction>,
-    /// Already-resolved `(session_id, interaction_id)` pairs. Late or duplicate
+    /// Already-resolved `(session_id, kind, interaction_id)` pairs. Late or duplicate
     /// provider resolutions are dropped so one interaction cannot decrement
     /// the runtime's pending counters twice.
-    resolved: HashSet<(Id, Id)>,
-    resolved_order: VecDeque<(Id, Id)>,
+    resolved: HashSet<(Id, NativeInteractionKind, Id)>,
+    resolved_order: VecDeque<(Id, NativeInteractionKind, Id)>,
 }
 
 /// Unified provider event ingestion pipeline.
@@ -93,6 +93,19 @@ impl ProviderRuntimeIngestion {
     /// `expired` before the terminating event is returned.
     pub fn ingest(&self, event: SessionEvent) -> Vec<SessionEvent> {
         let mut state = self.state.lock().unwrap();
+        // Keep terminal receipts for audit, but never display text from a
+        // superseded turn in the current transcript.
+        if matches!(
+            event.kind,
+            SessionEventKind::AssistantMessage | SessionEventKind::AssistantDelta
+        ) && state
+            .active_turns
+            .get(&event.session_id)
+            .zip(event.data.as_ref().and_then(|data| data["turnId"].as_str()))
+            .is_some_and(|(active, observed)| active != observed)
+        {
+            return Vec::new();
+        }
         observe_model(&mut state, &event);
 
         if let Some(key) = notice_key(&state, &event) {
@@ -419,22 +432,34 @@ fn normalize_interaction(
         return Some(event);
     };
 
-    let pending_index = state
-        .pending
-        .iter()
-        .position(|pending| pending.session_id == event.session_id && pending.request.id == id);
+    let pending_index = state.pending.iter().position(|pending| {
+        pending.session_id == event.session_id && pending.kind == kind && pending.request.id == id
+    });
     let durability = existing
         .as_ref()
         .map(|request| request.durability)
         .or_else(|| pending_index.map(|index| state.pending[index].request.durability))
-        .unwrap_or(InteractionDurability::EphemeralRpc);
+        .unwrap_or_else(|| {
+            // ACP prompt replies re-enter via a normal send, even after
+            // reattachment. No process-local JSON-RPC response is required.
+            if kind == NativeInteractionKind::Question
+                && event
+                    .data
+                    .as_ref()
+                    .is_some_and(|data| data["delivery"] == "prompt")
+            {
+                InteractionDurability::Durable
+            } else {
+                InteractionDurability::EphemeralRpc
+            }
+        });
 
     if opening {
         if pending_index.is_some() {
             // The same native interaction is already on screen.
             return None;
         }
-        forget_resolved(state, &event.session_id, &id);
+        forget_resolved(state, &event.session_id, kind, &id);
         let request = InteractionRequest {
             id: id.clone(),
             durability,
@@ -449,7 +474,7 @@ fn normalize_interaction(
         });
         Some(event)
     } else {
-        if pending_index.is_none() && is_resolved(state, &event.session_id, &id) {
+        if pending_index.is_none() && is_resolved(state, &event.session_id, kind, &id) {
             // Already resolved, usually by the runtime-exit or interrupt
             // expiry event. Never emit a second resolution for one request.
             return None;
@@ -468,7 +493,7 @@ fn normalize_interaction(
             outcome,
         };
         attach_interaction(&mut event, &request)?;
-        remember_resolved(state, &event.session_id, &id);
+        remember_resolved(state, &event.session_id, kind, &id);
         Some(event)
     }
 }
@@ -571,15 +596,25 @@ fn expire_pending_locked(
             }
         };
         let _ = attach_interaction(&mut event, &request);
-        remember_resolved(state, &pending.session_id, &pending.request.id);
+        remember_resolved(
+            state,
+            &pending.session_id,
+            pending.kind,
+            &pending.request.id,
+        );
         expired.push(event);
     }
     state.pending = remaining;
     expired
 }
 
-fn remember_resolved(state: &mut IngestionState, session_id: &Id, id: &Id) {
-    let key = (session_id.clone(), id.clone());
+fn remember_resolved(
+    state: &mut IngestionState,
+    session_id: &Id,
+    kind: NativeInteractionKind,
+    id: &Id,
+) {
+    let key = (session_id.clone(), kind, id.clone());
     if !state.resolved.insert(key.clone()) {
         return;
     }
@@ -591,12 +626,24 @@ fn remember_resolved(state: &mut IngestionState, session_id: &Id, id: &Id) {
     }
 }
 
-fn is_resolved(state: &IngestionState, session_id: &Id, id: &Id) -> bool {
-    state.resolved.contains(&(session_id.clone(), id.clone()))
+fn is_resolved(
+    state: &IngestionState,
+    session_id: &Id,
+    kind: NativeInteractionKind,
+    id: &Id,
+) -> bool {
+    state
+        .resolved
+        .contains(&(session_id.clone(), kind, id.clone()))
 }
 
-fn forget_resolved(state: &mut IngestionState, session_id: &Id, id: &Id) {
-    let key = (session_id.clone(), id.clone());
+fn forget_resolved(
+    state: &mut IngestionState,
+    session_id: &Id,
+    kind: NativeInteractionKind,
+    id: &Id,
+) {
+    let key = (session_id.clone(), kind, id.clone());
     if state.resolved.remove(&key) {
         state.resolved_order.retain(|entry| entry != &key);
     }
@@ -808,6 +855,28 @@ mod tests {
         assert!(ingestion
             .ingest(question_resolved("s", "q1", "answered"))
             .is_empty());
+    }
+
+    #[test]
+    fn prompt_and_approval_with_same_provider_id_are_independent() {
+        let ingestion = ProviderRuntimeIngestion::new();
+        let mut prompt = question_requested("s", "1");
+        prompt.data.as_mut().unwrap()["delivery"] = json!("prompt");
+        assert_eq!(
+            ingestion.ingest(prompt)[0].data.as_ref().unwrap()["interaction"]["durability"],
+            "durable"
+        );
+        assert_eq!(ingestion.ingest(approval_requested("s", "1")).len(), 1);
+        let expired = ingestion.expire_pending("expired");
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].kind, SessionEventKind::ApprovalResolved);
+        assert_eq!(
+            ingestion
+                .ingest(question_resolved("s", "1", "answered"))
+                .len(),
+            1
+        );
+        assert_eq!(ingestion.pending_count(), 0);
     }
 
     #[test]

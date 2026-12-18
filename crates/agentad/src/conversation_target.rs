@@ -27,7 +27,8 @@ pub(crate) fn is_effort_config_id(id: &str) -> bool {
 }
 
 pub(crate) fn runtime_usable(info: &RuntimeInfo) -> bool {
-    info.kind.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::Static || (info.available && info.adapter_ready)
+    info.kind.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::Static
+        || (info.available && info.adapter_ready)
 }
 
 pub(crate) fn normalize_effort(value: Option<&str>) -> Option<String> {
@@ -546,8 +547,11 @@ pub(crate) async fn configure_target(
             .map(|effort| effort_bucket(effort, target_agent.effort))
             .unwrap_or(target_agent.effort);
         session.native_session_id = None;
-        agenta_core::session_decider::SessionDecider::apply(&mut session,
-            agenta_core::session_decider::SessionCommand::RestoreIdle).map_err(internal)?;
+        agenta_core::session_decider::SessionDecider::apply(
+            &mut session,
+            agenta_core::session_decider::SessionCommand::RestoreIdle,
+        )
+        .map_err(internal)?;
 
         if target_runtime.capabilities().native_turn_options() {
             let previous_codex = (previous_runtime.capabilities().native_turn_options())
@@ -681,8 +685,10 @@ pub(crate) async fn configure_target(
         if session.status == SessionStatus::Archived {
             return Err(conflict("会话已归档"));
         }
-        if !session.runtime.capabilities().native_turn_options() || session.agent_id != initial.agent_id
-            || session.codex_account_id != initial.codex_account_id {
+        if !session.runtime.capabilities().native_turn_options()
+            || session.agent_id != initial.agent_id
+            || session.codex_account_id != initial.codex_account_id
+        {
             return Err(conflict("会话运行时已变更"));
         }
         let previous = session.codex_options.clone().unwrap_or_default();
@@ -760,7 +766,10 @@ async fn update_stopped_or_fake_locked(
         return Err(conflict("请先结束当前回合并处理待审批请求"));
     }
     conversation_queue::ensure_no_delivery(state, &session.id).await?;
-    if target_runtime.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::Static && state.runtime_manager.is_running(&session.id).await {
+    if target_runtime.capabilities().model_catalog_source
+        == agenta_protocol::ModelCatalogMode::Static
+        && state.runtime_manager.is_running(&session.id).await
+    {
         state
             .runtime_manager
             .stop_for_history(&session.id)
@@ -773,8 +782,7 @@ async fn update_stopped_or_fake_locked(
     if let Some(eff) = session.reasoning_effort.as_deref() {
         session.effort = effort_bucket(eff, fallback_effort);
     }
-    if target_runtime.capabilities().acp_options() && update_acp_effort_options
-    {
+    if target_runtime.capabilities().acp_options() && update_acp_effort_options {
         session.acp_options = strip_effort_acp_options(session.acp_options);
     }
 

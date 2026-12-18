@@ -45,14 +45,12 @@ mod tests {
         is_antigravity_network_warning_chunk, is_native_antigravity_program,
         prepare_antigravity_launch, AntigravityDialect,
     };
-    use crate::acp::dialects::dsh as dsh_dialect;
     use crate::acp::dialects::dsh::{dsh_command, prepare_dsh_skills, DshDialect};
     use crate::acp::driver::ACP_MAX_PROMPT_RETRIES;
     use crate::acp::driver::{
         attachment_uri, capabilities_from_init, choose_option, composer_update, context_usage,
         initial_prompt, mcp_servers, models_from_config, native_resume_required, prepend_env,
-        probe_inner, prompt_params, run_inner, session_composer_data, AcpCapabilities,
-        ProbeConnection, RunOptions,
+        probe_inner, prompt_params, session_composer_data, AcpCapabilities, ProbeConnection,
     };
     use crate::acp::tools::{tool_changes, tool_name};
     use crate::manager::{ContextNotes, RuntimeAttachment, RuntimeCommand, RuntimeContext};

@@ -44,6 +44,8 @@ jobs:
           git config --global user.name "Agenta CI"
           git config --global user.email "ci@agenta.local"
           git config --global init.defaultBranch main
+      - name: Check runtime boundaries
+        run: python3 scripts/check-runtime-boundaries.py
       - name: Verify protocol bindings
         run: ./scripts/check-protocol.sh
       - name: Run Rust workspace tests

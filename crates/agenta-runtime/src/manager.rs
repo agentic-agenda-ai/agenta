@@ -1033,9 +1033,16 @@ impl RuntimeManager {
 
     /// Wait for the observed instance, without holding the registry lock or
     /// following a replacement process started under the same session id.
-    pub async fn wait_for_exit(&self, session_id:&str) {
-        let sender=self.sessions.read().await.get(session_id).map(|h|h.tx.clone());
-        if let Some(tx)=sender {tx.closed().await;}
+    pub async fn wait_for_exit(&self, session_id: &str) {
+        let sender = self
+            .sessions
+            .read()
+            .await
+            .get(session_id)
+            .map(|h| h.tx.clone());
+        if let Some(tx) = sender {
+            tx.closed().await;
+        }
     }
 
     pub async fn is_running(&self, session_id: &str) -> bool {

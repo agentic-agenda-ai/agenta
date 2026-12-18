@@ -69,6 +69,12 @@ impl Store {
         } else {
             Self::put_on(&mut *tx, "session", &session.id, session).await?;
         }
+        // A cancelled RPC can still be holding its old token. Invalidate it
+        // before starting again, even if the new snapshot is also Starting.
+        sqlx::query("DELETE FROM event_queue WHERE session_id=? AND kind='session_turn' AND state='reserved'")
+            .bind(&session.id)
+            .execute(&mut *tx)
+            .await?;
         let token = crate::new_id();
         let now = Utc::now().timestamp_millis();
         sqlx::query("INSERT INTO event_queue(key,target,kind,state,payload,session_id,lease,lease_until,queued_at)

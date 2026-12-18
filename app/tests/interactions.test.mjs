@@ -44,3 +44,12 @@ test("a resolved interaction can be signalled on any existing event", () => {
   assert.equal(isInteractionResolved(events, "s", "i-1"), true);
   assert.equal(isInteractionResolved(events, "s", "native-q"), false);
 });
+
+test("a resolved question does not dismiss a same-numbered command approval", () => {
+  const events = [
+    { sessionId: "s", kind: "approval_requested", data: { id: "1" } },
+    { sessionId: "s", kind: "question_resolved", data: { requestId: "1", outcome: "expired" } },
+  ];
+  assert.equal(isInteractionResolved(events, "s", "1", "approval"), false);
+  assert.equal(isInteractionResolved(events, "s", "1", "question"), true);
+});

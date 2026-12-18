@@ -636,7 +636,10 @@ async fn resolve_question_on(
     use crate::session_decider::{SessionAggregate, SessionCommand, SessionDecider};
     let current_reason = pending_reason(&action);
     let decision = SessionDecider::decide(
-        &SessionAggregate { session: &session, todo: Some(&todo) },
+        &SessionAggregate {
+            session: &session,
+            todo: Some(&todo),
+        },
         SessionCommand::ResolveInteraction {
             action_id: &action.id,
             question: &action.detail,

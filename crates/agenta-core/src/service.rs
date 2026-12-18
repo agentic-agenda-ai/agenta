@@ -543,7 +543,6 @@ impl TurnEnd {
     pub fn apply(self, session: &mut Session) {
         crate::session_decider::SessionDecider::finish(session, self);
     }
-
 }
 
 async fn persisted_turn_end_on(
@@ -728,8 +727,11 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
         let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await?;
         let lost_approval = session.pending_approval.take();
         let expired = crate::session_recovery::expire_on(
-            &mut tx, &mut session, lost_approval.as_ref().map(|a| a.id.as_str()),
-        ).await?;
+            &mut tx,
+            &mut session,
+            lost_approval.as_ref().map(|a| a.id.as_str()),
+        )
+        .await?;
         let was_waiting_for_approval =
             session.status == SessionStatus::WaitingApproval || lost_approval.is_some() || expired;
         if session.status == SessionStatus::Starting && turn_id.is_none() {
@@ -746,17 +748,24 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
         let answer_seq = if end.is_none()
             && active
             && !was_waiting_for_approval
-            && session.runtime.capabilities().supports_async_midturn_messages
+            && session
+                .runtime
+                .capabilities()
+                .supports_async_midturn_messages
         {
             persisted_final_answer_on(&mut tx, &session, turn_id.as_deref()).await?
         } else {
             None
         };
         use crate::session_decider::{SessionCommand, SessionDecider};
-        SessionDecider::apply(&mut session, SessionCommand::Recover {
-            receipt: end.map(|(_,receipt)| receipt), final_answer: answer_seq.is_some(),
-        })?;
-        let outcome = match end.map(|(_,receipt)| receipt) {
+        SessionDecider::apply(
+            &mut session,
+            SessionCommand::Recover {
+                receipt: end.map(|(_, receipt)| receipt),
+                final_answer: answer_seq.is_some(),
+            },
+        )?;
+        let outcome = match end.map(|(_, receipt)| receipt) {
             Some(TurnEnd::Finished(SessionTurnOutcome::Completed)) => "completed",
             Some(TurnEnd::Finished(SessionTurnOutcome::Failed)) => "failed",
             Some(TurnEnd::Finished(SessionTurnOutcome::Interrupted) | TurnEnd::Superseded) => "interrupted",
@@ -982,9 +991,14 @@ pub use crate::session_decider::{can_deliver_followup, FollowupDeliveryKind};
 
 pub async fn allows_native_recovery(store: &Store, session: &Session) -> Result<bool> {
     let caps = session.runtime.capabilities();
-    if !caps.resume || !matches!(session.status, SessionStatus::Failed | SessionStatus::Interrupted)
+    if !caps.resume
+        || !matches!(
+            session.status,
+            SessionStatus::Failed | SessionStatus::Interrupted
+        )
         || session.turn_id.is_some()
-        || can_deliver_followup(session, &caps, FollowupDeliveryKind::RestartFollowup, false).is_err()
+        || can_deliver_followup(session, &caps, FollowupDeliveryKind::RestartFollowup, false)
+            .is_err()
     {
         return Ok(false);
     }
@@ -2160,21 +2174,61 @@ mod tests {
         store.save_session(&s).await.unwrap();
         let effect = SessionDecider::admit(
             &mut s,
-            SessionCommand::StartOrSendTurn { at: Utc::now(), automatic: false },
-        ).unwrap();
-        sqlx::query("CREATE TRIGGER reject_turn BEFORE INSERT ON event_queue
-                     BEGIN SELECT RAISE(ABORT,'rejected'); END")
-            .execute(store.pool()).await.unwrap();
-        assert!(store.commit_turn(&mut s, &effect, None, false, None).await.is_err());
-        assert_eq!(store.get_session("one").await.unwrap().unwrap().status, SessionStatus::WaitingInput);
-        sqlx::query("DROP TRIGGER reject_turn").execute(store.pool()).await.unwrap();
-        let Admission::Committed(lease, _) =
-            store.commit_turn(&mut s, &effect, None, false, None).await.unwrap()
-        else { panic!("first send should own the turn") };
-        assert!(store.commit_turn(&mut s, &effect, None, false, None).await.is_err());
+            SessionCommand::StartOrSendTurn {
+                at: Utc::now(),
+                automatic: false,
+            },
+        )
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER reject_turn BEFORE INSERT ON event_queue
+                     BEGIN SELECT RAISE(ABORT,'rejected'); END",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        assert!(store
+            .commit_turn(&mut s, &effect, None, false, None)
+            .await
+            .is_err());
+        assert_eq!(
+            store.get_session("one").await.unwrap().unwrap().status,
+            SessionStatus::WaitingInput
+        );
+        sqlx::query("DROP TRIGGER reject_turn")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let Admission::Committed(lease, _) = store
+            .commit_turn(&mut s, &effect, None, false, None)
+            .await
+            .unwrap()
+        else {
+            panic!("first send should own the turn")
+        };
+        assert!(store
+            .commit_turn(&mut s, &effect, None, false, None)
+            .await
+            .is_err());
         SessionDecider::apply(&mut s, SessionCommand::InterruptTurn).unwrap();
         store.save_session(&s).await.unwrap();
+        let next = SessionDecider::admit(
+            &mut s,
+            SessionCommand::StartOrSendTurn {
+                at: Utc::now(),
+                automatic: false,
+            },
+        )
+        .unwrap();
+        let Admission::Committed(new_lease, _) = store
+            .commit_turn(&mut s, &next, None, false, None)
+            .await
+            .unwrap()
+        else {
+            panic!("new send should own the turn")
+        };
         assert!(store.consume_turn(lease).await.is_err());
+        store.consume_turn(new_lease).await.unwrap();
     }
 
     #[test]
@@ -2238,7 +2292,8 @@ mod tests {
                 if accepted {
                     assert!(SessionDecider::apply(&mut s, cmd()).is_err());
                 }
-                SessionDecider::apply(&mut s, SessionCommand::DetachOnTodoDelete(Utc::now())).unwrap();
+                SessionDecider::apply(&mut s, SessionCommand::DetachOnTodoDelete(Utc::now()))
+                    .unwrap();
                 assert_eq!(s.status, Archived);
                 assert!(s.todo_id.is_none());
             }

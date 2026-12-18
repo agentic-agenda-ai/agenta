@@ -1274,6 +1274,7 @@ async fn scenario_07_long_output_and_late_events() {
                         == Some("turn-1")
             })
             .await;
+        assert!(!events.seen.iter().any(|event| event.text.as_deref() == Some("LATE_TURN_ONE")));
         assert_eq!(
             manager.interruptible_turn(id).await,
             anchor,

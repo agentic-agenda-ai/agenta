@@ -51,7 +51,7 @@ export function findPendingQuestion(events: readonly SessionEvent[], session: Pi
       turn?: { id?: unknown };
     } | null;
     const interaction = readInteraction(event.data);
-    if (interaction?.state === "resolved") resolved.add(interaction.id);
+    if (event.kind.startsWith("approval_")) continue;
     // Native questions are bound to the runtime process. A daemon restart
     // closes every older ephemeral question even if an older daemon omitted
     // the explicit InteractionResolved event.

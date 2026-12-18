@@ -2,8 +2,8 @@ use crate::rpc::network_recovery;
 use crate::state::AppState;
 use agenta_core::service::{LEGACY_RESTART_NEEDS_ME_REASON, RESTART_NEEDS_ME_REASON};
 use agenta_protocol::{
-    PlanStep, RuntimeAuthStatus, ServerEvent, Session, SessionEvent,
-    SessionEventKind, SessionStatus, SessionTurnOutcome, StepStatus, TodoStatus,
+    PlanStep, RuntimeAuthStatus, ServerEvent, Session, SessionEvent, SessionEventKind,
+    SessionStatus, SessionTurnOutcome, StepStatus, TodoStatus,
 };
 use chrono::Utc;
 use tokio::sync::mpsc;
@@ -190,18 +190,35 @@ pub(crate) async fn record_locked(
             .map(|approval| approval.title.clone());
         // Terminal events clear the native turn ID. Only its active owner can
         // schedule a continuation, never the following duplicate idle status.
-        let failed_turn = if current_turn && session.runtime.capabilities().supports_async_midturn_messages
-            && previous_status == SessionStatus::Running && session.pending_approval.is_none()
-            && matches!(event.kind, SessionEventKind::TurnCompleted | SessionEventKind::Status)
+        let failed_turn = if current_turn
+            && session
+                .runtime
+                .capabilities()
+                .supports_async_midturn_messages
+            && previous_status == SessionStatus::Running
+            && session.pending_approval.is_none()
+            && matches!(
+                event.kind,
+                SessionEventKind::TurnCompleted | SessionEventKind::Status
+            )
             && event.status.as_deref() == Some("failed")
         {
             session.turn_id.clone()
         } else {
             None
         };
-        if current && matches!(event.kind, SessionEventKind::Status | SessionEventKind::ApprovalRequested
-            | SessionEventKind::ApprovalResolved | SessionEventKind::TurnStarted | SessionEventKind::UserMessage
-            | SessionEventKind::TurnCompleted | SessionEventKind::Error) {
+        if current
+            && matches!(
+                event.kind,
+                SessionEventKind::Status
+                    | SessionEventKind::ApprovalRequested
+                    | SessionEventKind::ApprovalResolved
+                    | SessionEventKind::TurnStarted
+                    | SessionEventKind::UserMessage
+                    | SessionEventKind::TurnCompleted
+                    | SessionEventKind::Error
+            )
+        {
             use agenta_core::session_decider::{SessionCommand, SessionDecider};
             SessionDecider::apply(&mut session, SessionCommand::ApplyRuntimeEvent(event))?;
         }
@@ -259,7 +276,9 @@ pub(crate) async fn record_locked(
             }
             SessionEventKind::Notice => {
                 // Native startup fallback is process-level config and can arrive before begin_send.
-                if session.runtime.capabilities().permission_switch == agenta_protocol::PermissionSwitchMode::ReconnectSameSession {
+                if session.runtime.capabilities().permission_switch
+                    == agenta_protocol::PermissionSwitchMode::ReconnectSameSession
+                {
                     apply_permission_fallback_notice(&mut session, event);
                 }
             }
@@ -309,7 +328,9 @@ pub(crate) async fn record_locked(
             state.store.save_session_with_event(&mut session, event).await?;
             None
         };
-        if session.runtime.capabilities().permission_switch == agenta_protocol::PermissionSwitchMode::ReconnectSameSession {
+        if session.runtime.capabilities().permission_switch
+            == agenta_protocol::PermissionSwitchMode::ReconnectSameSession
+        {
             let data = event.data.as_ref();
             let auth_status = match event.kind {
                 SessionEventKind::Error
@@ -478,7 +499,12 @@ async fn sync_todo(
         );
     // A provider may finish or interrupt a turn without a separate ApprovalResolved.
     let answered = agenta_core::answers::carries_answer(event)
-        && agenta_core::answers::owns_hold(&state.store, session, todo.needs_me_reason.as_deref().unwrap_or_default()).await?;
+        && agenta_core::answers::owns_hold(
+            &state.store,
+            session,
+            todo.needs_me_reason.as_deref().unwrap_or_default(),
+        )
+        .await?;
     let released = todo.status == TodoStatus::NeedsMe
         && ((resolving_approval
             && session.pending_approval.is_none()

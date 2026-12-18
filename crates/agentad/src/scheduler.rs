@@ -58,7 +58,12 @@ pub(super) fn notify_background_changed(state: &AppState, event: &Event) {
     }
 }
 
-pub(super) async fn finish(state: &AppState, event: &Event, problem: Option<&str>, pause: bool) -> Result<()> {
+pub(super) async fn finish(
+    state: &AppState,
+    event: &Event,
+    problem: Option<&str>,
+    pause: bool,
+) -> Result<()> {
     broadcast(
         state,
         routines::finish(&state.store, event, problem, pause).await?,

@@ -1,7 +1,7 @@
 use crate::state::AppState;
 use agenta_protocol::{
-    CodexPermissionPreset, RpcError, RuntimeKind, ServerEvent, Session, SessionEvent,
-    SessionEventKind, SessionStatus,
+    CodexPermissionPreset, RpcError, ServerEvent, Session, SessionEvent, SessionEventKind,
+    SessionStatus,
 };
 use agenta_runtime::{codex, manager::PermissionUpdate};
 use chrono::Utc;
@@ -103,7 +103,10 @@ pub(crate) async fn answer_question(
         .await
     {
         Ok(()) => Ok(()),
-        Err(error) if session.runtime.capabilities().question_protocol == agenta_protocol::QuestionProtocol::ToolCallIntercept => {
+        Err(error)
+            if session.runtime.capabilities().question_protocol
+                == agenta_protocol::QuestionProtocol::ToolCallIntercept =>
+        {
             let pending = find_unresolved_prompt_question(&state.store, session_id)
                 .await
                 .map_err(|err| rpc_error(-32000, err))?;
@@ -164,7 +167,10 @@ pub(crate) async fn configure_permissions(
     let mut update = state.session_updates.lock().await;
     let mut session = open_session(state, session_id).await?;
     let preset = codex::parse_permission_preset(&mode);
-    if preset.is_some() && (!session.runtime.capabilities().native_turn_options() || crate::space_worker::is_shared_session(session_id)) {
+    if preset.is_some()
+        && (!session.runtime.capabilities().native_turn_options()
+            || crate::space_worker::is_shared_session(session_id))
+    {
         return Err(rpc_error(-32009, "权限配置仅适用于非共享 Codex 对话"));
     }
     if !session.runtime.capabilities().native_turn_options() {
@@ -368,7 +374,7 @@ mod tests {
             worktree_path: None,
             branch: None,
             base_branch: None,
-            runtime: RuntimeKind::Codex,
+            runtime: agenta_protocol::RuntimeKind::Codex,
             model: "gpt-6.2-sol".into(),
             effort: Effort::Low,
             reasoning_effort: None,

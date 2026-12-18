@@ -169,8 +169,17 @@ pub(crate) async fn get_todo_context(
     };
     Ok(TodoContext {
         recent_answered_questions: agenta_core::answers::recent(
-            &state.store, &todo.id, scope.session.assignment.as_ref().map(|_| scope.session.id.as_str()), false,
-        ).await.map_err(internal)?,
+            &state.store,
+            &todo.id,
+            scope
+                .session
+                .assignment
+                .as_ref()
+                .map(|_| scope.session.id.as_str()),
+            false,
+        )
+        .await
+        .map_err(internal)?,
         session_id: scope.session.id.clone(),
         todo_id: todo.id.clone(),
         title: todo.title.clone(),
@@ -1495,7 +1504,11 @@ async fn reuse_member_session(
     // A completed conversation is reopened for this handoff, so it returns to
     // the idle state that accepts the new prompt.
     if session.status == SessionStatus::Completed {
-        agenta_core::session_decider::SessionDecider::apply(&mut session, agenta_core::session_decider::SessionCommand::RestoreIdle).map_err(crate::rpc::internal)?;
+        agenta_core::session_decider::SessionDecider::apply(
+            &mut session,
+            agenta_core::session_decider::SessionCommand::RestoreIdle,
+        )
+        .map_err(crate::rpc::internal)?;
     }
     session.updated_at = Utc::now();
     state.store.save_session(&session).await.map_err(internal)?;
@@ -1525,7 +1538,11 @@ async fn reuse_member_session(
         restored.title = backup.title.clone();
         restored.last_turn_outcome = backup.last_turn_outcome;
         restored.unread = backup.unread;
-        agenta_core::session_decider::SessionDecider::apply(&mut restored, agenta_core::session_decider::SessionCommand::RestoreStatus(backup.status)).map_err(internal)?;
+        agenta_core::session_decider::SessionDecider::apply(
+            &mut restored,
+            agenta_core::session_decider::SessionCommand::RestoreStatus(backup.status),
+        )
+        .map_err(internal)?;
         restored.updated_at = backup.updated_at;
         state.store.save_session(&restored).await.map_err(internal)?;
         state.broadcast(ServerEvent::SessionUpserted { session: restored });

@@ -37,11 +37,13 @@ export function interactionStatusInEvents(
   events: readonly SessionEvent[] | undefined,
   sessionId: string | undefined,
   id: string,
+  kind?: "approval" | "question",
 ): InteractionStatus | undefined {
   if (!events?.length || !id) return undefined;
   let status: InteractionStatus | undefined;
   for (const event of events) {
     if (sessionId && event.sessionId !== sessionId) continue;
+    if (kind && !event.kind.startsWith(kind + "_")) continue;
     const data = asRecord(event.data);
     const interaction = readInteraction(event.data);
     if (interaction?.id === id) {
@@ -74,8 +76,9 @@ export function isInteractionResolved(
   events: readonly SessionEvent[] | undefined,
   sessionId: string | undefined,
   id: string,
+  kind?: "approval" | "question",
 ): boolean {
-  return interactionStatusInEvents(events, sessionId, id)?.state === "resolved";
+  return interactionStatusInEvents(events, sessionId, id, kind)?.state === "resolved";
 }
 
 export function isInteractionExpired(
