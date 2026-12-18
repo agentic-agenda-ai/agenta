@@ -85,7 +85,7 @@ fn fake_runtime_info() -> RuntimeInfo {
         ],
         capabilities: RuntimeCapabilities {
             mcp: false,
-            ..RuntimeCapabilities::default()
+            ..RuntimeKind::Fake.capabilities()
         },
     }
 }
@@ -198,7 +198,7 @@ pub async fn detect_codex(
             version: None,
             detail: "没有找到 Codex CLI。请检查安装路径后重新检测。".into(),
             models: vec![],
-            capabilities: RuntimeCapabilities::default(),
+            capabilities: RuntimeKind::Codex.capabilities(),
         };
     };
 
@@ -270,6 +270,7 @@ pub async fn detect_codex(
             plan: true,
             mcp: true,
             images: true,
+            ..RuntimeKind::Codex.capabilities()
         },
     }
 }
@@ -513,7 +514,7 @@ async fn detect_dsh(home: &Path, configured: &BTreeMap<String, String>) -> Runti
             version: None,
             detail: "没有找到 dsh CLI。安装 DeepSeek Harness 后重启 Agenta。".to_string(),
             models: fallback,
-            capabilities: RuntimeCapabilities::default(),
+            capabilities: RuntimeKind::Dsh.capabilities(),
         };
     };
 
@@ -528,6 +529,7 @@ async fn detect_dsh(home: &Path, configured: &BTreeMap<String, String>) -> Runti
         plan: false,
         mcp: false,
         images: false,
+        ..RuntimeKind::Dsh.capabilities()
     };
     let resolved = resolve_runtime_env(RuntimeKind::Dsh, configured);
     let detail = match acp::dsh_descriptor(home, None, configured).await {
@@ -604,7 +606,7 @@ async fn detect_antigravity(home: &Path, configured: &BTreeMap<String, String>) 
         version: None,
         detail: String::new(),
         models: fallback,
-        capabilities: RuntimeCapabilities::default(),
+        capabilities: RuntimeKind::Antigravity.capabilities(),
     };
 
     let detail = match acp::probe_antigravity(home, configured, Duration::from_secs(18)).await {
@@ -630,6 +632,7 @@ async fn detect_antigravity(home: &Path, configured: &BTreeMap<String, String>) 
                 plan: false,
                 mcp: probe.mcp,
                 images: probe.images,
+                ..RuntimeKind::Antigravity.capabilities()
             };
             if info.logged_in {
                 format!("ACP 已就绪（{}），登录状态已验证。", probe.agent_name)

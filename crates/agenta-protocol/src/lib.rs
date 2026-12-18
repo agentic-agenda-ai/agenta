@@ -119,7 +119,55 @@ pub struct ModelInfo {
     pub codex_fast: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum ContextInjectionMode {
+    #[default]
+    PromptEnvelope,          // ACP / Fake：三层 XML/Boundary 注入
+    NativeAdditionalContext, // Codex：开发者消息 + user additionalContext
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum PermissionSwitchMode {
+    #[default]
+    HotReload,            // 运行中/空闲热切换（Codex、Antigravity 普通模式）
+    ReconnectSameSession, // 原生会话原地重连切换（Antigravity native-full-access）
+    LaunchOnly,           // 创建时锁定（DSH 等只读预设运行时）
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum QuestionProtocol {
+    #[default]
+    None,
+    NativeBlockingRpc, // Codex item/tool/requestUserInput
+    ToolCallIntercept, // Antigravity ask_question 工具拦截
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum AccountIsolationMode {
+    #[default]
+    None,
+    HomeDirOverride, // 支持独立账号目录（Codex）
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum ModelCatalogSource {
+    #[default]
+    Static,
+    RuntimeRpc,
+    AcpConfigOptions,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct RuntimeCapabilities {
@@ -130,6 +178,24 @@ pub struct RuntimeCapabilities {
     pub plan: bool,
     pub mcp: bool,
     pub images: bool,
+    #[serde(default)]
+    pub context_injection: ContextInjectionMode,
+    #[serde(default)]
+    pub mid_turn_steer: bool,
+    #[serde(default)]
+    pub permission_switch: PermissionSwitchMode,
+    #[serde(default)]
+    pub question_protocol: QuestionProtocol,
+    #[serde(default)]
+    pub resume_from_failed: bool,
+    #[serde(default)]
+    pub requires_native_session_id: bool,
+    #[serde(default)]
+    pub supports_async_midturn_messages: bool,
+    #[serde(default)]
+    pub account_isolation: AccountIsolationMode,
+    #[serde(default)]
+    pub model_catalog_source: ModelCatalogSource,
 }
 
 impl Default for RuntimeCapabilities {
@@ -142,8 +208,105 @@ impl Default for RuntimeCapabilities {
             plan: true,
             mcp: true,
             images: false,
+            context_injection: ContextInjectionMode::PromptEnvelope,
+            mid_turn_steer: false,
+            permission_switch: PermissionSwitchMode::HotReload,
+            question_protocol: QuestionProtocol::None,
+            resume_from_failed: false,
+            requires_native_session_id: false,
+            supports_async_midturn_messages: false,
+            account_isolation: AccountIsolationMode::None,
+            model_catalog_source: ModelCatalogSource::Static,
         }
     }
+}
+
+impl RuntimeKind {
+    /// Stable adapter semantics. Detection overlays capabilities negotiated
+    /// with the installed runtime during the handshake.
+    pub fn capabilities(self) -> RuntimeCapabilities {
+        let acp = RuntimeCapabilities {
+            resume: true,
+            plan: false,
+            resume_from_failed: true,
+            requires_native_session_id: true,
+            model_catalog_source: ModelCatalogSource::AcpConfigOptions,
+            ..Default::default()
+        };
+        match self {
+            Self::Fake => RuntimeCapabilities {
+                mcp: false,
+                resume_from_failed: true,
+                ..Default::default()
+            },
+            Self::Codex => RuntimeCapabilities {
+                resume: true,
+                images: true,
+                context_injection: ContextInjectionMode::NativeAdditionalContext,
+                mid_turn_steer: true,
+                question_protocol: QuestionProtocol::NativeBlockingRpc,
+                resume_from_failed: true,
+                requires_native_session_id: true,
+                supports_async_midturn_messages: true,
+                account_isolation: AccountIsolationMode::HomeDirOverride,
+                model_catalog_source: ModelCatalogSource::RuntimeRpc,
+                ..Default::default()
+            },
+            Self::Antigravity => RuntimeCapabilities {
+                question_protocol: QuestionProtocol::ToolCallIntercept,
+                permission_switch: PermissionSwitchMode::ReconnectSameSession,
+                ..acp
+            },
+            Self::Dsh => RuntimeCapabilities {
+                permission_switch: PermissionSwitchMode::LaunchOnly,
+                ..acp
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum InteractionDurability {
+    /// 绑定当前运行时进程通信通道（原生审批 / 阻塞提问 / 表单 Elicitation）。
+    /// 一旦运行时进程退出或守护进程重启，必须立刻关闭为 Expired，防止出现 T3 Code #5454 僵尸弹窗。
+    EphemeralRpc,
+    /// 持久化跨重启交互（ask_user / todoComplete / 外部写入审批）。
+    /// 保存在 pending_actions + event_queue，原会话失败或重启后仍可携带答复恢复。
+    Durable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct InteractionRequest {
+    pub id: Id,
+    pub durability: InteractionDurability,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub outcome: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct AnsweredQuestionSummary {
+    pub action_id: Id,
+    pub session_id: Id,
+    pub question: String,
+    pub answer: String,
+    pub resolved_at: Option<DateTime<Utc>>,
+    pub delivery_state: String,
+}
+
+#[test]
+fn legacy_capabilities_decode_without_new_flags() {
+    let old: RuntimeCapabilities = serde_json::from_str(
+        r#"{"streaming":true,"approvals":true,"interrupt":true,"resume":false,"plan":true,"mcp":true,"images":false}"#,
+    ).unwrap();
+    assert_eq!(old, RuntimeCapabilities::default());
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1948,6 +2111,8 @@ pub struct GroupMemberDetail {
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct TodoContext {
+    #[serde(default)]
+    pub recent_answered_questions: Vec<AnsweredQuestionSummary>,
     pub session_id: Id,
     pub todo_id: Id,
     pub title: String,
