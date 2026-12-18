@@ -1,6 +1,7 @@
 use super::*;
 
 mod followup;
+mod lifecycle;
 
 async fn member(state: &AppState, group: &Group, name: &str) -> Agent {
     let agent = service::default_agent(RuntimeKind::Fake, "fake", Effort::Medium, name);
