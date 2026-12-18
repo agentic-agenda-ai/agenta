@@ -253,7 +253,7 @@ export type { ContextInjectionMode } from "./ContextInjectionMode";
 export type { PermissionSwitchMode } from "./PermissionSwitchMode";
 export type { QuestionProtocol } from "./QuestionProtocol";
 export type { AccountIsolationMode } from "./AccountIsolationMode";
-export type { ModelCatalogSource } from "./ModelCatalogSource";
+export type { ModelCatalogMode } from "./ModelCatalogMode";
 export type { InteractionDurability } from "./InteractionDurability";
 export type { InteractionRequest } from "./InteractionRequest";
 export type { AnsweredQuestionSummary } from "./AnsweredQuestionSummary";

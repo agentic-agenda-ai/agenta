@@ -160,7 +160,7 @@ pub enum AccountIsolationMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export, rename_all = "snake_case")]
-pub enum ModelCatalogSource {
+pub enum ModelCatalogMode {
     #[default]
     Static,
     RuntimeRpc,
@@ -195,7 +195,7 @@ pub struct RuntimeCapabilities {
     #[serde(default)]
     pub account_isolation: AccountIsolationMode,
     #[serde(default)]
-    pub model_catalog_source: ModelCatalogSource,
+    pub model_catalog_source: ModelCatalogMode,
 }
 
 impl Default for RuntimeCapabilities {
@@ -216,7 +216,7 @@ impl Default for RuntimeCapabilities {
             requires_native_session_id: false,
             supports_async_midturn_messages: false,
             account_isolation: AccountIsolationMode::None,
-            model_catalog_source: ModelCatalogSource::Static,
+            model_catalog_source: ModelCatalogMode::Static,
         }
     }
 }
@@ -230,7 +230,7 @@ impl RuntimeKind {
             plan: false,
             resume_from_failed: true,
             requires_native_session_id: true,
-            model_catalog_source: ModelCatalogSource::AcpConfigOptions,
+            model_catalog_source: ModelCatalogMode::AcpConfigOptions,
             ..Default::default()
         };
         match self {
@@ -249,7 +249,7 @@ impl RuntimeKind {
                 requires_native_session_id: true,
                 supports_async_midturn_messages: true,
                 account_isolation: AccountIsolationMode::HomeDirOverride,
-                model_catalog_source: ModelCatalogSource::RuntimeRpc,
+                model_catalog_source: ModelCatalogMode::RuntimeRpc,
                 ..Default::default()
             },
             Self::Antigravity => RuntimeCapabilities {
