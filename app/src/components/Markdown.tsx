@@ -2,12 +2,18 @@
 // apps/web/src/components/ChatMarkdown.tsx, chat/MarkdownCodeBlock*.ts*, and hooks/useCopyToClipboard.ts.
 import { DocumentSession, MarkdownImage, type MarkdownDocumentContext } from "./MarkdownImage";
 export type { MarkdownDocumentContext } from "./MarkdownImage";
-import { astToMarkdown } from "markdown-to-jsx/markdown";
-import { astToJSX, parser, RuleType, type MarkdownToJSX } from "markdown-to-jsx/react";
+import { createElement } from "react";
+import { jsx, jsxs } from "react/jsx-runtime";
+import { toJsxRuntime } from "hast-util-to-jsx-runtime";
+import type { Element, RootContent } from "hast";
+import { toString as plain } from "hast-util-to-string";
+import { visit } from "unist-util-visit";
+import { compileDocument, type DocumentRender, type MarkdownBlock } from "../lib/markdown-document";
+import "katex/dist/katex.min.css";
 import { CheckIcon, CopyIcon, WrapTextIcon } from "lucide-react";
 import { Fragment, lazy, memo, Suspense, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { conversationFileTarget, externalConversationUrl, inlineCodeConversationUrl, proseConversationFiles } from "../lib/conversation-links";
-import { parseConversationMarkdown } from "../lib/conversation-markdown";
+
 import { t } from "../lib/i18n";
 import { interfaceLanguage } from "../lib/preferences";
 import { skillMentionRanges } from "../lib/skillMentions";
@@ -15,7 +21,7 @@ import { ConversationSkillLink, type SkillLinks } from "./ConversationSkillLink"
 import "./markdown.css";
 
 const HighlightedCode = lazy(() => import("./MarkdownCodeTokens"));
-type MarkdownNode = MarkdownToJSX.ASTNode;
+const Mermaid = lazy(() => import("./MarkdownMermaid"));
 type OpenFile = (path: string) => void;
 
 async function copyToClipboard(value: string) {
@@ -106,15 +112,14 @@ function FileLink({ target, open, children }: { target: string; open: OpenFile; 
     }}>{children}</span>;
 }
 
-function fenceInfo(node: MarkdownToJSX.CodeBlockNode) {
-  // markdown-to-jsx exposes the raw info string on fenced nodes at runtime.
-  const [language, ...rest] = node.lang?.trim().split(/\s+/) ?? [];
-  const rawMeta = "infoString" in node && typeof node.infoString === "string" ? node.infoString : "";
-  const meta = [...rest, rawMeta].join(" ").trim();
+function fenceInfo(raw: string) {
+  const [, fence, language, meta = ""] = /^(`{3,}|~{3,})[ \t]*([^\s]*)([^\r\n]*)/.exec(raw) ?? [];
+  const last = raw.trimEnd().split(/\r?\n/).at(-1)?.replace(/^[\s>]+/, "") ?? "";
+  const closed = !fence || (last.length >= fence.length && last.split("").every(c => c === fence[0]) && /[\r\n]/.test(raw));
   const attr = /(?:^|\s)(?:title|file(?:name)?)=(?:"([^"]+)"|'([^']+)'|([^\s"']+))/i.exec(meta);
   const title = attr?.[1] ?? attr?.[2] ?? attr?.[3] ??
     meta.split(/\s+/).find((token) => /^[\w@./-]+\.[A-Za-z0-9]+$/.test(token));
-  return { language, title };
+  return { language, title, closed };
 }
 
 const CodeBlock = memo(function CodeBlock({
@@ -204,58 +209,8 @@ function FragmentLink({ id, target, children, label }: {
   );
 }
 
-const parserOptions = {
-  disableParsingRawHTML: true,
-  disableFrontmatter: true,
-  forceBlock: true,
-  slugify: headingSlug,
-};
-
-function isDefinition(node: MarkdownNode) {
-  return node.type === RuleType.refCollection || node.type === RuleType.ref || node.type === RuleType.footnote;
-}
-
-function collectHeadings(nodes: readonly MarkdownNode[], headings: Set<string>) {
-  for (const node of nodes) {
-    if (node.type === RuleType.heading && node.id) headings.add(node.id);
-    else if (node.type === RuleType.blockQuote) collectHeadings(node.children, headings);
-    else if (node.type === RuleType.orderedList || node.type === RuleType.unorderedList) {
-      for (const item of node.items) collectHeadings(item, headings);
-    }
-  }
-}
-
-function terminalCode(nodes: readonly MarkdownNode[], branch = ""): {
-  node: MarkdownToJSX.CodeBlockNode;
-  key: string;
-} | undefined {
-  let index = nodes.length - 1;
-  while (index >= 0 && isDefinition(nodes[index])) index--;
-  const node = nodes[index];
-  const key = `${branch}/${index}`;
-  if (node?.type === RuleType.codeBlock) return { node, key };
-  if (node?.type === RuleType.blockQuote) return terminalCode(node.children, key);
-  if (node?.type === RuleType.orderedList || node?.type === RuleType.unorderedList) {
-    return terminalCode(node.items.at(-1) ?? [], `${key}/${node.items.length - 1}`);
-  }
-}
-
-// Like chat/MarkdownCodeBlock.logic.ts, check what the parser consumed as code, including nested fences.
-function unfinishedCode(ast: readonly MarkdownNode[], text: string) {
-  const tail = terminalCode(ast);
-  if (!tail) return;
-  const close = /(^|\r\n?|\n)[ \t>]*(?:\x60{3,}|~{3,})[ \t]*(?:[\r\n][\r\n \t]*)?$/.exec(text);
-  if (close) {
-    // A real closer adds no code text. Let the parser validate quote and list indentation.
-    const before = parser(text.slice(0, close.index + close[1].length), parserOptions);
-    const earlier = terminalCode(before);
-    if (earlier?.key === tail.key && earlier.node.text === tail.node.text &&
-        earlier.node.lang === tail.node.lang) return;
-  }
-  return tail.node;
-}
-
-function renderMarkdown(ast: MarkdownNode[], scope: string, onOpenFile: OpenFile | undefined, doc: MarkdownDocumentContext, stream?: string, skillLinks?: SkillLinks) {
+function renderMarkdown(blocks: MarkdownBlock[], scope: string, doc: MarkdownDocumentContext, stream?: string, skillLinks?: SkillLinks) {
+  const onOpenFile = doc.onOpenFile;
   function linkedFile(target: string | undefined, label: ReactNode) {
     if (!target) return label;
     // conversationFileTarget keeps file URLs encoded for the desktop bridge.
@@ -266,185 +221,160 @@ function renderMarkdown(ast: MarkdownNode[], scope: string, onOpenFile: OpenFile
     return onOpenFile ? <FileLink target={target} open={onOpenFile}>{label}</FileLink> : label;
   }
   const english = interfaceLanguage() === "en";
-  const headings = new Set<string>();
-  collectHeadings(ast, headings);
-  const pendingCode = stream === undefined ? undefined : unfinishedCode(ast, stream);
-  const refs = ast[0]?.type === RuleType.refCollection ? ast[0].refs : undefined;
-  const notes = new Map<string, { id: string; number: number; body: string; backlinks: string[] }>();
+  const headings = new Map<Element, string>();
+  const slugs = new Set<string>();
   const headingId = (slug: string) => `${scope}-heading-${slug}`;
-  const options: MarkdownToJSX.Options = {
-    ...parserOptions,
-    wrapper: null,
-    overrides: {
-      p: { props: { dir: "auto" } },
-      ol: { props: { dir: "auto" } },
-      ul: { props: { dir: "auto" } },
-      th: { props: { scope: "col" } },
-    },
-    renderRule(next, node, renderChildren, state) {
-      const key = state.key;
-      switch (node.type) {
-        case RuleType.heading: {
-          const Heading = `h${node.level}` as const;
-          return <Heading key={key} id={node.id ? headingId(node.id) : undefined} dir="auto" tabIndex={-1}>
-            {renderChildren(node.children, state)}
-          </Heading>;
-        }
-        case RuleType.blockQuote: {
-          const label = node.alert ? alertLabels[node.alert] : undefined;
-          const children = renderChildren(node.children, state);
-          return label ? (
-            <aside key={key} className="md-alert" role="note" data-alert={node.alert?.toLowerCase()} dir="auto">
-              <header data-thread-find-ignore="true">{label[english ? 0 : 1]}</header>
-              {children}
-            </aside>
-          ) : (
-            <blockquote key={key} dir="auto">
-              {node.alert ? <p>[!{node.alert}]</p> : null}
-              {children}
-            </blockquote>
-          );
-        }
-        case RuleType.gfmTask:
-          return <input key={key} className="md-task" type="checkbox" checked={node.completed}
-            disabled data-thread-find-ignore="true" />;
-        case RuleType.codeBlock:
-          return <CodeBlock key={key} code={node.text} {...fenceInfo(node)} pending={node === pendingCode}
-            onOpenFile={onOpenFile} english={english} />;
-        case RuleType.codeInline: {
-          const code = <code dir="ltr">{node.text}</code>;
-          if (state.inAnchor) return <Fragment key={key}>{code}</Fragment>;
-          const href = inlineCodeConversationUrl(node.text);
-          if (href) {
-            return <a key={key} href={href} target="_blank" rel="noreferrer noopener"
-              className="md-inline-code-link">{code}</a>;
-          }
-          const file = (onOpenFile || skillLinks) ? conversationFileTarget(node.text) : undefined;
-          return <Fragment key={key}>{linkedFile(file, code)}</Fragment>;
-        }
-        case RuleType.link: {
-          const children = renderChildren(node.children, { ...state, inAnchor: true });
-          const target = node.target;
-          if (!target || state.inAnchor) return <span key={key}>{children}</span>;
-          const href = externalConversationUrl(target);
-          if (href) {
-            return <a key={key} href={href} target="_blank" rel="noreferrer noopener" title={node.title}>{children}</a>;
-          }
-          const slug = target.startsWith("#") ? fragmentSlug(target.slice(1)) : undefined;
-          if (slug && headings.has(slug)) {
-            return <FragmentLink key={key} target={headingId(slug)}>{children}</FragmentLink>;
-          }
-          const file = (onOpenFile || skillLinks) && conversationFileTarget(target, true);
-          return file
-            ? <Fragment key={key}>{linkedFile(file, children)}</Fragment>
-            : <span key={key}>{children}</span>;
-        }
-        case RuleType.image:
-          return <MarkdownImage key={key} doc={doc} linked={state.inAnchor} src={node.target ?? ""} alt={node.alt ?? ""} title={node.title} />;
-        case RuleType.text: {
-          if ((!onOpenFile && !skillLinks) || state.inAnchor) return next();
-          const files = onOpenFile || (skillLinks?.byPath.size && node.text.includes("SKILL.md"))
-            ? proseConversationFiles(node.text) : [];
-          const skills = skillLinks ? skillMentionRanges(node.text, skillLinks.names) : [];
-          if (!files.length && !skills.length) return next();
-          const tokens = [...files, ...skills.map(({ name, from, to }) => ({
-            index: from, label: node.text.slice(from, to), name,
-          }))].sort((a, b) => a.index - b.index);
-          let offset = 0;
-          const parts: ReactNode[] = [];
-          for (const token of tokens) {
-            const { index, label } = token;
-            if (index < offset) continue;
-            // A streamed word can still grow into a different path or line number.
-            if (index + label.length === node.text.length && stream?.endsWith(label)) continue;
-            parts.push(node.text.slice(offset, index),
-              "target" in token ? <Fragment key={index}>{linkedFile(token.target, label)}</Fragment>
-                : <ConversationSkillLink key={index} name={token.name} links={skillLinks!} />);
-            offset = index + label.length;
-          }
-          return <Fragment key={key}>{parts}{node.text.slice(offset)}</Fragment>;
-        }
-        case RuleType.table:
-          return (
-            <div key={key} className="md-table chat-markdown-table-container">
-              <div className="md-table-scroll" dir="auto">{next()}</div>
-              <div className="md-actions md-table-actions" data-thread-find-ignore="true">
-                <CopyButton value={astToMarkdown(node)} label={english ? "Copy table as Markdown" : "复制表格为 Markdown"}
-                  caption="Markdown" />
-              </div>
-            </div>
-          );
-        case RuleType.footnoteReference: {
-          const name = `^${node.text.toLowerCase()}`;
-          const definition = refs?.[name];
-          if (!definition || state.inAnchor) return <Fragment key={key}>[^{node.text}]</Fragment>;
-          const number = notes.size + 1;
-          const note = notes.get(name) ?? { number, id: `${scope}-note-${number}`, body: definition.target, backlinks: [] };
-          notes.set(name, note);
-          const id = `${note.id}-ref-${note.backlinks.length + 1}`;
-          note.backlinks.push(id);
-          return (
-            <sup key={key} className="md-note-ref" data-thread-find-ignore="true">
-              <FragmentLink id={id} target={note.id} label={english ? `Footnote ${note.number}` : `脚注 ${note.number}`}>
-                {note.number}
-              </FragmentLink>
-            </sup>
-          );
-        }
-        case RuleType.htmlBlock:
-        case RuleType.htmlSelfClosing: {
-          if (node.tag === "img" && typeof node.attrs?.src === "string") {
-            return <MarkdownImage key={key} doc={doc} src={node.attrs.src} alt={String(node.attrs.alt ?? "")}
-              width={Number(node.attrs.width) || undefined} height={Number(node.attrs.height) || undefined} linked={state.inAnchor} />;
-          }
-          return null;
-        }
-        case RuleType.htmlComment:
-          return null;
-        default:
-          return next();
+  const refs = new Map<string, string>();
+  const counts = new Map<string, number>();
+  for (const { node } of blocks) {
+    visit(node, "element", el => {
+      if (/^h[1-6]$/.test(el.tagName)) {
+        const base = headingSlug(plain(el));
+        let slug = base, i = 0;
+        while (slugs.has(slug)) slug = base + "-" + ++i;
+        slugs.add(slug);
+        headings.set(el, headingId(slug));
       }
-    },
-  };
-
-  // Render definitions separately so the library cannot emit unscoped footnote IDs.
-  const body = astToJSX(ast.filter((node) => !isDefinition(node)), options);
-  if (!notes.size) {
-    // Keep the document children in the same position when a late definition adds a footer.
-    return <>{body}{null}</>;
-  }
-
-  const linkRefs = Object.fromEntries(Object.entries(refs ?? {}).filter(([name]) => !name.startsWith("^")));
-  const definitions = astToMarkdown({ type: RuleType.refCollection, refs: linkRefs });
-  const noteBodies = new Map<string, ReactNode>();
-  for (const note of notes.values()) {
-    const source = note.body.replace(/\n(?: {2,4}|\t)/g, "\n");
-    const noteAst = parseConversationMarkdown(`${source}\n\n${definitions}`, {
-      ...parserOptions,
-      slugify: (text) => `${note.id}-${headingSlug(text)}`,
+      if (el.properties.dataFootnoteRef != null) {
+        const target = String(el.properties.href).slice(1);
+        const id = scope + "-note-" + plain(el);
+        const count = (counts.get(id) ?? 0) + 1;
+        counts.set(id, count);
+        refs.set(target, id);
+        refs.set(String(el.properties.id), id + "-ref-" + count);
+      }
     });
-    noteBodies.set(note.id, astToJSX(noteAst.filter((node) => !isDefinition(node)), options));
   }
-  return (
-    <>
-      {body}
-      <section className="md-footnotes" aria-label={english ? "Footnotes" : "脚注"}>
-        <ol>
-          {[...notes.values()].map((note) => (
-            <li key={note.id} id={note.id} tabIndex={-1}>
-              {noteBodies.get(note.id)}
-              <span className="md-backlinks" data-thread-find-ignore="true">
-                {note.backlinks.map((id, backlink) => (
-                  <FragmentLink key={id} target={id}
-                    label={english ? `Back to reference ${backlink + 1}` : `返回引用 ${backlink + 1}`}>↩</FragmentLink>
-                ))}
-              </span>
-            </li>
-          ))}
-        </ol>
-      </section>
-    </>
-  );
+
+  function render(node: RootContent, key: number, source: MarkdownBlock["original"], linked = false): ReactNode {
+    if (node.type === "text") {
+      const value = node.value;
+      if ((!onOpenFile && !skillLinks) || linked) return value;
+      const files = onOpenFile || (skillLinks?.byPath.size && value.includes("SKILL.md"))
+        ? proseConversationFiles(value) : [];
+      const skills = skillLinks ? skillMentionRanges(value, skillLinks.names) : [];
+      if (!files.length && !skills.length) return value;
+      const tokens = [...files, ...skills.map(({ name, from, to }) => ({
+        index: from, label: value.slice(from, to), name,
+      }))].sort((a, b) => a.index - b.index);
+      let offset = 0;
+      const parts: ReactNode[] = [];
+      for (const token of tokens) {
+        const { index, label } = token;
+        if (index < offset) continue;
+        // A streamed word can still grow into a different path or line number.
+        if (index + label.length === value.length && stream?.endsWith(label)) continue;
+        parts.push(value.slice(offset, index),
+          "target" in token ? <Fragment key={index}>{linkedFile(token.target, label)}</Fragment>
+            : <ConversationSkillLink key={index} name={token.name} links={skillLinks!} />);
+        offset = index + label.length;
+      }
+      return <Fragment key={key}>{parts}{value.slice(offset)}</Fragment>;
+    }
+    if (node.type !== "element") return null;
+    const { tagName: tag, properties: props } = node;
+    const raw = source.get(node) ?? "";
+    const children = () => node.children.map((child, i) => render(child, i, source, linked || tag === "a"));
+    if (headings.has(node)) return createElement(tag, { key, id: headings.get(node), dir: "auto", tabIndex: -1 }, children());
+    switch (tag) {
+      case "pre": {
+        const { language, title, closed } = fenceInfo(raw);
+        const code = plain(node).replace(/\n$/, "");
+        const pending = !!stream && !closed && stream.trimEnd().endsWith(raw.trimEnd());
+        const fallback = <CodeBlock key={key} {...{ code, language, title, pending, onOpenFile, english }} />;
+        return language === "mermaid" && !pending
+          ? <Suspense key={key} fallback={fallback}><Mermaid code={code} fallback={fallback} /></Suspense> : fallback;
+      }
+      case "code": {
+        const value = plain(node);
+        const code = <code dir="ltr">{value}</code>;
+        const href = !linked && inlineCodeConversationUrl(value);
+        if (href) return <a key={key} href={href} target="_blank" rel="noreferrer noopener" className="md-inline-code-link">{code}</a>;
+        return <Fragment key={key}>{linked ? code : linkedFile(conversationFileTarget(value), code)}</Fragment>;
+      }
+      case "img": return <MarkdownImage key={key} doc={doc} linked={linked}
+        src={String(props.src ?? "")} alt={String(props.alt ?? "")} title={props.title?.toString()}
+        width={Number(props.width) || undefined} height={Number(props.height) || undefined} />;
+      case "a": {
+        const target = String(props.href ?? "");
+        const slug = target.startsWith("#") ? fragmentSlug(target.slice(1)) : "";
+        const note = refs.get(slug);
+        if (note && props.dataFootnoteRef != null) return <FragmentLink key={key} id={refs.get(String(props.id))}
+          target={note} label={english ? "Footnote " + plain(node) : "脚注 " + plain(node)}>{plain(node)}</FragmentLink>;
+        if (note && props.dataFootnoteBackref != null) {
+          const n = note.split("-").at(-1);
+          return <span key={key} className="md-backlinks" data-thread-find-ignore="true"><FragmentLink
+            target={note} label={english ? "Back to reference " + n : "返回引用 " + n}>↩</FragmentLink></span>;
+        }
+        if (slug && slugs.has(slug)) return <FragmentLink key={key} target={headingId(slug)}>{children()}</FragmentLink>;
+        const href = externalConversationUrl(target);
+        if (href) return <a key={key} title={props.title?.toString()} href={href} target="_blank" rel="noreferrer noopener">{children()}</a>;
+        return <Fragment key={key}>{linkedFile(conversationFileTarget(target, true), children())}</Fragment>;
+      }
+      case "section": return <section key={key} className="md-footnotes" aria-label={english ? "Footnotes" : "脚注"}>
+        {node.children.map((child, i) => child.type === "element" && child.tagName === "ol" && render(child, i, source))}
+      </section>;
+      case "sup": return <sup key={key} className="md-note-ref" data-thread-find-ignore="true">{children()}</sup>;
+      case "li": {
+        const id = refs.get(String(props.id));
+        if (!id) return <li key={key}>{children()}</li>;
+        // Move the backlinks out of the last paragraph so search/copy sees only the note.
+        const backlinks: Element[] = [];
+        const content = node.children.map((child, i) => {
+          if (child.type !== "element" || child.tagName !== "p") return render(child, i, source);
+          const index = child.children.findIndex(c => c.type === "element" && c.properties.dataFootnoteBackref != null);
+          if (index < 0) return render(child, i, source);
+          const body = child.children.slice(0, index);
+          const last = body.at(-1);
+          if (last?.type === "text") body[body.length-1] = {...last, value: last.value.trimEnd()};
+          for (const c of child.children.slice(index)) if (c.type === "element") backlinks.push(c);
+          return render({...child, children: body}, i, source);
+        });
+        return <li key={key} id={id} tabIndex={-1}>{content}{backlinks.map((a, i) => render(a, i, source))}</li>;
+      }
+      case "input": return <input key={key} className="md-task" type="checkbox" checked={!!props.checked} disabled data-thread-find-ignore="true"/>;
+      case "blockquote": {
+        const p = node.children.find(c => c.type === "element" && c.tagName === "p");
+        const first = p?.type === "element" && p.children[0];
+        const marker = first && first.type === "text" && /^\[!([A-Z]+)\](?:\n|$)/.exec(first.value);
+        if (!marker || !first || first.type !== "text" || !p || p.type !== "element") return <blockquote key={key} dir="auto">{children()}</blockquote>;
+        const label = alertLabels[marker[1]];
+        const body = render({...node, tagName: "div", children: node.children.map(c => c === p
+          ? {...p, children: [{...first, value: first.value.slice(marker[0].length)}, ...p.children.slice(1)]} : c)}, 0, source);
+        return label ? <aside key={key} className="md-alert" role="note" data-alert={marker[1].toLowerCase()} dir="auto">
+          <header data-thread-find-ignore="true">{label[english ? 0 : 1]}</header>{body}</aside>
+          : <blockquote key={key}><p>{marker[0].trim()}</p>{body}</blockquote>;
+      }
+      case "table":
+        return <div key={key} className="md-table chat-markdown-table-container">
+          <div className="md-table-scroll" dir="auto"><table>{children()}</table></div>
+          <div className="md-actions md-table-actions" data-thread-find-ignore="true">
+            <CopyButton value={copyTable(node, raw)} label={english ? "Copy table as Markdown" : "复制表格为 Markdown"} caption="Markdown" />
+          </div>
+        </div>;
+      case "th": case "td": return createElement(tag, {key, scope: tag === "th" ? "col" : undefined, align: props.align}, children());
+      case "details": return <details key={key} open={!!props.open}>{children()}</details>;
+      case "br": case "hr": return createElement(tag, {key});
+      case "ol": return <ol key={key} start={Number(props.start) || undefined} dir="auto">{children()}</ol>;
+      case "span": // Only trusted KaTeX output can introduce spans after sanitizing.
+        return <Fragment key={key}>{toJsxRuntime(node, { jsx, jsxs, Fragment })}</Fragment>;
+      default: return createElement(tag, { key, dir: ["ul", "p"].includes(tag) ? "auto" : undefined }, children());
+    }
+  }
+  return blocks.map(({ node, original }, i) => render(node, i, original));
+}
+
+function copyTable(table: Element, raw: string) {
+  const start = table.position?.start.offset ?? 0;
+  const edits: [number, number, string][] = [];
+  visit(table, "element", el => {
+    if (el.tagName !== "a" || !el.position) return;
+    const a = el.position.start.offset! - start, b = el.position.end.offset! - start;
+    const text = plain(el);
+    if (raw.slice(a, b) === text && text === el.properties.href) edits.push([a,b,`[${text}](${text})`]);
+  });
+  for (const [a,b,md] of edits.reverse()) raw = raw.slice(0,a) + md + raw.slice(b);
+  return raw;
 }
 
 export const Markdown = memo(function Markdown({
@@ -464,19 +394,10 @@ export const Markdown = memo(function Markdown({
   const sessionId = useContext(DocumentSession);
   const doc = useMemo<MarkdownDocumentContext>(() => ({ mode: "chat", sessionId, onOpenFile, ...documentContext }),
     [documentContext, sessionId, onOpenFile]);
-  // Keep the full AST so a definition streamed later can resolve earlier references.
-  const ast = useMemo(
-    () => parseConversationMarkdown(text, { ...parserOptions, disableParsingRawHTML: doc.mode !== "artifact", optimizeForStreaming: streaming }),
-    [text, streaming, doc.mode],
-  );
-  const rendered = useMemo(
-    () => renderMarkdown(ast, scope, doc.onOpenFile, doc, streaming ? text : undefined, skillLinks),
-    [ast, doc, scope, streaming, text, skillLinks],
-  );
-
-  return (
-    <div className="md chat-markdown" data-streaming={streaming ? "" : undefined}>
-      {rendered}
-    </div>
-  );
+  const previous = useRef<DocumentRender | undefined>(undefined);
+  const result = useMemo(() => compileDocument(text, !!streaming, streaming ? previous.current : undefined), [text, streaming]);
+  useEffect(() => { previous.current = streaming ? result : undefined; }, [streaming, result]);
+  const rendered = useMemo(() => renderMarkdown(result.blocks, scope, doc, streaming ? text : undefined, skillLinks),
+    [result, scope, doc, streaming, text, skillLinks]);
+  return <div className="md chat-markdown" data-streaming={streaming ? "" : undefined}>{rendered}</div>;
 });

@@ -1,5 +1,6 @@
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
+import { compileDocument } from "../src/lib/markdown-document";
 import { Markdown } from "../src/components/Markdown";
 import { updatePreferences } from "../src/lib/preferences";
 import { collectThreadFindMatches } from "../src/lib/thread-find";
@@ -21,6 +22,7 @@ Object.defineProperty(navigator, "clipboard", {
 
 Object.assign(window, {
   markdownFixture: {
+    compileDocument,
     opened,
     clipboard,
     submissions: () => submissions,

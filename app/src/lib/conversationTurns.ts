@@ -1,4 +1,4 @@
-import { RuleType, type MarkdownToJSX } from "markdown-to-jsx/react";
+import type { Nodes } from "mdast";
 // @ts-expect-error This module is loaded directly by Node tests, which require the .ts extension.
 import { parseConversationMarkdown } from "./conversation-markdown.ts";
 import type { TimelineEntry } from "./timeline.ts";
@@ -13,12 +13,6 @@ export type ConversationTurn = {
 // Long messages stream in on every frame; bound the source before parsing.
 const rawSliceLimit = 8192;
 const previewLimit = 200;
-const previewParserOptions = {
-  disableParsingRawHTML: true,
-  disableFrontmatter: true,
-  forceBlock: true,
-  disableAutoLink: true,
-};
 const danglingStrong = /(^|[\s([{'"“‘])(\*\*|__|~~)(?=[\p{L}\p{N}])/gu;
 const danglingCode = /(^|[\s([{'"“‘])(`+)(?=\S)/g;
 const danglingLinkTarget = /(^|[\s([{'"“‘])(!?\[)([^\[\]]*)\]\([^)]*$/g;
@@ -34,71 +28,19 @@ function cleanProseText(text: string): string {
     .replace(danglingCode, "$1");
 }
 
-function collectText(node: MarkdownToJSX.ASTNode, parts: string[]) {
+function collectText(node: Nodes, parts: string[]) {
   switch (node.type) {
-    case RuleType.text:
-      parts.push(cleanProseText(node.text));
-      return;
-    case RuleType.codeInline:
-      parts.push(node.text);
-      return;
-    case RuleType.codeBlock:
-      parts.push(node.text);
-      parts.push("\n");
-      return;
-    case RuleType.textFormatted:
-    case RuleType.link:
-      for (const child of node.children) collectText(child, parts);
-      return;
-    case RuleType.paragraph:
-    case RuleType.heading:
-    case RuleType.blockQuote:
-      for (const child of node.children) collectText(child, parts);
-      parts.push("\n");
-      return;
-    case RuleType.orderedList:
-    case RuleType.unorderedList:
-      for (const item of node.items) {
-        for (const child of item) collectText(child, parts);
-        parts.push("\n");
-      }
-      return;
-    case RuleType.table:
-      for (const cell of node.header) {
-        for (const child of cell) collectText(child, parts);
-        parts.push(" ");
-      }
-      parts.push("\n");
-      for (const row of node.cells) {
-        for (const cell of row) {
-          for (const child of cell) collectText(child, parts);
-          parts.push(" ");
-        }
-        parts.push("\n");
-      }
-      return;
-    case RuleType.image:
-      // Alt text only: previews must not expose or load external image URLs.
-      if (node.alt) parts.push(node.alt);
-      return;
-    case RuleType.breakLine:
-    case RuleType.breakThematic:
-      parts.push("\n");
-      return;
-    case RuleType.htmlBlock:
-      for (const child of node.children ?? []) collectText(child, parts);
-      return;
-    case RuleType.gfmTask:
-    case RuleType.footnote:
-    case RuleType.footnoteReference:
-    case RuleType.frontmatter:
-    case RuleType.htmlComment:
-    case RuleType.htmlSelfClosing:
-    case RuleType.ref:
-    case RuleType.refCollection:
-      return;
-    default:
-      return;
+    case "definition": case "footnoteDefinition": case "html": return;
+    case "text": parts.push(cleanProseText(node.value)); return;
+    case "inlineCode": case "inlineMath": parts.push(node.value); return;
+    case "code": case "math": parts.push(node.value, "\n"); return;
+    case "image": case "imageReference": parts.push(node.alt ?? ""); return;
+    case "break": case "thematicBreak": parts.push("\n"); return;
+  }
+  if ("children" in node) {
+    for (const child of node.children) collectText(child, parts);
+    if (node.type === "tableCell") parts.push(" ");
+    if (["paragraph", "heading", "listItem", "tableRow"].includes(node.type)) parts.push("\n");
   }
 }
 
@@ -115,7 +57,7 @@ function markdownPreview(text: string | undefined): string {
   const slice = text.slice(0, rawSliceLimit);
   if (!slice.trim()) return "";
   const parts: string[] = [];
-  for (const node of parseConversationMarkdown(slice, previewParserOptions)) {
+  for (const node of parseConversationMarkdown(slice).children) {
     collectText(node, parts);
   }
   return finishPreview(parts.join(""));

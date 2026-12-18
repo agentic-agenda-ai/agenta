@@ -70,6 +70,23 @@ async function run() {
     await win.loadFile(join(outDir, "index.html"), { hash: "/conversation/fixture" });
     await until(() => !!window.markdownFixture);
 
+    await check("renders safe details, KaTeX and isolated Mermaid diagrams", async () => {
+      await render(lines(
+        "<details open><summary>Chart</summary>Safe<br>H<sub>2</sub>O</details>", "",
+        "$x^2$", "", "$$", "\\sum_{k=1}^n k", "$$", "",
+        "```mermaid", "flowchart LR", "A --> B", "```", "",
+        "<script>window.unsafe=true</script>", "", "<iframe src='file:///etc/passwd'></iframe>", "",
+        "<img src='javascript:alert(1)' onerror='window.unsafe=true'>",
+      ));
+      assert.equal(await text("details[open] summary"), "Chart");
+      assert.equal(await text("details sub"), "2");
+      assert.equal(await page(() => document.querySelectorAll(".katex").length), 2);
+      assert.equal(await page(() => document.querySelectorAll(".katex-display").length), 1);
+      await until(() => { const i = document.querySelector(".md-mermaid img"); return i?.complete && i.naturalWidth > 0; });
+      assert.equal(await page(() => document.querySelector("#first script, iframe, [onerror], [src^='javascript:']") !== null || !!window.unsafe), false);
+      assert.deepEqual(requests, []);
+    });
+
     await check("fragments target the right Unicode or duplicate heading in the current message", async () => {
       const source = lines("# 概要", "", "# 概要", "", "[Jump](#%E6%A6%82%E8%A6%81-1) · [Missing](#missing)");
       await render(source, { second: source });
@@ -182,6 +199,17 @@ async function run() {
           document.execCommand = window.savedExecCommand;
         });
       }
+    });
+
+    await check("incremental parsing reuses closed blocks without splitting quotes or fences", async () => {
+      assert.deepEqual(await page(() => {
+        const { compileDocument } = window.markdownFixture;
+        const a = compileDocument("First\n\n> quoted\n>\n> text\n\n```ts\nconst n", true);
+        const b = compileDocument(a.text + " = 1;\n\n```", true, a);
+        const c = compileDocument("Different", true, b);
+        return [a.blocks.length, b.blocks.length, a.blocks[0] === b.blocks[0],
+          a.blocks[1] === b.blocks[1], a.blocks[2] === b.blocks[2], c.blocks.length];
+      }), [3, 3, true, true, false, 1]);
     });
 
     await check("streamed code waits for a valid closer and keeps the existing frame", async () => {
