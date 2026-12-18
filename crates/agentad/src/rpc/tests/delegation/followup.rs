@@ -455,6 +455,9 @@ async fn an_empty_reused_round_cannot_notify_or_adopt_the_previous_reply() {
     // Reproduce the window after a handoff completed without assistant text.
     let mut member = state.store.get_session(&id).await.unwrap().unwrap();
     let mut previous = member.assignment.as_deref().unwrap().clone();
+    let mut prior_turn = SessionEvent::new(&id, 0, SessionEventKind::TurnStarted)
+        .data(json!({"turn":{"id":"earlier"}}));
+    state.store.append_event(&mut prior_turn).await.unwrap();
     previous.accepted_at = Some(chrono::Utc::now());
     member.assignment_history.push(previous);
     let work = member.assignment.as_mut().unwrap();
@@ -464,7 +467,15 @@ async fn an_empty_reused_round_cannot_notify_or_adopt_the_previous_reply() {
             .await
             .unwrap(),
     );
-    for after in [work.reply_after_seq, None] {
+    let mut current_turn = SessionEvent::new(&id, 0, SessionEventKind::TurnStarted)
+        .data(json!({"turn":{"id":"current"}}));
+    state.store.append_event(&mut current_turn).await.unwrap();
+    let mut late = SessionEvent::new(&id, 0, SessionEventKind::AssistantMessage)
+        .data(json!({"turnId":"earlier","delivery":"async","midTurnAsync":true}));
+    late.text = Some("Late conclusion from previous assignment".into());
+    state.store.append_event(&mut late).await.unwrap();
+    let boundary = work.reply_after_seq;
+    for after in [boundary, None] {
         member.assignment.as_mut().unwrap().reply_after_seq = after;
         state.store.save_session(&member).await.unwrap();
         let list = dispatch(
@@ -487,6 +498,26 @@ async fn an_empty_reused_round_cannot_notify_or_adopt_the_previous_reply() {
     }
     assert!(deliver_next_for_test(&state).await.unwrap());
     assert_eq!(delegation_followups(&state, &leader.id).await, 0);
+    // A late item cannot mask a valid answer from the current assignment either.
+    member.assignment.as_mut().unwrap().reply_after_seq = boundary;
+    state.store.save_session(&member).await.unwrap();
+    let mut answer = SessionEvent::new(&id, 0, SessionEventKind::AssistantMessage)
+        .data(json!({"turnId":"current"}));
+    answer.text = Some("Current result".into());
+    state.store.append_event(&mut answer).await.unwrap();
+    late.id = new_id();
+    state.store.append_event(&mut late).await.unwrap();
+    let detail = dispatch(
+        &state,
+        "delegation.query",
+        Some(json!({
+            "sessionId":leader.id,"assignmentId":id
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(detail["items"][0]["lastReplySeq"], answer.seq);
+    assert_eq!(detail["items"][0]["lastMessage"], "Current result");
     consumer.abort();
     cleanup(state).await;
 }

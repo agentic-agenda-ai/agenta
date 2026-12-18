@@ -335,10 +335,22 @@ async fn reply_page(
 ) -> Result<ReplyPage> {
     // Steer and accept hold the daemon's session lock. Avoid loading every
     // token from the transcript, and don't report a conclusion that was undone.
+    // A delayed item from a previous assignment gets a fresh seq. If the
+    // provider identifies its turn, that turn must also belong to this handoff.
     let row: Option<(String, i64, Option<String>)> = sqlx::query_as(
         "SELECT json_extract(e.data, '$.text'), e.seq, json_extract(e.data, '$.createdAt') FROM session_events e
-         WHERE e.session_id=? AND e.seq>? AND json_extract(e.data, '$.kind')='assistant_message'
+         WHERE e.session_id=?1 AND e.seq>?2 AND json_extract(e.data, '$.kind')='assistant_message'
            AND trim(json_extract(e.data, '$.text'), char(9,10,13,32)) != ''
+           AND ((?2 = 0 AND ?3 IS NULL)
+                OR (json_extract(e.data, '$.data.turnId') IS NULL
+                    AND COALESCE(json_extract(e.data, '$.data.midTurnAsync'),0) = 0)
+                OR EXISTS (
+                  SELECT 1 FROM session_events t
+                  WHERE t.session_id=e.session_id AND t.seq>?2 AND t.seq<e.seq
+                    AND json_extract(t.data, '$.kind')='turn_started'
+                    AND COALESCE(json_extract(t.data, '$.data.turn.id'),json_extract(t.data, '$.data.turnId'))
+                        = json_extract(e.data, '$.data.turnId')
+                    AND (?3 IS NULL OR julianday(t.created_at)>julianday(?3))))
            AND NOT EXISTS (
              SELECT 1 FROM session_events m WHERE m.session_id=e.session_id AND m.seq>e.seq
                AND json_extract(m.data, '$.data.historyRewind.afterSeq') < e.seq
@@ -347,6 +359,7 @@ async fn reply_page(
     )
     .bind(session_id)
     .bind(boundary.seq)
+    .bind(boundary.previous_close.map(|at| at.to_rfc3339()))
     .fetch_optional(store.pool())
     .await?;
     let Some((text, seq, at)) = row else {
