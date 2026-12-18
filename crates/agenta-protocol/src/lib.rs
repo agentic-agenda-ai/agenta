@@ -2216,6 +2216,39 @@ pub enum DelegationSteerStatus {
     Paused,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum DelegationScope {
+    #[default]
+    Open,
+    Recent,
+    All,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct DelegationCounts {
+    pub open: u32,
+    pub accepted: u32,
+    pub cancelled: u32,
+    pub taken_over: u32,
+    pub legacy_open: u32,
+    pub legacy_closed: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct DelegationListResult {
+    pub scope: DelegationScope,
+    pub items: Vec<Delegation>,
+    pub counts: DelegationCounts,
+    pub hidden_closed: u32,
+    pub has_more_closed: bool,
+}
+
 /// A member session on a shared Todo, or a legacy child Todo without assignment metadata.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -2240,6 +2273,12 @@ pub struct Delegation {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub last_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub last_reply_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable, type = "number | null")]
+    pub last_reply_seq: Option<i64>,
     /// More text from the same reply is available via a targeted check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
@@ -2398,7 +2437,7 @@ pub struct DelegateParams {
 #[ts(export, rename_all = "camelCase")]
 pub struct CheckDelegationsParams {
     pub session_id: Id,
-    /// Member session ID or legacy child Todo ID. Omit to list all assignments.
+    /// Member session ID or legacy child Todo ID. Omit to list assignments in scope.
     #[serde(default, alias = "todoId")]
     #[ts(optional = nullable)]
     pub assignment_id: Option<Id>,
@@ -2406,6 +2445,13 @@ pub struct CheckDelegationsParams {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub message_offset: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub scope: Option<DelegationScope>,
+    /// Maximum closed items in recent or all, never limits open work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub limit: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
