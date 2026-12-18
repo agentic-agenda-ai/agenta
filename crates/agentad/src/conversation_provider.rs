@@ -352,6 +352,7 @@ pub(crate) async fn conversation_catalog(
     if let Some(override_runtime) = params.runtime_override {
         if override_runtime != scope.agent.runtime {
             scope.agent.runtime = override_runtime;
+            scope.agent.dsh_permission_mode = None;
             scope.agent.model.clear();
         }
     }
@@ -680,7 +681,8 @@ pub(crate) fn strip_launch_mode_options(
     let filtered: Vec<_> = options
         .unwrap_or_default()
         .into_iter()
-        .filter(|selection| selection.value != NATIVE_FULL_ACCESS)
+        .filter(|selection| selection.value != NATIVE_FULL_ACCESS
+            && !(selection.config_id == acp::DSH_LAUNCH_PERMISSION && selection.value == "danger-full-access"))
         .collect();
     (!filtered.is_empty()).then_some(filtered)
 }
@@ -711,6 +713,17 @@ pub(crate) fn validate_initial_acp_options(
     let Some(options) = options else {
         return Ok(());
     };
+    if let Some(selection) = options.iter().find(|s| s.config_id == acp::DSH_LAUNCH_PERMISSION) {
+        if agent.runtime != RuntimeKind::Dsh || shared || !acp::is_dsh_preset(&selection.value) {
+            return Err(invalid_params("无效的 DeepSeek Harness 会话启动权限"));
+        }
+        if options.iter().filter(|s| looks_like_other_mode(s)).count() != 1 {
+            return Err(invalid_params("DeepSeek Harness 只能选择一种启动权限"));
+        }
+        if !acp::mode_allowed(&selection.value, &agent.permissions) {
+            return Err(conflict("当前 Agent 或小组权限不允许此 DeepSeek Harness 权限模式"));
+        }
+    }
     let launch_selections: Vec<_> = options
         .iter()
         .filter(|selection| selection.value == NATIVE_FULL_ACCESS)
@@ -823,19 +836,6 @@ fn option_has_choice(option: &Value, value: &str) -> bool {
             .iter()
             .any(|choice| choice["value"].as_str() == Some(value))
     })
-}
-
-fn acp_mode_allowed(value: &str, permissions: &AgentPermissions) -> bool {
-    match normalized_mode_value(value).as_str() {
-        "acceptedits" | "autoacceptedits" => permissions.can_write,
-        "auto" | "approveforme" | "fullaccess" | "nativefullaccess"
-        | "dangerouslyskippermissions" | "bypasspermissions" => {
-            permissions.can_write && permissions.can_run_commands && permissions.can_network
-        }
-        // Native ACP mode values are passed through as reported. Unknown
-        // provider modes still rely on the runtime's action-level approvals.
-        _ => true,
-    }
 }
 
 async fn effective_acp_permissions(
@@ -1084,7 +1084,7 @@ async fn validate_antigravity_switch_state(
         if !has_authorized_launch_mode(session.acp_options.as_deref()) {
             return Err(conflict("当前会话没有合法的启动型完全访问，无法退出"));
         }
-        if !acp_mode_allowed(target_mode, &permissions) {
+        if !acp::mode_allowed(target_mode, &permissions) {
             return Err(conflict("当前 Agent 或小组权限不允许所选权限模式"));
         }
     }
@@ -1220,6 +1220,9 @@ pub(crate) async fn configure_acp_option(
     params: ConfigureAcpOptionParams,
 ) -> Result<Session, RpcError> {
     let state = state.clone();
+    if params.config_id == acp::DSH_LAUNCH_PERMISSION {
+        return Err(conflict("DeepSeek Harness 的启动权限仅能在新建会话时选择"));
+    }
     // A disconnected caller should not leave the provider and stored selection out of sync.
     tokio::spawn(async move {
         let _option_update = state.acp_model_updates.lock().await;
@@ -1301,7 +1304,7 @@ pub(crate) async fn configure_acp_option(
                 }
             }
             let permissions = effective_acp_permissions(&state, &previous).await?;
-            if !acp_mode_allowed(&params.value, &permissions) {
+            if !acp::mode_allowed(&params.value, &permissions) {
                 return Err(conflict("当前 Agent 或小组权限不允许所选权限模式"));
             }
         }
@@ -1327,7 +1330,7 @@ pub(crate) async fn configure_acp_option(
             }
             if is_mode {
                 let permissions = effective_acp_permissions(&state, &previous).await?;
-                if !acp_mode_allowed(&params.value, &permissions) {
+                if !acp::mode_allowed(&params.value, &permissions) {
                     return Err(conflict("当前 Agent 或小组权限不允许所选权限模式"));
                 }
             }
@@ -1411,6 +1414,32 @@ mod tests {
     use super::*;
     use agenta_core::service;
     use agenta_protocol::Effort;
+
+    #[test]
+    fn dsh_launch_options_respect_runtime_scope_permissions_and_history() {
+        let mut agent = service::default_agent(RuntimeKind::Dsh, "base", Effort::Medium, "DSH");
+        agent.permissions.can_network = true;
+        agent.permissions.can_write = true;
+        agent.permissions.can_run_commands = true;
+        let preset = |value: &str| AcpOptionSelection {
+            config_id: acp::DSH_LAUNCH_PERMISSION.into(),
+            value: value.into(),
+        };
+        let full = [preset("danger-full-access")];
+        assert!(validate_initial_acp_options(&agent, false, Some(&full)).is_ok());
+        assert!(validate_initial_acp_options(&agent, true, Some(&full)).is_err());
+        assert!(validate_initial_acp_options(&agent, false, Some(&[preset("full-access")])).is_err());
+        let duplicate = [preset("read-only"), preset("danger-full-access")];
+        assert!(validate_initial_acp_options(&agent, false, Some(&duplicate)).is_err());
+        assert!(strip_launch_mode_options(Some(full.to_vec())).is_none());
+        agent.permissions.can_network = false;
+        assert!(validate_initial_acp_options(&agent, false, Some(&full)).is_err());
+        agent.permissions.can_write = false;
+        assert!(validate_initial_acp_options(&agent, false, Some(&[preset("workspace-write")])).is_err());
+        assert!(validate_initial_acp_options(&agent, false, Some(&[preset("read-only")])).is_ok());
+        agent.runtime = RuntimeKind::Antigravity;
+        assert!(validate_initial_acp_options(&agent, false, Some(&[preset("read-only")])).is_err());
+    }
 
     #[tokio::test]
     async fn todo_probe_checks_out_the_selected_base_without_mutating_source() -> Result<()> {

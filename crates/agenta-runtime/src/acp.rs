@@ -8,7 +8,11 @@
 
 mod agenta_tools;
 mod context;
+mod dsh_permissions;
 mod permissions;
+
+pub use dsh_permissions::{is_dsh_preset, DSH_LAUNCH_PERMISSION};
+pub use permissions::mode_allowed;
 
 use crate::elicitation;
 use crate::manager::{
@@ -1384,7 +1388,9 @@ impl AcpComposerState {
             || current_model.is_some()
             || current_mode.is_some();
         if let Some(options) = config_options {
-            self.config_options = options;
+            self.config_options = options.into_iter()
+                .filter(|option| option["id"] != DSH_LAUNCH_PERMISSION)
+                .collect();
         }
         if let Some(model) = legacy_model {
             self.legacy_model = Some(model);
@@ -4442,22 +4448,22 @@ fn initial_prompt(ctx: &RuntimeContext) -> Option<String> {
 }
 
 pub async fn run_dsh(
-    ctx: RuntimeContext,
+    mut ctx: RuntimeContext,
     cmd_rx: mpsc::Receiver<RuntimeCommand>,
     tx: RuntimeEvents,
 ) -> Result<()> {
     let mut launch = dsh_descriptor(&ctx.agenta_home, Some(&ctx.agent.id), &ctx.runtime_env).await?;
-    if !ctx.agent.skill_isolation {
-        return run(ctx, cmd_rx, tx, launch).await;
-    }
     let skills = ctx.agenta_home.join("runtimes/dsh-sessions").join(format!(
         "{}-{}",
         ctx.session_id,
         uuid::Uuid::new_v4()
     ));
     let result = async {
-        add_dsh_skill_patch(&ctx, &mut launch, skills.clone()).await?;
-        run(ctx, cmd_rx, tx, launch).await
+        if ctx.agent.skill_isolation {
+            add_dsh_skill_patch(&ctx, &mut launch, skills.clone()).await?;
+        }
+        let preset = dsh_permissions::prepare(&mut ctx, &mut launch, &skills).await?;
+        run_inner(ctx, cmd_rx, tx, launch, preset).await
     }
     .await;
     if let Err(error) = tokio::fs::remove_dir_all(&skills).await {
@@ -4667,11 +4673,21 @@ pub async fn conversation_catalog(
     let configured_model = composer
         .model()
         .and_then(|option| choose_option(option, &ctx.agent.model));
+    let dsh_selector = if runtime == RuntimeKind::Dsh && composer.mode().is_none()
+        && dsh_permissions::profile(&launch).await.is_some()
+    {
+        Some(dsh_permissions::selector(&launch, ctx).await)
+    } else {
+        None
+    };
     let mut data = composer.data;
     data.entry("modelChoices").or_insert_with(|| json!([]));
     data.entry("modelChoiceId").or_insert(Value::Null);
     data.entry("options").or_insert_with(|| json!([]));
     data.entry("commands").or_insert(Value::Null);
+    if let (Some(selector), Some(options)) = (dsh_selector, data["options"].as_array_mut()) {
+        options.push(selector);
+    }
     let offer_native_full_access =
         antigravity_native_full_access_supported(&launch, native, ctx).await;
     permissions::catalog_mode_choices(
@@ -4698,10 +4714,20 @@ pub async fn conversation_catalog(
 }
 
 pub async fn run(
+    ctx: RuntimeContext,
+    cmd_rx: mpsc::Receiver<RuntimeCommand>,
+    tx: RuntimeEvents,
+    launch: AcpLaunch,
+) -> Result<()> {
+    run_inner(ctx, cmd_rx, tx, launch, None).await
+}
+
+async fn run_inner(
     mut ctx: RuntimeContext,
     mut cmd_rx: mpsc::Receiver<RuntimeCommand>,
     tx: RuntimeEvents,
     launch: AcpLaunch,
+    dsh_preset: Option<String>,
 ) -> Result<()> {
     let session_id = ctx.session_id.clone();
     let native_full_access = ctx.agent.runtime == RuntimeKind::Antigravity
@@ -4710,7 +4736,7 @@ pub async fn run(
             .iter()
             .any(|arg| arg == permissions::NATIVE_FULL_ACCESS_FLAG);
     let resume_required = native_resume_required(
-        tx.requires_resume(),
+        tx.requires_resume() || (dsh_preset.is_some() && ctx.resume_session_id.is_some()),
         ctx.resume_session_id.as_deref(),
         native_full_access,
         &ctx.acp_options,
@@ -4911,7 +4937,15 @@ pub async fn run(
     client.capabilities = capabilities;
     configure_session(&mut client, &mut msg_rx, &tx, &ctx).await?;
 
-    emit(&tx, native_session_event(&session_id, &acp_session_id));
+    let mut native = native_session_event(&session_id, &acp_session_id);
+    if let Some(value) = dsh_preset.filter(|_| !resumed && client.composer.mode().is_none()) {
+        // Persist the launch selection with the new native id, never on resume.
+        native.data.as_mut().unwrap()["composer"] = json!({
+            "permissionModeConfigId": DSH_LAUNCH_PERMISSION,
+            "permissionMode": value,
+        });
+    }
+    emit(&tx, native);
 
     if ctx.send_initial_prompt {
         emit(&tx, status_event(&session_id, SessionStatus::Running));
@@ -5293,6 +5327,7 @@ mod tests {
     use super::*;
     use agenta_protocol::{AntigravityPermissionMode, DshPermissionMode};
     mod antigravity;
+    mod dsh;
     mod eof;
     mod idle;
     mod turns;

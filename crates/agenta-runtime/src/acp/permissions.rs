@@ -16,7 +16,7 @@ pub(super) fn all_permissions_granted(permissions: &AgentPermissions) -> bool {
 
 /// Native ACP mode values are passed through as reported. Only modes whose
 /// semantics we know can exceed the Agent's permission ceiling.
-pub(super) fn mode_allowed(value: &str, permissions: &AgentPermissions) -> bool {
+pub fn mode_allowed(value: &str, permissions: &AgentPermissions) -> bool {
     let normalized: String = value
         .chars()
         .filter(|ch| ch.is_ascii_alphanumeric())
@@ -24,9 +24,9 @@ pub(super) fn mode_allowed(value: &str, permissions: &AgentPermissions) -> bool 
         .collect();
     match normalized.as_str() {
         // Edit-only auto approval, including Codex-style synonyms.
-        "acceptedits" | "autoacceptedits" => permissions.can_write,
+        "acceptedits" | "autoacceptedits" | "workspacewrite" => permissions.can_write,
         // Modes that can approve commands, edits, and network access.
-        "auto" | "approveforme" | "fullaccess" | "nativefullaccess"
+        "auto" | "approveforme" | "fullaccess" | "nativefullaccess" | "dangerfullaccess"
         | "dangerouslyskippermissions" | "bypasspermissions" => all_permissions_granted(permissions),
         // Supervised, read-only, and unknown provider modes stay bounded by
         // the runtime's action-level approvals.
