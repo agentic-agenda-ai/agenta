@@ -521,7 +521,7 @@ function FollowupWaitingBanner({
           </ComposerBanner.Icon>
           <ComposerBanner.Content className="composer-followup-content">
             <span className="composer-followup-title">{formatFollowupCountdown(followup.nextRunAt, nowMs)}</span>
-            {followup.prompt.trim() ? (
+            {followup.prompt?.trim() ? (
               <span className="composer-followup-prompt" title={followup.prompt}>
                 {followup.prompt.trim().replace(/\s+/g, " ")}
               </span>

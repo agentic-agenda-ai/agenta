@@ -233,14 +233,16 @@ export function todoNextSteps(
   const latest = new Map<string, Session>();
   const recovery = new Map<string, Session>();
   const primary = new Map<string, Session>();
+  // Closure and its side effects arrive in separate broadcasts.
+  const closed = new Set(sessions.filter(isClosedAssignment).map(s => s.id));
   for (const action of actions) {
-    if (!action.todoId || action.status !== "pending") continue;
+    if (!action.todoId || action.status !== "pending" || closed.has(action.sessionId)) continue;
     const previous = requests.get(action.todoId);
     if (!previous || compareTodoRequests(action, previous) < 0) requests.set(action.todoId, action);
   }
   for (const routine of routines) {
     const todo = routine.todoId ? byId.get(routine.todoId) : undefined;
-    if (!todo || !isScheduledTodoFollowup(todo, routine)) continue;
+    if (!todo || (routine.originSessionId && closed.has(routine.originSessionId)) || !isScheduledTodoFollowup(todo, routine)) continue;
     const previous = followups.get(todo.id);
     if (!previous || Date.parse(routine.nextRunAt) < Date.parse(previous.nextRunAt)) {
       followups.set(todo.id, routine);
@@ -278,7 +280,7 @@ export function todoNextSteps(
     const mainSession = primary.get(todo.id);
     const outcome = mainSession && sessionTurnOutcome(mainSession);
     const outcomeStep = mainSession && outcome ? { kind: outcome, sessionId: mainSession.id } : undefined;
-    if (runtime?.pendingApproval) {
+    if (runtime?.pendingApproval && !closed.has(runtime.id)) {
       steps.set(todo.id, {
         kind: "approval",
         title: runtime.pendingApproval.title,

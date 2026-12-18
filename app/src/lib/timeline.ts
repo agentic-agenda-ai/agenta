@@ -1022,7 +1022,7 @@ function describeAgentaTool(tool: ToolEntry, label: string, assignments: Map<str
   switch (tool.name) {
     case "agenta/delegate":
     case "agenta/check_delegations": {
-      const created = tool.name === "agenta/delegate" ? receipt.match(/^已为 (.+?) 创建分工。.*(?:\r?\n|$)/) : null;
+      const created = tool.name === "agenta/delegate" ? receipt.match(/^(?:已替换旧分工 [^。]+，旧分工已取消。)?已为 (.+?) 创建分工。.*(?:\r?\n|$)/) : null;
       const list = created ? receipt.slice(created[0].length) : receipt;
       const rows = list.startsWith("- [") ? [...list.matchAll(assignmentHeader)] : [];
       for (const [, title, agent, key] of rows) {

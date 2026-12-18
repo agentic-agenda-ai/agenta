@@ -466,13 +466,14 @@ test("cancelled assignments stay out of Todo steps and follow-ups", () => {
       cancelledAt: date, cancelReason: "不再需要",
     },
   };
-  assert.equal(step(todo, [lead, cancelled]), undefined);
-  assert.equal(step(todo, [cancelled]), undefined);
+  assert.deepEqual(step(todo, [lead, cancelled]), step(todo, [lead]));
+  assert.deepEqual(step(todo, [cancelled]), step(todo));
   const needsMe = { ...todo, status: "needs_me", needsMeReason: "后台服务已重启，会话已中断，发消息可继续" };
   assert.deepEqual(step(needsMe, [{ ...cancelled, status: "interrupted" }]),
     { kind: "attention", reason: needsMe.needsMeReason });
   const nextRunAt = "2026-12-18T09:20:00Z";
   const bound = { ...reminder, originSessionId: cancelled.id, nextRunAt };
+  assert.deepEqual(step(todo, [lead, cancelled], new Map(), [], [bound]), step(todo, [lead]));
   assert.equal(todoSessionFollowupDetails(todo, [lead, cancelled], [bound]).size, 0);
   assert.deepEqual([...todoSessionFollowups(todo, [lead, cancelled], [bound]).keys()], []);
   const unbound = { ...reminder, nextRunAt };

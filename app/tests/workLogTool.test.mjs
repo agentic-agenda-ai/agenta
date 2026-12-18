@@ -709,7 +709,7 @@ test("cancellation, takeover and failed retry receipts map to explicit outcomes"
     "\n- [组长接管] 接管检查 · 设计员 · assignment_id=other";
   const [check] = buildTimeline([done("check_delegations", list)], "inline");
   assert.equal(check.title, "2 项分工");
-  const [follow] = buildTimeline([
+  const [, follow] = buildTimeline([
     done("check_delegations", list),
     start("accept_delegation", { assignment_id: assignment, note: "说明" }),
   ], "inline");

@@ -489,7 +489,7 @@ function installFixture() {
           if (params.resumeFailed && assigned.status === "failed") {
             Object.assign(assigned, {
               status: "running", turnId: "retry-turn", lastTurnOutcome: null,
-              unread: false, updatedAt: new Date().toISOString(),
+              unread: false, updatedAt: "2026-12-04T11:02:00Z",
             });
             fixture.pushEvent({ type: "sessionUpserted", session: { ...assigned } });
           }
@@ -1600,7 +1600,7 @@ async function run() {
       window.todoDetailFixture.scheduleSibling = () => {
         const nextRunAt = new Date(Date.now() + 3_600_000).toISOString();
         pushEvent({ type: "routineUpserted", routine: { id: "sibling-followup", todoId, groupId,
-          title: "继续独立检查", cadence: "once", enabled: true, nextRunAt, originSessionId: sibling.id } });
+          title: "继续独立检查", prompt: "继续独立检查", cadence: "once", enabled: true, nextRunAt, originSessionId: sibling.id } });
       };
       let siblingErrorSeq = 60;
       window.todoDetailFixture.updateSibling = (status, lastEventAt) => {
