@@ -57,6 +57,7 @@
   "源码": "Source",
   "复制源码": "Copy source",
   "HTML 视图": "HTML view",
+  "隔离预览可加载同目录资源": "Sandboxed preview can load assets from the document directory",
   "隔离预览仅加载内嵌资源": "Sandboxed preview only loads embedded resources",
   "HTML 文件过大，仅显示部分源码。": "This HTML file is too large to preview. Showing partial source only.",
   "技能视图": "Skill view",

@@ -1,3 +1,4 @@
+import { htmlPreviewUrl } from "../lib/html-preview";
 import { AssetEndpoint, MarkdownImage } from "./MarkdownImage";
 import {
   createContext,
@@ -1839,14 +1840,27 @@ const HTML_PREVIEW_PREFIX = `<!doctype html><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">`;
 
-function HtmlArtifactFrame({ content, title, visible }: { content: string; title: string; visible: boolean }) {
+function HtmlArtifactFrame({ content, title, visible, sessionId, path }: {
+  content: string; title: string; visible: boolean; sessionId: string; path?: string;
+}) {
+  const endpoint = useContext(AssetEndpoint);
+  const [url, setUrl] = useState<string>();
   // Restored background tabs and source links must not run scripts on mount.
   // Once visited, keep the document alive so switching views preserves inputs.
   const [started, setStarted] = useState(visible);
   useEffect(() => {
     if (visible) setStarted(true);
   }, [visible]);
-  if (!started) return null;
+  useEffect(() => {
+    if (!started || !endpoint || !path) return;
+    let alive = true;
+    void htmlPreviewUrl(endpoint, sessionId, path).then(
+      src => { if (alive) setUrl(src); }, () => { if (alive) setUrl(""); },
+    );
+    return () => { alive = false; };
+  }, [started, endpoint, sessionId, path]);
+  if (!started || (path && url === undefined)) return null;
+  if (path && !url) return <p role="status">{t("无法预览产物")}</p>;
   return (
     <iframe
       className="conversation-artifact-html"
@@ -1855,7 +1869,8 @@ function HtmlArtifactFrame({ content, title, visible }: { content: string; title
       sandbox="allow-scripts"
       referrerPolicy="no-referrer"
       allow="camera 'none'; microphone 'none'; geolocation 'none'; clipboard-read 'none'; clipboard-write 'none'"
-      srcDoc={HTML_PREVIEW_PREFIX + content}
+      src={path ? url : undefined}
+      srcDoc={path ? undefined : HTML_PREVIEW_PREFIX + content}
     />
   );
 }
@@ -1890,7 +1905,9 @@ export function ArtifactPreview({
   const html = isHtmlArtifact(artifact);
   const [sourceView, setSourceView] = useState(Boolean(line));
   useLayoutEffect(() => setSourceView(Boolean(line)), [path, line, column]);
-  const showPage = html && !sourceView && !preview?.truncated;
+  const framePath = html && endpoint && source === "workspace" ? path : undefined;
+  const sourceOnly = !framePath && !!preview?.truncated;
+  const showPage = html && !sourceView && !sourceOnly;
   const location = line ? [path, line, column].filter((part) => part != null).join(":") : path;
   const codeLanguage = format === "image" ? undefined : detectCodeLanguage(path);
   const lineCount =
@@ -1967,8 +1984,8 @@ export function ArtifactPreview({
           {html && preview ? (
             <>
               <div className="artifact-view-switch" role="group" aria-label={t("HTML 视图")}>
-                <button type="button" aria-label={t("预览")} aria-pressed={showPage} disabled={preview.truncated}
-                  title={t("隔离预览仅加载内嵌资源")} onClick={() => setSourceView(false)}>
+                <button type="button" aria-label={t("预览")} aria-pressed={showPage} disabled={sourceOnly}
+                  title={framePath ? t("隔离预览可加载同目录资源") : t("隔离预览仅加载内嵌资源")} onClick={() => setSourceView(false)}>
                   <EyeIcon aria-hidden="true" className="size-3.5" />{t("预览")}
                 </button>
                 <button type="button" aria-label={t("源码")} aria-pressed={!showPage} onClick={() => setSourceView(true)}>
@@ -2007,10 +2024,10 @@ export function ArtifactPreview({
           className="conversation-artifact-content"
           aria-busy={!streamedImage && !preview && !error && connection === "online"}
         >
-          {html && preview && !preview.truncated ? (
-            <HtmlArtifactFrame content={preview.content} title={artifact.title} visible={active && showPage} />
+          {html && preview && !sourceOnly ? (
+            <HtmlArtifactFrame key={JSON.stringify([sessionId, framePath, endpoint?.port])} path={framePath} sessionId={sessionId} content={preview.content} title={artifact.title} visible={active && showPage} />
           ) : null}
-          {html && preview?.truncated ? (
+          {html && !showPage && preview?.truncated ? (
             <p role="status">{t("HTML 文件过大，仅显示部分源码。")}</p>
           ) : null}
           {streamedImage ? (

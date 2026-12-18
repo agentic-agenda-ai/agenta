@@ -1,3 +1,4 @@
+const { isArtifactFrameNavigation, registerArtifactResources } = require("./artifact-frame.cjs");
 const {
   app,
   BrowserWindow,
@@ -295,11 +296,18 @@ function rendererPreferences() {
   };
 }
 
+function activeDaemonPort() {
+  return environment.remote ? environment.remote.tunnel?.port : agentPort;
+}
+
 function protectNavigation(window) {
-  // A sandboxed srcdoc can still navigate its own frame. Never let an
-  // artifact replace the offline document, including via a meta refresh.
+  registerArtifactResources(window.webContents.session, activeDaemonPort);
+  // Only the parent may mount a signed local report. Prevent script-driven
+  // frame navigation, including meta refreshes to the daemon or external sites.
   window.webContents.on("will-frame-navigate", (event) => {
-    if (!event.isMainFrame && event.url !== "about:srcdoc") event.preventDefault();
+    if (event.isMainFrame || event.url === "about:srcdoc") return;
+    if (isArtifactFrameNavigation(event, activeDaemonPort(), window.webContents.mainFrame)) return;
+    event.preventDefault();
   });
   window.webContents.on("will-navigate", (event, url) => {
     if (isDev && new URL(url).origin === new URL(devUrl).origin) return;
@@ -604,8 +612,7 @@ function flushDrafts(window) {
 
 ipcMain.handle("agenta:port", (event) => {
   if (!currentEnvironmentWindow(event)) return null;
-  const remote = environment.remote;
-  return remote ? remote.tunnel?.port ?? null : agentPort;
+  return activeDaemonPort() ?? null;
 });
 ipcMain.handle("agenta:token", (event) => currentEnvironmentWindow(event) && !environment.remote ? readAuthToken() : "");
 ipcMain.handle("agenta:environment", (event) => currentEnvironmentWindow(event) ? environment.status : null);
