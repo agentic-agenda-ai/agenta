@@ -1,6 +1,6 @@
 //! Derived, rebuildable event index. Explicit registrations and pins live here too.
 use crate::store::Store;
-use agenta_protocol::{ArtifactRole, ArtifactSource, SessionEvent};
+use agenta_protocol::{ArtifactRole, ArtifactSource, Session, SessionEvent};
 use anyhow::{ensure, Result};
 use chrono::{DateTime, Utc};
 use sqlx::Row;
@@ -91,17 +91,26 @@ impl Store {
     // already replayed this range, including a delete or rewind. Never replay it twice.
     pub async fn apply_artifacts(
         &self,
-        id: &str,
+        session: &Session,
         range: Option<(i64, i64)>,
         changes: &[ArtifactChange],
     ) -> Result<bool> {
         let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
-        let todo: Option<String> = sqlx::query_scalar(
-            "SELECT json_extract(data,'$.todoId') FROM entities WHERE kind='session' AND id=?",
+        let id = &session.id;
+        let (todo, root): (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT json_extract(data,'$.todoId'),json_extract(data,'$.worktreePath')
+             FROM entities WHERE kind='session' AND id=?",
         )
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
+        if session.worktree_path != root {
+            // A rewind committed a different checkout while files were resolved.
+            // Do not advance its cursor with observations from the old root.
+            ensure!(range.is_some(), "会话工作目录已变更");
+            tx.rollback().await?;
+            return Ok(false);
+        }
         if let Some((from, through)) = range {
             let applied = sqlx::query(
                 "INSERT INTO session_artifact_index_state(session_id,indexed_seq) VALUES(?,?)

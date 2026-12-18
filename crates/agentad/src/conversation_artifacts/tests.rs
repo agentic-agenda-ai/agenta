@@ -1150,9 +1150,17 @@ async fn restored_checkout_replays_registration_and_old_absolute_path() {
         fs::remove_file(original.join(name)).unwrap();
         fixture.write(&format!("restored/{name}"), "restored");
     }
+    let stale = session.clone();
     session.worktree_path = Some(fixture.0.join("restored").to_str().unwrap().to_owned());
     state.store.save_session(&session).await.unwrap();
     state.store.append_event(&mut marker).await.unwrap();
+    let range = state.store.artifact_range(&session.id).await.unwrap();
+    assert!(range.0 < range.1);
+    assert!(!state.store.apply_artifacts(&stale, Some(range), &[]).await.unwrap());
+    assert_eq!(state.store.artifact_range(&session.id).await.unwrap(), range);
+    // Simulate todo.artifacts continuing with a roster read before the restore.
+    let reloaded = registry::for_session(&state, stale, Vec::new()).await.unwrap();
+    assert_eq!(reloaded.len(), 2);
     let results = list().await.unwrap();
     assert_eq!(results[0]["title"], "主报告");
     assert_eq!(results[0]["role"], "deliverable");

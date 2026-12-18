@@ -146,18 +146,24 @@ fn changes_for(
     changes
 }
 
-async fn catch_up(state: &AppState, session: &Session) -> anyhow::Result<()> {
-    let id = &session.id;
-    // Bound the scan to the snapshot observed by this caller, even for a streaming session.
-    let (mut from, end) = state.store.artifact_range(id).await?;
-    if from >= end {
-        return Ok(());
-    }
-    let Some(root) = workspace_root(session) else {
-        return Ok(());
-    };
-    let start = session.created_at;
-    while from < end {
+async fn catch_up(state: &AppState, id: &str) -> anyhow::Result<Session> {
+    // Each replay operates on a bounded range, even for a streaming session.
+    let (mut from, mut end) = state.store.artifact_range(id).await?;
+    loop {
+        // Read the session *after* the watermark, not from a potentially old
+        // Todo roster snapshot. The transaction fences another concurrent restore.
+        let session = state
+            .store
+            .get_session(id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("会话不存在"))?;
+        if from >= end {
+            return Ok(session);
+        }
+        let Some(root) = workspace_root(&session) else {
+            return Ok(session);
+        };
+        let start = session.created_at;
         let mut events = state.store.artifact_events(id, from, end).await?;
         let rewind = events
             .iter()
@@ -214,7 +220,7 @@ async fn catch_up(state: &AppState, session: &Session) -> anyhow::Result<()> {
         .await?;
         if state
             .store
-            .apply_artifacts(id, Some((from, end)), &changes)
+            .apply_artifacts(&session, Some((from, end)), &changes)
             .await?
         {
             if !changes.is_empty() {
@@ -222,20 +228,19 @@ async fn catch_up(state: &AppState, session: &Session) -> anyhow::Result<()> {
                     session_id: id.clone(),
                 });
             }
-            break;
+            return Ok(session);
         }
-        from = state.store.artifact_range(id).await?.0;
+        (from, end) = state.store.artifact_range(id).await?;
     }
-    Ok(())
 }
 
 pub(crate) fn index_after_event(state: &AppState, session: &Session) {
     // Never hold session_updates while replaying an old session or doing file IO.
     let state = state.clone();
-    let session = session.clone();
+    let id = session.id.clone();
     tokio::spawn(async move {
-        if let Err(error) = catch_up(&state, &session).await {
-            tracing::warn!(%error,session_id=%session.id,"artifact replay deferred to next read");
+        if let Err(error) = catch_up(&state, &id).await {
+            tracing::warn!(%error,session_id=%id,"artifact replay deferred to next read");
         }
     });
 }
@@ -262,8 +267,7 @@ pub(crate) async fn register(
     path: &str,
     title: Option<String>,
 ) -> Result<ConversationArtifact, RpcError> {
-    let session = load_session(state, session_id).await?;
-    catch_up(state, &session).await.map_err(internal)?;
+    let session = catch_up(state, session_id).await.map_err(internal)?;
     let root = workspace_root(&session).ok_or_else(|| not_found("会话目录不可用"))?;
     let path = path.to_owned();
     let mut artifact = tokio::task::spawn_blocking(move || {
@@ -288,7 +292,7 @@ pub(crate) async fn register(
     state
         .store
         .apply_artifacts(
-            session_id,
+            &session,
             None,
             &[ArtifactChange::Seen(
                 seq,
@@ -373,12 +377,18 @@ pub(super) fn materialize(
     result
 }
 
-async fn for_session(
+pub(super) async fn for_session(
     state: &AppState,
     session: Session,
     legacy: Vec<WorkspaceArtifactReference>,
 ) -> Result<Vec<ConversationArtifact>, RpcError> {
-    catch_up(state, &session).await.map_err(internal)?;
+    let fresh = catch_up(state, &session.id).await.map_err(internal)?;
+    if fresh.todo_id != session.todo_id
+        || (fresh.status == SessionStatus::Archived && session.status != SessionStatus::Archived)
+    {
+        return Ok(Vec::new());
+    }
+    let session = fresh;
     let mut rows = state
         .store
         .indexed_artifacts(&session.id)
@@ -407,7 +417,7 @@ async fn for_session(
         if !additions.is_empty() {
             state
                 .store
-                .apply_artifacts(&session.id, None, &additions)
+                .apply_artifacts(&session, None, &additions)
                 .await
                 .map_err(internal)?;
         }

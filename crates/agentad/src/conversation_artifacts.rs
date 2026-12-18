@@ -742,9 +742,8 @@ fn native_artifacts(root: &Path) -> Vec<ConversationArtifact> {
 
 fn native_artifact(root: &Path, name: &str) -> Option<ConversationArtifact> {
     let metadata = native_metadata(root, name)?;
-    let updated_at = metadata
-        .updated_at
-        .or_else(|| Some(root.join(name).metadata().ok()?.modified().ok()?.into()))?;
+    let modified: DateTime<Utc> = root.join(name).metadata().ok()?.modified().ok()?.into();
+    let updated_at = metadata.updated_at.map_or(modified, |sidecar| sidecar.max(modified));
     let title = Path::new(name).file_stem()?.to_str()?.replace('_', " ");
     Some(ConversationArtifact {
         session_id: None,
