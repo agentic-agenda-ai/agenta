@@ -8,6 +8,7 @@ import "../src/styles.css";
 import "../src/theme.css";
 import "../src/components/conversation-files.css";
 import "../src/components/conversation-interaction.css";
+import "../src/components/session-transcript.css";
 
 const root = createRoot(document.getElementById("root")!);
 const opened: string[] = [];

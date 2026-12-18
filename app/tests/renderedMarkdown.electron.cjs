@@ -254,6 +254,57 @@ async function run() {
       assert.equal(await page(() => window.markdownFixture.opened.at(-1)), "/tmp/report.rs:12");
     });
 
+    await check("structural whitespace is removed recursively without joining inline words", async () => {
+      await render(lines(
+        "<details open>", "<summary>Report</summary>", "<strong>two</strong> <em>words</em>", "</details>", "",
+        "> First", ">", "> Second", "", "| A | B |", "|---|---|", "| 1 | 2 |", "", "Note[^1]", "", "[^1]: Body",
+      ));
+      assert.equal(await text("details"), "Reporttwo words");
+      assert.deepEqual(await page(() => {
+        const blocks = document.querySelectorAll("#first :is(details, blockquote, table, thead, tbody, tr, section, ol, li)");
+        return [...blocks].filter(el => [...el.childNodes].some(node =>
+          node.nodeType === Node.TEXT_NODE && /^\s+$/.test(node.data) && node.data.includes("\n")
+        )).map(el => el.tagName);
+      }), []);
+    });
+
+    await check("loose list markers align with paragraphs and nested bullets keep only authored breaks", async () => {
+      const source = lines("1. 首项", "", "   - 子项", "     手动换行", "     - **强调** *斜体*", "", "2. 末项");
+      for (const scope of ["qa-question-full", "user-message", "qa-answer-body"]) {
+        await render(source, { streaming: scope === "user-message" });
+        const layout = await page((scope) => {
+          const host = document.querySelector("#first");
+          host.classList.add(scope);
+          try {
+            const md = host.querySelector(".md");
+            const items = [...md.querySelectorAll("ol > li")];
+            const nested = [...md.querySelectorAll("li > ul")];
+            return {
+              whiteSpace: getComputedStyle(md).whiteSpace,
+              firstNodes: items.map(li => li.firstChild.nodeName),
+              paragraphMargins: getComputedStyle(items[1].firstElementChild).marginBlock,
+              offsets: items.map(li => Math.abs(li.querySelector(":scope > p").getBoundingClientRect().top
+                - li.getBoundingClientRect().top)),
+              margins: nested.map(ul => getComputedStyle(ul).marginBlock),
+              child: nested[0].firstElementChild.firstChild.textContent,
+              grandchild: nested[1].textContent,
+              itemSpace: getComputedStyle(nested[0].firstElementChild).whiteSpace,
+            };
+          } finally {
+            host.classList.remove(scope);
+          }
+        }, scope);
+        assert.deepEqual(layout.firstNodes, ["P", "P"], scope);
+        assert.ok(layout.offsets.every(delta => delta < 6), JSON.stringify(layout));
+        assert.equal(layout.whiteSpace, "normal");
+        assert.equal(layout.paragraphMargins, "0px");
+        assert.deepEqual(layout.margins, ["4px", "4px"]);
+        assert.equal(layout.child, "子项\n手动换行");
+        assert.equal(layout.grandchild, "强调 斜体");
+        if (scope !== "qa-question-full") assert.equal(layout.itemSpace, "pre-wrap");
+      }
+    });
+
     await check("ordered lists keep long file links inline with their trailing text", async () => {
       const path = "/Users/bytedance/.agenta/scratch/2026-12-16/very-long-session-name/agenta-elicitation.md";
       await render(`1. ${path}  这个问题也要解决一下`);

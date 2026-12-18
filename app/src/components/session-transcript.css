@@ -168,7 +168,7 @@
   white-space: pre-wrap;
 }
 
-.t3-chat-scope :is(.user-message, .qa-answer-body) .md.chat-markdown :is(p, ul, ol, blockquote, .md-alert, .chat-markdown-codeblock, .md-table) {
+.t3-chat-scope :is(.user-message, .qa-answer-body) .md.chat-markdown :where(p, ul, ol, blockquote, .md-alert, .chat-markdown-codeblock, .md-table) {
   margin: 6px 0;
 }
 

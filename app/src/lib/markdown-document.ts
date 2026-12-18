@@ -8,8 +8,25 @@ import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import rehypeKatex from "rehype-katex";
 import { parseConversationMarkdown } from "./conversation-markdown";
 
+const structuralTags = new Set(["ol", "ul", "li", "table", "thead", "tbody", "tr", "blockquote", "section", "details"]);
+const inlineTags = new Set(["a", "code", "del", "em", "img", "input", "strong", "sub", "sup"]);
+
+function isInline(node: Element["children"][number] | undefined) {
+  return node?.type === "element" && inlineTags.has(node.tagName);
+}
+
+function stripLayoutBreaks(el: Element) {
+  if (!structuralTags.has(el.tagName)) return;
+  // Keep authored separators between inline tags, including task checkbox labels.
+  el.children = el.children.filter((child, i, nodes) =>
+    child.type !== "text" || /[^\t\n\r ]/.test(child.value) ||
+    (isInline(nodes[i - 1]) && isInline(nodes[i + 1])));
+}
+
 const pipeline = unified()
   .use(remarkRehype, { allowDangerousHtml: true, clobberPrefix: "" })
+  // rehypeRaw merges the separator before a nested list into the preceding text.
+  .use(() => (tree: Root) => { visit(tree, "element", stripLayoutBreaks); })
   .use(rehypeRaw)
   .use(rehypeSanitize, {
     ...defaultSchema,
@@ -39,7 +56,10 @@ function render(root: MarkdownRoot, source: string): MarkdownBlock[] {
   const tree = pipeline.runSync(root);
   // Retain only copyable source ranges, never one full transcript per streamed block.
   const original = new WeakMap<Element, string>();
+  const hasHtml = source.includes("<");
   visit(tree, "element", el => {
+    // Raw HTML containers such as <details> only exist after rehypeRaw.
+    if (hasHtml) stripLayoutBreaks(el);
     if (el.position && (el.tagName === "pre" || el.tagName === "table")) {
       original.set(el, source.slice(el.position.start.offset, el.position.end.offset));
     }

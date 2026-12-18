@@ -1,5 +1,6 @@
 .md {
   min-width: 0;
+  white-space: normal;
   overflow-wrap: anywhere;
   text-align: start;
 }
@@ -33,6 +34,14 @@
 .t3-chat-scope .md.chat-markdown .chat-markdown-codeblock,
 .t3-chat-scope .md.chat-markdown .md-table {
   margin: 10px 0;
+}
+
+/* Match the tighter transcript rules as well as standalone Markdown. */
+.md li,
+.t3-chat-scope :is(.user-message, .qa-answer-body) .md.chat-markdown li {
+  & > p:first-child { margin-top: 0; }
+  & > p:last-child { margin-bottom: 0; }
+  & > :is(ul, ol) { margin-block: 4px; }
 }
 
 .t3-chat-scope .md.chat-markdown :is(h1, h2, h3, h4, h5, h6) {
