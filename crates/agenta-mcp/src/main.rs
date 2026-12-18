@@ -19,11 +19,12 @@ const READ_TIMEOUT: Duration = Duration::from_secs(120);
 const QUESTION_READ_TIMEOUT: Duration = Duration::from_secs(125);
 // Only "1" marks a member session; the runtime injects this value.
 const SESSION_MEMBER_ENV: &str = "AGENTA_SESSION_MEMBER";
-const LEADER_TOOLS: [&str; 4] = [
+const LEADER_TOOLS: [&str; 5] = [
     "delegate",
     "check_delegations",
     "steer_delegation",
     "accept_delegation",
+    "cancel_delegation",
 ];
 
 struct Bridge {
@@ -197,6 +198,7 @@ impl Bridge {
             "check_delegations" => self.check_delegations(&args)?,
             "steer_delegation" => self.steer_delegation(&args)?,
             "accept_delegation" => self.accept_delegation(&args)?,
+            "cancel_delegation" => self.cancel_delegation(&args)?,
             "link_pull_request" => self.link_pull_request(&args)?,
             "create_todo" => self.create_todo(&args)?,
             other => {
@@ -376,6 +378,7 @@ impl Bridge {
         let agent = string_arg(args, "agent")?;
         let title = string_arg(args, "title")?;
         let prompt = string_arg(args, "prompt")?;
+        let replaces = optional_id_arg(args, "replaces_assignment_id")?;
         let mut params = json!({
             "sessionId": self.session_id,
             "agent": agent,
@@ -397,13 +400,19 @@ impl Bridge {
         {
             params["targetSessionId"] = json!(target);
         }
+        if let Some(replaces) = replaces {
+            params["replacesAssignmentId"] = json!(replaces);
+        }
         let delegation = self.rpc("delegation.create", params)?;
         let lead = if delegation["reusedSession"].as_bool() == Some(true) {
             format!("已复用 {agent} 原有会话派发新分工，消息里带「新分工」标题，旧分工记入会话历史。用 check_delegations 查看进展，核实结果后用 accept_delegation 采纳。")
         } else {
             format!("已为 {agent} 创建分工。用 check_delegations 查看进展，核实结果后用 accept_delegation 采纳。")
         };
-        Ok(format!("{lead}\n{}", describe(&delegation)))
+        let replaced = replaces
+            .map(|replaces| format!("已替换旧分工 {replaces}，旧分工已取消。"))
+            .unwrap_or_default();
+        Ok(format!("{replaced}{lead}\n{}", describe(&delegation)))
     }
 
     // Only the bridge supplies the caller's sessionId, never the tool arguments.
@@ -466,8 +475,45 @@ impl Bridge {
     fn steer_delegation(&self, args: &Value) -> Result<String, RpcFailure> {
         let mut params = self.delegation_params(args, true)?;
         params["message"] = json!(string_arg(args, "message")?);
+        if bool_arg(args, "resume_failed", false)? {
+            params["resumeFailed"] = json!(true);
+        }
         let delegation = self.rpc("delegation.steer", params)?;
         Ok(describe_steer(&delegation))
+    }
+
+    fn cancel_delegation(&self, args: &Value) -> Result<String, RpcFailure> {
+        let mut params = self.delegation_params(args, true)?;
+        let reason = string_arg(args, "reason")?;
+        let reason = reason.trim();
+        if reason.is_empty() || reason.chars().count() > 500 {
+            return Err(RpcFailure::Protocol(
+                -32602,
+                "reason 必须是 1 到 500 个字符".into(),
+            ));
+        }
+        let taken_over = bool_arg(args, "taken_over", false)?;
+        params["reason"] = json!(reason);
+        params["takenOver"] = json!(taken_over);
+        let delegation = self.rpc("delegation.cancel", params)?;
+        let title = delegation
+            .pointer("/assignment/title")
+            .or_else(|| delegation.pointer("/todo/title"))
+            .and_then(Value::as_str)
+            .unwrap_or("这个分工");
+        let taken_over = delegation
+            .pointer("/assignment/takenOverByLead")
+            .and_then(Value::as_bool)
+            .unwrap_or(taken_over);
+        let outcome = if taken_over {
+            format!("已接管分工「{title}」，由组长继续完成。")
+        } else {
+            format!("已取消分工「{title}」。")
+        };
+        Ok(format!(
+            "{outcome}该分工已结案，不再阻塞主 Todo 验收；请核实其余分工后再汇总提交验收。\n{}",
+            describe(&delegation)
+        ))
     }
 
     fn accept_delegation(&self, args: &Value) -> Result<String, RpcFailure> {
@@ -582,8 +628,11 @@ impl Bridge {
 fn describe_steer(delegation: &Value) -> String {
     let agent = delegation["agentName"].as_str().unwrap_or("成员");
     match delegation["steerStatus"].as_str() {
+        Some("paused") if delegation["sessionStatus"] == "interrupted" => format!(
+            "{agent} 的会话已中断，队列保持暂停，补充说明尚未发送。请用户手动恢复，或改用 cancel_delegation / delegate(replaces_assignment_id=...)；无需重复提交。"
+        ),
         Some("paused") => format!(
-            "{agent} 的消息队列已暂停。补充说明已保留，尚未发送。请检查成员会话并按需手动恢复队列，无需重复提交。"
+            "{agent} 的消息队列已暂停。补充说明已保留，尚未发送。成员意外失败时可用 resume_failed=true 重试；中断时请用户恢复，或用 cancel_delegation / delegate(replaces_assignment_id=...)。无需重复提交。"
         ),
         Some("queued") => format!("给 {agent} 的补充说明已排队，尚未发送。"),
         Some("sending") => format!("正在向 {agent} 发送补充说明，尚未确认送达。"),
@@ -630,6 +679,12 @@ fn describe(delegation: &Value) -> String {
         let title = assignment["title"].as_str().unwrap_or("(未命名分工)");
         let status = if assignment["acceptedAt"].is_string() {
             "已采纳"
+        } else if assignment["cancelledAt"].is_string() || assignment["takenOverByLead"] == true {
+            if assignment["takenOverByLead"] == true {
+                "组长接管"
+            } else {
+                "已取消"
+            }
         } else {
             "未采纳"
         };
@@ -639,7 +694,7 @@ fn describe(delegation: &Value) -> String {
             .as_array()
             .filter(|history| !history.is_empty())
         {
-            text.push_str(&format!("（含此前 {} 轮已采纳）", history.len()));
+            text.push_str(&format!("（含此前 {} 轮历史分工）", history.len()));
         }
         if let Some(id) = session {
             text.push_str(&format!(
@@ -648,6 +703,20 @@ fn describe(delegation: &Value) -> String {
         }
         if let Some(percent) = report["percent"].as_i64() {
             text.push_str(&format!("\n  成员进度：{percent}%"));
+        }
+        if let Some(reason) = assignment["cancelReason"]
+            .as_str()
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+        {
+            text.push_str(&format!("\n  取消原因：{reason}"));
+        }
+        if let Some(superseded) = assignment["supersededBySessionId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            text.push_str(&format!("\n  已改派至：{superseded}"));
         }
         // When the lead omits a note the daemon copies the member's last reply.
         if let Some(note) = assignment["note"]
@@ -733,6 +802,27 @@ fn string_arg(args: &Value, key: &str) -> Result<String, RpcFailure> {
         .and_then(Value::as_str)
         .map(str::to_string)
         .ok_or_else(|| RpcFailure::Protocol(-32602, format!("missing {key}")))
+}
+
+fn optional_id_arg<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, RpcFailure> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(Some)
+            .ok_or_else(|| RpcFailure::Protocol(-32602, format!("{key} 必须是非空字符串"))),
+    }
+}
+
+fn bool_arg(args: &Value, key: &str, default: bool) -> Result<bool, RpcFailure> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| RpcFailure::Protocol(-32602, format!("{key} 必须是布尔值"))),
+    }
 }
 
 fn check_handoff_args(args: &Value, allowed: &[&str]) -> Result<(), RpcFailure> {
@@ -945,7 +1035,7 @@ fn tools() -> Value {
         },
         {
             "name": "delegate",
-            "description": "组长在同一个 Todo 下为组内成员派发分工。默认复用该成员在同一工作区里空闲且已采纳的会话，旧分工记入会话历史；并行修改或上下文无关的任务传 fresh_session=true 新开会话。返回的 assignment_id 是成员会话 ID，用于后续检查、指导和采纳。同时最多保留 6 项未结束的分工。成员不能继续分派。",
+            "description": "组长在同一个 Todo 下为组内成员派发分工。默认复用该成员在同一工作区里空闲且已采纳的会话，旧分工记入会话历史；并行修改或上下文无关的任务传 fresh_session=true 新开会话。成员失败或需要换人重做时，可用 replaces_assignment_id 原子取消旧分工并改派。返回的 assignment_id 是成员会话 ID，用于后续检查、指导、取消和采纳。同时最多保留 6 项未结案的分工。成员不能继续分派。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -955,14 +1045,15 @@ fn tools() -> Value {
                     "notify_lead": {"type": "boolean", "default": true, "description": "成员回复后由 Agenta 在组长原会话自动跟进。已另行安排跟进时可关闭。"},
                     "workspace_id": {"type": "string", "description": "可选，指定当前 Todo 中小组获准使用的工作区，默认沿用组长会话的工作区"},
                     "fresh_session": {"type": "boolean", "default": false, "description": "为 true 时总是新建成员会话。并行修改或与旧分工无关的任务请开启。"},
-                    "reuse_session_id": {"type": "string", "description": "可选，指定要复用的成员会话（assignment_id）。默认自动选该成员同一工作区里最近空闲且已采纳的会话。"}
+                    "reuse_session_id": {"type": "string", "description": "可选，指定要复用的成员会话（assignment_id）。默认自动选该成员同一工作区里最近空闲且已采纳的会话。"},
+                    "replaces_assignment_id": {"type": "string", "minLength": 1, "description": "可选，要原子替换的未结案分工 ID。校验通过后会取消旧分工并启动新会话，不要同时传 reuse_session_id；校验失败时旧分工不受影响。"}
                 },
                 "required": ["agent", "title", "prompt"]
             }
         },
         {
             "name": "check_delegations",
-            "description": "查看成员会话的实际运行时、模型、状态、分工进度、结论、待审批事项和采纳情况。默认列出摘要；传 assignment_id 或旧版 todo_id 查看详细回复。如有后续，按提示续读，勿要求成员重复提交。",
+            "description": "查看成员会话的实际运行时、模型、状态、分工进度、结论、待审批事项以及采纳、取消或组长接管情况。默认列出摘要；传 assignment_id 或旧版 todo_id 查看详细回复。如有后续，按提示续读，勿要求成员重复提交。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -974,13 +1065,14 @@ fn tools() -> Value {
         },
         {
             "name": "steer_delegation",
-            "description": "用 assignment_id 或旧版 todo_id 给成员补充说明或要求修改。返回发送中、已排队或队列暂停等状态。队列暂停时请检查成员会话，不要重复提交。",
+            "description": "用 assignment_id 或旧版 todo_id 给成员补充说明或要求修改。成员意外失败（Failed）时传 resume_failed=true 解除暂停并重试；会话中断（Interrupted）时仍保持暂停，请用户恢复或改用 cancel_delegation / delegate(replaces_assignment_id=...)。返回发送中、已排队或队列暂停等状态；队列暂停时不要重复提交。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "assignment_id": assignment_id,
                     "todo_id": todo_id,
-                    "message": {"type": "string", "description": "要补充或纠正的内容"}
+                    "message": {"type": "string", "description": "要补充或纠正的内容"},
+                    "resume_failed": {"type": "boolean", "default": false, "description": "仅当成员意外失败（Failed）时设为 true 以解除失败暂停并重试。会话中断（Interrupted）时不会自动拉起。"}
                 },
                 "required": ["message"]
             }
@@ -1020,6 +1112,20 @@ fn tools() -> Value {
                     "todo_id": todo_id,
                     "note": {"type": "string", "description": "你验证了什么、结论是什么"}
                 }
+            }
+        },
+        {
+            "name": "cancel_delegation",
+            "description": "组长取消尚未结案的分工，或接管后由组长自行完成。取消会停止活跃成员进程、清理待发消息与待审批动作、释放未结案名额并解除主 Todo 验收拦截；不会删除历史记录。仅组长可用。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "assignment_id": assignment_id,
+                    "todo_id": todo_id,
+                    "reason": {"type": "string", "minLength": 1, "maxLength": 500, "description": "取消或接管原因，1 到 500 个字符"},
+                    "taken_over": {"type": "boolean", "default": false, "description": "为 true 表示由组长接管并自行完成该分工；默认仅取消。"}
+                },
+                "required": ["reason"]
             }
         }
     ])
@@ -1094,7 +1200,12 @@ mod tests {
             member: false,
         };
         let schemas = tools();
-        for name in ["check_delegations", "steer_delegation", "accept_delegation"] {
+        for name in [
+            "check_delegations",
+            "steer_delegation",
+            "accept_delegation",
+            "cancel_delegation",
+        ] {
             let tool = schemas
                 .as_array()
                 .unwrap()
@@ -1114,6 +1225,40 @@ mod tests {
                 );
             }
         }
+        let delegate = schemas
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "delegate")
+            .unwrap();
+        assert_eq!(
+            delegate["inputSchema"]["properties"]["replaces_assignment_id"]["type"],
+            "string"
+        );
+        let steer = schemas
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "steer_delegation")
+            .unwrap();
+        assert_eq!(
+            steer["inputSchema"]["properties"]["resume_failed"]["type"],
+            "boolean"
+        );
+        let cancel = schemas
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "cancel_delegation")
+            .unwrap();
+        assert_eq!(
+            cancel["inputSchema"]["properties"]["reason"]["maxLength"],
+            500
+        );
+        assert_eq!(
+            cancel["inputSchema"]["properties"]["taken_over"]["type"],
+            "boolean"
+        );
         assert_eq!(
             bridge.delegation_params(&json!({}), false).ok().unwrap(),
             json!({"sessionId": "leader"})
@@ -1122,6 +1267,30 @@ mod tests {
             ("steer_delegation", json!({"message": "Review"})),
             ("accept_delegation", json!({})),
             ("check_delegations", json!({"assignment_id":" "})),
+            ("cancel_delegation", json!({"assignment_id":"member"})),
+            (
+                "cancel_delegation",
+                json!({"assignment_id":"member", "reason":"   "}),
+            ),
+            (
+                "cancel_delegation",
+                json!({"assignment_id":"member", "reason":"x".repeat(501)}),
+            ),
+            (
+                "cancel_delegation",
+                json!({"assignment_id":"member", "reason":"原因", "taken_over":"yes"}),
+            ),
+            (
+                "steer_delegation",
+                json!({"assignment_id":"member", "message":"Review", "resume_failed":"yes"}),
+            ),
+            (
+                "delegate",
+                json!({
+                    "agent":"QA", "title":"Verify", "prompt":"Test",
+                    "replaces_assignment_id":" "
+                }),
+            ),
             (
                 "accept_delegation",
                 json!({"assignment_id":"member", "todo_id":"other"}),
@@ -1148,6 +1317,47 @@ mod tests {
             let receipt = describe_steer(&delegation);
             assert!(receipt.contains("小查") && receipt.contains(expected));
         }
+        delegation["steerStatus"] = json!("paused");
+        assert!(describe_steer(&delegation).contains("resume_failed=true"));
+        delegation["sessionStatus"] = json!("interrupted");
+        let interrupted = describe_steer(&delegation);
+        assert!(interrupted.contains("会话已中断"));
+        assert!(interrupted.contains("cancel_delegation"));
+        assert!(interrupted.contains("replaces_assignment_id"));
+        assert!(interrupted.contains("无需重复提交"));
+    }
+
+    #[test]
+    fn delegation_summary_marks_cancelled_taken_over_and_replacement() {
+        let mut item = json!({
+            "agentName": "QA",
+            "sessionId": "worker",
+            "sessionStatus": "failed",
+            "todo": {"id": "shared", "title": "Release"},
+            "assignment": {
+                "title": "Verify",
+                "acceptedAt": null,
+                "cancelledAt": "2026-12-18T00:00:00Z",
+                "cancelReason": "  模型持续满载 ",
+                "takenOverByLead": false,
+                "supersededBySessionId": "new-worker"
+            }
+        });
+        let text = describe(&item);
+        assert!(text.contains("[已取消] Verify · QA"));
+        assert!(text.contains("取消原因：模型持续满载"));
+        assert!(text.contains("已改派至：new-worker"));
+
+        item["assignment"]["takenOverByLead"] = json!(true);
+        item["assignment"]["supersededBySessionId"] = Value::Null;
+        let text = describe(&item);
+        assert!(text.contains("[组长接管] Verify · QA"));
+        assert!(text.contains("取消原因：模型持续满载"));
+        assert!(!text.contains("已改派至："));
+
+        item["assignment"]["cancelledAt"] = Value::Null;
+        item["assignment"]["acceptedAt"] = json!("2026-12-18T02:00:00Z");
+        assert!(describe(&item).contains("[已采纳] Verify · QA"));
     }
 
     #[test]
@@ -1220,7 +1430,7 @@ mod tests {
     fn tools_are_well_formed() {
         let tools = tools();
         let tools = tools.as_array().unwrap();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
         assert!(!tools
             .iter()
             .any(|tool| tool.get("name").and_then(Value::as_str) == Some("remember")));
@@ -1263,7 +1473,7 @@ mod tests {
         ] {
             assert!(member.contains(name), "member lost shared tool {name}");
         }
-        assert_eq!(scoped_tools(false).as_array().unwrap().len(), 12);
+        assert_eq!(scoped_tools(false).as_array().unwrap().len(), 13);
     }
 
     #[test]
@@ -1383,6 +1593,7 @@ mod tests {
             let request = reply_once(&listener, work.clone());
             assert_eq!(request["method"], "delegation.create");
             assert_eq!(request["params"]["sessionId"], "lead");
+            assert!(request["params"].get("replacesAssignmentId").is_none());
             for (method, target, result) in [
                 ("delegation.list", "worker", json!([work])),
                 (
@@ -1397,6 +1608,9 @@ mod tests {
                 assert_eq!(request["method"], method);
                 assert_eq!(request["params"]["sessionId"], "lead");
                 assert_eq!(request["params"]["assignmentId"], target);
+                if method == "delegation.steer" {
+                    assert!(request["params"].get("resumeFailed").is_none());
+                }
             }
         });
         let call = |name: &str, arguments: Value| {
@@ -1460,7 +1674,154 @@ mod tests {
             .unwrap();
         let text = response["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("已复用 QA 原有会话派发新分工"));
-        assert!(text.contains("含此前 1 轮已采纳"));
+        assert!(text.contains("含此前 1 轮历史分工"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cancel_delegation_forwards_camel_case_request_and_formats_closed_assignment() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bridge = Bridge {
+            session_id: "lead".into(),
+            token: "test".into(),
+            addr: listener.local_addr().unwrap(),
+            member: false,
+        };
+        let server = std::thread::spawn(move || {
+            let request = reply_once(
+                &listener,
+                json!({
+                    "todo": {"id": "shared", "title": "Release"},
+                    "sessionId": "worker",
+                    "agentName": "QA",
+                    "sessionStatus": "failed",
+                    "assignment": {
+                        "title": "Verify",
+                        "acceptedAt": null,
+                        "cancelledAt": "2026-12-18T01:00:00Z",
+                        "cancelReason": "模型持续满载",
+                        "takenOverByLead": true,
+                        "supersededBySessionId": null
+                    }
+                }),
+            );
+            assert_eq!(request["method"], "delegation.cancel");
+            assert_eq!(request["params"]["sessionId"], "lead");
+            assert_eq!(request["params"]["assignmentId"], "worker");
+            assert_eq!(request["params"]["reason"], "模型持续满载");
+            assert_eq!(request["params"]["takenOver"], true);
+            for snake in ["assignment_id", "session_id", "taken_over"] {
+                assert!(request["params"].get(snake).is_none(), "{snake} leaked");
+            }
+            let request = reply_once(
+                &listener,
+                json!({
+                    "todo": {"id": "shared", "title": "Release"},
+                    "sessionId": "worker2",
+                    "agentName": "QA",
+                    "sessionStatus": "running",
+                    "assignment": {
+                        "title": "Audit",
+                        "acceptedAt": null,
+                        "cancelledAt": "2026-12-18T02:00:00Z",
+                        "cancelReason": "不再需要",
+                        "takenOverByLead": false,
+                        "supersededBySessionId": null
+                    }
+                }),
+            );
+            assert_eq!(request["method"], "delegation.cancel");
+            assert_eq!(request["params"]["assignmentId"], "worker2");
+            assert_eq!(request["params"]["reason"], "不再需要");
+            assert_eq!(request["params"]["takenOver"], false);
+        });
+        let (response, _) = bridge
+            .call_tool(json!({
+                "name": "cancel_delegation",
+                "arguments": {
+                    "assignment_id": " worker ",
+                    "reason": " 模型持续满载 ",
+                    "taken_over": true,
+                    "sessionId": "spoof"
+                }
+            }))
+            .ok()
+            .unwrap();
+        assert_eq!(response["isError"], json!(false));
+        let text = response["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("已接管分工「Verify」"));
+        assert!(text.contains("[组长接管] Verify · QA"));
+        assert!(text.contains("取消原因：模型持续满载"));
+        let (response, _) = bridge
+            .call_tool(json!({
+                "name": "cancel_delegation",
+                "arguments": {"assignment_id": "worker2", "reason": "不再需要"}
+            }))
+            .ok()
+            .unwrap();
+        let text = response["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("已取消分工「Audit」"));
+        assert!(text.contains("[已取消] Audit · QA"));
+        assert!(text.contains("取消原因：不再需要"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn delegation_lifecycle_flags_are_forwarded_in_camel_case() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bridge = Bridge {
+            session_id: "lead".into(),
+            token: "test".into(),
+            addr: listener.local_addr().unwrap(),
+            member: false,
+        };
+        let server = std::thread::spawn(move || {
+            let request = reply_once(
+                &listener,
+                json!({"agentName": "QA", "steerStatus": "sending", "sessionStatus": "starting"}),
+            );
+            assert_eq!(request["method"], "delegation.steer");
+            assert_eq!(request["params"]["assignmentId"], "worker");
+            assert_eq!(request["params"]["resumeFailed"], true);
+            assert!(request["params"].get("resume_failed").is_none());
+
+            let request = reply_once(
+                &listener,
+                json!({
+                    "todo": {"id": "shared", "title": "Release"},
+                    "sessionId": "fresh-worker",
+                    "agentName": "QA",
+                    "assignment": {"title": "Verify"},
+                    "reusedSession": false
+                }),
+            );
+            assert_eq!(request["method"], "delegation.create");
+            assert_eq!(request["params"]["sessionId"], "lead");
+            assert_eq!(request["params"]["replacesAssignmentId"], "worker");
+            assert!(request["params"].get("replaces_assignment_id").is_none());
+        });
+        let call = |name: &str, arguments: Value| {
+            let (response, _) = bridge
+                .call_tool(json!({"name": name, "arguments": arguments}))
+                .ok()
+                .unwrap();
+            assert_eq!(response["isError"], json!(false));
+            response["content"][0]["text"].as_str().unwrap().to_owned()
+        };
+        let steered = call(
+            "steer_delegation",
+            json!({"assignment_id": "worker", "message": "重试", "resume_failed": true}),
+        );
+        assert!(steered.contains("正在向 QA 发送补充说明"));
+        let replaced = call(
+            "delegate",
+            json!({
+                "agent": "QA", "title": "Verify", "prompt": "Test",
+                "replaces_assignment_id": " worker "
+            }),
+        );
+        assert!(replaced.contains("已替换旧分工 worker"));
+        assert!(replaced.contains("已为 QA 创建分工"));
         server.join().unwrap();
     }
 
@@ -1474,7 +1835,7 @@ mod tests {
             "assignmentHistory": [{"title": "First"}, {"title": "Second"}],
             "todo": {"id": "shared", "title": "Release"}
         }));
-        assert!(described.contains("[未采纳] Verify · QA（含此前 2 轮已采纳）"));
+        assert!(described.contains("[未采纳] Verify · QA（含此前 2 轮历史分工）"));
         assert!(described.contains("assignment_id=worker"));
         let plain = describe(&json!({
             "agentName": "QA",

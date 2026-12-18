@@ -39,7 +39,12 @@ pub(super) fn call(update: &Value) -> Option<(&str, &Value)> {
 
 pub(super) fn approval(name: &str, args: &Value) -> (String, String) {
     let field = |key: &str| args[key].as_str().unwrap_or("").trim();
-    let target = field("assignment_id");
+    let assignment_target = field("assignment_id");
+    let target = if assignment_target.is_empty() {
+        field("todo_id")
+    } else {
+        assignment_target
+    };
     let (title, detail) = match name {
         "get_todo_context" => (
             "读取 Todo 上下文",
@@ -50,11 +55,46 @@ pub(super) fn approval(name: &str, args: &Value) -> (String, String) {
             ("检查分工", "查看本 Todo 的成员进度和交付摘要。".into())
         }
         "check_delegations" => ("查看成员交付", format!("查看分工 {target} 的状态与回复。")),
-        "delegate" => (
-            "分派给成员",
-            format!("{} · {}", field("agent"), field("title")),
+        "delegate" => {
+            let replaces = field("replaces_assignment_id");
+            if replaces.is_empty() {
+                (
+                    "分派给成员",
+                    format!("{} · {}", field("agent"), field("title")),
+                )
+            } else {
+                (
+                    "改派给成员",
+                    format!("{} · {} · 替换 {replaces}", field("agent"), field("title")),
+                )
+            }
+        }
+        "steer_delegation" => (
+            if args["resume_failed"].as_bool() == Some(true) {
+                "重试失败成员"
+            } else {
+                "指导成员"
+            },
+            format!("{target} · {}", field("message")),
         ),
-        "steer_delegation" => ("指导成员", format!("{target} · {}", field("message"))),
+        "cancel_delegation" => {
+            let taken_over = args["taken_over"].as_bool() == Some(true);
+            let reason = field("reason");
+            let detail = match (target.is_empty(), reason.is_empty()) {
+                (false, false) => format!("{target} · {reason}"),
+                (false, true) => target.to_string(),
+                (true, false) => reason.to_string(),
+                (true, true) => String::new(),
+            };
+            (
+                if taken_over {
+                    "接管成员分工"
+                } else {
+                    "取消成员分工"
+                },
+                detail,
+            )
+        }
         "accept_delegation" => ("采纳成员交付", format!("{target} · {}", field("note"))),
         "report_progress" => ("汇报进度", field("summary").into()),
         "schedule_followup" => (
@@ -113,5 +153,47 @@ mod tests {
         )
         .1
         .contains("单独确认"));
+    }
+
+    #[test]
+    fn delegation_lifecycle_calls_get_specific_approval_labels() {
+        assert_eq!(
+            approval(
+                "cancel_delegation",
+                &json!({"assignment_id":"worker", "reason":"模型持续满载", "taken_over":true})
+            ),
+            ("接管成员分工".into(), "worker · 模型持续满载".into())
+        );
+        assert_eq!(
+            approval(
+                "cancel_delegation",
+                &json!({"todo_id":"child", "reason":"不再需要"})
+            ),
+            ("取消成员分工".into(), "child · 不再需要".into())
+        );
+        assert_eq!(
+            approval(
+                "steer_delegation",
+                &json!({"assignment_id":"worker", "message":"重试", "resume_failed":true})
+            ),
+            ("重试失败成员".into(), "worker · 重试".into())
+        );
+        assert_eq!(
+            approval(
+                "delegate",
+                &json!({
+                    "agent":"DSH", "title":"用例", "prompt":"private",
+                    "replaces_assignment_id":"old"
+                })
+            ),
+            ("改派给成员".into(), "DSH · 用例 · 替换 old".into())
+        );
+        assert_eq!(
+            approval("check_delegations", &json!({"todo_id":"child"})),
+            (
+                "查看成员交付".into(),
+                "查看分工 child 的状态与回复。".into()
+            )
+        );
     }
 }

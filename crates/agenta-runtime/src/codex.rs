@@ -2841,6 +2841,7 @@ fn mcp_config(mcp: &crate::McpBridge, ctx: &RuntimeContext) -> String {
         "delegate",
         "check_delegations",
         "steer_delegation",
+        "cancel_delegation",
         "accept_delegation",
         "link_pull_request",
         "create_todo",
@@ -2850,7 +2851,11 @@ fn mcp_config(mcp: &crate::McpBridge, ctx: &RuntimeContext) -> String {
         !member
             || !matches!(
                 *tool,
-                "delegate" | "check_delegations" | "steer_delegation" | "accept_delegation"
+                "delegate"
+                    | "check_delegations"
+                    | "steer_delegation"
+                    | "accept_delegation"
+                    | "cancel_delegation"
             )
     })
     .map(|tool| format!("{tool} = {{}}"))
@@ -3830,6 +3835,7 @@ mod composer_tests {
             "delegate",
             "check_delegations",
             "steer_delegation",
+            "cancel_delegation",
             "accept_delegation",
             "link_pull_request",
             "create_todo",
@@ -3873,12 +3879,13 @@ mod composer_tests {
                 .split(", ")
                 .map(|entry| entry.strip_suffix(" = {}").unwrap())
                 .collect();
-            assert_eq!(registered.len(), if member { 8 } else { 12 });
+            assert_eq!(registered.len(), if member { 8 } else { 13 });
             for tool in [
                 "delegate",
                 "check_delegations",
                 "steer_delegation",
                 "accept_delegation",
+                "cancel_delegation",
             ] {
                 assert_eq!(registered.contains(tool), !member, "{tool} in {config}");
             }

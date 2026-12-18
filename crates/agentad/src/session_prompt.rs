@@ -75,23 +75,24 @@ pub fn agent_tools_hint(is_lead: bool, capabilities: RuntimeCapabilities) -> Str
     // Providers that intercept tool calls (currently Antigravity) expose a
     // native schedule tool that keeps the turn alive for short waits.
     let wait_rule = if capabilities.question_protocol == QuestionProtocol::ToolCallIntercept {
-        "- 不要 sleep 或轮询。短时等待优先用运行时原生 schedule 保持会话运行态；长时间或需跨重启的等待用 schedule_followup 并结束本轮，收到含时间的成功回执再告知已安排，失败时说明原因；不再需要时用 cancel_followup 取消。"
+        "- 不要 sleep 或轮询。短时等待优先用运行时原生 schedule；长时间或需跨重启的等待用 schedule_followup 并结束本轮，收到含时间回执再告知已安排，失败说明原因；不用 cancel_followup。"
     } else {
-        "- 不要 sleep 或轮询。等待用 schedule_followup 并结束本轮，收到含时间的成功回执再告知已安排，失败时说明原因；不再需要时用 cancel_followup 取消。"
+        "- 不要 sleep 或轮询。等待用 schedule_followup 结束本轮，收到含时间回执再告知已安排，失败说明原因；不用 cancel_followup。"
     };
     let mut hint = format!(
         "Agenta MCP 工具规则：\n\
-         - 首轮已注入 Todo、小组、记忆和权限；仅 Todo 被修改、长时恢复要核对或要看成员信息时查 get_todo_context，记忆更新、需检索或上下文缺失时查 recall。\n\
+         - 首轮注入 Todo/小组/记忆/权限；仅 Todo 变更、恢复或看成员查 get_todo_context，记忆更新/检索查 recall。\n\
          {wait_rule}\n\
-         - 需要用户决定时用 ask_user 保存到「需要我」，禁止用普通文本提问替代；有原生提问工具且用户在线时优先原生，能并行推进用 mode=continue，否则用 mode=await，依赖答复的部分留待答复后。\n\
-         - 外部写入用 request_approval：PR 评论都可以提交，主会话还可用 todoComplete 验收或 larkReply 回复飞书。建好 PR 后用 link_pull_request 记录，Todo 之外的事用 create_todo 记下。",
+         - 需用户决定用 ask_user 存「需要我」，禁止用普通文本提问替代；有原生提问且在线时优先，能并行用 mode=continue，否则 mode=await，依赖答复后做。\n\
+         - 外部写入用 request_approval：PR 评论/主会话 todoComplete/larkReply 飞书；建 PR 用 link_pull_request，其余用 create_todo。",
     );
     if is_lead {
         hint.push_str(
-            "\n- 你是组长：用 delegate 在同一 Todo 下派工，写清范围、文件边界和验证要求，并行修改用 fresh_session=true。\
-             保留 assignment_id，用 check_delegations 看进度、steer_delegation 补充要求、accept_delegation 采纳。\
-             排队或发送中仅表示未确认送达，不要重复提交；队列暂停时才提示用户检查。\
-             成员回复且小组空闲后自动通知，等待时可结束本轮，收到通知先检查全部分工。\
+            "\n- 你是组长：用 delegate 派工，写清范围、文件边界和验证，并行改动用 fresh_session=true。\
+             保留 assignment_id，check_delegations 看进度、steer_delegation 指导或重试(resume_failed=true)、accept_delegation 采纳；\
+             换人 delegate(replaces_assignment_id=...)，接手或放弃 cancel_delegation(taken_over=...)。\
+             排队/发送中仅表示未确认送达，勿重复提交；队列暂停先查成员，中断须用户恢复。\
+             成员回复且小组空闲后自动通知，等待时可结束本轮，收到通知先查全部分工。\
              采纳不完成主 Todo，汇总验证后再用 request_approval(todoComplete) 验收。",
         );
     } else {
@@ -148,11 +149,14 @@ mod tests {
         assert!(lead.contains("check_delegations"));
         assert!(lead.contains("steer_delegation"));
         assert!(lead.contains("accept_delegation"));
+        assert!(lead.contains("cancel_delegation") && lead.contains("taken_over"));
+        assert!(lead.contains("resume_failed=true"));
+        assert!(lead.contains("replaces_assignment_id"));
         assert!(lead.contains("队列暂停") && lead.contains("采纳不完成主 Todo"));
-        assert!(
-            lead.contains("排队或发送中仅表示未确认送达，不要重复提交；队列暂停时才提示用户检查。")
-        );
-        assert!(lead.contains("自动通知") && lead.contains("先检查全部分工"));
+        assert!(lead.contains(
+            "排队/发送中仅表示未确认送达，勿重复提交；队列暂停先查成员，中断须用户恢复。"
+        ));
+        assert!(lead.contains("自动通知") && lead.contains("先查全部分工"));
         assert!(!lead.contains("report_progress"));
         assert!(!lead.contains("reuse_session_id"));
         assert!(!lead.contains("delay_seconds"));
@@ -172,8 +176,12 @@ mod tests {
             "check_delegations",
             "steer_delegation",
             "accept_delegation",
+            "cancel_delegation",
             "assignment_id",
             "fresh_session",
+            "resume_failed",
+            "replaces_assignment_id",
+            "taken_over",
         ] {
             assert!(
                 !member.contains(lead_tool),
