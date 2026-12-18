@@ -225,7 +225,7 @@ async fn catch_up(state: &AppState, id: &str) -> anyhow::Result<Session> {
         {
             if !changes.is_empty() {
                 state.broadcast(ServerEvent::ArtifactsChanged {
-                    session_id: id.clone(),
+                    session_id: id.to_owned(),
                 });
             }
             return Ok(session);
