@@ -340,8 +340,8 @@ async fn dispatch_inner(
                 .await
                 .map_err(internal)?
                 .ok_or_else(|| not_found("会话不存在"))?;
-            let wait = match session.runtime {
-                RuntimeKind::Codex => agenta_runtime::codex::MCP_QUESTION_WAIT,
+            let wait = match session.runtime.capabilities().question_protocol {
+                QuestionProtocol::NativeBlockingRpc => agenta_runtime::codex::MCP_QUESTION_WAIT,
                 // ACP's stdio server descriptor cannot set a tool timeout.
                 // Leave margin below the DSH client's 60-second default.
                 _ => std::time::Duration::from_secs(45),
@@ -775,13 +775,10 @@ async fn dispatch_inner(
                 .await
                 .map_err(internal)?
                 .ok_or_else(|| not_found("会话不存在"))?;
-            if !matches!(
-                session.runtime,
-                RuntimeKind::Codex | RuntimeKind::Antigravity | RuntimeKind::Dsh
-            ) {
-                return Err(conflict("只有 Codex 或 ACP 会话支持运行中立即发送"));
+            if !session.runtime.capabilities().mid_turn_steer && !session.runtime.capabilities().acp_options() {
+                return Err(conflict("当前运行时不支持运行中立即发送"));
             }
-            let codex = session.runtime == RuntimeKind::Codex;
+            let codex = session.runtime.capabilities().mid_turn_steer;
             if session.status == SessionStatus::Archived
                 || (queue_if_unavailable && (!codex || expected_turn_id.is_empty()))
             {
@@ -847,7 +844,7 @@ async fn dispatch_inner(
                 .await
                 .map_err(internal)?
                 .ok_or_else(|| not_found("会话不存在"))?;
-            if session.runtime != RuntimeKind::Codex {
+            if !session.runtime.capabilities().native_turn_options() {
                 return Err(invalid_params("审批方式仅适用于 Codex 会话"));
             }
             let reviewer = state
@@ -1530,7 +1527,7 @@ async fn dispatch_inner(
                 .transpose()
                 .map_err(|error| invalid_params(error.to_string()))?;
             let account_id = params.as_ref().and_then(|v| v["codexAccountId"].as_str())
-                .filter(|_| runtime == Some(RuntimeKind::Codex));
+                .filter(|_| runtime.is_some_and(|kind|kind.capabilities().isolated_account()));
             let source = codex_accounts::source_home(state, account_id).await?;
             let skills = tokio::task::spawn_blocking(move || {
                 agenta_runtime::skill_catalog::list(runtime, &source)
@@ -1949,7 +1946,7 @@ async fn dispatch_inner(
                         .get_session(id)
                         .await
                         .map_err(internal)?
-                        .filter(|session| session.runtime == RuntimeKind::Codex)
+                        .filter(|session| session.runtime.capabilities().native_turn_options())
                         .ok_or_else(|| not_found("Codex 会话不存在"))?;
                     session
                         .worktree_path
@@ -1992,9 +1989,9 @@ pub(crate) async fn interrupt_session_locked(
         return Ok(());
     }
     if let Some(mut session) = state.store.get_session(session_id).await.map_err(internal)? {
-        let turn_id = match (session.status, session.runtime, anchor.as_deref()) {
+        let turn_id = match (session.status, session.runtime.capabilities().mid_turn_steer, anchor.as_deref()) {
             // Codex anchors the turn at TurnStarted, before Running saves its native ID.
-            (SessionStatus::Starting, RuntimeKind::Codex, Some(id)) => {
+            (SessionStatus::Starting, true, Some(id)) => {
                 sqlx::query_scalar::<_, String>(
                     "SELECT json_extract(data, '$.data.turn.id') FROM session_events
                      WHERE session_id = ? AND id = ? AND json_extract(data, '$.kind') = 'turn_started'
@@ -2010,7 +2007,7 @@ pub(crate) async fn interrupt_session_locked(
             _ => None,
         };
         if session.status == SessionStatus::Starting
-            && (anchor.is_none() || (session.runtime == RuntimeKind::Codex && turn_id.is_none()))
+            && (anchor.is_none() || (session.runtime.capabilities().mid_turn_steer && turn_id.is_none()))
         {
             // An unpersisted start has no safe turn ID. Retire it so queued events
             // cannot revive it after the cancellation has committed.
@@ -2070,7 +2067,7 @@ async fn validate_restart_common(
     if session.status == SessionStatus::Archived {
         return Err(conflict("会话已归档"));
     }
-    if session.runtime != RuntimeKind::Codex {
+    if !session.runtime.capabilities().native_turn_options() {
         return Err(conflict("只有 Codex 会话支持停止当前回合并以新权限继续"));
     }
     if crate::space_worker::is_shared_session(&session.id) {
@@ -2980,7 +2977,7 @@ async fn restore_restarted_session(
             .await
             .map_err(internal)?
         {
-            let budget = if matches!(session.runtime, RuntimeKind::Antigravity | RuntimeKind::Dsh) {
+            let budget = if session.runtime.capabilities().acp_options() {
                 RESTART_ACP_DELIVERY_BUDGET
             } else {
                 SEND_DELIVERY_BUDGET
@@ -2992,10 +2989,7 @@ async fn restore_restarted_session(
         }
         // A known turn rejected by the continuation guard was stopped,
         // needs input or exhausted its budget. Leave it for the user.
-        if matches!(
-            session.runtime,
-            RuntimeKind::Codex | RuntimeKind::Antigravity | RuntimeKind::Dsh
-        )
+        if session.runtime.capabilities().resume
             && state.store.get_session_event(&session.id, restart_seq).await.map_err(internal)?
                 .and_then(|event| event.data)
                 .is_some_and(|data| data["turnId"].as_str().is_some_and(|id| !id.trim().is_empty()))
@@ -3092,7 +3086,7 @@ pub(crate) async fn validate_codex_options(
     current_model: &str,
     options: &CodexTurnOptions,
 ) -> Result<(), RpcError> {
-    if runtime != RuntimeKind::Codex {
+    if !runtime.capabilities().native_turn_options() {
         return Err(invalid_params("这些会话设置需要 Codex 运行时"));
     }
     let requested_model = options.model.as_deref().unwrap_or(current_model);
@@ -3137,10 +3131,7 @@ async fn configure_acp_model(
         .await
         .map_err(internal)?
         .ok_or_else(|| not_found("会话不存在"))?;
-    if !matches!(
-        previous.runtime,
-        RuntimeKind::Dsh | RuntimeKind::Antigravity
-    ) {
+    if !previous.runtime.capabilities().acp_options() {
         return Err(conflict("只有 ACP 会话支持此模型配置"));
     }
     if previous.native_session_id.is_none() || !state.runtime_manager.is_running(&previous.id).await
@@ -3245,8 +3236,8 @@ pub(crate) async fn create_scoped_session_locked(
     }
     agent.runtime = target_runtime;
     let codex_source_home = codex_accounts::source_home(state, agent.codex_account_id.as_deref()
-        .filter(|_| agent.runtime == RuntimeKind::Codex)).await?;
-    let is_acp = matches!(agent.runtime, RuntimeKind::Dsh | RuntimeKind::Antigravity);
+        .filter(|_| agent.runtime.capabilities().isolated_account())).await?;
+    let is_acp = agent.runtime.capabilities().acp_options();
     let requested_model = params
         .model_override
         .as_deref()
@@ -3339,7 +3330,7 @@ pub(crate) async fn create_scoped_session_locked(
     };
     if let Some(ref effort) = resolved_reasoning_effort {
         agent.effort = crate::conversation_target::effort_bucket(effort, agent.effort);
-        if agent.runtime == RuntimeKind::Codex && params.effort_override.is_some() {
+        if agent.runtime.capabilities().native_turn_options() && params.effort_override.is_some() {
             let options = session_codex_options.get_or_insert_with(Default::default);
             if options.model.is_none() {
                 options.model = Some(agent.model.clone());
@@ -3510,10 +3501,10 @@ pub(crate) async fn create_scoped_session_locked(
 
     let runtime_env = state.runtime_env_for(agent.runtime).await;
     let initial_antigravity_permission_mode = agent.antigravity_permission_mode.filter(|_| {
-        agent.runtime == RuntimeKind::Antigravity && !shared && !runtime_changed
+        agent.runtime.capabilities().permission_switch == PermissionSwitchMode::ReconnectSameSession && !shared && !runtime_changed
     });
     let initial_dsh_permission_mode = agent.dsh_permission_mode.filter(|_| {
-        agent.runtime == RuntimeKind::Dsh && !shared && !runtime_changed
+        agent.runtime.capabilities().permission_switch == PermissionSwitchMode::LaunchOnly && !shared && !runtime_changed
     });
     let context = RuntimeContext {
         session_id: session.id.clone(),
@@ -3740,7 +3731,7 @@ fn push_agent_tools_guidance(
 ) {
     if !todo_present
         || state.mcp_bin.is_none()
-        || runtime == RuntimeKind::Fake
+        || !runtime.capabilities().mcp
         || crate::space_worker::is_shared_session(&session.id)
     {
         return;
@@ -3881,7 +3872,7 @@ async fn build_session_context_notes_with_memories(
         && group
             .as_ref()
             .is_some_and(|group| group.lead_agent_id == agent.id);
-    if agent.runtime != RuntimeKind::Codex
+    if agent.runtime.capabilities().context_injection == ContextInjectionMode::PromptEnvelope
         && include_acp_persona
         && !agent.system_prompt.trim().is_empty()
     {
@@ -3960,7 +3951,7 @@ async fn build_session_context_notes_with_memories(
             ),
         );
     }
-    if agent.runtime != RuntimeKind::Fake && session.worktree_path.is_some() {
+    if agent.runtime.capabilities().mcp && session.worktree_path.is_some() {
         notes.push_application(
             "agenta_artifacts",
             "在 Agenta 聊天里交付截图或文件时，把文件保存到当前会话工作目录内，确认文件存在，再用相对路径发送 Markdown 链接。",
@@ -4002,7 +3993,7 @@ async fn build_codex_reconnect_context_notes(
     agent: &Agent,
     todo: Option<&Todo>,
 ) -> Result<SessionContextNotes, RpcError> {
-    if agent.runtime != RuntimeKind::Codex || todo.is_none() || state.mcp_bin.is_none() {
+    if agent.runtime.capabilities().context_injection != ContextInjectionMode::NativeAdditionalContext || todo.is_none() || state.mcp_bin.is_none() {
         return Ok(SessionContextNotes::default());
     }
     let group = match session.group_id.as_deref() {
@@ -4065,7 +4056,7 @@ pub(crate) async fn ensure_runtime_started_with_resume(
     if state.runtime_manager.is_running(&session.id).await {
         return Ok(());
     }
-    let require_original = require_original && session.runtime != RuntimeKind::Fake;
+    let require_original = require_original && session.runtime.capabilities().requires_native_session_id;
     let has_native_session = session
         .native_session_id
         .as_deref()
@@ -4088,7 +4079,7 @@ pub(crate) async fn ensure_runtime_started_with_resume(
                         | SessionStatus::Interrupted
                         | SessionStatus::Failed
                         | SessionStatus::Completed
-                ) && session.runtime != RuntimeKind::Fake
+                ) && session.runtime.capabilities().requires_native_session_id
                     && has_native_session),
         )
         .await
@@ -4115,7 +4106,7 @@ async fn runtime_recovery_context_with_memories(
     agent.runtime = session.runtime;
     agent.codex_account_id.clone_from(&session.codex_account_id);
     let codex_source_home = codex_accounts::source_home(state, agent.codex_account_id.as_deref()
-        .filter(|_| agent.runtime == RuntimeKind::Codex)).await?;
+        .filter(|_| agent.runtime.capabilities().isolated_account())).await?;
     agent.model.clone_from(&session.model);
     agent.effort = session.effort;
     agent.reasoning_effort = session.reasoning_effort.clone();
@@ -4145,7 +4136,7 @@ async fn runtime_recovery_context_with_memories(
             true,
         ))
         .await?
-    } else if session.runtime == RuntimeKind::Codex {
+    } else if session.runtime.capabilities().native_turn_options() {
         Box::pin(build_codex_reconnect_context_notes(
             state,
             session,
@@ -4157,7 +4148,7 @@ async fn runtime_recovery_context_with_memories(
         SessionContextNotes::default()
     };
     let history_context = if session.native_session_id.is_none() {
-        if session.runtime == RuntimeKind::Codex {
+        if session.runtime.capabilities().native_turn_options() {
             crate::conversation_history::prepend_history(&state.store, session, &mut agent).await?;
             None
         } else {
@@ -4166,7 +4157,7 @@ async fn runtime_recovery_context_with_memories(
     } else {
         None
     };
-    let permission_mode = if session.runtime == RuntimeKind::Codex {
+    let permission_mode = if session.runtime.capabilities().native_turn_options() {
         if let Some(mode) = session
             .codex_options
             .as_ref()
@@ -4195,7 +4186,7 @@ async fn runtime_recovery_context_with_memories(
     });
     tokio::fs::create_dir_all(&cwd).await.map_err(internal)?;
     // A handoff with no native session must use the chosen model before delivering the next turn.
-    let require_acp_model = matches!(session.runtime, RuntimeKind::Dsh | RuntimeKind::Antigravity)
+    let require_acp_model = session.runtime.capabilities().acp_options()
         && session.native_session_id.is_none()
         && !session.model.trim().is_empty();
     let runtime_env = state.runtime_env_for(agent.runtime).await;
@@ -4539,13 +4530,13 @@ async fn handle_agent_create(state: &AppState, params: Option<Value>) -> Result<
         return Err(invalid_params("模型不能为空"));
     }
     let reviewer = params.approval_reviewer.unwrap_or_default();
-    if params.runtime != RuntimeKind::Codex && reviewer == ApprovalReviewer::AutoReview {
+    if !params.runtime.capabilities().native_turn_options() && reviewer == ApprovalReviewer::AutoReview {
         return Err(invalid_params("自动审查仅适用于 Codex"));
     }
-    if params.runtime != RuntimeKind::Antigravity && params.antigravity_permission_mode.is_some() {
+    if params.runtime.capabilities().permission_switch != PermissionSwitchMode::ReconnectSameSession && params.antigravity_permission_mode.is_some() {
         return Err(invalid_params("此默认权限模式仅适用于 Antigravity"));
     }
-    if params.runtime != RuntimeKind::Dsh && params.dsh_permission_mode.is_some() {
+    if params.runtime.capabilities().permission_switch != PermissionSwitchMode::LaunchOnly && params.dsh_permission_mode.is_some() {
         return Err(invalid_params("此默认权限模式仅适用于 DeepSeek Harness"));
     }
     let reasoning_effort =
@@ -4636,7 +4627,7 @@ async fn handle_agent_update(state: &AppState, params: Option<Value>) -> Result<
     if let Some(runtime) = params.runtime {
         agent.runtime = runtime;
     }
-    if params.codex_account_id.is_some() || agent.runtime != RuntimeKind::Codex {
+    if params.codex_account_id.is_some() || !agent.runtime.capabilities().isolated_account() {
         agent.codex_account_id = codex_accounts::binding(state, agent.runtime, params.codex_account_id).await?;
     }
     if let Some(model) = params.model {
@@ -4664,28 +4655,28 @@ async fn handle_agent_update(state: &AppState, params: Option<Value>) -> Result<
         }
     }
     if let Some(reviewer) = params.approval_reviewer {
-        if agent.runtime != RuntimeKind::Codex && reviewer == ApprovalReviewer::AutoReview {
+        if !agent.runtime.capabilities().native_turn_options() && reviewer == ApprovalReviewer::AutoReview {
             return Err(invalid_params("自动审查仅适用于 Codex"));
         }
         agent.approval_reviewer = reviewer;
     }
-    if agent.runtime != RuntimeKind::Codex {
+    if !agent.runtime.capabilities().native_turn_options() {
         agent.approval_reviewer = ApprovalReviewer::User;
     }
     if let Some(mode) = params.antigravity_permission_mode {
-        if agent.runtime != RuntimeKind::Antigravity {
+        if agent.runtime.capabilities().permission_switch != PermissionSwitchMode::ReconnectSameSession {
             return Err(invalid_params("此默认权限模式仅适用于 Antigravity"));
         }
         agent.antigravity_permission_mode = Some(mode);
-    } else if agent.runtime != RuntimeKind::Antigravity {
+    } else if agent.runtime.capabilities().permission_switch != PermissionSwitchMode::ReconnectSameSession {
         agent.antigravity_permission_mode = None;
     }
     if let Some(mode) = params.dsh_permission_mode {
-        if agent.runtime != RuntimeKind::Dsh {
+        if agent.runtime.capabilities().permission_switch != PermissionSwitchMode::LaunchOnly {
             return Err(invalid_params("此默认权限模式仅适用于 DeepSeek Harness"));
         }
         agent.dsh_permission_mode = Some(mode);
-    } else if agent.runtime != RuntimeKind::Dsh {
+    } else if agent.runtime.capabilities().permission_switch != PermissionSwitchMode::LaunchOnly {
         agent.dsh_permission_mode = None;
     }
     if let Some(system_prompt) = params.system_prompt {

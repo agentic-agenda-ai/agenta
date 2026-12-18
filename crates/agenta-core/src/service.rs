@@ -733,19 +733,20 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
         let was_waiting_for_approval =
             session.status == SessionStatus::WaitingApproval || lost_approval.is_some() || expired;
         if session.status == SessionStatus::Starting && turn_id.is_none() {
-            turn_id = match session.runtime {
-                RuntimeKind::Codex => starting_codex_turn_on(&mut tx, &session).await?,
-                RuntimeKind::Antigravity | RuntimeKind::Dsh => {
-                    continuing_restart_turn_on(&mut tx, &session.id).await?
-                }
-                RuntimeKind::Fake => None,
+            let caps = session.runtime.capabilities();
+            turn_id = if caps.mid_turn_steer {
+                starting_codex_turn_on(&mut tx, &session).await?
+            } else if caps.resume {
+                continuing_restart_turn_on(&mut tx, &session.id).await?
+            } else {
+                None
             };
         }
         let end = persisted_turn_end_on(&mut tx, &session.id, turn_id.as_deref()).await?;
         let answer_seq = if end.is_none()
             && active
             && !was_waiting_for_approval
-            && session.runtime == RuntimeKind::Codex
+            && session.runtime.capabilities().supports_async_midturn_messages
         {
             persisted_final_answer_on(&mut tx, &session, turn_id.as_deref()).await?
         } else {
@@ -1010,10 +1011,7 @@ pub async fn restart_can_auto_continue(
     session: &Session,
     restart_seq: i64,
 ) -> Result<bool> {
-    if !matches!(
-        session.runtime,
-        RuntimeKind::Codex | RuntimeKind::Antigravity | RuntimeKind::Dsh
-    ) {
+    if !session.runtime.capabilities().resume {
         return Ok(false);
     }
     let Some(restart) = store.get_session_event(&session.id, restart_seq).await? else {
@@ -2152,6 +2150,33 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn turn_intent_is_atomic_exclusive_and_cancel_safe() {
+        use crate::session_decider::{SessionCommand, SessionDecider};
+        use crate::session_outbox::Admission;
+        let dir = temp_dir("turn-intents");
+        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+        let mut s = recovery_session("one", "todo", SessionStatus::WaitingInput);
+        store.save_session(&s).await.unwrap();
+        let effect = SessionDecider::admit(
+            &mut s,
+            SessionCommand::StartOrSendTurn { at: Utc::now(), automatic: false },
+        ).unwrap();
+        sqlx::query("CREATE TRIGGER reject_turn BEFORE INSERT ON event_queue
+                     BEGIN SELECT RAISE(ABORT,'rejected'); END")
+            .execute(store.pool()).await.unwrap();
+        assert!(store.commit_turn(&mut s, &effect, None, false, None).await.is_err());
+        assert_eq!(store.get_session("one").await.unwrap().unwrap().status, SessionStatus::WaitingInput);
+        sqlx::query("DROP TRIGGER reject_turn").execute(store.pool()).await.unwrap();
+        let Admission::Committed(lease, _) =
+            store.commit_turn(&mut s, &effect, None, false, None).await.unwrap()
+        else { panic!("first send should own the turn") };
+        assert!(store.commit_turn(&mut s, &effect, None, false, None).await.is_err());
+        SessionDecider::apply(&mut s, SessionCommand::InterruptTurn).unwrap();
+        store.save_session(&s).await.unwrap();
+        assert!(store.consume_turn(lease).await.is_err());
+    }
+
     #[test]
     fn delivery_matrix_is_scoped_to_the_original_session() {
         use crate::session_decider::{FollowupDeliveryKind::*, SessionCommand, SessionDecider};
@@ -2850,6 +2875,12 @@ mod tests {
             assert_eq!(recover_active_sessions(&store).await.unwrap(), 1);
             let session = store.get_session(id).await.unwrap().unwrap();
             let candidate = restart_candidate_seq(&store, &session).await.unwrap();
+            // Recovery expires abandoned process-bound RPCs before deciding
+            // whether a restart turn is safe. Never auto-answer one.
+            if matches!(id, "secret" | "unrelated-answer" | "approval") {
+                assert_eq!(candidate, None, "{id}");
+                continue;
+            }
             if id == "app-ask-user-answered" {
                 assert_eq!(candidate, None, "the scheduler owns the queued answer");
                 continue;

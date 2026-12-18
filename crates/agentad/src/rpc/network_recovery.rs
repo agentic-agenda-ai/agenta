@@ -210,7 +210,7 @@ fn scheduled(event: &SessionEvent) -> Option<Retry> {
 }
 
 fn recoverable(session: &Session) -> bool {
-    session.runtime == RuntimeKind::Codex
+    session.runtime.capabilities().supports_async_midturn_messages
         && matches!(
             session.status,
             SessionStatus::Interrupted | SessionStatus::Failed
@@ -495,7 +495,7 @@ pub(super) async fn after_refusal(
     seq: i64,
     message: &str,
 ) -> Result<(), RpcError> {
-    if session.runtime != RuntimeKind::Codex || !transport_error(&json!({"message": message})) {
+    if !session.runtime.capabilities().supports_async_midturn_messages || !transport_error(&json!({"message": message})) {
         return Ok(());
     }
     let Some(source) = state

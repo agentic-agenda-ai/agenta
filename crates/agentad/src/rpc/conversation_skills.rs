@@ -42,7 +42,7 @@ pub(super) async fn lookup(
     let account = agent
         .codex_account_id
         .as_deref()
-        .filter(|_| agent.runtime == RuntimeKind::Codex);
+        .filter(|_| agent.runtime.capabilities().isolated_account());
     let source = codex_accounts::source_home(state, account).await?;
     tokio::task::spawn_blocking(move || {
         let cwd = cwd.as_deref().map(Path::new);

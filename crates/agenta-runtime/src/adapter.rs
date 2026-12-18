@@ -327,7 +327,10 @@ mod tests {
         registry.insert(Arc::new(StubAdapter));
         let adapter = registry.get(RuntimeKind::Fake).unwrap();
         assert!(adapter.capabilities().images);
-        assert_eq!(registry.get(RuntimeKind::Codex).unwrap().capabilities(), RuntimeKind::Codex.capabilities());
+        assert_eq!(
+            registry.get(RuntimeKind::Codex).unwrap().capabilities(),
+            RuntimeKind::Codex.capabilities()
+        );
     }
 
     #[test]
@@ -439,3 +442,19 @@ pub fn model_label(runtime: RuntimeKind, model_id: &str) -> String {
 }
 
 pub const PRESET_PROVIDER: RuntimeKind = RuntimeKind::Codex;
+
+/// Native artifact layouts belong to the provider, outside workspace discovery.
+pub fn native_artifact_root(
+    home: &std::path::Path,
+    session: &agenta_protocol::Session,
+) -> Option<PathBuf> {
+    match session.runtime {
+        RuntimeKind::Antigravity => crate::antigravity_artifact_root(
+            home,
+            &session.id,
+            &session.agent_id,
+            session.native_session_id.as_deref()?,
+        ),
+        _ => None,
+    }
+}

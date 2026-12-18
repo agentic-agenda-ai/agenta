@@ -2,7 +2,7 @@ use crate::rpc::network_recovery;
 use crate::state::AppState;
 use agenta_core::service::{LEGACY_RESTART_NEEDS_ME_REASON, RESTART_NEEDS_ME_REASON};
 use agenta_protocol::{
-    PlanStep, RuntimeAuthStatus, RuntimeKind, ServerEvent, Session, SessionEvent,
+    PlanStep, RuntimeAuthStatus, ServerEvent, Session, SessionEvent,
     SessionEventKind, SessionStatus, SessionTurnOutcome, StepStatus, TodoStatus,
 };
 use chrono::Utc;
@@ -190,7 +190,7 @@ pub(crate) async fn record_locked(
             .map(|approval| approval.title.clone());
         // Terminal events clear the native turn ID. Only its active owner can
         // schedule a continuation, never the following duplicate idle status.
-        let failed_turn = if current_turn && session.runtime == RuntimeKind::Codex
+        let failed_turn = if current_turn && session.runtime.capabilities().supports_async_midturn_messages
             && previous_status == SessionStatus::Running && session.pending_approval.is_none()
             && matches!(event.kind, SessionEventKind::TurnCompleted | SessionEventKind::Status)
             && event.status.as_deref() == Some("failed")
@@ -216,10 +216,7 @@ pub(crate) async fn record_locked(
                     session.native_session_id = Some(native_id.to_string());
                 }
                 if current {
-                    if matches!(
-                        session.runtime,
-                        agenta_protocol::RuntimeKind::Antigravity | agenta_protocol::RuntimeKind::Dsh
-                    ) {
+                    if session.runtime.capabilities().acp_options() {
                         let composer = event.data.as_ref().and_then(|data| data.get("composer"));
                         if let Some(mode) = composer.and_then(|data| data["permissionMode"].as_str()) {
                             let config_id = composer
@@ -262,7 +259,7 @@ pub(crate) async fn record_locked(
             }
             SessionEventKind::Notice => {
                 // Native startup fallback is process-level config and can arrive before begin_send.
-                if session.runtime == RuntimeKind::Antigravity {
+                if session.runtime.capabilities().permission_switch == agenta_protocol::PermissionSwitchMode::ReconnectSameSession {
                     apply_permission_fallback_notice(&mut session, event);
                 }
             }
@@ -312,7 +309,7 @@ pub(crate) async fn record_locked(
             state.store.save_session_with_event(&mut session, event).await?;
             None
         };
-        if session.runtime == RuntimeKind::Antigravity {
+        if session.runtime.capabilities().permission_switch == agenta_protocol::PermissionSwitchMode::ReconnectSameSession {
             let data = event.data.as_ref();
             let auth_status = match event.kind {
                 SessionEventKind::Error

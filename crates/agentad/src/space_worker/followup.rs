@@ -74,7 +74,7 @@ pub(super) async fn original_session(
                         | SessionStatus::Interrupted
                 )
                 && session.pending_approval.is_none()
-                && (session.runtime == RuntimeKind::Fake || session.native_session_id.is_some())
+                && (!session.runtime.capabilities().requires_native_session_id || session.native_session_id.is_some())
         })
         .ok_or_else(unavailable)?;
     let cwd = session

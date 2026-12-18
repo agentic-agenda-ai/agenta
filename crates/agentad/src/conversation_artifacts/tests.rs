@@ -1,3 +1,4 @@
+use agenta_protocol::RuntimeKind;
 use super::*;
 
 struct Fixture(PathBuf);

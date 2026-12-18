@@ -164,10 +164,10 @@ pub(crate) async fn configure_permissions(
     let mut update = state.session_updates.lock().await;
     let mut session = open_session(state, session_id).await?;
     let preset = codex::parse_permission_preset(&mode);
-    if preset.is_some() && (session.runtime.capabilities().model_catalog_source != agenta_protocol::ModelCatalogMode::RuntimeRpc || crate::space_worker::is_shared_session(session_id)) {
+    if preset.is_some() && (!session.runtime.capabilities().native_turn_options() || crate::space_worker::is_shared_session(session_id)) {
         return Err(rpc_error(-32009, "权限配置仅适用于非共享 Codex 对话"));
     }
-    if session.runtime.capabilities().model_catalog_source != agenta_protocol::ModelCatalogMode::RuntimeRpc {
+    if !session.runtime.capabilities().native_turn_options() {
         return Err(rpc_error(-32009, "当前运行时不支持切换审批方式"));
     }
     if preset.is_none() && !matches!(mode.as_str(), "on-request" | "never") {

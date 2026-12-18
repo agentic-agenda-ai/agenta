@@ -5,7 +5,7 @@ use crate::{
 use agenta_protocol::{
     ArtifactFormat, ArtifactSource, ConversationArtifact, ConversationArtifactPreview,
     ListSessionArtifactsParams, ReadSessionArtifactParams, ResolveSessionFileParams, RpcError,
-    RuntimeKind, Session, WorkspaceArtifactReference,
+    Session, WorkspaceArtifactReference,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::{DateTime, Utc};
@@ -134,15 +134,7 @@ fn workspace_root(session: &Session) -> Option<PathBuf> {
 }
 
 fn native_root(home: &Path, session: &Session) -> Option<PathBuf> {
-    if session.runtime != RuntimeKind::Antigravity {
-        return None;
-    }
-    agenta_runtime::antigravity_artifact_root(
-        home,
-        &session.id,
-        &session.agent_id,
-        session.native_session_id.as_deref()?,
-    )
+    agenta_runtime::adapter::native_artifact_root(home, session)
 }
 
 fn artifact_file(

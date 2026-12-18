@@ -221,6 +221,20 @@ impl Default for RuntimeCapabilities {
     }
 }
 
+impl RuntimeCapabilities {
+    pub fn acp_options(self) -> bool {
+        self.model_catalog_source == ModelCatalogMode::AcpConfigOptions
+    }
+
+    pub fn native_turn_options(self) -> bool {
+        self.model_catalog_source == ModelCatalogMode::RuntimeRpc
+    }
+
+    pub fn isolated_account(self) -> bool {
+        self.account_isolation == AccountIsolationMode::HomeDirOverride
+    }
+}
+
 impl RuntimeKind {
     /// Stable adapter semantics. Detection overlays capabilities negotiated
     /// with the installed runtime during the handshake.

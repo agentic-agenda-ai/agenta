@@ -441,7 +441,7 @@ pub(crate) async fn codex_permission_presets(
     draft: SessionScopeParams<'_>,
 ) -> Result<Vec<CodexPermissionPreset>, RpcError> {
     let mut scope = if let Some(session) = session {
-        if session.runtime.capabilities().model_catalog_source != agenta_protocol::ModelCatalogMode::RuntimeRpc
+        if !session.runtime.capabilities().native_turn_options()
             || session.status == SessionStatus::Archived
             || crate::space_worker::is_shared_session(&session.id)
         {
@@ -498,7 +498,7 @@ async fn probe_catalog(state: &AppState, scope: SessionScope) -> Result<Value> {
         let dir = tokio::fs::canonicalize(&dir).await?;
         let cwd = probe_cwd(&scope, &dir).await?;
         let codex_source_home = crate::rpc::codex_accounts::source_home(
-            state, scope.agent.codex_account_id.as_deref().filter(|_| runtime.capabilities().account_isolation != agenta_protocol::AccountIsolationMode::None)
+            state, scope.agent.codex_account_id.as_deref().filter(|_| runtime.capabilities().isolated_account())
         ).await.map_err(|error| anyhow!(error.message))?;
         let ctx = RuntimeContext {
             session_id,
@@ -527,7 +527,7 @@ async fn probe_catalog(state: &AppState, scope: SessionScope) -> Result<Value> {
             permission_mode: None,
             runtime_env,
         };
-        if runtime.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::RuntimeRpc {
+        if runtime.capabilities().native_turn_options() {
             let presets = tokio::time::timeout(PROBE_TIMEOUT, agenta_runtime::codex::probe_permission_presets(&ctx, &dir))
                 .await??;
             return Ok(json!(presets));
@@ -613,7 +613,7 @@ async fn git(cwd: &Path, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> R
 }
 
 fn is_acp(runtime: RuntimeKind) -> bool {
-    runtime.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::AcpConfigOptions
+    runtime.capabilities().acp_options()
 }
 
 pub(crate) const NATIVE_FULL_ACCESS: &str = "native-full-access";

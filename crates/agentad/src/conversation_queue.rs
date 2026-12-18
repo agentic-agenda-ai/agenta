@@ -166,7 +166,7 @@ pub(crate) async fn enqueue_rejected_steer(
 ) -> Result<ConversationQueue, RpcError> {
     let _update = state.session_updates.lock().await;
     let session = get_session(state, &target.id).await?;
-    if session.runtime.capabilities().model_catalog_source != agenta_protocol::ModelCatalogMode::RuntimeRpc || target.native_session_id.as_ref().is_some_and(|id| {
+    if !session.runtime.capabilities().native_turn_options() || target.native_session_id.as_ref().is_some_and(|id| {
         session.native_session_id.as_ref() != Some(id)
     }) {
         return Err(conflict("Codex 原会话已变更，请检查对话后再发送。"));
@@ -355,7 +355,7 @@ pub(crate) async fn update_item(
             }
             let steer = session.status == SessionStatus::Running
                 && ((session.runtime.capabilities().mid_turn_steer && session.turn_id.is_some())
-                    || session.runtime.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::AcpConfigOptions);
+                    || session.runtime.capabilities().acp_options());
             if busy(&session) && !steer {
                 return Err(conflict("等当前回合结束后可以发送"));
             }
@@ -575,7 +575,7 @@ async fn deliver_prompt(state: &AppState, session: &Session, queue: &mut Queue, 
     let state = state.clone();
     let session_id = session.id.clone();
     let previous = session.status;
-    let options = if session.runtime.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::RuntimeRpc {
+    let options = if session.runtime.capabilities().native_turn_options() {
         let queued = entry.codex_options.filter(|_| {
             entry.codex_owner.as_ref().is_none_or(|(agent, account)| {
                 agent == &session.agent_id && account == &session.codex_account_id

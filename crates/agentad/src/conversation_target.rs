@@ -265,7 +265,7 @@ pub(crate) async fn configure_target(
 
     let agent_changed = target_agent.id != initial.agent_id;
     let target_runtime = params.runtime.unwrap_or(if agent_changed { target_agent.runtime } else { initial.runtime });
-    let is_acp = target_runtime.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::AcpConfigOptions;
+    let is_acp = target_runtime.capabilities().acp_options();
     let requested_model = params
         .model
         .as_deref()
@@ -365,7 +365,7 @@ pub(crate) async fn configure_target(
     };
 
     if params.fast == Some(true) {
-        if target_runtime.capabilities().model_catalog_source != agenta_protocol::ModelCatalogMode::RuntimeRpc {
+        if !target_runtime.capabilities().native_turn_options() {
             return Err(invalid_params("只有 Codex 运行时支持快速模式"));
         }
         if let Some(model) = catalog_model.as_ref() {
@@ -516,7 +516,7 @@ pub(crate) async fn configure_target(
         {
             return Err(conflict("Agent 配置已变更，请重新选择"));
         }
-        if target_runtime.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::RuntimeRpc {
+        if target_runtime.capabilities().native_turn_options() {
             crate::rpc::codex_accounts::source_home(state, account_id).await?;
         }
         conversation_queue::pause_for_handoff(state, &session).await?;
@@ -549,8 +549,8 @@ pub(crate) async fn configure_target(
         agenta_core::session_decider::SessionDecider::apply(&mut session,
             agenta_core::session_decider::SessionCommand::RestoreIdle).map_err(internal)?;
 
-        if target_runtime.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::RuntimeRpc {
-            let previous_codex = (previous_runtime.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::RuntimeRpc)
+        if target_runtime.capabilities().native_turn_options() {
+            let previous_codex = (previous_runtime.capabilities().native_turn_options())
                 .then(|| session.codex_options.as_ref())
                 .flatten();
             let plan_mode = previous_codex.and_then(|options| options.plan_mode);
@@ -585,7 +585,7 @@ pub(crate) async fn configure_target(
             session.acp_options = None;
         }
 
-        let permission_mode_value = if target_runtime.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::RuntimeRpc {
+        let permission_mode_value = if target_runtime.capabilities().native_turn_options() {
             json!(session
                 .codex_options
                 .as_ref()
@@ -594,12 +594,12 @@ pub(crate) async fn configure_target(
         } else {
             Value::Null
         };
-        let permission_modes_value = if target_runtime.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::RuntimeRpc {
+        let permission_modes_value = if target_runtime.capabilities().native_turn_options() {
             json!(["on-request", "never"])
         } else {
             json!([])
         };
-        let service_tier_value = if target_runtime.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::RuntimeRpc
+        let service_tier_value = if target_runtime.capabilities().native_turn_options()
             && session.codex_options.as_ref().and_then(|options| options.fast) == Some(true)
         {
             json!("priority")
@@ -670,7 +670,7 @@ pub(crate) async fn configure_target(
         return Ok(session);
     }
 
-    if target_runtime.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::RuntimeRpc {
+    if target_runtime.capabilities().native_turn_options() {
         let _update = state.session_updates.lock().await;
         let mut session = state
             .store
@@ -681,7 +681,7 @@ pub(crate) async fn configure_target(
         if session.status == SessionStatus::Archived {
             return Err(conflict("会话已归档"));
         }
-        if session.runtime.capabilities().model_catalog_source != agenta_protocol::ModelCatalogMode::RuntimeRpc || session.agent_id != initial.agent_id
+        if !session.runtime.capabilities().native_turn_options() || session.agent_id != initial.agent_id
             || session.codex_account_id != initial.codex_account_id {
             return Err(conflict("会话运行时已变更"));
         }
@@ -773,7 +773,7 @@ async fn update_stopped_or_fake_locked(
     if let Some(eff) = session.reasoning_effort.as_deref() {
         session.effort = effort_bucket(eff, fallback_effort);
     }
-    if target_runtime.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::AcpConfigOptions && update_acp_effort_options
+    if target_runtime.capabilities().acp_options() && update_acp_effort_options
     {
         session.acp_options = strip_effort_acp_options(session.acp_options);
     }
