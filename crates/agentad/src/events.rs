@@ -2,7 +2,7 @@ use crate::rpc::network_recovery;
 use crate::state::AppState;
 use agenta_core::service::{LEGACY_RESTART_NEEDS_ME_REASON, RESTART_NEEDS_ME_REASON};
 use agenta_protocol::{
-    ApprovalRequest, PlanStep, RuntimeAuthStatus, RuntimeKind, ServerEvent, Session, SessionEvent,
+    PlanStep, RuntimeAuthStatus, RuntimeKind, ServerEvent, Session, SessionEvent,
     SessionEventKind, SessionStatus, SessionTurnOutcome, StepStatus, TodoStatus,
 };
 use chrono::Utc;
@@ -41,13 +41,6 @@ fn prompt_question_reason(event: &SessionEvent) -> Option<String> {
         }
         None => WAITING_QUESTION_REASON.to_string(),
     })
-}
-
-fn is_automatic_resume_event(event: &SessionEvent) -> bool {
-    event
-        .data
-        .as_ref()
-        .is_some_and(|data| data["autoResume"] == true && data["reason"] != "manualResume")
 }
 
 fn apply_permission_fallback_notice(session: &mut Session, event: &SessionEvent) {
@@ -206,6 +199,12 @@ pub(crate) async fn record_locked(
         } else {
             None
         };
+        if current && matches!(event.kind, SessionEventKind::Status | SessionEventKind::ApprovalRequested
+            | SessionEventKind::ApprovalResolved | SessionEventKind::TurnStarted | SessionEventKind::UserMessage
+            | SessionEventKind::TurnCompleted | SessionEventKind::Error) {
+            use agenta_core::session_decider::{SessionCommand, SessionDecider};
+            SessionDecider::apply(&mut session, SessionCommand::ApplyRuntimeEvent(event))?;
+        }
         match event.kind {
             SessionEventKind::Status => {
                 if let Some(native_id) = event
@@ -259,86 +258,6 @@ pub(crate) async fn record_locked(
                             session.acp_options.take(),
                         );
                     }
-                    if let Some(turn_id) = event.data.as_ref().and_then(|data| data.get("turnId")) {
-                        session.turn_id = turn_id.as_str().map(str::to_owned);
-                    }
-                    if let Some(status) = event.status.as_deref().and_then(parse_status) {
-                        if !(previous_status == SessionStatus::Interrupted
-                            && status == SessionStatus::WaitingInput
-                            && session.turn_id.is_none())
-                        {
-                            session.status = status;
-                            if status == SessionStatus::Failed && previous_status != SessionStatus::Failed {
-                                session.unread = true;
-                            }
-                            if !matches!(status, SessionStatus::WaitingApproval) {
-                                session.pending_approval = None;
-                            }
-                            if !matches!(
-                                status,
-                                SessionStatus::Running | SessionStatus::WaitingApproval
-                            ) {
-                                session.turn_id = None;
-                            }
-                        }
-                    }
-                }
-            }
-            SessionEventKind::ApprovalRequested if current => {
-                if let Some(data) = event.data.clone() {
-                    if let Ok(request) = serde_json::from_value::<ApprovalRequest>(data) {
-                        session.pending_approval = Some(Box::new(request));
-                    }
-                }
-            }
-            SessionEventKind::ApprovalResolved if current => {
-                let resolved_id = event.data.as_ref().and_then(|data| data.get("approvalId")).and_then(serde_json::Value::as_str);
-                let remaining = event
-                    .data
-                    .as_ref()
-                    .and_then(|data| data.get("remaining"))
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0);
-                if session.pending_approval.as_ref().is_none_or(|pending| resolved_id.is_none_or(|id| pending.id == id)) {
-                    if remaining == 0 {
-                        session.pending_approval = None;
-                        if session.status == SessionStatus::WaitingApproval {
-                            session.status = SessionStatus::Running;
-                        }
-                    }
-                }
-            }
-            SessionEventKind::UserMessage if current => {
-                // A background follow-up can start before the previous result is read.
-                if !is_automatic_resume_event(event) {
-                    session.last_turn_at = Some(
-                        session
-                            .last_turn_at
-                            .map_or(event.created_at, |previous| previous.max(event.created_at)),
-                    );
-                }
-                session.last_turn_outcome = None;
-            }
-            SessionEventKind::TurnStarted if current => {
-                session.last_turn_outcome = None;
-            }
-            SessionEventKind::TurnCompleted if current_turn => {
-                let data = event.data.as_ref();
-                agenta_core::service::TurnEnd::classify(
-                    event.status.as_deref(),
-                    data.is_some_and(|data| data["superseded"] == true),
-                    data.is_some_and(|data| data["waitingQuestion"] == true),
-                )
-                .apply(&mut session);
-            }
-            SessionEventKind::Error if current => {
-                // Errors can be recoverable; the runtime will emit a status
-                // event if the session actually failed.
-                if previous_status == SessionStatus::Starting
-                    && session.turn_id.is_none()
-                    && session.pending_approval.is_none()
-                {
-                    session.status = SessionStatus::WaitingInput;
                 }
             }
             SessionEventKind::Notice => {
@@ -561,10 +480,13 @@ async fn sync_todo(
                 | SessionEventKind::TurnStarted
         );
     // A provider may finish or interrupt a turn without a separate ApprovalResolved.
+    let answered = agenta_core::answers::carries_answer(event)
+        && agenta_core::answers::owns_hold(&state.store, session, todo.needs_me_reason.as_deref().unwrap_or_default()).await?;
     let released = todo.status == TodoStatus::NeedsMe
         && ((resolving_approval
             && session.pending_approval.is_none()
             && session.status != SessionStatus::WaitingApproval)
+            || answered
             || question_released
             || (stalled && clears_stalled)
             || (running
@@ -794,16 +716,4 @@ fn parse_plan(event: &SessionEvent) -> Vec<PlanStep> {
         .collect()
 }
 
-pub fn parse_status(value: &str) -> Option<SessionStatus> {
-    match value {
-        "starting" => Some(SessionStatus::Starting),
-        "running" => Some(SessionStatus::Running),
-        "waiting_approval" => Some(SessionStatus::WaitingApproval),
-        "waiting_input" => Some(SessionStatus::WaitingInput),
-        "completed" => Some(SessionStatus::Completed),
-        "failed" => Some(SessionStatus::Failed),
-        "interrupted" => Some(SessionStatus::Interrupted),
-        "archived" => Some(SessionStatus::Archived),
-        _ => None,
-    }
-}
+pub use agenta_core::session_decider::parse_status;

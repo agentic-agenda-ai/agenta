@@ -103,7 +103,7 @@ pub(crate) async fn answer_question(
         .await
     {
         Ok(()) => Ok(()),
-        Err(error) if session.runtime == RuntimeKind::Antigravity => {
+        Err(error) if session.runtime.capabilities().question_protocol == agenta_protocol::QuestionProtocol::ToolCallIntercept => {
             let pending = find_unresolved_prompt_question(&state.store, session_id)
                 .await
                 .map_err(|err| rpc_error(-32000, err))?;
@@ -164,10 +164,10 @@ pub(crate) async fn configure_permissions(
     let mut update = state.session_updates.lock().await;
     let mut session = open_session(state, session_id).await?;
     let preset = codex::parse_permission_preset(&mode);
-    if preset.is_some() && (session.runtime != RuntimeKind::Codex || crate::space_worker::is_shared_session(session_id)) {
+    if preset.is_some() && (session.runtime.capabilities().model_catalog_source != agenta_protocol::ModelCatalogMode::RuntimeRpc || crate::space_worker::is_shared_session(session_id)) {
         return Err(rpc_error(-32009, "权限配置仅适用于非共享 Codex 对话"));
     }
-    if session.runtime != RuntimeKind::Codex {
+    if session.runtime.capabilities().model_catalog_source != agenta_protocol::ModelCatalogMode::RuntimeRpc {
         return Err(rpc_error(-32009, "当前运行时不支持切换审批方式"));
     }
     if preset.is_none() && !matches!(mode.as_str(), "on-request" | "never") {

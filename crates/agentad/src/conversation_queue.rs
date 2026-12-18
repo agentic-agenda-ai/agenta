@@ -6,7 +6,7 @@ use crate::{
 use agenta_core::Store;
 use agenta_protocol::{
     CodexTurnOptions, ConversationQueue, QueuedAttachment, QueuedConversationMessage, RpcError,
-    RuntimeKind, SendMessageParams, ServerEvent, Session, SessionEvent, SessionEventKind,
+    SendMessageParams, ServerEvent, Session, SessionEvent, SessionEventKind,
     SessionStatus, UploadAttachment,
 };
 use agenta_runtime::manager::{RuntimeAttachment, SteerError};
@@ -166,7 +166,7 @@ pub(crate) async fn enqueue_rejected_steer(
 ) -> Result<ConversationQueue, RpcError> {
     let _update = state.session_updates.lock().await;
     let session = get_session(state, &target.id).await?;
-    if session.runtime != RuntimeKind::Codex || target.native_session_id.as_ref().is_some_and(|id| {
+    if session.runtime.capabilities().model_catalog_source != agenta_protocol::ModelCatalogMode::RuntimeRpc || target.native_session_id.as_ref().is_some_and(|id| {
         session.native_session_id.as_ref() != Some(id)
     }) {
         return Err(conflict("Codex 原会话已变更，请检查对话后再发送。"));
@@ -354,13 +354,13 @@ pub(crate) async fn update_item(
                 return Err(conflict("当前会话暂时无法发送排队消息"));
             }
             let steer = session.status == SessionStatus::Running
-                && ((session.runtime == RuntimeKind::Codex && session.turn_id.is_some())
-                    || matches!(session.runtime, RuntimeKind::Antigravity | RuntimeKind::Dsh));
+                && ((session.runtime.capabilities().mid_turn_steer && session.turn_id.is_some())
+                    || session.runtime.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::AcpConfigOptions);
             if busy(&session) && !steer {
                 return Err(conflict("等当前回合结束后可以发送"));
             }
             let target = if steer { session.turn_id.as_deref() } else { None };
-            if session.runtime == RuntimeKind::Codex
+            if session.runtime.capabilities().mid_turn_steer
                 && params.expected_turn_id.is_some_and(|id| id.as_deref() != target)
             {
                 return Err(conflict("当前回合已变更，消息仍在队列中。"));
@@ -455,7 +455,7 @@ async fn deliver(
     if !steer {
         return deliver_prompt(state, session, queue, index).await;
     }
-    let entry = begin_delivery(state, session, queue, index, session.runtime == RuntimeKind::Codex).await?;
+    let entry = begin_delivery(state, session, queue, index, session.runtime.capabilities().mid_turn_steer).await?;
     let state = state.clone();
     let session = session.clone();
     // The event pump must stay available while Codex acknowledges the steer.
@@ -548,9 +548,10 @@ async fn deliver_prompt(state: &AppState, session: &Session, queue: &mut Queue, 
         let reviewer = reviewer?;
         let reservation = state.runtime_manager.reserve_send(&session.id).await.map_err(internal)?;
         let mut starting = session.clone();
-        starting.status = SessionStatus::Starting;
-        starting.turn_id = None;
-        starting.updated_at = chrono::Utc::now();
+        use agenta_core::session_decider::{SessionCommand, SessionDecider};
+        SessionDecider::apply(&mut starting, SessionCommand::StartOrSendTurn {
+            at: chrono::Utc::now(), automatic: true,
+        }).map_err(internal)?;
         if let Err(error) = state.store.save_session(&starting).await {
             reservation.reject();
             return Err(internal(error));
@@ -574,7 +575,7 @@ async fn deliver_prompt(state: &AppState, session: &Session, queue: &mut Queue, 
     let state = state.clone();
     let session_id = session.id.clone();
     let previous = session.status;
-    let options = if session.runtime == RuntimeKind::Codex {
+    let options = if session.runtime.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::RuntimeRpc {
         let queued = entry.codex_options.filter(|_| {
             entry.codex_owner.as_ref().is_none_or(|(agent, account)| {
                 agent == &session.agent_id && account == &session.codex_account_id

@@ -151,41 +151,15 @@ pub async fn run(
         context_notes: None,
     });
 
-    if let Some(todo) = ctx
-        .todo
-        .as_ref()
-        .filter(|_| ctx.send_initial_prompt && initial.is_none())
-    {
-        assistant(
-            &tx,
-            &session_id,
-            &format!(
-                "收到：{}。我先确认完成标准和工作目录，然后把计划拆出来。",
-                todo.title
-            ),
-        );
-        let steps: Vec<(&str, &str)> = if todo.plan.is_empty() {
-            vec![
-                ("确认完成标准与工作目录", "completed"),
-                ("阅读相关代码与上下文", "inProgress"),
-                ("实现改动并跑测试", "pending"),
-                ("等你验收", "pending"),
-            ]
-        } else {
-            todo.plan
-                .iter()
-                .map(|step| {
-                    (
-                        step.title.as_str(),
-                        match step.status {
-                            agenta_protocol::StepStatus::Done => "completed",
-                            agenta_protocol::StepStatus::Running => "inProgress",
-                            _ => "pending",
-                        },
-                    )
-                })
-                .collect()
-        };
+    if let Some(prompt) = ctx.kickoff.as_deref().filter(|_| ctx.send_initial_prompt && initial.is_none()) {
+        assistant(&tx, &session_id,
+            &format!("收到：{}。我先确认完成标准和工作目录，然后把计划拆出来。", prompt.lines().next().unwrap_or_default()));
+        let steps = vec![
+            ("确认完成标准与工作目录", "completed"),
+            ("阅读相关代码与上下文", "inProgress"),
+            ("实现改动并跑测试", "pending"),
+            ("等你验收", "pending"),
+        ];
         plan(&tx, &session_id, &steps);
         tool_started(
             &tx,

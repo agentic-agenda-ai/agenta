@@ -168,6 +168,9 @@ pub(crate) async fn get_todo_context(
         (None, None, None)
     };
     Ok(TodoContext {
+        recent_answered_questions: agenta_core::answers::recent(
+            &state.store, &todo.id, scope.session.assignment.as_ref().map(|_| scope.session.id.as_str()), false,
+        ).await.map_err(internal)?,
         session_id: scope.session.id.clone(),
         todo_id: todo.id.clone(),
         title: todo.title.clone(),
@@ -1492,7 +1495,7 @@ async fn reuse_member_session(
     // A completed conversation is reopened for this handoff, so it returns to
     // the idle state that accepts the new prompt.
     if session.status == SessionStatus::Completed {
-        session.status = SessionStatus::WaitingInput;
+        agenta_core::session_decider::SessionDecider::apply(&mut session, agenta_core::session_decider::SessionCommand::RestoreIdle).map_err(crate::rpc::internal)?;
     }
     session.updated_at = Utc::now();
     state.store.save_session(&session).await.map_err(internal)?;

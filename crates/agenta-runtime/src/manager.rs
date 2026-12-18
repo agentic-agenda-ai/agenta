@@ -1,7 +1,7 @@
 use agenta_protocol::{
     AcpOptionSelection, Agent, AntigravityPermissionMode, ApprovalReviewer, CodexTurnOptions,
-    DshPermissionMode, RuntimeKind, RuntimeSubscriptionQuota, SessionEvent, SessionEventKind,
-    SessionStatus, Todo, Workspace,
+    ContextInjectionMode, DshPermissionMode, RuntimeKind, RuntimeSubscriptionQuota, SessionEvent,
+    SessionEventKind, SessionStatus, Workspace,
 };
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -14,9 +14,8 @@ use tokio::sync::{mpsc, oneshot, RwLock};
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::lifecycle::RuntimeEventStager;
-use crate::{
-    acp, codex, fake, subscription_quotas::SubscriptionQuotas, RuntimeEvent, RuntimeEvents,
-};
+use crate::adapter::{RuntimeAdapter, RuntimeAdapterRegistry};
+use crate::{acp, subscription_quotas::SubscriptionQuotas, RuntimeEvent, RuntimeEvents};
 
 /// One ordered section of session context passed from the daemon to a runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,7 +74,9 @@ impl ContextNotes {
 pub struct RuntimeContext {
     pub session_id: String,
     pub agent: Agent,
-    pub todo: Option<Todo>,
+    /// Pre-built first-turn prompt for a brand-new Todo session. Restarts and
+    /// resumed sessions must never replay it.
+    pub kickoff: Option<String>,
     pub workspace: Option<Workspace>,
     pub cwd: String,
     /// Who reviews Codex approval requests. Read again on every turn so a
@@ -88,11 +89,11 @@ pub struct RuntimeContext {
     pub mcp: Option<McpBridge>,
     /// Provider-native conversation id to resume, when one was persisted.
     pub resume_session_id: Option<String>,
-    /// Only a brand-new Agenta session gets the Todo prompt. Restarts and
+    /// Only a brand-new Agenta session gets the kickoff prompt. Restarts and
     /// resumed sessions must never replay it.
     pub send_initial_prompt: bool,
-    /// Explicit first user message. Takes precedence over the generated Todo
-    /// prompt when `send_initial_prompt` is true.
+    /// Explicit first user message. Takes precedence over the generated
+    /// kickoff prompt when `send_initial_prompt` is true.
     pub initial_prompt: Option<String>,
     pub initial_attachments: Vec<RuntimeAttachment>,
     /// An explicit ACP model override must be accepted before the first prompt.
@@ -453,16 +454,6 @@ fn validate_permission_switch_startup(
     Ok(())
 }
 
-fn setup_timeout(runtime: RuntimeKind, require_resume: bool, restart_only: bool) -> Duration {
-    match (runtime, require_resume, restart_only) {
-        // Loading an ACP conversation can replay a long transcript. Give the
-        // background attach extra time without extending interactive RPCs.
-        (RuntimeKind::Antigravity | RuntimeKind::Dsh, _, true) => Duration::from_secs(90),
-        (RuntimeKind::Codex, true, _) => Duration::from_secs(20),
-        _ => Duration::from_secs(45),
-    }
-}
-
 pub struct SendReservation {
     sender: mpsc::Sender<RuntimeCommand>,
     events: RuntimeEvents,
@@ -489,10 +480,7 @@ pub struct RuntimeManager {
     subscription_quotas: Arc<SubscriptionQuotas>,
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
     codex_home_root: PathBuf,
-    /// Tests inject a fixture ACP launch so process-exit paths never touch the
-    /// user's real DSH/Antigravity installation.
-    #[cfg(test)]
-    acp_launch: Option<acp::AcpLaunch>,
+    adapters: Arc<RuntimeAdapterRegistry>,
     #[cfg(test)]
     setup_timeout_override: Option<Duration>,
 }
@@ -504,8 +492,7 @@ impl RuntimeManager {
             subscription_quotas: Default::default(),
             event_tx,
             codex_home_root,
-            #[cfg(test)]
-            acp_launch: None,
+            adapters: Arc::new(RuntimeAdapterRegistry::new()),
             #[cfg(test)]
             setup_timeout_override: None,
         }
@@ -513,7 +500,7 @@ impl RuntimeManager {
 
     #[cfg(test)]
     fn with_acp_launch(mut self, launch: acp::AcpLaunch) -> Self {
-        self.acp_launch = Some(launch);
+        self.adapters = Arc::new(RuntimeAdapterRegistry::with_acp_launch(launch));
         self
     }
 
@@ -525,7 +512,7 @@ impl RuntimeManager {
 
     fn setup_timeout_for(
         &self,
-        runtime: RuntimeKind,
+        adapter: &dyn RuntimeAdapter,
         require_resume: bool,
         restart_only: bool,
     ) -> Duration {
@@ -533,7 +520,7 @@ impl RuntimeManager {
         if let Some(timeout) = self.setup_timeout_override {
             return timeout;
         }
-        setup_timeout(runtime, require_resume, restart_only)
+        adapter.setup_timeout(require_resume, restart_only)
     }
 
     pub fn codex_home_root(&self) -> &PathBuf {
@@ -656,11 +643,12 @@ impl RuntimeManager {
         }
 
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
+        let adapter = self.adapters.get(ctx.agent.runtime)?;
         // Start RPCs return before native setup completes. Waiting for the
         // ready handshake in the spawned task bounds a hung new-session setup
         // without blocking the caller. Fake has no setup handshake to guard.
-        let wait_ready = require_resume || ctx.agent.runtime != agenta_protocol::RuntimeKind::Fake;
-        let setup_timeout = self.setup_timeout_for(ctx.agent.runtime, require_resume, restart_only);
+        let wait_ready = adapter.waits_for_ready(require_resume);
+        let setup_timeout = self.setup_timeout_for(adapter.as_ref(), require_resume, restart_only);
         let events = if let Some(stager) = switch_stager {
             RuntimeEvents::for_permission_switch(stager)
         } else if restart_only {
@@ -675,8 +663,6 @@ impl RuntimeManager {
         };
         let event_tx = events.clone();
         let session_id = ctx.session_id.clone();
-        #[cfg(test)]
-        let test_acp_launch = self.acp_launch.clone();
         let join = tokio::spawn(async move {
             let new_session_start = ctx.send_initial_prompt && !require_resume;
             // Every runtime uses the same transcript for the user's first message.
@@ -690,35 +676,22 @@ impl RuntimeManager {
                     &ctx.initial_attachments,
                 ));
             } else if ctx.send_initial_prompt {
-                if let Some(todo) = ctx.todo.as_ref() {
-                    let mut kickoff =
+                if let Some(kickoff) = ctx
+                    .kickoff
+                    .as_deref()
+                    .filter(|kickoff| !kickoff.trim().is_empty())
+                {
+                    let mut notice =
                         SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Notice);
-                    kickoff.title = Some("自动开工指令".to_string());
-                    kickoff.text = Some(kickoff_prompt_preview(&ctx, todo));
-                    kickoff.data = Some(serde_json::json!({ "kickoffPrompt": true }));
-                    event_tx.send(kickoff);
+                    notice.title = Some("自动开工指令".to_string());
+                    notice.text = Some(kickoff_prompt_preview(&ctx, kickoff));
+                    notice.data = Some(serde_json::json!({ "kickoffPrompt": true }));
+                    event_tx.send(notice);
                 }
             }
-            let run = async {
-                #[cfg(test)]
-                if let Some(launch) = test_acp_launch {
-                    return acp::run(ctx.clone(), cmd_rx, event_tx.clone(), launch).await;
-                }
-                match ctx.agent.runtime {
-                    agenta_protocol::RuntimeKind::Fake => {
-                        fake::run(ctx.clone(), cmd_rx, event_tx.clone()).await
-                    }
-                    agenta_protocol::RuntimeKind::Codex => {
-                        codex::run(ctx.clone(), cmd_rx, event_tx.clone()).await
-                    }
-                    agenta_protocol::RuntimeKind::Dsh => {
-                        acp::run_dsh(ctx.clone(), cmd_rx, event_tx.clone()).await
-                    }
-                    agenta_protocol::RuntimeKind::Antigravity => {
-                        acp::run_antigravity(ctx.clone(), cmd_rx, event_tx.clone()).await
-                    }
-                }
-            };
+            let run_adapter = adapter.clone();
+            let run_event_tx = event_tx.clone();
+            let run = async move { run_adapter.run(ctx, cmd_rx, run_event_tx).await };
             let mut run = Box::pin(run);
             let result = if wait_ready {
                 // Bound native setup even if the initiating RPC disconnects.
@@ -753,10 +726,10 @@ impl RuntimeManager {
             } else {
                 run.await
             };
+            event_tx.expire_interactions(crate::ingestion::INTERACTION_OUTCOME_EXPIRED);
             if let Err(error) = result {
                 event_tx.reject_send();
-                let auth_required = ctx.agent.runtime == RuntimeKind::Antigravity
-                    && acp::is_authentication_required(&error);
+                let auth_required = adapter.is_authentication_error(&error);
                 let detail = format!("{error:#}");
                 let failed_before_ready = event_tx.confirm_resume(Err(if auth_required {
                     "Antigravity 需要登录，消息尚未发送。".into()
@@ -770,7 +743,7 @@ impl RuntimeManager {
                 // A new session has no prior context to reopen. Its setup
                 // failures, including timeouts, are terminal failures.
                 let before_send = failed_before_ready && !new_session_start;
-                let mut event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Error);
+                let mut event = SessionEvent::new(&session_id, 0, SessionEventKind::Error);
                 event.text = Some(if auth_required {
                     "Antigravity 需要登录。".into()
                 } else {
@@ -785,7 +758,7 @@ impl RuntimeManager {
                     event.data = Some(serde_json::json!({"reason": "authentication_required"}));
                 }
                 event_tx.send(event);
-                let mut status = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Status);
+                let mut status = SessionEvent::new(&session_id, 0, SessionEventKind::Status);
                 let status_name = if before_send {
                     "waiting_input"
                 } else {
@@ -1239,47 +1212,24 @@ impl RuntimeManager {
         ctx.mcp = None;
         ctx.resume_session_id = None;
         ctx.send_initial_prompt = true;
-        ctx.todo = None;
+        ctx.kickoff = None;
         ctx.permission_mode = None;
         ctx.codex_options = None;
         ctx.approval_reviewer = ApprovalReviewer::User;
         ctx.require_acp_model = false;
 
-        let runtime_kind = ctx.agent.runtime;
-        let codex_session_dir = ctx
-            .agenta_home
-            .join("runtimes/codex-sessions")
-            .join(&ctx.session_id);
+        let adapter = self.adapters.get(ctx.agent.runtime)?;
+        let cleanup_path = adapter.oneshot_cleanup_path(&ctx);
 
         let (local_tx, mut local_rx) = mpsc::unbounded_channel::<RuntimeEvent>();
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
         let events = RuntimeEvents::new(local_tx, false, false);
         let event_tx = events.clone();
         let session_id = ctx.session_id.clone();
-        #[cfg(test)]
-        let test_acp_launch = self.acp_launch.clone();
 
         let mut join = tokio::spawn(async move {
-            let run = async {
-                #[cfg(test)]
-                if let Some(launch) = test_acp_launch {
-                    return acp::run(ctx.clone(), cmd_rx, event_tx.clone(), launch).await;
-                }
-                match ctx.agent.runtime {
-                    agenta_protocol::RuntimeKind::Fake => {
-                        fake::run(ctx.clone(), cmd_rx, event_tx.clone()).await
-                    }
-                    agenta_protocol::RuntimeKind::Codex => {
-                        codex::run(ctx.clone(), cmd_rx, event_tx.clone()).await
-                    }
-                    agenta_protocol::RuntimeKind::Dsh => {
-                        acp::run_dsh(ctx.clone(), cmd_rx, event_tx.clone()).await
-                    }
-                    agenta_protocol::RuntimeKind::Antigravity => {
-                        acp::run_antigravity(ctx.clone(), cmd_rx, event_tx.clone()).await
-                    }
-                }
-            };
+            let run_event_tx = event_tx.clone();
+            let run = async move { adapter.run(ctx, cmd_rx, run_event_tx).await };
             if let Err(error) = run.await {
                 let mut event = SessionEvent::new(&session_id, 0, SessionEventKind::Error);
                 event.text = Some(format!("运行时出错：{error:#}"));
@@ -1388,108 +1338,26 @@ impl RuntimeManager {
         {
             join.abort();
         }
-        if runtime_kind == agenta_protocol::RuntimeKind::Codex {
-            let _ = tokio::fs::remove_dir_all(&codex_session_dir).await;
+        if let Some(path) = cleanup_path {
+            let _ = tokio::fs::remove_dir_all(path).await;
         }
         result
     }
 }
 
-/// Build the first message for a brand-new Todo session.
-///
-/// Keep this in one place: Codex and ACP both need the same context, and a
-/// GitHub issue's body lives in `todo.description`. Dropping it here makes
-/// issue-driven work lose the actual request.
-pub fn todo_prompt(todo: &Todo, cwd: &str) -> String {
-    let lark_group = todo.source.as_ref().is_some_and(|source| {
-        source.kind == agenta_protocol::SourceKind::Lark
-            && source
-                .detail
-                .as_deref()
-                .and_then(|detail| serde_json::from_str::<serde_json::Value>(detail).ok())
-                .is_some_and(|detail| {
-                    detail["chatType"] == "group"
-                        && ["messageId", "profile"].iter().all(|key| {
-                            detail[*key]
-                                .as_str()
-                                .is_some_and(|value| !value.trim().is_empty())
-                        })
-                })
-    });
-    let mut prompt = format!("这是 Agenta 里的 Todo「{}」。\n", todo.title);
-    if !todo.description.trim().is_empty() {
-        prompt.push_str("\n背景与要求：\n");
-        prompt.push_str(todo.description.trim());
-        prompt.push('\n');
-    }
-    prompt.push_str(&format!(
-        "\n完成标准：{}\n工作目录：{}\n",
-        match (todo.done_when.trim(), lark_group) {
-            ("", true) =>
-                "按原消息中明确、可执行的要求直接开始，仅在缺少会阻碍执行或验收的关键条件时提问。",
-            ("", false) => "（未填写，请先向我确认）",
-            (done_when, _) => done_when,
-        },
-        cwd
-    ));
-    if let Some(source) = &todo.source {
-        if let Some(url) = source.url.as_deref().filter(|url| !url.trim().is_empty()) {
-            prompt.push_str(&format!("来源：{url}\n"));
-        }
-    }
-    if lark_group {
-        prompt.push_str("\n仅由主会话回复原话题。主会话完成 Todo 工作后，请将简短的最终结果通过 Agenta MCP 的 request_approval 提交 larkReply。Agenta 根据群触发设置自动授权或请用户批准，再回复原话题。进度、告警和等待中的事项请留在 Todo 对话里。用户明确要求不回帖时，跳过这一步。\n");
-    }
-    prompt.push_str("\n请先快速阅读必要的上下文，给出简短计划，然后开始执行。需要我批准时再停下来；不要修改 Todo 之外的文件。");
-    prompt
-}
-
 /// Task instruction shown in the transcript when starting a Todo without a
 /// custom user prompt. Hidden runtime context stays out of the preview.
-pub fn kickoff_prompt_preview(ctx: &RuntimeContext, todo: &Todo) -> String {
+pub fn kickoff_prompt_preview(ctx: &RuntimeContext, kickoff: &str) -> String {
     let mut parts = Vec::new();
-    if matches!(
-        ctx.agent.runtime,
-        agenta_protocol::RuntimeKind::Dsh | agenta_protocol::RuntimeKind::Antigravity
-    ) && !ctx.agent.system_prompt.trim().is_empty()
+    let capabilities = ctx.agent.runtime.capabilities();
+    if capabilities.context_injection == ContextInjectionMode::PromptEnvelope
+        && capabilities.resume
+        && !ctx.agent.system_prompt.trim().is_empty()
     {
         parts.push(format!("[系统提示词]\n{}", ctx.agent.system_prompt.trim()));
     }
-    parts.push(todo_prompt(todo, &ctx.cwd));
+    parts.push(kickoff.to_string());
     parts.join("\n\n")
-}
-
-/// Tells the model the Agenta tools' behavioral rules. Tool schemas already
-/// publish parameters, so keep this short and focused on cross-tool policy.
-pub fn agent_tools_hint(is_lead: bool, runtime: RuntimeKind) -> String {
-    let wait_rule = if runtime == RuntimeKind::Antigravity {
-        "- 不要 sleep 或轮询。短时等待优先用运行时原生 schedule 保持会话运行态；长时间或需跨重启的等待用 schedule_followup 并结束本轮，收到含时间的成功回执再告知已安排，失败时说明原因；不再需要时用 cancel_followup 取消。"
-    } else {
-        "- 不要 sleep 或轮询。等待用 schedule_followup 并结束本轮，收到含时间的成功回执再告知已安排，失败时说明原因；不再需要时用 cancel_followup 取消。"
-    };
-    let mut hint = format!(
-        "Agenta MCP 工具规则：\n\
-         - 首轮已注入 Todo、小组、记忆和权限；仅 Todo 被修改、长时恢复要核对或要看成员信息时查 get_todo_context，记忆更新、需检索或上下文缺失时查 recall。\n\
-         {wait_rule}\n\
-         - 需要用户决定时用 ask_user 保存到「需要我」；有原生提问工具且用户在线时优先原生，能并行推进用 mode=continue，否则用 mode=await，依赖答复的部分留待答复后。\n\
-         - 外部写入用 request_approval：PR 评论都可以提交，主会话还可用 todoComplete 验收或 larkReply 回复飞书。建好 PR 后用 link_pull_request 记录，Todo 之外的事用 create_todo 记下。",
-    );
-    if is_lead {
-        hint.push_str(
-            "\n- 你是组长：用 delegate 在同一 Todo 下派工，写清范围、文件边界和验证要求，并行修改用 fresh_session=true。\
-             保留 assignment_id，用 check_delegations 看进度、steer_delegation 补充要求、accept_delegation 采纳。\
-             排队或发送中仅表示未确认送达，不要重复提交；队列暂停时才提示用户检查。\
-             成员回复且小组空闲后自动通知，等待时可结束本轮，收到通知先检查全部分工。\
-             采纳不完成主 Todo，汇总验证后再用 request_approval(todoComplete) 验收。",
-        );
-    } else {
-        hint.push_str(
-            "\n- 若本会话承担组长分配的分工，只做分工范围内的工作，遇阻直接说明原因。\
-             完成后直接回复结论、证据和未决问题，交组长汇总，无需等待采纳。\
-             承担分工时不要再次分派，也不要调用 request_approval(todoComplete)。",
-        );
-    }
-    hint
 }
 
 /// A status event carrying the provider-native conversation id. It has no
@@ -1621,7 +1489,6 @@ pub fn status_name(status: SessionStatus) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agenta_protocol::{SourceKind, SourceRef};
 
     #[tokio::test]
     async fn steer_rejects_an_unavailable_runtime_before_dispatch() {
@@ -1671,154 +1538,6 @@ mod tests {
         assert_eq!(blank.render(), "");
     }
 
-    #[test]
-    fn tool_hints_keep_behavior_rules_short_and_hide_lead_tools_from_members() {
-        let lead = agent_tools_hint(true, RuntimeKind::Codex);
-        // The previous Codex lead hint was 1470 characters; the condensed
-        // version must stay at or below half that size.
-        assert!(
-            lead.chars().count() * 2 <= 1470,
-            "lead hint is {} chars",
-            lead.chars().count()
-        );
-        assert!(lead.contains("get_todo_context") && lead.contains("recall"));
-        assert!(lead.contains("不要 sleep 或轮询"));
-        assert!(lead.contains("schedule_followup") && lead.contains("cancel_followup"));
-        assert!(lead.contains("ask_user") && lead.contains("mode=continue"));
-        assert!(lead.contains("request_approval") && lead.contains("todoComplete"));
-        assert!(lead.contains("larkReply") && lead.contains("link_pull_request"));
-        assert!(lead.contains("create_todo"));
-        assert!(lead.contains("delegate") && lead.contains("assignment_id"));
-        assert!(lead.contains("fresh_session=true"));
-        assert!(lead.contains("check_delegations"));
-        assert!(lead.contains("steer_delegation"));
-        assert!(lead.contains("accept_delegation"));
-        assert!(lead.contains("队列暂停") && lead.contains("采纳不完成主 Todo"));
-        assert!(lead.contains(
-            "排队或发送中仅表示未确认送达，不要重复提交；队列暂停时才提示用户检查。"
-        ));
-        assert!(lead.contains("自动通知") && lead.contains("先检查全部分工"));
-        assert!(!lead.contains("report_progress"));
-        assert!(!lead.contains("reuse_session_id"));
-        assert!(!lead.contains("delay_seconds"));
-        assert!(!lead.contains("原生 schedule"));
-
-        let member = agent_tools_hint(false, RuntimeKind::Codex);
-        assert!(!member.contains("report_progress"));
-        assert!(member.contains("若本会话承担组长分配的分工"));
-        assert!(member.contains("只做分工范围内的工作"));
-        assert!(member.contains("遇阻直接说明原因"));
-        assert!(member.contains("直接回复结论"));
-        assert!(member
-            .contains("承担分工时不要再次分派，也不要调用 request_approval(todoComplete)"));
-        for lead_tool in [
-            "delegate",
-            "check_delegations",
-            "steer_delegation",
-            "accept_delegation",
-            "assignment_id",
-            "fresh_session",
-        ] {
-            assert!(
-                !member.contains(lead_tool),
-                "member hint leaked lead tool {lead_tool}"
-            );
-        }
-
-        let ag = agent_tools_hint(true, RuntimeKind::Antigravity);
-        assert!(ag.contains("原生 schedule"));
-        assert!(ag.contains("长时间或需跨重启的等待用 schedule_followup"));
-    }
-
-    #[test]
-    fn todo_prompt_keeps_description_and_source() {
-        let mut todo = Todo::new("#42 Fix reconnect");
-        todo.description = "After a daemon restart the UI stays offline.".to_string();
-        todo.done_when = "Reconnect without a reload".to_string();
-        todo.source = Some(SourceRef {
-            kind: SourceKind::Github,
-            label: "GitHub · Issue".to_string(),
-            url: Some("https://github.com/acme/agenta/issues/42".to_string()),
-            external_id: Some("issue-42".to_string()),
-            detail: None,
-        });
-
-        let prompt = todo_prompt(&todo, "/tmp/agenta");
-        assert!(prompt.contains("After a daemon restart"));
-        assert!(prompt.contains("Reconnect without a reload"));
-        assert!(prompt.contains("https://github.com/acme/agenta/issues/42"));
-        assert!(prompt.contains("/tmp/agenta"));
-    }
-
-    #[test]
-    fn lark_group_prompt_requests_a_final_reply_after_work() {
-        let mut todo = Todo::new("计算 6 × 7");
-        todo.description = "计算 6 × 7，给出结果。".into();
-        todo.done_when = " \n ".into();
-        todo.source = Some(SourceRef {
-            kind: SourceKind::Lark,
-            label: "飞书 · 群聊".into(),
-            url: None,
-            external_id: Some("om_1".into()),
-            detail: Some(
-                serde_json::json!({
-                    "chatType": "group", "messageId": "om_1", "profile": "bot-a"
-                })
-                .to_string(),
-            ),
-        });
-
-        let prompt = todo_prompt(&todo, "/tmp/agenta");
-        assert!(prompt.contains(&todo.description));
-        assert!(prompt.contains("按原消息中明确、可执行的要求直接开始"));
-        assert!(prompt.contains("仅在缺少会阻碍执行或验收的关键条件时提问"));
-        assert!(!prompt.contains("请先向我确认"));
-        assert!(prompt.contains("完成 Todo 工作后，请将简短的最终结果"));
-        assert!(prompt.contains("仅由主会话回复原话题"));
-        assert!(prompt.contains("request_approval 提交 larkReply"));
-        assert!(prompt.contains("进度、告警和等待中的事项请留在 Todo 对话里"));
-        assert!(prompt.contains("用户明确要求不回帖时，跳过这一步"));
-
-        todo.done_when = "给出算式并验证结果".into();
-        let prompt = todo_prompt(&todo, "/tmp/agenta");
-        assert!(prompt.contains("完成标准：给出算式并验证结果"));
-        assert!(!prompt.contains("按原消息中明确、可执行的要求直接开始"));
-    }
-
-    #[test]
-    fn missing_completion_criteria_keep_confirmation_for_other_sources() {
-        let mut todo = Todo::new("整理结果");
-        assert!(todo_prompt(&todo, "/tmp/agenta").contains("未填写，请先向我确认"));
-        for (kind, detail) in [
-            (
-                SourceKind::Lark,
-                r#"{"chatType":"p2p","messageId":"om_1","profile":"bot-a"}"#,
-            ),
-            (
-                SourceKind::Lark,
-                r#"{"chatType":"group","messageId":"om_1","profile":" "}"#,
-            ),
-            (
-                SourceKind::Github,
-                r#"{"chatType":"group","messageId":"om_1","profile":"bot-a"}"#,
-            ),
-        ] {
-            todo.source = Some(SourceRef {
-                kind,
-                label: "来源".into(),
-                url: None,
-                external_id: None,
-                detail: Some(detail.into()),
-            });
-            let prompt = todo_prompt(&todo, "/tmp/agenta");
-            assert!(
-                prompt.contains("未填写，请先向我确认"),
-                "{kind:?}: {detail}"
-            );
-            assert!(!prompt.contains("larkReply"), "{kind:?}: {detail}");
-        }
-    }
-
     fn acp_context(session_id: &str, prompt: Option<&str>) -> RuntimeContext {
         let now = chrono::Utc::now();
         RuntimeContext {
@@ -1847,7 +1566,7 @@ mod tests {
                 created_at: now,
                 updated_at: now,
             },
-            todo: None,
+            kickoff: None,
             workspace: None,
             cwd: std::env::temp_dir().to_string_lossy().into_owned(),
             approval_reviewer: Default::default(),
@@ -2038,9 +1757,7 @@ done
 
     #[test]
     fn kickoff_prompt_preview_shows_task_instructions_without_hidden_context() {
-        let mut todo = Todo::new("排查空输出");
-        todo.description = "核对网关日志与上游响应".into();
-        todo.done_when = "确认根因并验证".into();
+        let todo = "排查空输出，确认根因并验证".to_owned();
         let mut ctx = RuntimeContext {
             session_id: "s1".into(),
             agent: Agent {
@@ -2067,7 +1784,7 @@ done
                 created_at: chrono::Utc::now(),
                 updated_at: chrono::Utc::now(),
             },
-            todo: Some(todo.clone()),
+            kickoff: Some(todo.clone()),
             workspace: None,
             cwd: "/tmp/maas".into(),
             approval_reviewer: ApprovalReviewer::User,
@@ -2333,6 +2050,8 @@ done
 
     #[test]
     fn only_background_acp_attach_can_exceed_interactive_rpc_budget() {
+        let setup_timeout = |runtime: RuntimeKind, resume, restart|
+            crate::adapter::setup_timeout_for(&runtime.capabilities(), resume, restart);
         for runtime in [RuntimeKind::Antigravity, RuntimeKind::Dsh] {
             assert_eq!(setup_timeout(runtime, true, true), Duration::from_secs(90));
             assert_eq!(setup_timeout(runtime, true, false), Duration::from_secs(45));

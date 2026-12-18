@@ -123,7 +123,7 @@ pub(crate) async fn deliver(state: &AppState, event: &automation::Event) -> Resu
     let ctx = RuntimeContext {
         session_id: format!("chief-review-{}", agenta_core::new_id()),
         agent: prepared.chief_agent.clone(),
-        todo: None,
+        kickoff: None,
         workspace: None,
         cwd: prepared.cwd,
         approval_reviewer: ApprovalReviewer::User,

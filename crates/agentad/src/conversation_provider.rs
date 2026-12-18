@@ -441,7 +441,7 @@ pub(crate) async fn codex_permission_presets(
     draft: SessionScopeParams<'_>,
 ) -> Result<Vec<CodexPermissionPreset>, RpcError> {
     let mut scope = if let Some(session) = session {
-        if session.runtime != RuntimeKind::Codex
+        if session.runtime.capabilities().model_catalog_source != agenta_protocol::ModelCatalogMode::RuntimeRpc
             || session.status == SessionStatus::Archived
             || crate::space_worker::is_shared_session(&session.id)
         {
@@ -460,7 +460,7 @@ pub(crate) async fn codex_permission_presets(
     } else {
         resolve_session_scope(state, draft).await?
     };
-    scope.agent.runtime = RuntimeKind::Codex;
+    scope.agent.runtime = agenta_runtime::adapter::PRESET_PROVIDER;
     let state = state.clone();
     // Keep probe cleanup running if the draft or requested session is closed.
     tokio::spawn(async move {
@@ -498,12 +498,12 @@ async fn probe_catalog(state: &AppState, scope: SessionScope) -> Result<Value> {
         let dir = tokio::fs::canonicalize(&dir).await?;
         let cwd = probe_cwd(&scope, &dir).await?;
         let codex_source_home = crate::rpc::codex_accounts::source_home(
-            state, scope.agent.codex_account_id.as_deref().filter(|_| runtime == RuntimeKind::Codex)
+            state, scope.agent.codex_account_id.as_deref().filter(|_| runtime.capabilities().account_isolation != agenta_protocol::AccountIsolationMode::None)
         ).await.map_err(|error| anyhow!(error.message))?;
         let ctx = RuntimeContext {
             session_id,
             agent: scope.agent,
-            todo: scope.todo,
+            kickoff: None,
             workspace: scope.workspace,
             cwd: cwd.to_string_lossy().into_owned(),
             // A capability probe never sends a turn, so the reviewer is moot.
@@ -527,7 +527,7 @@ async fn probe_catalog(state: &AppState, scope: SessionScope) -> Result<Value> {
             permission_mode: None,
             runtime_env,
         };
-        if runtime == RuntimeKind::Codex {
+        if runtime.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::RuntimeRpc {
             let presets = tokio::time::timeout(PROBE_TIMEOUT, agenta_runtime::codex::probe_permission_presets(&ctx, &dir))
                 .await??;
             return Ok(json!(presets));
@@ -613,7 +613,7 @@ async fn git(cwd: &Path, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> R
 }
 
 fn is_acp(runtime: RuntimeKind) -> bool {
-    matches!(runtime, RuntimeKind::Dsh | RuntimeKind::Antigravity)
+    runtime.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::AcpConfigOptions
 }
 
 pub(crate) const NATIVE_FULL_ACCESS: &str = "native-full-access";
@@ -714,7 +714,7 @@ pub(crate) fn validate_initial_acp_options(
         return Ok(());
     };
     if let Some(selection) = options.iter().find(|s| s.config_id == acp::DSH_LAUNCH_PERMISSION) {
-        if agent.runtime != RuntimeKind::Dsh || shared || !acp::is_dsh_preset(&selection.value) {
+        if agent.runtime.capabilities().permission_switch != agenta_protocol::PermissionSwitchMode::LaunchOnly || shared || !acp::is_dsh_preset(&selection.value) {
             return Err(invalid_params("无效的 DeepSeek Harness 会话启动权限"));
         }
         if options.iter().filter(|s| looks_like_other_mode(s)).count() != 1 {
@@ -731,7 +731,7 @@ pub(crate) fn validate_initial_acp_options(
     if launch_selections.is_empty() {
         return Ok(());
     }
-    if agent.runtime != RuntimeKind::Antigravity || shared {
+    if agent.runtime.capabilities().permission_switch != agenta_protocol::PermissionSwitchMode::ReconnectSameSession || shared {
         return Err(invalid_params("原生完全访问仅适用于个人 Antigravity 会话"));
     }
     if launch_selections.len() != 1
@@ -1040,7 +1040,7 @@ async fn validate_antigravity_switch_state(
     if session.status == SessionStatus::Archived {
         return Err(conflict("会话已归档"));
     }
-    if session.runtime != RuntimeKind::Antigravity {
+    if session.runtime.capabilities().permission_switch != agenta_protocol::PermissionSwitchMode::ReconnectSameSession {
         return Err(conflict("原生完全访问切换仅适用于 Antigravity 会话"));
     }
     if crate::space_worker::is_shared_session(&session.id) {
@@ -1238,7 +1238,7 @@ pub(crate) async fn configure_acp_option(
         if previous.status == SessionStatus::Archived {
             return Err(conflict("会话已归档"));
         }
-        if previous.runtime == RuntimeKind::Antigravity {
+        if previous.runtime.capabilities().permission_switch == agenta_protocol::PermissionSwitchMode::ReconnectSameSession {
             if params.value == NATIVE_FULL_ACCESS {
                 if params.config_id != "mode" {
                     return Err(conflict("原生完全访问只能通过 mode 选项切换"));

@@ -158,7 +158,7 @@ async fn approving_a_group_reply_queues_it_for_the_original_message() {
     crate::sources::deliver(&state, event).await.unwrap();
     let todo = state.store.list_todos().await.unwrap().pop().unwrap();
     assert_eq!(todo.title, "回复飞书");
-    assert!(agenta_runtime::manager::todo_prompt(&todo, "/tmp")
+    assert!(crate::session_prompt::todo_prompt(&todo, "/tmp")
         .contains("request_approval 提交 larkReply"));
     let session = launch(
         &state,

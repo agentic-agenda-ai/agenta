@@ -134,8 +134,8 @@ pub(crate) async fn archive(
         }
         Err(error) => return Err(error),
     }
-    session.status = SessionStatus::Archived;
-    session.turn_id = None;
+    agenta_core::session_decider::SessionDecider::apply(&mut session,
+        agenta_core::session_decider::SessionCommand::Archive).map_err(crate::rpc::internal)?;
     let session = save(state, session).await?;
     crate::agent_tools::expire_for_session(state, id, "会话已归档，待批准动作已失效").await;
     Ok(session)
@@ -168,8 +168,8 @@ pub(crate) async fn restore(state: &AppState, id: &str) -> Result<Session, RpcEr
     conversation_queue::pause_stopped(state, id)
         .await
         .map_err(internal)?;
-    session.status = SessionStatus::WaitingInput;
-    session.turn_id = None;
+    agenta_core::session_decider::SessionDecider::apply(&mut session,
+        agenta_core::session_decider::SessionCommand::RestoreIdle).map_err(crate::rpc::internal)?;
     session.pending_approval = None;
     session.sidebar = None;
     save(state, session).await

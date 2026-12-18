@@ -27,7 +27,7 @@ pub(crate) fn is_effort_config_id(id: &str) -> bool {
 }
 
 pub(crate) fn runtime_usable(info: &RuntimeInfo) -> bool {
-    info.kind == RuntimeKind::Fake || (info.available && info.adapter_ready)
+    info.kind.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::Static || (info.available && info.adapter_ready)
 }
 
 pub(crate) fn normalize_effort(value: Option<&str>) -> Option<String> {
@@ -58,12 +58,7 @@ pub(crate) fn default_effort_for_model(
 }
 
 pub(crate) fn fallback_default_model(runtime: RuntimeKind) -> Option<&'static str> {
-    match runtime {
-        RuntimeKind::Codex => None,
-        RuntimeKind::Dsh => Some("deepseek-v4.1-flash"),
-        RuntimeKind::Antigravity => Some("gemini-pro"),
-        RuntimeKind::Fake => Some("fake-smart"),
-    }
+    agenta_runtime::adapter::fallback_default_model(runtime)
 }
 
 pub(crate) fn model_display_name(
@@ -76,14 +71,7 @@ pub(crate) fn model_display_name(
             return model.name.clone();
         }
     }
-    if runtime == RuntimeKind::Dsh {
-        if let Ok([_, model]) = serde_json::from_str::<[String; 2]>(model_id) {
-            if !model.is_empty() {
-                return model;
-            }
-        }
-    }
-    model_id.to_owned()
+    agenta_runtime::adapter::model_label(runtime, model_id)
 }
 
 async fn model_handoff_labels(
@@ -277,7 +265,7 @@ pub(crate) async fn configure_target(
 
     let agent_changed = target_agent.id != initial.agent_id;
     let target_runtime = params.runtime.unwrap_or(if agent_changed { target_agent.runtime } else { initial.runtime });
-    let is_acp = matches!(target_runtime, RuntimeKind::Dsh | RuntimeKind::Antigravity);
+    let is_acp = target_runtime.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::AcpConfigOptions;
     let requested_model = params
         .model
         .as_deref()
@@ -377,7 +365,7 @@ pub(crate) async fn configure_target(
     };
 
     if params.fast == Some(true) {
-        if target_runtime != RuntimeKind::Codex {
+        if target_runtime.capabilities().model_catalog_source != agenta_protocol::ModelCatalogMode::RuntimeRpc {
             return Err(invalid_params("只有 Codex 运行时支持快速模式"));
         }
         if let Some(model) = catalog_model.as_ref() {
@@ -528,7 +516,7 @@ pub(crate) async fn configure_target(
         {
             return Err(conflict("Agent 配置已变更，请重新选择"));
         }
-        if target_runtime == RuntimeKind::Codex {
+        if target_runtime.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::RuntimeRpc {
             crate::rpc::codex_accounts::source_home(state, account_id).await?;
         }
         conversation_queue::pause_for_handoff(state, &session).await?;
@@ -558,17 +546,11 @@ pub(crate) async fn configure_target(
             .map(|effort| effort_bucket(effort, target_agent.effort))
             .unwrap_or(target_agent.effort);
         session.native_session_id = None;
-        session.turn_id = None;
-        session.pending_approval = None;
-        if matches!(
-            session.status,
-            SessionStatus::Failed | SessionStatus::Interrupted | SessionStatus::Completed
-        ) {
-            session.status = SessionStatus::WaitingInput;
-        }
+        agenta_core::session_decider::SessionDecider::apply(&mut session,
+            agenta_core::session_decider::SessionCommand::RestoreIdle).map_err(internal)?;
 
-        if target_runtime == RuntimeKind::Codex {
-            let previous_codex = (previous_runtime == RuntimeKind::Codex)
+        if target_runtime.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::RuntimeRpc {
+            let previous_codex = (previous_runtime.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::RuntimeRpc)
                 .then(|| session.codex_options.as_ref())
                 .flatten();
             let plan_mode = previous_codex.and_then(|options| options.plan_mode);
@@ -603,7 +585,7 @@ pub(crate) async fn configure_target(
             session.acp_options = None;
         }
 
-        let permission_mode_value = if target_runtime == RuntimeKind::Codex {
+        let permission_mode_value = if target_runtime.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::RuntimeRpc {
             json!(session
                 .codex_options
                 .as_ref()
@@ -612,12 +594,12 @@ pub(crate) async fn configure_target(
         } else {
             Value::Null
         };
-        let permission_modes_value = if target_runtime == RuntimeKind::Codex {
+        let permission_modes_value = if target_runtime.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::RuntimeRpc {
             json!(["on-request", "never"])
         } else {
             json!([])
         };
-        let service_tier_value = if target_runtime == RuntimeKind::Codex
+        let service_tier_value = if target_runtime.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::RuntimeRpc
             && session.codex_options.as_ref().and_then(|options| options.fast) == Some(true)
         {
             json!("priority")
@@ -688,7 +670,7 @@ pub(crate) async fn configure_target(
         return Ok(session);
     }
 
-    if target_runtime == RuntimeKind::Codex {
+    if target_runtime.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::RuntimeRpc {
         let _update = state.session_updates.lock().await;
         let mut session = state
             .store
@@ -699,7 +681,7 @@ pub(crate) async fn configure_target(
         if session.status == SessionStatus::Archived {
             return Err(conflict("会话已归档"));
         }
-        if session.runtime != RuntimeKind::Codex || session.agent_id != initial.agent_id
+        if session.runtime.capabilities().model_catalog_source != agenta_protocol::ModelCatalogMode::RuntimeRpc || session.agent_id != initial.agent_id
             || session.codex_account_id != initial.codex_account_id {
             return Err(conflict("会话运行时已变更"));
         }
@@ -724,7 +706,7 @@ pub(crate) async fn configure_target(
         };
         validate_codex_options(
             state,
-            RuntimeKind::Codex,
+            target_runtime,
             session.codex_account_id.as_deref(),
             &session.model,
             &next_options,
@@ -778,7 +760,7 @@ async fn update_stopped_or_fake_locked(
         return Err(conflict("请先结束当前回合并处理待审批请求"));
     }
     conversation_queue::ensure_no_delivery(state, &session.id).await?;
-    if target_runtime == RuntimeKind::Fake && state.runtime_manager.is_running(&session.id).await {
+    if target_runtime.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::Static && state.runtime_manager.is_running(&session.id).await {
         state
             .runtime_manager
             .stop_for_history(&session.id)
@@ -791,10 +773,7 @@ async fn update_stopped_or_fake_locked(
     if let Some(eff) = session.reasoning_effort.as_deref() {
         session.effort = effort_bucket(eff, fallback_effort);
     }
-    if matches!(
-        target_runtime,
-        RuntimeKind::Dsh | RuntimeKind::Antigravity
-    ) && update_acp_effort_options
+    if target_runtime.capabilities().model_catalog_source == agenta_protocol::ModelCatalogMode::AcpConfigOptions && update_acp_effort_options
     {
         session.acp_options = strip_effort_acp_options(session.acp_options);
     }

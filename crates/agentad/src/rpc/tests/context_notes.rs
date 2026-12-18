@@ -222,7 +222,7 @@ async fn first_turn_context_notes_separate_trusted_rules_from_editable_data() {
     }
     assert_eq!(
         entry(&notes, "agenta_tools").text,
-        agenta_runtime::agent_tools_hint(false, RuntimeKind::Dsh)
+        crate::session_prompt::agent_tools_hint(false, RuntimeKind::Dsh.capabilities())
     );
     assert!(entry(&notes, "agenta_permissions").text.contains("只读模式，禁止修改文件"));
     assert!(entry(&notes, "agenta_artifacts").text.contains("Markdown 链接"));
@@ -274,7 +274,7 @@ async fn no_initial_prompt_keeps_tools_and_memory_without_todo_background() {
     assert!(notes.entries.iter().all(|entry| entry.key != "agenta_todo"));
     assert_eq!(
         entry(&notes, "agenta_tools").text,
-        agenta_runtime::agent_tools_hint(true, RuntimeKind::Codex)
+        crate::session_prompt::agent_tools_hint(true, RuntimeKind::Codex.capabilities())
     );
     assert!(entry(&notes, "agenta_tools").trusted);
     assert!(!entry(&notes, "agenta_memory").trusted);
@@ -313,7 +313,7 @@ async fn group_updates_and_codex_reconnect_reuse_canonical_rules_without_memory(
         .expect("codex leader first-turn notes");
     assert_eq!(
         entry(&first_turn, "agenta_tools").text,
-        agenta_runtime::agent_tools_hint(true, RuntimeKind::Codex)
+        crate::session_prompt::agent_tools_hint(true, RuntimeKind::Codex.capabilities())
     );
     assert!(entry(&first_turn, "agenta_group").text.contains("INJECT_RULE_9c1d"));
     assert_eq!(first_turn.render().matches("GROUP_MEMORY_4a5b").count(), 1);
@@ -333,7 +333,7 @@ async fn group_updates_and_codex_reconnect_reuse_canonical_rules_without_memory(
     assert!(leader_tools.trusted);
     assert_eq!(
         leader_tools.text,
-        agenta_runtime::agent_tools_hint(true, RuntimeKind::Codex)
+        crate::session_prompt::agent_tools_hint(true, RuntimeKind::Codex.capabilities())
     );
     assert!(leader_tools.text.contains("delegate"));
     assert!(leader_tools.text.contains("check_delegations"));
@@ -351,7 +351,7 @@ async fn group_updates_and_codex_reconnect_reuse_canonical_rules_without_memory(
     assert!(member_tools.trusted);
     assert_eq!(
         member_tools.text,
-        agenta_runtime::agent_tools_hint(false, RuntimeKind::Codex)
+        crate::session_prompt::agent_tools_hint(false, RuntimeKind::Codex.capabilities())
     );
     assert!(member_tools.text.contains("承担分工时不要再次分派"));
     for lead_tool in ["delegate", "check_delegations", "accept_delegation"] {
@@ -373,7 +373,7 @@ async fn group_updates_and_codex_reconnect_reuse_canonical_rules_without_memory(
     );
     assert_eq!(
         entry(&reconnect, "agenta_tools").text,
-        agenta_runtime::agent_tools_hint(true, RuntimeKind::Codex)
+        crate::session_prompt::agent_tools_hint(true, RuntimeKind::Codex.capabilities())
     );
     assert!(!reconnect.render().contains("GROUP_MEMORY_4a5b"));
     assert!(leader_memory.is_empty());
@@ -391,7 +391,7 @@ async fn group_updates_and_codex_reconnect_reuse_canonical_rules_without_memory(
     let member_reconnect = member_ctx.context_notes.expect("member reconnect tool rules");
     assert_eq!(
         entry(&member_reconnect, "agenta_tools").text,
-        agenta_runtime::agent_tools_hint(false, RuntimeKind::Codex)
+        crate::session_prompt::agent_tools_hint(false, RuntimeKind::Codex.capabilities())
     );
     assert!(!member_reconnect.render().contains("delegate"));
     assert!(member_memory.is_empty());

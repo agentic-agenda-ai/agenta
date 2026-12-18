@@ -1,3 +1,4 @@
+use agenta_core::session_decider::{SessionCommand, SessionDecider};
 use crate::{
     attachments,
     conversation_provider::{apply_group_policy, resolve_session_scope, SessionScope},
@@ -2016,9 +2017,7 @@ pub(crate) async fn interrupt_session_locked(
             let mut event = SessionEvent::new(session_id, 0, SessionEventKind::Notice)
                 .text("已取消启动当前回合。")
                 .data(json!({ "stopRequested": true }));
-            session.status = SessionStatus::Interrupted;
-            session.turn_id = None;
-            session.pending_approval = None;
+            SessionDecider::apply(&mut session, SessionCommand::InterruptTurn).map_err(internal)?;
             state.store.save_session_with_event(&mut session, &mut event)
                 .await.map_err(internal)?;
             state.runtime_manager.stop_for_history(session_id).await.map_err(internal)?;
@@ -2452,10 +2451,37 @@ async fn restore_admitted_session_locked(
 }
 
 /// Caller must hold `state.session_updates`.
+async fn pending_answer_replay(state:&AppState,session:&Session) -> Result<Vec<AnsweredQuestionSummary>,RpcError> {
+    let Some(id) = session.todo_id.as_deref() else { return Ok(Vec::new()) };
+    agenta_core::answers::recent(&state.store, id, Some(&session.id), true).await.map_err(internal)
+}
+
+async fn attach_failed_answers(
+    state:&AppState, session:&Session, params:&mut SendMessageParams, metadata:&mut Option<Value>,
+) -> Result<(),RpcError> {
+    if !matches!(params.text.trim(), "Continue from where you paused." | agenta_runtime::manager::CONTINUE_IN_CONTEXT_PROMPT)
+        || metadata.as_ref().is_some_and(|d| d["reason"] != "manualResume") {return Ok(())}
+    let answers = pending_answer_replay(state,session).await?;
+    if answers.is_empty(){return Ok(())}
+    let todo = state.store.get_todo(session.todo_id.as_deref().unwrap_or_default()).await.map_err(internal)?
+        .ok_or_else(|| conflict("原 Todo 已不可用"))?;
+    if let Some(reason)=service::session_scope_block(&state.store,session,&todo).await.map_err(internal)? {
+        return Err(conflict(reason));
+    }
+    let mut items=Vec::new();
+    for qa in answers.into_iter().rev() {
+        params.text.push_str("\n\n");
+        params.text.push_str(&agenta_core::session_decider::answer_prompt(&qa.action_id,&qa.question,&qa.answer));
+        items.push(json!({"actionId":qa.action_id,"question":qa.question,"answer":qa.answer}));
+    }
+    metadata.get_or_insert_with(|| json!({}))["questionAnswers"]=Value::Array(items);
+    Ok(())
+}
+
 async fn admit_send_locked(
     state: &AppState,
-    params: SendMessageParams,
-    event_data: Option<serde_json::Value>,
+    mut params: SendMessageParams,
+    mut event_data: Option<serde_json::Value>,
 ) -> Result<AdmittedSend, RpcError> {
     let session = state
         .store
@@ -2477,8 +2503,9 @@ async fn admit_send_locked(
         return Err(conflict(reason));
     }
     conversation_queue::ensure_no_delivery(state, &session.id).await?;
+    attach_failed_answers(state, &session, &mut params, &mut event_data).await?;
     let uploads = message_uploads(&params.text, params.attachments)?;
-    if session.runtime == RuntimeKind::Antigravity
+    if session.runtime.capabilities().question_protocol == QuestionProtocol::ToolCallIntercept
         && !uploads.is_empty()
         && crate::conversation_interaction::find_unresolved_prompt_question(&state.store, &session.id)
             .await
@@ -2529,18 +2556,13 @@ async fn admit_turn_locked(
             .is_some_and(|data| data["autoResume"] == true && data["reason"] != "manualResume"),
     };
     let mut starting = session.clone();
-    starting.status = SessionStatus::Starting;
-    if resuming {
-        starting.turn_id = None;
-    }
-    starting.updated_at = Utc::now();
-    if !automatic_resume {
-        starting.last_turn_at = Some(
-            starting
-                .last_turn_at
-                .map_or(starting.updated_at, |previous| previous.max(starting.updated_at)),
-        );
-    }
+    let at = Utc::now();
+    let command = if resuming {
+        SessionCommand::ResumeTurn { at, automatic: automatic_resume, live: state.runtime_manager.is_running(&session.id).await }
+    } else {
+        SessionCommand::StartOrSendTurn { at, automatic: automatic_resume }
+    };
+    SessionDecider::apply(&mut starting, command).map_err(|e| conflict(e.0))?;
     let save = if let Some(restart_seq) = restart_seq {
         // Persist admission and the attempt together, before contacting the runtime.
         record_restart_phase_locked(state, &mut starting, restart_seq, "continuing", None).await
@@ -2824,7 +2846,13 @@ async fn admit_resume_locked(
     ) {
         return Err(conflict("当前会话不在可恢复的中断状态"));
     }
-    if session.runtime == RuntimeKind::Fake {
+    let caps = session.runtime.capabilities();
+    let live = state.runtime_manager.is_running(&session.id).await;
+    service::can_deliver_followup(&session, &caps, service::FollowupDeliveryKind::RestartFollowup, live)
+        .map_err(|_| conflict("没有可恢复的原生会话，请在 Agenta 检查原会话"))?;
+    if !caps.requires_native_session_id || (restart_seq.is_none() &&
+        (!pending_answer_replay(state, &session).await?.is_empty()
+         || (live && session.native_session_id.as_deref().is_none_or(|id| id.trim().is_empty())))) {
         return Box::pin(admit_send_locked(
             state,
             SendMessageParams {
@@ -2964,7 +2992,7 @@ async fn restore_restarted_session(
             return Ok(());
         }
         conversation_queue::ensure_no_delivery(state, &session.id).await?;
-        session.status = SessionStatus::Starting;
+        SessionDecider::apply(&mut session, SessionCommand::StartOrSendTurn { at:Utc::now(), automatic:true }).map_err(internal)?;
         record_restart_phase_locked(state, &mut session, restart_seq, "restoring", None).await?;
         match Box::pin(runtime_recovery_context(state, &session)).await {
             Ok(ctx) => state
@@ -3002,7 +3030,7 @@ async fn restore_restarted_session(
             };
             let finishing_attach = !cancelled && session.status == SessionStatus::Starting;
             if finishing_attach {
-                session.status = SessionStatus::Interrupted;
+                SessionDecider::apply(&mut session, SessionCommand::InterruptTurn).map_err(internal)?;
             }
             record_restart_phase_locked(state, &mut session, restart_seq, phase, error).await?;
             if finishing_attach {
@@ -3495,7 +3523,7 @@ pub(crate) async fn create_scoped_session_locked(
     let context = RuntimeContext {
         session_id: session.id.clone(),
         agent,
-        todo,
+        kickoff: todo.as_ref().map(|task| crate::session_prompt::todo_prompt(task, &cwd)),
         workspace,
         cwd,
         approval_reviewer,
@@ -3524,7 +3552,7 @@ pub(crate) async fn create_scoped_session_locked(
         crate::conversation_checkpoints::discard(&session.id);
         attachments::remove_turn(&staged).await;
         let mut failed = session.clone();
-        failed.status = SessionStatus::Failed;
+        SessionDecider::apply(&mut failed, SessionCommand::LaunchFailed).map_err(internal)?;
         failed.updated_at = Utc::now();
         state.store.save_session(&failed).await.map_err(internal)?;
         state.broadcast(ServerEvent::SessionUpserted { session: failed });
@@ -3720,7 +3748,7 @@ fn push_agent_tools_guidance(
     }
     notes.push_application(
         "agenta_tools",
-        agenta_runtime::agent_tools_hint(is_lead, runtime),
+        crate::session_prompt::agent_tools_hint(is_lead, runtime.capabilities()),
     );
 }
 
@@ -4175,7 +4203,7 @@ async fn runtime_recovery_context_with_memories(
     Ok((RuntimeContext {
         session_id: session.id.clone(),
         agent,
-        todo,
+        kickoff: todo.as_ref().map(|task| crate::session_prompt::todo_prompt(task, &cwd)),
         workspace,
         cwd,
         approval_reviewer: state
@@ -4487,18 +4515,7 @@ async fn handle_todo_delete(state: &AppState, params: Option<Value>) -> Result<V
             session.worktree_path = None;
             session.branch = None;
         }
-        session.todo_id = None;
-        session.assignment = None;
-        session.pending_approval = None;
-        session.sidebar = None;
-        session.turn_id = None;
-        if matches!(
-            session.status,
-            SessionStatus::Starting | SessionStatus::Running | SessionStatus::WaitingApproval
-        ) {
-            session.updated_at = Utc::now();
-        }
-        session.status = SessionStatus::Archived;
+        SessionDecider::apply(session, SessionCommand::DetachOnTodoDelete(Utc::now())).map_err(internal)?;
     }
     let children = state.store.delete_todo_and_detach(&params.id, &sessions).await.map_err(internal)?;
     for session in sessions {

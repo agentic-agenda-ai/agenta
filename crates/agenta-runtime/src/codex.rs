@@ -1169,6 +1169,7 @@ impl CodexClient {
                         "threadId": params.get("threadId").and_then(Value::as_str),
                         "phase": item.get("phase").and_then(Value::as_str),
                         "delivery": item.get("delivery").and_then(Value::as_str),
+                        "midTurnAsync": item.get("delivery").and_then(Value::as_str) == Some("async"),
                     }));
                     emit(tx, event);
                 }
@@ -2655,9 +2656,7 @@ fn initial_message(ctx: &RuntimeContext) -> Option<String> {
     if !text.trim().is_empty() || !ctx.initial_attachments.is_empty() {
         Some(text.to_owned())
     } else {
-        ctx.todo
-            .as_ref()
-            .map(|todo| crate::manager::todo_prompt(todo, &ctx.cwd))
+        ctx.kickoff.clone()
     }
 }
 
@@ -3740,7 +3739,7 @@ pub async fn run(
 #[cfg(test)]
 mod composer_tests {
     use super::*;
-    use agenta_protocol::{Agent, Effort, RuntimeKind, Todo};
+    use agenta_protocol::{Agent, Effort, RuntimeKind};
     use std::path::PathBuf;
 
     pub(super) fn context(cwd: &Path) -> RuntimeContext {
@@ -3771,7 +3770,7 @@ mod composer_tests {
                 created_at: Utc::now(),
                 updated_at: Utc::now(),
             },
-            todo: None,
+            kickoff: None,
             workspace: None,
             cwd: cwd.to_string_lossy().into_owned(),
             approval_reviewer: Default::default(),
@@ -4688,7 +4687,7 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
         assert_eq!(
             events.try_recv().unwrap().data.unwrap(),
             json!({
-                "itemId": "a", "threadId": "thread", "turnId": "earlier", "phase": "commentary", "delivery": "async"
+                "itemId": "a", "threadId": "thread", "turnId": "earlier", "phase": "commentary", "delivery": "async", "midTurnAsync": true
             })
         );
         for item in [
@@ -5398,7 +5397,7 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
     async fn attachment_only_initial_message_uses_image_without_todo_prompt() {
         let cwd = std::env::temp_dir();
         let mut ctx = context(&cwd);
-        ctx.todo = Some(Todo::new("Todo prompt"));
+        ctx.kickoff = Some("Todo prompt".to_owned());
         ctx.initial_prompt = Some(String::new());
         ctx.initial_attachments.push(image(&cwd));
 
@@ -5845,14 +5844,14 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
         let cwd = fixture_dir();
         tokio::fs::create_dir(&cwd).await.unwrap();
         let mut ctx = context(&cwd);
-        ctx.todo = Some(Todo::new("实现 additionalContext"));
+        ctx.kickoff = Some("实现 additionalContext".to_owned());
         ctx.initial_prompt = None;
         ctx.context_notes = Some(context_notes_fixture());
 
         let prompt = initial_message(&ctx).unwrap();
         assert_eq!(
             prompt,
-            crate::manager::todo_prompt(ctx.todo.as_ref().unwrap(), &ctx.cwd)
+            ctx.kickoff.as_deref().unwrap()
         );
         assert!(!prompt.contains("固定工具规则"));
         assert!(!prompt.contains("小组旧规则"));
@@ -5954,7 +5953,7 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
     #[tokio::test]
     async fn first_send_without_initial_prompt_still_carries_context() {
         let mut ctx = context(&std::env::temp_dir());
-        ctx.todo = None;
+        ctx.kickoff = None;
         ctx.initial_prompt = None;
         ctx.context_notes = Some(context_notes_fixture());
         assert_eq!(initial_message(&ctx), None);

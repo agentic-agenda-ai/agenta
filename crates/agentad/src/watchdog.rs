@@ -22,7 +22,7 @@ pub(crate) async fn tick_at(state: &AppState, now: DateTime<Utc>, policy: &Watch
         if session.status == SessionStatus::Interrupted
             && state.runtime_manager.idle_restart_attachment(&session.id).await
         {
-            session.status = SessionStatus::WaitingInput;
+            agenta_core::session_decider::SessionDecider::apply(&mut session, agenta_core::session_decider::SessionCommand::RestoreIdle)?;
         }
         match policy.action(&session, now) {
             Some(WatchdogAction::Hibernate) => {

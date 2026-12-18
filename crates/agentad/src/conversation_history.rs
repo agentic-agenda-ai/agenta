@@ -143,9 +143,7 @@ where
     }
     session.native_session_id = None;
     session.acp_options = crate::conversation_provider::strip_launch_mode_options(session.acp_options);
-    session.turn_id = None;
-    session.pending_approval = None;
-    session.status = SessionStatus::WaitingInput;
+    agenta_core::session_decider::SessionDecider::apply(&mut session, agenta_core::session_decider::SessionCommand::RestoreIdle).map_err(crate::rpc::internal)?;
     session.event_count = marker_seq;
     session.last_event_at = Some(marker.created_at);
     session.updated_at = Utc::now();

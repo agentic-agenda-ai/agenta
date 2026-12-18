@@ -20,6 +20,8 @@ mod sources;
 mod spaces;
 mod todo_copies;
 mod scheduler;
+mod session_prompt;
+mod session_effects;
 mod space_worker;
 mod standalone_session;
 mod state;
