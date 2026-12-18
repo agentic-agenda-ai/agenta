@@ -5150,6 +5150,45 @@ label.field-label {
 
 .settings-entity-heading p {
   margin: 3px 0 0;
+  max-height: 4.5em;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+
+.role-scope {
+  display: inline-block;
+  margin-inline-start: 8px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+  font-size: 0.78rem;
+  font-weight: 500;
+  line-height: 1.45;
+  vertical-align: middle;
+}
+
+.agent-form-section {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.agent-form-colors ~ .agent-form-section {
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.group-context-preview {
+  margin: 0 0 12px;
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--panel-2);
+  font: 0.9rem/1.65 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 18em;
+  overflow: auto;
 }
 
 .settings-entity-body {

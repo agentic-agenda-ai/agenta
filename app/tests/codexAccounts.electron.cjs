@@ -85,6 +85,10 @@ async function run() {
     runtime: "codex", model: "codex-base", effort: "medium", agentName: "开发助手",
   });
   const agent = snapshot.agents[0];
+  const legacy = { title: "开发简介", description: "历史描述\n第二行", systemPrompt: "务必提供验证证据" };
+  await rpc("agent.update", { agentId: agent.id, ...legacy });
+  const group = snapshot.groups[0];
+  await rpc("group.update", { groupId: group.id, description: "历史小组\n详情", rules: [] });
   for (const [title, status, priority] of [
     ["整理访谈记录和反馈", "unscheduled", "low"], ["核对安装包签名", "ready", "medium"],
     ["修复项目切换后草稿丢失的问题", "ready", "high"],
@@ -145,7 +149,12 @@ async function run() {
     assert.equal(await page(() => document.querySelectorAll(".runtime-model-row").length), 1);
     const account = (await rpc("app.bootstrap")).codexAccounts[0];
     await click(".settings-nav-item", "Agent 库");
+    await find(".settings-entity-heading", legacy.title);
+    await find(".settings-entity-heading", legacy.description);
+    await find(".settings-entity-block .settings-detail-text", legacy.systemPrompt);
     await click(".settings-entity-heading button", "编辑");
+    await click(".modal-body summary", "历史描述");
+    assert.equal(await page(() => document.querySelector(".agent-form-description").value), legacy.description);
     await click(".catalog-trigger");
     await input(".catalog-search input", "gpt63 astra");
     await find(".catalog-option", "GPT-6.3-Astra");
@@ -156,6 +165,7 @@ async function run() {
     await click(".modal-foot button", "保存");
     await find(".settings-data", "gpt-6.3-astra");
     const updated = (await rpc("app.bootstrap")).agents[0];
+    for (const [key, value] of Object.entries(legacy)) assert.equal(updated[key], value);
     assert.equal(updated.reasoningEffort, "ultra");
     assert.equal(updated.effort, "high");
     await click(".settings-entity-heading button", "编辑");
@@ -171,12 +181,48 @@ async function run() {
     await screenshot("agent");
     await click("button", "新建 Agent");
     await input(".agent-form-grid input[id$='-name']", "评审助手");
+    await click(".template-pill", "只读审查");
+    assert.equal(await page(() => document.querySelector(".modal-body .agent-form-description")), null);
+    assert.equal(await page(() => document.querySelector(".modal-body input[id$='-title']").value), "代码审查专家");
+    await screenshot("agent-behavior");
     await find(".catalog-trigger", "Codex Base");
     await click(".modal-foot button", "创建");
     await click(".modal-foot button", "稍后");
     const reviewer = (await rpc("app.bootstrap")).agents.find((entry) => entry.name === "评审助手");
     assert.ok(reviewer);
     assert.equal(reviewer.codexAccountId ?? null, null);
+    assert.equal(reviewer.description, "");
+    assert.equal(reviewer.permissions.canWrite, false);
+    assert.match(reviewer.systemPrompt, /不修改文件/);
+    await click(".settings-nav-item", "小组");
+    await click(".settings-entity-row", group.name);
+    await find(".settings-entity-body", "暂无组规");
+    await click(".settings-entity-heading button", "编辑");
+    await find("input#group-description");
+    await click(".multi-choice-add", "添加成员");
+    await click(".multi-choice-option", "评审助手");
+    const duty = ".member-duty-row input";
+    await find(duty);
+    assert.equal(await page(() => document.querySelector(".member-duty-row input").value), reviewer.title);
+    await input(duty, "核对边界");
+    await input("#group-rules", "先读后写\n提交证据");
+    await click(".modal-foot button", "保存");
+    await find(".settings-member", "核对边界");
+    await click(".settings-disclosure summary", "查看实际注入上下文");
+    const suffix = ` · agentId=${reviewer.id} · runtime=${reviewer.runtime} · model=${reviewer.model}`;
+    await find(".group-context-preview", "- 评审助手（核对边界）" + suffix);
+    await find(".group-context-preview", "小组规则：\n- 先读后写\n- 提交证据");
+    await screenshot("group-context");
+    await click(".settings-entity-heading button", "编辑");
+    await input(duty, "");
+    await click(".modal-foot button", "保存");
+    await find(".settings-member", "未配置组内职责");
+    await find(".group-context-preview", "- 评审助手" + suffix);
+    const saved = await rpc("app.bootstrap");
+    assert.equal(saved.groups.find(g => g.id === group.id).description, "历史小组\n详情");
+    assert.equal(saved.memberships.find(m => m.agentId === reviewer.id && m.groupId === group.id).duty, "");
+    assert.ok(!await page(() => document.querySelector(".settings-entity-body").textContent.includes("代码审查专家")));
+    console.log("PASS legacy profiles, read-only template, duty prefill, explicit clearing and lead context");
     await page(() => document.documentElement.dataset.colorScheme = "light");
     await click(".settings-nav-item", "运行时");
     await screenshot("light");

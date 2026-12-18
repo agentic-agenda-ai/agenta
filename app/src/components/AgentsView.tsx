@@ -44,7 +44,6 @@ const AGENT_TEMPLATES: ReadonlyArray<{
   id: keyof typeof templateIcons;
   label: string;
   title: string;
-  description: string;
   color: string;
   systemPrompt: string;
   permissions: AgentPermissions;
@@ -53,25 +52,22 @@ const AGENT_TEMPLATES: ReadonlyArray<{
     id: "dev",
     label: "全栈开发",
     title: "全栈开发工程师",
-    description: "负责需求拆解、前后端实现、测试验证与交付。",
     color: "#0a84ff",
     systemPrompt: "你是一名务实的软件工程师。先阅读相关代码，再小步修改并运行测试验证结果。",
     permissions: { canWrite: true, canNetwork: true, canRunCommands: true, allowedMachines: ["local"] },
   },
   {
     id: "review",
-    label: "代码审查",
+    label: "只读审查",
     title: "代码审查专家",
-    description: "专注于审查代码变更、边界条件、安全隐患与测试覆盖率。",
     color: "#bf5af2",
-    systemPrompt: "你是一名严格的代码审查员。以只读视角核对改动逻辑、异常路径与测试验证，不主动改动业务文件。",
+    systemPrompt: "只读审查代码与架构，不修改文件。按严重程度列出有文件证据的问题、影响和验证建议。",
     permissions: { canWrite: false, canNetwork: false, canRunCommands: true, allowedMachines: ["local"] },
   },
   {
     id: "research",
     label: "调研分析",
     title: "技术调研顾问",
-    description: "负责资料检索、方案对比、根因排查与结构化总结。",
     color: "#ff9f0a",
     systemPrompt: "你负责调研问题根因与方案权衡，输出简洁结论、依据和可执行建议。",
     permissions: { canWrite: false, canNetwork: true, canRunCommands: false, allowedMachines: ["local"] },
@@ -80,7 +76,6 @@ const AGENT_TEMPLATES: ReadonlyArray<{
     id: "pm",
     label: "需求整理",
     title: "需求拆解助手",
-    description: "将模糊想法澄清为清晰的 Todo、完成标准与验收清单。",
     color: "#30d158",
     systemPrompt: "你负责把用户的零散输入整理为目标明确、标准可验收的工作项，缺失关键约束时先提问澄清。",
     permissions: { canWrite: true, canNetwork: true, canRunCommands: false, allowedMachines: ["local"] },
@@ -229,7 +224,7 @@ export function AgentsView({ initialWorkerAgentId, onOpenSession }: {
             selectedId={selected.id}
             onSelect={setSelectedId}
             title={selected.name}
-            subtitle={selected.title || undefined}
+            subtitle={[...new Set([selected.title, selected.description].filter(Boolean))].join(" · ")}
             action={<button className="ghost-button" type="button" onClick={() => setEditingAgentId(selected.id)}><PencilIcon size={14} aria-hidden="true" />{t("编辑")}</button>}
             footer={<button className="settings-entity-delete" type="button" onClick={() => void deleteAgent(selected)}><Trash2Icon size={13} aria-hidden="true" />{t("删除 Agent")}</button>}
           >
@@ -388,8 +383,12 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
   return (
     <>
       <div className="settings-entity-block">
-        <h3>{t("人设")}</h3>
-        <div className="settings-detail-text">{agent.description || t("还没有描述。")}</div>
+        <h3>{t("行为指令（系统提示词）")}<span className="role-scope">{t("注入模型")}</span></h3>
+        {agent.systemPrompt?.trim() ? (
+          <div className="settings-detail-text">{agent.systemPrompt}</div>
+        ) : (
+          <div className="settings-row-meta">{t("未设置行为指令（将按默认助手风格执行，不影响查看下方权限与技能）。")}</div>
+        )}
       </div>
       <div className="settings-entity-block">
         <h3>{t("运行时与模型")}</h3>
@@ -442,11 +441,6 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
           <p className="agent-permission-note settings-row-meta">{t("原生完全访问可在空闲会话底栏切换，不作为 Agent 默认值。")}</p>
         ) : null}
       </div>
-      {agent.systemPrompt ? (
-        <SettingsDisclosure label={t("系统提示词")}>
-          <div className="settings-detail-text">{agent.systemPrompt}</div>
-        </SettingsDisclosure>
-      ) : null}
       <SettingsDisclosure label={t("权限")}>
         <label className="skill-row">
           <span className="skill-row-text">
@@ -544,7 +538,7 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
             <div className="settings-member" key={membership.id}>
               <div className="settings-member-copy">
                 <strong>{group?.emoji} {group?.name ?? membership.groupId}</strong>
-                {membership.duty ? <div className="settings-row-meta">{membership.duty}</div> : null}
+                <div className="settings-row-meta">{membership.duty.trim() || t("未配置组内职责")}</div>
                 {membership.extraSkills.length > 0 ? (
                   <div className="settings-row-meta">{t("额外技能")} · {membership.extraSkills.join("、")}</div>
                 ) : null}
@@ -742,13 +736,10 @@ export function AgentFormModal({
 
   function applyTemplate(preset: (typeof AGENT_TEMPLATES)[number]) {
     setTemplateId(preset.id);
-    if (!title.trim() || AGENT_TEMPLATES.some((entry) => entry.title === title.trim())) {
+    if (!title.trim() || AGENT_TEMPLATES.some((entry) => t(entry.title) === title.trim())) {
       setTitle(t(preset.title));
     }
-    if (!description.trim() || AGENT_TEMPLATES.some((entry) => entry.description === description.trim())) {
-      setDescription(t(preset.description));
-    }
-    if (!systemPrompt.trim() || AGENT_TEMPLATES.some((entry) => entry.systemPrompt === systemPrompt.trim())) {
+    if (!systemPrompt.trim() || AGENT_TEMPLATES.some((entry) => t(entry.systemPrompt) === systemPrompt.trim())) {
       setSystemPrompt(t(preset.systemPrompt));
     }
     setColor(preset.color);
@@ -798,8 +789,8 @@ export function AgentFormModal({
         : undefined;
       const payload = {
         name: name.trim(),
-        title: title.trim() || "Agent",
-        description: description.trim(),
+        title: title === agent?.title ? null : title.trim(),
+        description: description === agent?.description ? null : description,
         color,
         runtime,
         codexAccountId: supportsAccountIsolation(capabilities) ? accountId : undefined,
@@ -809,7 +800,7 @@ export function AgentFormModal({
         approvalReviewer: usesNativeTurnOptions(capabilities) ? approvalReviewer : ("user" as const),
         antigravityPermissionMode: selectedAntigravityDefault,
         dshPermissionMode: selectedDshDefault,
-        systemPrompt: systemPrompt.trim(),
+        systemPrompt: systemPrompt === agent?.systemPrompt ? null : systemPrompt.trim(),
         permissions,
         inheritGlobalMemory,
       };
@@ -863,6 +854,7 @@ export function AgentFormModal({
           </div>
         </div>
       ) : null}
+      <h3 className="agent-form-section">{t("基础信息（仅展示）")}</h3>
       <div className="agent-form-grid">
         <div>
           <label className="field-label" htmlFor={`${fieldId}-name`}>{t("名称")}</label>
@@ -870,7 +862,7 @@ export function AgentFormModal({
             onChange={(event) => setName(event.target.value)} placeholder={t("例如：小研")} />
         </div>
         <div>
-          <label className="field-label" htmlFor={`${fieldId}-title`}>{t("一句话定位")}</label>
+          <label className="field-label" htmlFor={`${fieldId}-title`}>{t("一句话简介（仅展示，不发给模型）")}</label>
           <input id={`${fieldId}-title`} className="text-input" value={title}
             onChange={(event) => setTitle(event.target.value)} placeholder={t("推理优化工程师")} />
         </div>
@@ -892,10 +884,20 @@ export function AgentFormModal({
           ))}
         </div>
       </div>
+      {agent?.description ? (
+        <SettingsDisclosure label={t("历史描述（仅展示）")}>
+          <textarea aria-label={t("历史描述（仅展示）")} className="textarea agent-form-description" rows={2}
+            value={description} onChange={(event) => setDescription(event.target.value)} />
+        </SettingsDisclosure>
+      ) : null}
+      <h3 className="agent-form-section">{t("行为与能力（生效配置）")}</h3>
       <div>
-        <label className="field-label" htmlFor={`${fieldId}-description`}>{t("描述")}</label>
-        <textarea id={`${fieldId}-description`} className="textarea agent-form-description" rows={2}
-          value={description} onChange={(event) => setDescription(event.target.value)} placeholder={t("它擅长什么、什么时候找它。")} />
+        <label className="field-label" htmlFor={`${fieldId}-prompt`}>
+          {t("行为指令（系统提示词）")}<span className="role-scope">{t("注入模型")}</span>
+        </label>
+        <textarea id={`${fieldId}-prompt`} className="textarea" rows={3} value={systemPrompt}
+          onChange={(event) => setSystemPrompt(event.target.value)}
+          placeholder={t("写这个 Agent 跨对话通用的专长与输出风格（例如：只读代码与架构审查，只输出有文件证据的问题）；具体项目规则请放到「组规」。")} />
       </div>
       <div className="agent-form-grid agent-form-runtime">
         <div>
@@ -1031,11 +1033,6 @@ export function AgentFormModal({
           </span>
           <ToggleSwitch checked={inheritGlobalMemory} disabled={saving} onChange={setInheritGlobalMemory} />
         </label>
-      </div>
-      <div>
-        <label className="field-label" htmlFor={`${fieldId}-prompt`}>{t("系统提示词（可选）")}</label>
-        <textarea id={`${fieldId}-prompt`} className="textarea" value={systemPrompt}
-          onChange={(event) => setSystemPrompt(event.target.value)} placeholder={t("你是一个…")} />
       </div>
     </Modal>
   );

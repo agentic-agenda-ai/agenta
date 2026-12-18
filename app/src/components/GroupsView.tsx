@@ -1,5 +1,5 @@
 import { t } from "../lib/i18n";
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import type { Agent, CreateGroupParams, Group, GroupMemberInput, GroupPermissions, Membership, UpdateGroupParams, UpdateMembershipParams } from "../protocol";
 import { useApp } from "../state";
 import { groupIsWorkspaceRestricted, runtimeLabel } from "../lib/format";
@@ -9,8 +9,11 @@ import { AgentFormModal } from "./AgentsView";
 import { ChoiceSelect, ToggleSwitch } from "./ChoiceControls";
 import { MultiChoicePicker } from "./MultiChoicePicker";
 import { SkillPicker } from "./SkillPicker";
-import { SettingsEntityPanel, SettingsPage } from "./SettingsPage";
+import { groupContextPreview, groupPermissionSummary } from "../lib/groupContext";
+import { SettingsDisclosure, SettingsEntityPanel, SettingsPage } from "./SettingsPage";
 import { Avatar, EmptyState, Modal } from "./ui";
+
+const DUTY_HINT = "10~20 字路由标签，如：主力编码与定向单测 / 只读对抗审查与排版 QA";
 
 const GROUP_TEMPLATES: ReadonlyArray<{
   id: string;
@@ -131,7 +134,7 @@ function GroupDetails({ group }: { group: Group }) {
   const [editingDuty, setEditingDuty] = useState<{ membershipId: string; duty: string } | null>(null);
   const [savingDuty, setSavingDuty] = useState(false);
   const memberships = (bootstrap?.memberships ?? []).filter((membership) => membership.groupId === group.id);
-  const leadMembership = memberships.find((membership) => membership.role === "lead");
+  const leadMembership = memberships.find((membership) => membership.agentId === group.leadAgentId);
   const lead = bootstrap?.agents.find((agent) => agent.id === group.leadAgentId);
   const restrictedWorkspaces = groupIsWorkspaceRestricted(group);
 
@@ -141,7 +144,7 @@ function GroupDetails({ group }: { group: Group }) {
     try {
       await rpc("membership.update", {
         membershipId: membership.id,
-        duty: editingDuty.duty.trim() || null,
+        duty: editingDuty.duty.trim(),
       } satisfies UpdateMembershipParams);
       setEditingDuty(null);
       await refresh();
@@ -163,7 +166,7 @@ function GroupDetails({ group }: { group: Group }) {
             <div className="settings-member-copy">
               <strong>{lead.name}</strong>
               <div className="settings-row-meta">
-                {lead.title} · {leadMembership?.duty || t("负责分派、汇总、对用户回话")}
+                {leadMembership?.duty.trim() || t("未配置组内职责")}
               </div>
               {leadMembership && editingDuty?.membershipId === leadMembership.id ? (
                 <div className="member-duty-edit">
@@ -171,7 +174,7 @@ function GroupDetails({ group }: { group: Group }) {
                     className="text-input"
                     value={editingDuty.duty}
                     onChange={(event) => setEditingDuty({ membershipId: leadMembership.id, duty: event.target.value })}
-                    placeholder={t("组长：拆解、执行、验收")}
+                    placeholder={t(DUTY_HINT)}
                   />
                   <button className="primary-button" type="button" disabled={savingDuty} onClick={() => void saveDuty(leadMembership)}>
                     {t(savingDuty ? "保存中…" : "保存")}
@@ -208,14 +211,14 @@ function GroupDetails({ group }: { group: Group }) {
               <Avatar name={agent?.name ?? "?"} color={agent?.color} />
               <div className="settings-member-copy">
                 <strong>{agent?.name ?? membership.agentId}</strong>
-                <div className="settings-row-meta">{membership.duty || agent?.title || "—"}</div>
+                <div className="settings-row-meta">{membership.duty.trim() || t("未配置组内职责（组长仅按名称与模型派工）")}</div>
                 {editingDuty?.membershipId === membership.id ? (
                   <div className="member-duty-edit">
                     <input
                       className="text-input"
                       value={editingDuty.duty}
                       onChange={(event) => setEditingDuty({ membershipId: membership.id, duty: event.target.value })}
-                      placeholder={t("成员职责")}
+                      placeholder={t(DUTY_HINT)}
                     />
                     <button className="primary-button" type="button" disabled={savingDuty} onClick={() => void saveDuty(membership)}>
                       {t(savingDuty ? "保存中…" : "保存")}
@@ -245,6 +248,26 @@ function GroupDetails({ group }: { group: Group }) {
           );
         })}
       </section>
+
+      <SettingsDisclosure label={t("查看实际注入上下文")} summary={t("组长视角")}>
+        <pre className="group-context-preview">{groupContextPreview(group, memberships, bootstrap?.agents ?? [])}</pre>
+        <div className="field-label">{t("实际权限（单独生效，不写入提示词）")}</div>
+        <dl className="settings-data">
+          {memberships.map(m => {
+            const agent = bootstrap?.agents.find(a => a.id === m.agentId);
+            if (!agent) return null;
+            const access = groupPermissionSummary(agent, group);
+            return <Fragment key={m.id}>
+              <dt>{agent.name}</dt>
+              <dd>{[
+                t(access.canWrite ? "可写文件" : "只读"),
+                t(access.canRunCommands ? "可执行命令" : "禁止执行命令"),
+                t(access.canNetwork ? "可联网" : "禁止联网"),
+              ].join(" · ")}</dd>
+            </Fragment>;
+          })}
+        </dl>
+      </SettingsDisclosure>
 
       <section className="settings-entity-block">
         <h3>{t("权限上限（与成员取交集）")}</h3>
@@ -289,11 +312,11 @@ function GroupDetails({ group }: { group: Group }) {
       </section>
 
       <section className="settings-entity-block">
-        <h3>{t("组规")}</h3>
-        {group.rules.length ? (
-          <ul className="group-rules">{group.rules.map((rule) => <li key={rule}>{rule}</li>)}</ul>
+        <h3>{t("组规")}<span className="role-scope">{t("注入全组")}</span></h3>
+        {group.rules.some(rule => rule.trim()) ? (
+          <ul className="group-rules">{group.rules.map((rule, index) => rule.trim() && <li key={index}>{rule.trim()}</li>)}</ul>
         ) : (
-          <div className="settings-row-meta">{t("没有组规。M1 先靠组长的人设。")}</div>
+          <div className="settings-row-meta">{t("暂无组规。点击「编辑」可设置全组共享的协作流程与环境红线。")}</div>
         )}
       </section>
     </>
@@ -322,39 +345,46 @@ export function GroupFormModal({
   const existingMemberships = (bootstrap?.memberships ?? []).filter(
     (membership) => membership.groupId === group?.id,
   );
-  const existingLeadMembership = existingMemberships.find(
-    (membership) => membership.agentId === group?.leadAgentId,
-  );
   const [templateId, setTemplateId] = useState<string | null>(null);
   const [name, setName] = useState(group?.name ?? (initialAgent ? t("{0}小组", initialAgent.name) : ""));
   const [emoji, setEmoji] = useState(group?.emoji ?? "🧠");
   const [description, setDescription] = useState(group?.description ?? "");
   const [leadId, setLeadId] = useState(group?.leadAgentId ?? initialAgent?.id ?? agents[0]?.id ?? "");
-  const [leadDuty, setLeadDuty] = useState(
-    existingLeadMembership?.duty ?? "组长：拆解、执行、验收",
-  );
   const [memberIds, setMemberIds] = useState<string[]>(
     initialAgent
       ? [initialAgent.id]
       : existingMemberships.map((membership) => membership.agentId),
   );
-  const [memberDuties, setMemberDuties] = useState<Record<string, string>>(() =>
-    Object.fromEntries(
-      existingMemberships
-        .filter((membership) => membership.agentId !== group?.leadAgentId)
-        .map((membership) => [membership.agentId, membership.duty]),
-    ),
+  // Store drafts by Agent ID so changing the lead never assigns the previous lead's duty.
+  const [duties, setDuties] = useState<Record<string, string>>(() =>
+    Object.fromEntries(existingMemberships.map(m => [m.agentId, m.duty])),
   );
+  const leadDuty = duties[leadId] ?? t("组长：拆解、执行、验收");
+  function addMembers(ids: string[], created?: Agent) {
+    setMemberIds(memberIds.includes(leadId) ? [...ids, leadId] : ids);
+    setDuties(previous => {
+      const next = { ...previous };
+      for (const id of ids) {
+        if (Object.hasOwn(previous, id)) continue;
+        const agent = created?.id === id ? created : agents.find(entry => entry.id === id);
+        const title = agent?.title.trim();
+        next[id] = title && title !== "Agent" ? title : "";
+      }
+      return next;
+    });
+  }
   const [permissions, setPermissions] = useState<GroupPermissions>(
     group?.permissions ?? { canWrite: true, canNetwork: true, canRunCommands: true },
   );
   const [rulesText, setRulesText] = useState(
-    group ? group.rules.join("\n") : "组长负责拆解、派活和验收。",
+    group ? group.rules.join("\n") : t("组长负责拆解、派活和验收。"),
   );
   const [skills, setSkills] = useState<string[]>(group?.grantedSkills ?? []);
   const [workspaceIds, setWorkspaceIds] = useState<string[]>(
     group?.allowedWorkspaceIds ?? [],
   );
+  const [allowAll, setAllowAll] = useState(false);
+  const restrictedEmpty = group?.restrictWorkspaces && !group.allowedWorkspaceIds.length && !workspaceIds.length;
   const [saving, setSaving] = useState(false);
   const nonLeadMemberIds = memberIds.filter((id) => id !== leadId);
   const agentOptions = agents.map((agent) => {
@@ -373,7 +403,7 @@ export function GroupFormModal({
   function applyTemplate(preset: (typeof GROUP_TEMPLATES)[number]) {
     setTemplateId(preset.id);
     setEmoji(preset.emoji);
-    if (!description.trim() || GROUP_TEMPLATES.some((entry) => entry.description === description.trim())) {
+    if (!description.trim() || GROUP_TEMPLATES.some((entry) => t(entry.description) === description.trim())) {
       setDescription(t(preset.description));
     }
     setRulesText(preset.rules.map((rule) => t(rule)).join("\n"));
@@ -390,16 +420,16 @@ export function GroupFormModal({
         .filter(Boolean);
       const structuredMembers: GroupMemberInput[] = nonLeadMemberIds.map((agentId) => ({
         agentId,
-        duty: (memberDuties[agentId] ?? "").trim() || null,
+        duty: (duties[agentId] ?? "").trim(),
       }));
       const payload: CreateGroupParams = {
         name: name.trim(),
         emoji,
-        description: description.trim(),
+        description: description === group?.description ? null : description.trim(),
         leadAgentId: leadId,
         memberIds: nonLeadMemberIds,
         members: structuredMembers,
-        leadDuty: leadDuty.trim() || null,
+        leadDuty: leadDuty.trim(),
         grantedSkills: skills,
         allowedWorkspaceIds: workspaceIds,
         rules: parsedRules,
@@ -409,7 +439,8 @@ export function GroupFormModal({
         ? await rpc<Group>("group.update", {
             groupId: group.id,
             ...payload,
-            rules: parsedRules,
+            rules: rulesText === group.rules.join("\n") ? null : parsedRules,
+            allowedWorkspaceIds: restrictedEmpty && !allowAll ? null : workspaceIds,
           } satisfies UpdateGroupParams)
         : await rpc<Group>("group.create", payload);
       await onSaved(saved);
@@ -465,8 +496,9 @@ export function GroupFormModal({
         </div>
       </div>
       <div>
-        <div className="field-label">{t("描述")}</div>
-        <textarea className="textarea" value={description} onChange={(event) => setDescription(event.target.value)} />
+        <label className="field-label" htmlFor="group-description">{t("小组简介（可选，仅展示）")}</label>
+        <input id="group-description" className="text-input" value={description}
+          placeholder={t("仅界面展示，不注入模型")} onChange={event => setDescription(event.target.value)} />
       </div>
       <div className="form-row-2">
         <div>
@@ -491,13 +523,13 @@ export function GroupFormModal({
           />
         </div>
         <div>
-          <label className="field-label" htmlFor="group-lead-duty">{t("组长职责")}</label>
+          <label className="field-label" htmlFor="group-lead-duty">{t("组长职责")}<span className="role-scope">{t("注入组长派工清单")}</span></label>
           <input
             id="group-lead-duty"
             className="text-input"
             value={leadDuty}
-            onChange={(event) => setLeadDuty(event.target.value)}
-            placeholder={t("组长：拆解、执行、验收")}
+            onChange={(event) => setDuties({ ...duties, [leadId]: event.target.value })}
+            placeholder={t(DUTY_HINT)}
           />
         </div>
       </div>
@@ -517,11 +549,12 @@ export function GroupFormModal({
             disabled: saving,
             onSelect: () => setCreatingAgentFor("member"),
           }]}
-          onChange={(ids) => setMemberIds(memberIds.includes(leadId) ? [...ids, leadId] : ids)}
+          onChange={ids => addMembers(ids)}
           disabled={saving}
         />
         {nonLeadMemberIds.length > 0 ? (
           <div className="member-duty-list">
+            <div className="field-label">{t("成员职责")}<span className="role-scope">{t("注入组长派工清单")}</span></div>
             {nonLeadMemberIds.map((agentId) => {
               const member = agents.find((entry) => entry.id === agentId);
               return (
@@ -530,11 +563,11 @@ export function GroupFormModal({
                   <input
                     className="text-input"
                     aria-label={t("{0} 职责", member?.name ?? agentId)}
-                    value={memberDuties[agentId] ?? ""}
+                    value={duties[agentId] ?? ""}
                     onChange={(event) =>
-                      setMemberDuties((prev) => ({ ...prev, [agentId]: event.target.value }))
+                      setDuties((prev) => ({ ...prev, [agentId]: event.target.value }))
                     }
-                    placeholder={t("成员职责（可选，例如：负责后端接口 / 单测）")}
+                    placeholder={t(DUTY_HINT)}
                   />
                 </div>
               );
@@ -565,13 +598,13 @@ export function GroupFormModal({
         </label>
       </div>
       <div>
-        <label className="field-label" htmlFor="group-rules">{t("组规（每行一条）")}</label>
+        <label className="field-label" htmlFor="group-rules">{t("组规（每行一条）")}<span className="role-scope">{t("注入全组")}</span></label>
         <textarea
           id="group-rules"
           className="textarea"
           value={rulesText}
           onChange={(event) => setRulesText(event.target.value)}
-          placeholder={t("例如：先只读分析方案再动手；改完运行相关单测。")}
+          placeholder={t("每行一条：团队协作流程、验收门禁与环境红线（例如：禁止自写自审；全量测试走远程开发机）")}
         />
       </div>
       <div>
@@ -601,13 +634,14 @@ export function GroupFormModal({
                 setWorkspaceIds((prev) => (prev.includes(workspace.id) ? prev : [...prev, workspace.id]))),
             }] : undefined}
             onChange={setWorkspaceIds}
-            emptyLabel={t("留空时允许使用所有工作区")}
+            emptyLabel={t(restrictedEmpty && !allowAll ? "已限制工作区（当前 0 个可用，已禁止访问）" : "留空时允许使用所有工作区")}
             disabled={saving}
           />
-          {group?.restrictWorkspaces && workspaceIds.length === 0 ? (
-            <p className="settings-row-meta" style={{ color: "var(--text-warning)", marginTop: 6 }}>
-              {t("该小组此前因工作区被移除而处于限制状态；保持留空并保存将恢复为不限工作区。")}
-            </p>
+          {restrictedEmpty ? (
+            <label className="skill-row">
+              <span>{t("解除原有工作区限制，允许使用所有工作区")}</span>
+              <ToggleSwitch checked={allowAll} onChange={setAllowAll} disabled={saving} />
+            </label>
           ) : null}
         </div>
       ) : null}
@@ -620,7 +654,7 @@ export function GroupFormModal({
             if (creatingAgentFor === "lead") {
               setLeadId(created.id);
             } else {
-              setMemberIds((prev) => (prev.includes(created.id) ? prev : [...prev, created.id]));
+              addMembers([...nonLeadMemberIds, created.id], created);
             }
             setCreatingAgentFor(null);
             toast(t("Agent 已创建"), "success");
