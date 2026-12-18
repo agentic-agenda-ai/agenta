@@ -1,4 +1,7 @@
 use super::*;
+use crate::acp::dialects::dsh as dsh_dialect;
+use crate::acp::dialects::dsh::DshDialect;
+use crate::acp::driver::{run_inner, RunOptions};
 
 fn fixture(root: &Path) -> (RuntimeContext, AcpLaunch) {
     let mut ctx = composer_context(root.to_owned());
@@ -75,16 +78,32 @@ async fn dsh_launch_pins_the_selected_preset_without_acp_set_option() -> Result<
         let (mut ctx, mut launch) = fixture(&root);
         ctx.initial_dsh_permission_mode = Some(default);
         ctx.agent.dsh_permission_mode = Some(default);
-        let selector = dsh_permissions::selector(&launch, &ctx).await;
+        let selector = dsh_dialect::selector(&launch, &ctx).await;
         assert_eq!(selector["currentValue"], default.as_str());
         assert_eq!(selector["choices"].as_array().unwrap().len(), 3);
         ctx.acp_options = selection.map(preset).into_iter().collect();
-        let mode = dsh_permissions::prepare(&mut ctx, &mut launch, &root).await?;
+        let mode = dsh_dialect::prepare(&mut ctx, &mut launch, &root).await?;
         assert_eq!(mode.as_deref(), Some(expected));
         assert!(ctx.acp_options.is_empty());
         let (commands, receiver) = mpsc::channel(8);
         let (events, mut received) = crate::lifecycle::test_channel();
-        let task = tokio::spawn(run_inner(ctx, receiver, events, launch, mode));
+        let options = RunOptions {
+            resume_required: mode.is_some() && ctx.resume_session_id.is_some(),
+            permission_override: mode.map(|value| {
+                json!({
+                    "permissionModeConfigId": DSH_LAUNCH_PERMISSION,
+                    "permissionMode": value,
+                })
+            }),
+        };
+        let task = tokio::spawn(run_inner(
+            ctx,
+            receiver,
+            events,
+            launch,
+            std::sync::Arc::new(DshDialect),
+            options,
+        ));
         let data = tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(event) = received.recv().await {
                 if let Some(data) = event.data.filter(|d| d["nativeSessionId"].is_string()) {
@@ -120,7 +139,7 @@ async fn dsh_resume_keeps_native_preset_and_rechecks_limits() -> Result<()> {
     ctx.acp_options = vec![preset("read-only")];
     let before = launch.env.clone();
     assert_eq!(
-        dsh_permissions::prepare(&mut ctx, &mut launch, &root)
+        dsh_dialect::prepare(&mut ctx, &mut launch, &root)
             .await?
             .as_deref(),
         Some("read-only")
@@ -129,13 +148,13 @@ async fn dsh_resume_keeps_native_preset_and_rechecks_limits() -> Result<()> {
     assert!(!launch.args.iter().any(|arg| arg == "--patch"));
     ctx.agent.permissions.can_network = false;
     ctx.acp_options = vec![preset("danger-full-access")];
-    assert!(dsh_permissions::prepare(&mut ctx, &mut launch, &root)
+    assert!(dsh_dialect::prepare(&mut ctx, &mut launch, &root)
         .await
         .is_err());
     ctx.resume_session_id = None;
     launch.program = "/bin/false".into();
     ctx.acp_options = vec![preset("workspace-write")];
-    assert!(dsh_permissions::prepare(&mut ctx, &mut launch, &root)
+    assert!(dsh_dialect::prepare(&mut ctx, &mut launch, &root)
         .await
         .is_err());
     Ok(())

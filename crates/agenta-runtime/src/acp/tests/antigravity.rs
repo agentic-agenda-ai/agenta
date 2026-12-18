@@ -1,4 +1,5 @@
 use super::*;
+use crate::acp::dialects::antigravity as ag;
 
 fn provider() -> AcpLaunch {
     AcpLaunch {
@@ -927,7 +928,7 @@ async fn antigravity_launch_access_supported_checks_native_entry_help_and_permis
     ctx.resume_session_id = Some("native".into());
     ctx.acp_options = vec![AcpOptionSelection {
         config_id: "mode".into(),
-        value: permissions::NATIVE_FULL_ACCESS.into(),
+        value: ag::NATIVE_FULL_ACCESS.into(),
     }];
     let mut launch = AcpLaunch {
         program: native.to_string_lossy().into_owned(),
@@ -939,7 +940,7 @@ async fn antigravity_launch_access_supported_checks_native_entry_help_and_permis
     assert!(launch
         .args
         .iter()
-        .any(|arg| arg == permissions::NATIVE_FULL_ACCESS_FLAG));
+        .any(|arg| arg == ag::NATIVE_FULL_ACCESS_FLAG));
     assert!(!marker.exists());
 
     ctx.runtime_env.insert(
@@ -984,14 +985,14 @@ fn reconnect_context(mode: &str) -> RuntimeContext {
 
 #[tokio::test]
 async fn resumed_session_keeps_mcp_reports_effective_mode_and_forwards_approvals() -> Result<()> {
-    for mode in [permissions::NATIVE_FULL_ACCESS, "default"] {
+    for mode in [ag::NATIVE_FULL_ACCESS, "default"] {
         let mut ctx = reconnect_context(mode);
         ctx.mcp = Some(crate::manager::McpBridge {
             member: false,
             command: "fixture".into(),
             port: 0,
         });
-        let full = mode == permissions::NATIVE_FULL_ACCESS;
+        let full = mode == ag::NATIVE_FULL_ACCESS;
         let mut launch = startup_provider(json!({
             "modes": ["default", "accept-edits", "auto", "plan", "full-access"],
             "mode": "full-access",
@@ -1002,7 +1003,7 @@ async fn resumed_session_keeps_mcp_reports_effective_mode_and_forwards_approvals
         if full {
             launch
                 .args
-                .push(permissions::NATIVE_FULL_ACCESS_FLAG.into());
+                .push(ag::NATIVE_FULL_ACCESS_FLAG.into());
         }
         let mut session = start_provider(ctx, launch);
         wait_for_waiting_input(&mut session).await?;
@@ -1033,7 +1034,7 @@ async fn resumed_session_keeps_mcp_reports_effective_mode_and_forwards_approvals
 
 #[tokio::test]
 async fn resumed_native_full_access_rejects_a_replacement_session() -> Result<()> {
-    let ctx = reconnect_context(permissions::NATIVE_FULL_ACCESS);
+    let ctx = reconnect_context(ag::NATIVE_FULL_ACCESS);
     let mut launch = startup_provider(json!({
         "modes": ["default", "full-access"],
         "require_resume": true,
@@ -1041,7 +1042,7 @@ async fn resumed_native_full_access_rejects_a_replacement_session() -> Result<()
     }));
     launch
         .args
-        .push(permissions::NATIVE_FULL_ACCESS_FLAG.into());
+        .push(ag::NATIVE_FULL_ACCESS_FLAG.into());
     let (_commands, receiver) = mpsc::channel(4);
     let (events, _received) = crate::lifecycle::test_channel();
     let error = tokio::time::timeout(Duration::from_secs(5), run(ctx, receiver, events, launch))
@@ -1053,13 +1054,13 @@ async fn resumed_native_full_access_rejects_a_replacement_session() -> Result<()
 
 #[tokio::test]
 async fn native_full_access_runtime_switch_points_to_idle_reconnect() -> Result<()> {
-    let full = permissions::NATIVE_FULL_ACCESS;
+    let full = ag::NATIVE_FULL_ACCESS;
     for (current, target) in [("default", full), (full, "default")] {
         let mut launch = startup_provider(json!({"modes": ["default", "full-access"]}));
         if current == full {
             launch
                 .args
-                .push(permissions::NATIVE_FULL_ACCESS_FLAG.into());
+                .push(ag::NATIVE_FULL_ACCESS_FLAG.into());
         }
         let mut session = start_provider(reconnect_context(current), launch);
         wait_for_waiting_input(&mut session).await?;

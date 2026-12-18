@@ -634,13 +634,14 @@ async fn resolve_question_on(
     let todo = todo_on(conn, todo_id).await?;
     ensure!(todo.status.is_open(), "Todo 已完成或归档");
     use crate::session_decider::{SessionAggregate, SessionCommand, SessionDecider};
+    let current_reason = pending_reason(&action);
     let decision = SessionDecider::decide(
         &SessionAggregate { session: &session, todo: Some(&todo) },
         SessionCommand::ResolveInteraction {
             action_id: &action.id,
             question: &action.detail,
             answer,
-            current_reason: &pending_reason(&action),
+            current_reason: &current_reason,
             remaining_reason: next_pending_reason_on(&mut *conn, todo_id).await?,
             at: now,
         },

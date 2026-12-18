@@ -1,5 +1,5 @@
 //! Only ACP needs inline boundaries. Codex consumes the original entries.
-use super::native_slash_prompt;
+use super::driver::native_slash_prompt;
 use crate::ContextNotes;
 use std::fmt::Write;
 

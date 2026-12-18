@@ -1108,7 +1108,7 @@ impl RuntimeManager {
             if handle.permission_switch == agenta_protocol::PermissionSwitchMode::LaunchOnly
                 && (matches!(&command, RuntimeCommand::ConfigurePermissions { .. })
                     || matches!(&command, RuntimeCommand::ConfigureAcpOption { config_id, .. }
-                        if matches!(config_id.as_str(), "mode" | acp::DSH_LAUNCH_PERMISSION)))
+                        if acp::is_permission_selector(config_id)))
             {
                 return Err(anyhow!("权限模式仅可在创建会话时选择"));
             }

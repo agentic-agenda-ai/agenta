@@ -1,5 +1,6 @@
 //! Normalize the two ACP representations without mistaking a shell command for an MCP call.
-use super::{tool_command, Value};
+use super::tools::tool_command;
+use serde_json::Value;
 
 fn local_review(action: &Value) -> bool {
     let expected = serde_json::json!({"kind":"todoComplete"});
@@ -95,8 +96,8 @@ mod tests {
         );
         let dsh = json!({"kind":"other","title":"mcp__agenta__recall","rawInput":{"limit":2}});
         assert_eq!(call(&dsh).unwrap().1["limit"], 2);
-        assert_eq!(super::super::tool_name("other", &dsh), "agenta/recall");
-        assert_eq!(super::super::tool_name("execute", &ag), "agenta/delegate");
+        assert_eq!(super::super::tools::tool_name("other", &dsh), "agenta/recall");
+        assert_eq!(super::super::tools::tool_name("execute", &ag), "agenta/delegate");
         for raw in [
             json!({"command":"pwd"}),
             json!({"ServerName":"foreign","ToolName":"recall"}),
