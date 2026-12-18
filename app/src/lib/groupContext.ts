@@ -5,12 +5,12 @@ import type { Agent, Group, GroupPermissions, Membership } from "../protocol";
 export function groupContextPreview(group: Group, memberships: Membership[], agents: Agent[]) {
   const byId = new Map(agents.map(agent => [agent.id, agent]));
   const roster = memberships.filter(m => m.groupId === group.id);
-  const leadDuty = roster.find(m => m.agentId === group.leadAgentId)?.duty.trim();
+  const leadDuty = roster.find(m => m.agentId === group.leadAgentId)?.duty?.trim();
   const rules = group.rules.map(rule => rule.trim()).filter(Boolean);
   const members = roster.flatMap(m => {
     const agent = byId.get(m.agentId);
     if (!agent || m.agentId === group.leadAgentId) return [];
-    const duty = m.duty.trim();
+    const duty = m.duty?.trim();
     const label = duty ? `${agent.name}（${duty}）` : agent.name;
     return [`- ${label} · agentId=${agent.id} · runtime=${agent.runtime} · model=${agent.model}`];
   });

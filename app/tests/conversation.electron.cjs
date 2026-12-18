@@ -2428,7 +2428,10 @@ async function run() {
     await click(overviewOptions, "Fixture report");
     await shows(activeArtifact, "Report contents");
     assert.equal((await lastCall("session.artifactPreview")).sessionId, "other");
-    assert.equal(await page((selector) => document.querySelectorAll(`${selector}[title="Fixture report"]`).length, openedTabs), 2);
+    const titles = await page(selector => [...document.querySelectorAll(selector)]
+      .map(button => button.title).filter(title => title.startsWith("Fixture report")), openedTabs);
+    assert.equal(titles.length, 2);
+    assert.equal(new Set(titles).size, 2, "Identical report paths must identify their own sessions");
     await click(openedTabs, "Project transcript");
     await shows(".transcript-rows", "First project prompt");
     await value(sessionDraft, "first session draft");

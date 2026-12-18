@@ -166,7 +166,7 @@ function GroupDetails({ group }: { group: Group }) {
             <div className="settings-member-copy">
               <strong>{lead.name}</strong>
               <div className="settings-row-meta">
-                {leadMembership?.duty.trim() || t("未配置组内职责")}
+                {leadMembership?.duty?.trim() || t("未配置组内职责")}
               </div>
               {leadMembership && editingDuty?.membershipId === leadMembership.id ? (
                 <div className="member-duty-edit">
@@ -211,7 +211,7 @@ function GroupDetails({ group }: { group: Group }) {
               <Avatar name={agent?.name ?? "?"} color={agent?.color} />
               <div className="settings-member-copy">
                 <strong>{agent?.name ?? membership.agentId}</strong>
-                <div className="settings-row-meta">{membership.duty.trim() || t("未配置组内职责（组长仅按名称与模型派工）")}</div>
+                <div className="settings-row-meta">{membership.duty?.trim() || t("未配置组内职责（组长仅按名称与模型派工）")}</div>
                 {editingDuty?.membershipId === membership.id ? (
                   <div className="member-duty-edit">
                     <input
@@ -367,7 +367,7 @@ export function GroupFormModal({
       for (const id of ids) {
         if (Object.hasOwn(previous, id)) continue;
         const agent = created?.id === id ? created : agents.find(entry => entry.id === id);
-        const title = agent?.title.trim();
+        const title = agent?.title?.trim();
         next[id] = title && title !== "Agent" ? title : "";
       }
       return next;

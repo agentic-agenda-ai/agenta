@@ -538,7 +538,7 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
             <div className="settings-member" key={membership.id}>
               <div className="settings-member-copy">
                 <strong>{group?.emoji} {group?.name ?? membership.groupId}</strong>
-                <div className="settings-row-meta">{membership.duty.trim() || t("未配置组内职责")}</div>
+                <div className="settings-row-meta">{membership.duty?.trim() || t("未配置组内职责")}</div>
                 {membership.extraSkills.length > 0 ? (
                   <div className="settings-row-meta">{t("额外技能")} · {membership.extraSkills.join("、")}</div>
                 ) : null}
