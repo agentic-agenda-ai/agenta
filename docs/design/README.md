@@ -13,6 +13,7 @@ The implementation map:
 | Triage / Router | `crates/agenta-orch`, `crates/agenta-core/src/service.rs::triage` |
 | Todo / Inbox / Session | `crates/agenta-protocol`, `crates/agentad/src/rpc.rs` |
 | Diff / merge | `crates/agenta-node/src/lib.rs`, `app/src/components/TodoDetail.tsx` |
+| [Runtime sessions and recovery](runtime-sessions.md) | `crates/agenta-core/src/session_decider.rs`, `crates/agentad/src/session_effects.rs`, `crates/agenta-runtime/src/adapter.rs` |
 | Codex app-server | `crates/agenta-runtime/src/codex.rs` |
 | Fake runtime | `crates/agenta-runtime/src/fake.rs` |
 | Worktree / per-agent config | `crates/agenta-node/src/lib.rs` |
