@@ -142,9 +142,10 @@ export function normalizeRuntimeInfo(info: RuntimeInfo): RuntimeInfo {
 }
 
 export function normalizeBootstrapCapabilities<T extends Pick<Bootstrap, "runtimes"> & { codexAccounts?: CodexAccount[] }>(bootstrap: T): T {
-  const runtimes = bootstrap.runtimes.map(normalizeRuntimeInfo);
-  const runtimesChanged = runtimes.some((entry, index) => entry !== bootstrap.runtimes[index]);
-  const accounts = bootstrap.codexAccounts;
+  const sourceRuntimes = Array.isArray(bootstrap.runtimes) ? bootstrap.runtimes : [];
+  const runtimes = sourceRuntimes.map(normalizeRuntimeInfo);
+  const runtimesChanged = runtimes.some((entry, index) => entry !== sourceRuntimes[index]);
+  const accounts = Array.isArray(bootstrap.codexAccounts) ? bootstrap.codexAccounts : undefined;
   const codexAccounts = accounts?.map((account) => {
     const runtime = normalizeRuntimeInfo(account.runtime);
     return runtime === account.runtime ? account : { ...account, runtime };

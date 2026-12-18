@@ -99,6 +99,7 @@ test("bootstrap normalization fills runtime and account capabilities once", () =
   assert.equal(supportsAccountIsolation(normalized.codexAccounts[0].runtime.capabilities), true);
   assert.equal(normalizeBootstrapCapabilities(normalized), normalized, "already normalized bootstrap stays stable");
   assert.equal(normalizeRuntimeInfo(normalized.runtimes[0]), normalized.runtimes[0]);
+  assert.equal(normalizeBootstrapCapabilities({ runtimes: undefined }).runtimes, undefined);
 });
 
 test("capability helpers describe provider behavior without runtime names", () => {
