@@ -1007,6 +1007,9 @@ async fn idle_accepted_member_session_is_reused_with_history() {
     let history = second["assignmentHistory"].as_array().unwrap();
     assert_eq!(history.len(), 1);
     assert_eq!(history[0]["title"], "Check logs");
+    assert!(second["assignment"]["replyAfterSeq"].as_i64().unwrap() > 0);
+    assert!(second["lastMessage"].is_null());
+    assert!(second["lastReplySeq"].is_null());
     assert!(history[0]["acceptedAt"].is_string());
     assert_eq!(second["todo"]["id"], todo.id);
     assert_eq!(

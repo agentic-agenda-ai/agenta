@@ -1377,6 +1377,7 @@ async fn delegate_inner(
         }
     }
     let work = agenta_protocol::MemberAssignment {
+        reply_after_seq: None,
         notify_lead: params.notify_lead.filter(|enabled| *enabled),
         source_session_id: scope.session.id,
         source_agent_id: scope.session.agent_id,
@@ -1554,7 +1555,7 @@ async fn reuse_member_session(
     state: &AppState,
     parent: &Todo,
     candidate: &Session,
-    work: agenta_protocol::MemberAssignment,
+    mut work: agenta_protocol::MemberAssignment,
     title: String,
     prompt: &str,
 ) -> Result<Delegation, RpcError> {
@@ -1573,6 +1574,13 @@ async fn reuse_member_session(
     {
         return Err(conflict("这个会话的分工刚被修改，请重新确认后再复用"));
     }
+    // Event counts can shrink after compaction. Capture the actual sequence
+    // while session_updates excludes other writers, before queueing the handoff.
+    work.reply_after_seq = Some(
+        agenta_core::delegation::reply_boundary(&state.store, &session.id)
+            .await
+            .map_err(internal)?,
+    );
     let backup = session.clone();
     if let Some(previous) = session.assignment.take() {
         session.assignment_history.push(*previous);
@@ -1899,6 +1907,9 @@ pub(crate) async fn accept_delegation(
     if let Some(work) = &summary.assignment {
         if work.is_closed() {
             return Err(conflict("这份分工已采纳或取消，不能重复验收"));
+        }
+        if !target.assignment_history.is_empty() && summary.last_reply_seq.is_none() {
+            return Err(conflict("成员尚未回复这份新分工，请先核对交付再采纳"));
         }
         if let Some(reason) = service::session_scope_block(&state.store, &target, parent)
             .await

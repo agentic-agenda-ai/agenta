@@ -1111,7 +1111,7 @@ fn tools() -> Value {
                         "minimum": 1,
                         "maximum": 50,
                         "default": 10,
-                        "description": "scope 为 recent/all 时最多返回的已结案条目数（1~50），不影响未结案分工。"
+                        "description": "仅限制历史条目数（1~50）。省略时 recent 返回最多 10 条，all 返回最多 50 条，不影响未结案分工。"
                     }
                 }
             }

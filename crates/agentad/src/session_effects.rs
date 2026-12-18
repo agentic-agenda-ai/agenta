@@ -86,7 +86,10 @@ async fn ready_team_reviews<'a>(
             && member.status == SessionStatus::WaitingInput
             && member.last_turn_outcome == Some(SessionTurnOutcome::Completed)
             && !scheduled(&member.id);
-        if !reviewable {
+        if !reviewable
+            || (!member.assignment_history.is_empty()
+                && !agenta_core::delegation::has_current_reply(&state.store, member).await?)
+        {
             still_open += 1;
             continue;
         }

@@ -318,7 +318,9 @@ async fn single_member_reply_names_the_exact_assignment_id() {
         "{text}"
     );
     assert!(
-        text.contains(&format!("check_delegations(assignment_id=\"{assignment}\")")),
+        text.contains(&format!(
+            "check_delegations(assignment_id=\"{assignment}\")"
+        )),
         "{text}"
     );
     assert!(
@@ -346,22 +348,35 @@ async fn coalesced_replies_name_every_ready_assignment() {
     let (_todo, leader) = lead_session(&state, &group, &lead).await;
     wait_for_input(&mut updates, &leader.id).await;
     let first = delegate_titled(&state, &mut updates, &leader, &first_worker, "Review logs").await;
-    let second =
-        delegate_titled(&state, &mut updates, &leader, &second_worker, "Check metrics").await;
+    let second = delegate_titled(
+        &state,
+        &mut updates,
+        &leader,
+        &second_worker,
+        "Check metrics",
+    )
+    .await;
     assert!(deliver_next_for_test(&state).await.unwrap());
     wait_for_input(&mut updates, &leader.id).await;
 
     let event = delegation_followup_event(&state, &leader.id).await;
     let text = event.text.as_deref().unwrap_or_default();
     assert!(
-        text.contains(&format!("- Worker A · Review logs（assignment_id={first}）")),
+        text.contains(&format!(
+            "- Worker A · Review logs（assignment_id={first}）"
+        )),
         "{text}"
     );
     assert!(
-        text.contains(&format!("- Worker B · Check metrics（assignment_id={second}）")),
+        text.contains(&format!(
+            "- Worker B · Check metrics（assignment_id={second}）"
+        )),
         "{text}"
     );
-    assert!(text.contains("check_delegations(assignment_id=...)"), "{text}");
+    assert!(
+        text.contains("check_delegations(assignment_id=...)"),
+        "{text}"
+    );
     assert!(text.contains("check_delegations()"), "{text}");
     assert!(!text.contains("当前另有"), "{text}");
     let ids = event.data.as_ref().unwrap()["assignmentIds"]
@@ -392,8 +407,14 @@ async fn accepted_assignment_is_not_named_in_a_queued_followup() {
     let (_todo, leader) = lead_session(&state, &group, &lead).await;
     wait_for_input(&mut updates, &leader.id).await;
     let first = delegate_titled(&state, &mut updates, &leader, &first_worker, "Review logs").await;
-    let second =
-        delegate_titled(&state, &mut updates, &leader, &second_worker, "Check metrics").await;
+    let second = delegate_titled(
+        &state,
+        &mut updates,
+        &leader,
+        &second_worker,
+        "Check metrics",
+    )
+    .await;
     accept(&state, &leader, &first).await.unwrap();
     assert!(deliver_next_for_test(&state).await.unwrap());
     wait_for_input(&mut updates, &leader.id).await;
@@ -416,6 +437,56 @@ async fn accepted_assignment_is_not_named_in_a_queued_followup() {
         event.data.as_ref().unwrap()["assignmentIds"],
         json!([second])
     );
+    consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn an_empty_reused_round_cannot_notify_or_adopt_the_previous_reply() {
+    let (state, events) = fixture_with_events().await;
+    let (group, lead) = team(&state, "Lead", vec![]).await;
+    let worker = member(&state, &group, "Worker").await;
+    let mut updates = state.broadcast_tx.subscribe();
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let (_, leader) = lead_session(&state, &group, &lead).await;
+    wait_for_input(&mut updates, &leader.id).await;
+    let id = delegate(&state, &mut updates, &leader, &worker).await;
+
+    // Reproduce the window after a handoff completed without assistant text.
+    let mut member = state.store.get_session(&id).await.unwrap().unwrap();
+    let mut previous = member.assignment.as_deref().unwrap().clone();
+    previous.accepted_at = Some(chrono::Utc::now());
+    member.assignment_history.push(previous);
+    let work = member.assignment.as_mut().unwrap();
+    work.title = "Next task".into();
+    work.reply_after_seq = Some(
+        agenta_core::delegation::reply_boundary(&state.store, &id)
+            .await
+            .unwrap(),
+    );
+    for after in [work.reply_after_seq, None] {
+        member.assignment.as_mut().unwrap().reply_after_seq = after;
+        state.store.save_session(&member).await.unwrap();
+        let list = dispatch(
+            &state,
+            "delegation.query",
+            Some(json!({
+                "sessionId": leader.id, "assignmentId": id, "messageOffset": 1
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(list["items"][0]["sessionId"], id);
+        assert!(list["items"][0]["lastMessage"].is_null());
+        assert!(list["items"][0]["lastReplySeq"].is_null());
+        assert!(accept(&state, &leader, &id)
+            .await
+            .unwrap_err()
+            .message
+            .contains("尚未回复"));
+    }
+    assert!(deliver_next_for_test(&state).await.unwrap());
+    assert_eq!(delegation_followups(&state, &leader.id).await, 0);
     consumer.abort();
     cleanup(state).await;
 }

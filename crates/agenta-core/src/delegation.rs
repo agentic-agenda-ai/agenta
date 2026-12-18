@@ -208,7 +208,14 @@ async fn describe(
 ) -> Result<Delegation> {
     let reply = match (session, page) {
         (Some(session), Some((offset, limit))) => {
-            reply_page(store, &session.id, offset, limit).await?
+            reply_page(
+                store,
+                &session.id,
+                ReplyBoundary::for_session(session),
+                offset,
+                limit,
+            )
+            .await?
         }
         _ => ReplyPage::default(),
     };
@@ -246,7 +253,9 @@ async fn describe(
 pub async fn expand_reply(store: &Store, item: &mut Delegation, offset: u32) -> Result<()> {
     if let Some(id) = &item.session_id {
         if item.next_message_offset.is_some() || offset > 0 {
-            let reply = reply_page(store, id, offset, REPLY_PAGE_CHARS).await?;
+            let boundary =
+                ReplyBoundary::from_work(item.assignment.as_deref(), &item.assignment_history);
+            let reply = reply_page(store, id, boundary, offset, REPLY_PAGE_CHARS).await?;
             item.last_message = reply.text;
             item.last_reply_at = reply.at;
             item.last_reply_seq = reply.seq;
@@ -264,17 +273,71 @@ struct ReplyPage {
     seq: Option<i64>,
 }
 
+pub async fn reply_boundary(store: &Store, session_id: &str) -> Result<i64> {
+    Ok(
+        sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM session_events WHERE session_id=?")
+            .bind(session_id)
+            .fetch_one(store.pool())
+            .await?,
+    )
+}
+
+#[derive(Default)]
+struct ReplyBoundary {
+    seq: i64,
+    // Stored handoffs before reply_after_seq can only be dated by closure.
+    previous_close: Option<DateTime<Utc>>,
+}
+
+impl ReplyBoundary {
+    fn for_session(session: &Session) -> Self {
+        Self::from_work(session.assignment.as_deref(), &session.assignment_history)
+    }
+
+    fn from_work(
+        work: Option<&agenta_protocol::MemberAssignment>,
+        history: &[agenta_protocol::MemberAssignment],
+    ) -> Self {
+        if let Some(seq) = work.and_then(|w| w.reply_after_seq) {
+            return Self {
+                seq,
+                previous_close: None,
+            };
+        }
+        Self {
+            seq: 0,
+            previous_close: history
+                .last()
+                .and_then(|w| w.accepted_at.or(w.cancelled_at)),
+        }
+    }
+}
+
+pub async fn has_current_reply(store: &Store, session: &Session) -> Result<bool> {
+    Ok(reply_page(
+        store,
+        &session.id,
+        ReplyBoundary::for_session(session),
+        0,
+        1,
+    )
+    .await?
+    .seq
+    .is_some())
+}
+
 async fn reply_page(
     store: &Store,
     session_id: &str,
+    boundary: ReplyBoundary,
     offset: u32,
     limit: usize,
 ) -> Result<ReplyPage> {
     // Steer and accept hold the daemon's session lock. Avoid loading every
     // token from the transcript, and don't report a conclusion that was undone.
-    let row: Option<(String,i64,Option<String>)> = sqlx::query_as(
+    let row: Option<(String, i64, Option<String>)> = sqlx::query_as(
         "SELECT json_extract(e.data, '$.text'), e.seq, json_extract(e.data, '$.createdAt') FROM session_events e
-         WHERE e.session_id=? AND json_extract(e.data, '$.kind')='assistant_message'
+         WHERE e.session_id=? AND e.seq>? AND json_extract(e.data, '$.kind')='assistant_message'
            AND trim(json_extract(e.data, '$.text'), char(9,10,13,32)) != ''
            AND NOT EXISTS (
              SELECT 1 FROM session_events m WHERE m.session_id=e.session_id AND m.seq>e.seq
@@ -283,18 +346,23 @@ async fn reply_page(
          ORDER BY e.seq DESC LIMIT 1",
     )
     .bind(session_id)
+    .bind(boundary.seq)
     .fetch_optional(store.pool())
     .await?;
     let Some((text, seq, at)) = row else {
         return Ok(ReplyPage::default());
     };
+    let at = at.and_then(|s| s.parse().ok());
+    if boundary.previous_close.is_some() && at <= boundary.previous_close {
+        return Ok(ReplyPage::default());
+    }
     let mut chars = text.trim().chars().skip(offset as usize);
     let page: String = chars.by_ref().take(limit).collect();
     let next = chars.next().and_then(|_| offset.checked_add(limit as u32));
     Ok(ReplyPage {
         text: Some(page),
         next,
-        at: at.and_then(|s| s.parse().ok()),
+        at,
         seq: Some(seq),
     })
 }
@@ -648,6 +716,7 @@ mod tests {
             sidebar: None,
             codex_account_id: None,
             assignment: Some(Box::new(MemberAssignment {
+                reply_after_seq: None,
                 source_session_id: "lead".into(),
                 source_agent_id: "lead-agent".into(),
                 title: "查命中率".into(),
