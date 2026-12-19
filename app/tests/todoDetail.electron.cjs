@@ -2131,7 +2131,19 @@ async function run() {
       const remaining = ids.filter((_, index) => index !== closedIdx);
       return remaining[closedIdx] ?? remaining[closedIdx - 1] ?? null;
     });
-    await click('.conversation-reader-tab[data-session-id="older-running"] .conversation-tab-close');
+    const closeShortcut = (options = {}) => page((options, mod) => window.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "w", [mod]: true, bubbles: true, cancelable: true, ...options })),
+      options, process.platform === "darwin" ? "metaKey" : "ctrlKey");
+    assert.equal(await page(() => document.querySelector(".composer-footer-search")), null);
+    await click(".environment-actions .titlebar-search");
+    await until(() => Boolean(document.querySelector(".conversation-search-dialog")));
+    await closeShortcut();
+    await page(() => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    await until(() => !document.querySelector(".conversation-search-dialog"));
+    await closeShortcut({ repeat: true });
+    await closeShortcut({ isComposing: true });
+    assert.equal(await page(() => Boolean(document.querySelector('.conversation-reader-tab[data-session-id="older-running"][data-active]'))), true);
+    await closeShortcut();
     await until(() => !document.querySelector('.conversation-reader-tab[data-session-id="older-running"]'));
     await until((key) => JSON.parse(localStorage.getItem(key) ?? "[]").includes("older-running"), closedKey);
     assert.equal(await archivedCount(), archivedBefore, "Closing a tab does not archive the session");
@@ -3414,7 +3426,7 @@ async function run() {
     // then round-trip Todos again to prove the closed tab stays closed.
     await click(`${artifactTabSelector} button[role="tab"]`);
     await activeMemberArtifact();
-    await click(`${artifactTabSelector} .conversation-tab-close`);
+    await closeShortcut();
     await until((selector) => ![...document.querySelectorAll(selector)]
       .some((tab) => tab.getClientRects().length), artifactTabSelector);
     await until(() => {

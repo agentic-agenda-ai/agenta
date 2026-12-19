@@ -30,6 +30,7 @@ export default function StandaloneChat({
   workspaceId,
   groupId,
   onStarted,
+  onCloseConversation,
   onOpenTodo,
   onReturnToSpaceTodo,
   onProject,
@@ -41,6 +42,7 @@ export default function StandaloneChat({
   independent: boolean;
   workspaceId?: string;
   groupId?: string;
+  onCloseConversation?: () => void;
   onStarted: (session: Session) => void;
   onOpenTodo: (todo: Todo, sessionId: string) => void;
   onReturnToSpaceTodo?: () => void;
@@ -340,6 +342,7 @@ export default function StandaloneChat({
       navigation={independent ? {
         sessions: session ? [session] : [],
         tabs,
+        onCloseConversation,
         changes,
       } : undefined}>
       <div ref={detailBody} className="detail-body todo-session-body" data-standalone-draft={independent && !session ? "" : undefined}>

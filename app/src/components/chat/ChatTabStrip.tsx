@@ -1,3 +1,4 @@
+import { shortcutAria, shortcutLabel } from "../../lib/shortcuts";
 import { artifactKey, artifactLabel, disambiguateArtifactLabels } from "../../lib/conversation-artifacts";
 import {
   CircleCheckIcon,
@@ -78,7 +79,6 @@ interface ChatTabStripProps {
   stripRef: RefObject<HTMLDivElement | null>;
   tabs: readonly ConversationTab[];
   activeKey?: string;
-  initialSessionId?: string;
   todoId?: string;
   sessions: readonly Session[];
   defaultSessionTitle?: string;
@@ -95,7 +95,7 @@ interface ChatTabStripProps {
   ) => void;
   onSelect: (tab: ConversationTab) => void;
   onClose: (key: string) => void;
-  canCloseTab?: (tab: ConversationTab) => boolean;
+  canCloseTab: (tab: ConversationTab) => boolean;
   onNewDraft?: () => void;
   newDraftLabel?: string;
   rightSlot?: ReactNode;
@@ -105,7 +105,6 @@ export function ChatTabStrip({
   stripRef,
   tabs,
   activeKey,
-  initialSessionId,
   todoId,
   sessions,
   defaultSessionTitle,
@@ -234,12 +233,7 @@ export function ChatTabStrip({
             const selected = key === selectedKey;
             const label = labelFor(tab);
             const hint = tab.kind === "artifact" ? hints.get(artifactKey(tab.artifact)) : undefined;
-            const primary = tab.kind === "session" && tab.sessionId === initialSessionId;
-            const closable = canCloseTab
-              ? canCloseTab(tab)
-              : tab.kind === "draft"
-                ? tabs.length > 1
-                : !primary;
+            const closable = canCloseTab(tab);
             const tabSession =
               tab.kind === "session" ? sessions.find((entry) => entry.id === tab.sessionId) : undefined;
             const hasDraft = tab.kind === "session"
@@ -416,6 +410,9 @@ export function ChatTabStrip({
                     className="conversation-tab-close"
                     tabIndex={-1}
                     aria-label={t("关闭标签 {0}", label)}
+                    aria-keyshortcuts={selected ? shortcutAria("Mod+W") : undefined}
+                    data-tooltip={t("关闭标签 {0}", label)}
+                    data-tooltip-detail={selected ? shortcutLabel("Mod+W") : undefined}
                     onClick={(event) => closeTab(position, event.currentTarget.parentElement!)}
                   >
                     <XIcon className="size-3" aria-hidden="true" />

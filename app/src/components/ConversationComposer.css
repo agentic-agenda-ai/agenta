@@ -870,15 +870,6 @@ button.composer-footer-pill:disabled {
   white-space: nowrap;
 }
 
-.composer-footer-search {
-  padding-inline: 8px;
-  border: 1px solid var(--t3-contrast-border);
-  background: var(--t3-secondary);
-  color: var(--t3-contrast-muted-foreground);
-  font-family: var(--font-mono);
-  font-size: 11px;
-}
-
 .composer-shell .composer-agent-trigger {
   gap: 6px;
   max-width: 150px;

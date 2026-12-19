@@ -1066,7 +1066,7 @@ export function MainWindow() {
     event.preventDefault();
     focusListSearch(searchField.current);
   });
-  const openConversationSearch = useEffectEvent(() => {
+  function openConversationSearch() {
     if (dialogOpen || sessionPrompt) return;
     if (!conversationView) {
       setConversationSearch(true);
@@ -1075,7 +1075,7 @@ export function MainWindow() {
     if (!conversationSearchField.current) return;
     setSessionMenu(undefined);
     focusListSearch(conversationSearchField.current);
-  });
+  }
   const openCaptureShortcut = useEffectEvent((event: KeyboardEvent) => {
     if (window.agenta?.toggleCapture || dialogOpen || view === "settings") return;
     event.preventDefault();
@@ -1103,14 +1103,11 @@ export function MainWindow() {
   }, []);
   useEffect(() => {
     const onMessage = (event: Event) => handleMessage((event as CustomEvent<MessageTarget>).detail);
-    const onOpenSearch = () => openConversationSearch();
     const onSearch = (event: KeyboardEvent) => handleWindowKey(event);
     window.addEventListener("agenta:open-message", onMessage);
-    window.addEventListener("agenta:open-search", onOpenSearch);
     window.addEventListener("keydown", onSearch);
     return () => {
       window.removeEventListener("agenta:open-message", onMessage);
-      window.removeEventListener("agenta:open-search", onOpenSearch);
       window.removeEventListener("keydown", onSearch);
     };
   }, []);
@@ -1651,6 +1648,13 @@ export function MainWindow() {
   const listTitle = conversationView ? conversationTitle : todoTitle;
   const online = connection === "online";
   const listCount = conversationView ? conversationResultCount : todos.length + pendingStandalone.length;
+  const searchButton = (
+    <button type="button" className="titlebar-search" onClick={openConversationSearch}
+      aria-label={t("搜索对话与消息")} aria-keyshortcuts={shortcutAria(shortcuts.search)}
+      data-tooltip={t("搜索对话与消息")} data-tooltip-detail={shortcuts.search ? shortcutLabel(shortcuts.search) : undefined}>
+      <Search size={15} strokeWidth={1.85} aria-hidden="true" />
+    </button>
+  );
   const quickCapture = view !== "settings" ? (
     <button className="titlebar-capture main-capture" type="button" aria-keyshortcuts={shortcutAria(captureBinding)}
       onClick={(event) => openCapture(event.currentTarget)}>
@@ -1681,7 +1685,7 @@ export function MainWindow() {
   } as CSSProperties;
 
   return (
-    <EnvironmentFrame toolbar={{ inert: dialogOpen, quickCapture, activity: workActivity }}>
+    <EnvironmentFrame toolbar={{ inert: dialogOpen, search: searchButton, quickCapture, activity: workActivity }}>
       <div ref={mainRef}
         className={`app-main${todoView || conversationView ? " todo-main" : view === "inbox" ? " inbox-main" : ""}`}
         style={appMainStyle}
@@ -1905,8 +1909,8 @@ export function MainWindow() {
                           ?.querySelector<HTMLButtonElement>(".list-scroll button[data-conversation-nav]:not([hidden])");
                         if (!row) return;
                         event.preventDefault();
+                        row.focus();
                         if (event.key === "Enter") row.click();
-                        else row.focus();
                       }}>
                       <span className="list-search-icon" aria-hidden="true" />
                       {!conversationQuery && shortcuts.search ? <kbd aria-hidden="true">{shortcutLabel(shortcuts.search)}</kbd> : null}
@@ -2088,6 +2092,11 @@ export function MainWindow() {
               <StandaloneChat
                 key={detailKey}
                 session={standaloneSession}
+                onCloseConversation={conversationView && standaloneSession ? () => {
+                  setConversationSelection(null);
+                  setMessageTarget(undefined);
+                  backToList();
+                } : undefined}
                 independent={!standaloneSession || (!spaceOrigin && isIndependentSession(standaloneSession))}
                 workspaceId={visibleDraft ? workspaceId : undefined}
                 groupId={visibleDraft ? defaultGroup?.id : undefined}

@@ -46,6 +46,11 @@ contextBridge.exposeInMainWorld("agenta", {
   updateBadges: (badges) => ipcRenderer.send("agenta:update-badges", badges),
   notify: (payload) => ipcRenderer.send("agenta:notify", payload),
   updateInterfacePreferences: (theme, language) => ipcRenderer.send("agenta:interface-preferences", theme, language),
+  onTabShortcut: (callback) => {
+    const listener = (_event, command) => callback(command);
+    ipcRenderer.on("agenta:tab-shortcut", listener);
+    return () => ipcRenderer.removeListener("agenta:tab-shortcut", listener);
+  },
   onOpenView: (callback) => {
     const listener = (_event, target) => callback(target);
     ipcRenderer.on("agenta:open-view", listener);

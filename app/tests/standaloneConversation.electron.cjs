@@ -69,6 +69,12 @@ function installFixture() {
   });
   window.agenta = {
     ...window.agenta,
+    onTabShortcut(callback) {
+      const { ipcRenderer } = require("electron");
+      const listener = (_event, command) => callback(command);
+      ipcRenderer.on("agenta:tab-shortcut", listener);
+      return () => ipcRenderer.removeListener("agenta:tab-shortcut", listener);
+    },
     onOpenView(callback) {
       fixture.openTarget = callback;
       return () => { delete fixture.openTarget; };
@@ -272,6 +278,7 @@ async function run() {
     win.webContents.session.webRequest.onBeforeRequest(({ url }, respond) => {
       respond({ cancel: /^(https?|wss?):/.test(url) && !url.startsWith(origin) });
     });
+    require("../electron/tab-shortcuts.cjs")(win.webContents);
     await win.loadURL(`${origin}?port=1`);
     const page = (fn, ...args) => win.webContents.executeJavaScript(`(${fn})(...${JSON.stringify(args)})`);
     async function until(fn, ...args) {
@@ -489,6 +496,14 @@ async function run() {
     console.log("Keyboard copy submenu, rename validation, and pin/unpin focus passed");
     await click(chatRow);
     await shows(`${pane} .transcript-rows`, "Seeded independent prompt");
+    await click(".environment-actions .titlebar-search");
+    await until((field) => document.querySelector(field)?.matches(':not([aria-disabled="true"])'), field);
+    await until(() => document.activeElement.matches(".conversation-list-search input"));
+    await key("w", { [process.platform === "darwin" ? "metaKey" : "ctrlKey"]: true });
+    await absent(pane);
+    await click(chatRow);
+    await shows(`${pane} .transcript-rows`, "Seeded independent prompt");
+    console.log("Closing the standalone detail returns to the list without archiving");
     await absent(`${pane} .conversation-overview-trigger`);
     await absent(`${pane} .conversation-navigator-tabs`);
     assert.equal(await page((pane) => Boolean(document.querySelector(`${pane} button[aria-label="会话操作菜单"]`)), pane), false,
@@ -950,7 +965,13 @@ async function run() {
     assert.deepEqual((await calls("openSessionArtifact")).at(-1), {
       sessionId: "standalone", source: "workspace", path: "interactive.html", action: "browser",
     });
-    await click(`${tabs}[aria-label="关闭标签 Interactive HTML report"]`);
+    await key("Tab", { ctrlKey: true });
+    await until(() => !document.querySelector(".conversation-workspace[data-reading]"));
+    await key("Tab", { ctrlKey: true, shiftKey: true });
+    await htmlFrameVisible();
+    await page((selector) => document.querySelector(selector).focus(), htmlFrame);
+    win.webContents.sendInputEvent({ type: "keyDown", keyCode: "W", modifiers: [process.platform === "darwin" ? "meta" : "control"] });
+    win.webContents.sendInputEvent({ type: "keyUp", keyCode: "W" });
     await absent(`${pane} .conversation-navigator-tabs`);
     await click(`${pane} .transcript-message .conversation-file-link`, "Legacy report");
     await htmlFrameVisible();
@@ -1086,6 +1107,7 @@ async function run() {
     await chooseShortcut("settings-send-shortcut", "modEnter");
     await chooseShortcut("settings-shortcut-search", "Mod+Shift+J");
     await click(".settings-back");
+    assert.equal(await page(() => document.querySelector(".titlebar-search")?.getAttribute("aria-keyshortcuts")), "Meta+Shift+J Control+Shift+J");
     await page(() => document.querySelector(".list-create-action").focus());
     await key("k", { metaKey: true });
     assert.ok(await page(() => document.activeElement.matches(".list-create-action")));

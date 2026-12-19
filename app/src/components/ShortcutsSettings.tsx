@@ -128,6 +128,9 @@ export function ShortcutsSettings({ nativeCapture, onCaptureChange }: {
           </div>
         </section>
         <SettingsDisclosure label={t("其他快捷键")}>
+          <KeyRow label="关闭当前标签" binding="Mod+W" />
+          <KeyRow label="切换到下一个标签" binding="Control+Tab" />
+          <KeyRow label="切换到上一个标签" binding="Control+Shift+Tab" />
           <KeyRow label="浏览输入候选项" binding="ArrowDown" />
           <KeyRow label="打开条目的右键菜单" binding="Shift+F10" />
           <KeyRow label="浏览已发送的提示（空输入框）" binding="ArrowUp" />

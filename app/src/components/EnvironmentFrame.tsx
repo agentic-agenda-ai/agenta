@@ -21,7 +21,7 @@ const connectionErrors: Record<string, string> = {
 export function EnvironmentFrame({ children, capture = false, toolbar }: {
   children: ReactNode;
   capture?: boolean;
-  toolbar?: { quickCapture: ReactNode; activity?: ReactNode; inert: boolean };
+  toolbar?: { quickCapture: ReactNode; search?: ReactNode; activity?: ReactNode; inert: boolean };
 }) {
   const { connection, loading } = useApp();
   const [remote, setRemote] = useState<AgentaRemoteStatus | null>(null);
@@ -97,9 +97,10 @@ export function EnvironmentFrame({ children, capture = false, toolbar }: {
             <button className="ghost-button" disabled={busy} onClick={() => void bridge.retryEnvironment()}>{t("立即重试")}</button>
           )}
         </div>
-        {(toolbar?.activity || toolbar?.quickCapture || (canSwitch && !capture)) && (
+        {(toolbar?.activity || toolbar?.search || toolbar?.quickCapture || (canSwitch && !capture)) && (
           <div className="environment-actions">
             {toolbar?.activity}
+            {toolbar?.search}
             {toolbar?.quickCapture}
             {canSwitch && !capture && (
               <>

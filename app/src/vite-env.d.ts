@@ -53,6 +53,7 @@ interface AgentaBridge {
   updateBadges(badges: AgentaBadges): void;
   notify(payload: { title: string; body: string; target?: AgentaOpenTarget }): void;
   updateInterfacePreferences(theme: "system" | "light" | "dark", language: "en" | "zh-CN"): void;
+  onTabShortcut(callback: (command: "close" | "next" | "previous") => void): () => void;
   onOpenView(callback: (target: AgentaOpenTarget) => void): () => void;
   openExternal(url: string): Promise<void>;
   openPath?(target: string): Promise<void>;

@@ -7,6 +7,7 @@ import {
   useContext,
   useCallback,
   useEffect,
+  useEffectEvent,
   useId,
   useLayoutEffect,
   useMemo,
@@ -43,7 +44,7 @@ import { detectCodeLanguage } from "../lib/codeLanguage";
 import { copyTextWithFeedback } from "../lib/clipboard";
 import { cn } from "../lib/cn";
 import { interfaceLanguage, usePreferences } from "../lib/preferences";
-import { matchesShortcut, shortcutAria, shortcutLabel } from "../lib/shortcuts";
+import { appleShortcuts, matchesShortcut, shortcutAria, shortcutLabel } from "../lib/shortcuts";
 import { artifactKey, artifactLabel, disambiguateArtifactLabels } from "../lib/conversation-artifacts";
 import { useArtifactRegistry } from "./useArtifactRegistry";
 import { ArtifactRegistryList } from "./ArtifactRegistryList";
@@ -379,6 +380,7 @@ export type WorkspaceNavigation = {
   changes?: ReactNode;
   onNewDraft?: () => void;
   newDraftLabel?: string;
+  onCloseConversation?: () => void;
   canCloseTab?: (tab: ConversationTab) => boolean;
   showOverviewInHeading?: boolean;
   headingTrailing?: ReactNode;
@@ -610,6 +612,39 @@ export function ConversationArtifactWorkspace({
   );
 }
 
+function useTabShortcuts(
+  root: RefObject<HTMLDivElement | null>,
+  close: () => void,
+  cycle: (direction: number) => void,
+) {
+  const dispatch = useEffectEvent((command: "close" | "next" | "previous") => {
+    const pane = root.current;
+    if (!pane?.getClientRects().length || pane.closest("[inert]") ||
+        document.querySelector('dialog[open], [aria-modal="true"]') ||
+        pane.querySelector(".conversation-tab-rename-input")) return;
+    if (command === "close") close();
+    else cycle(command === "next" ? 1 : -1);
+  });
+  useEffect(() => {
+    const off = window.agenta?.onTabShortcut?.((command) => dispatch(command));
+    function keyDown(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      if (matchesShortcut(event, "Mod+W") && (appleShortcuts ? !event.ctrlKey : !event.metaKey)) {
+        event.preventDefault();
+        if (!event.repeat) dispatch("close");
+      } else if (matchesShortcut(event, "Control+Tab") || matchesShortcut(event, "Control+Shift+Tab")) {
+        event.preventDefault();
+        dispatch(event.shiftKey ? "previous" : "next");
+      }
+    }
+    window.addEventListener("keydown", keyDown);
+    return () => {
+      off?.();
+      window.removeEventListener("keydown", keyDown);
+    };
+  }, []);
+}
+
 function TabbedConversationWorkspace({
   session,
   navigation,
@@ -624,7 +659,8 @@ function TabbedConversationWorkspace({
     changes,
     onNewDraft,
     newDraftLabel,
-    canCloseTab,
+    canCloseTab = (tab) => tab.kind === "session" ? tab.sessionId !== tabs.initialSessionId
+      : tab.kind !== "draft" || tabs.tabs.length > 1,
     showOverviewInHeading = true,
     headingTrailing,
     tabStripRight,
@@ -747,6 +783,15 @@ function TabbedConversationWorkspace({
     },
     [onOpenTab, openTab],
   );
+  useTabShortcuts(rootRef, () => {
+    if (!active) return;
+    if (canCloseTab(active)) closeTab(conversationTabKey(active));
+    else if (active.kind === "session" && tabs.tabs.length === 1) navigation.onCloseConversation?.();
+  }, (direction) => {
+    if (!active || tabs.tabs.length < 2) return;
+    const items = tabs.tabs;
+    selectTab(items[(items.indexOf(active) + direction + items.length) % items.length]);
+  });
   const returnToChat = reading && activeSessionId && todoId ? (
     <button
       type="button"
@@ -1371,7 +1416,6 @@ function TabbedConversationWorkspace({
             stripRef={strip}
             tabs={tabs.tabs}
             activeKey={tabs.activeKey}
-            initialSessionId={tabs.initialSessionId}
             todoId={navigation.todoId ?? session?.todoId ?? undefined}
             sessions={sessions}
             sessionFollowups={sessionFollowups}
@@ -1532,6 +1576,15 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
       return { ...state, tabs, active };
     });
   }
+
+  useTabShortcuts(rootRef, () => {
+    if (activeArtifact) closeTab(activeArtifact);
+  }, (direction) => {
+    if (!current?.tabs.length) return;
+    const keys = [undefined, ...current.tabs.map(artifactKey)];
+    const active = keys[(keys.indexOf(activeArtifact) + direction + keys.length) % keys.length];
+    updateReader((state) => ({ ...state, active }));
+  });
 
   const openFind = useCallback(() => {
     showMessages();

@@ -6,7 +6,6 @@ import {
   LoaderCircleIcon,
   PlayIcon,
   PlusIcon,
-  SearchIcon,
   SquareIcon,
   XIcon,
 } from "lucide-react";
@@ -941,6 +940,8 @@ function SessionComposer(props: ConversationComposerProps) {
     getElement: () => textarea.current?.getElement() ?? null,
   }), []);
   useEffect(() => {
+    // Draft hydration can finish after the user has already moved to search.
+    if (document.activeElement?.matches('input[type="search"], .conversation-search-dialog input')) return;
     if (draftReady && focusOnMount && !composerShell.current?.contains(document.activeElement)) {
       textarea.current?.focus();
     }
@@ -3084,13 +3085,6 @@ function SessionComposer(props: ConversationComposerProps) {
             <div className="composer-footer-right">
               <TodoConversationStatus {...{ session, events, connected, stopping, resuming, recovery }}
                 submitting={submitting || sending || optimisticBusy} followupAt={props.followup?.nextRunAt ?? props.followupAt} />
-              <button type="button" className="composer-footer-pill composer-footer-search"
-                data-tooltip={t("搜索对话与消息")} data-tooltip-detail={shortcuts.search ? shortcutLabel(shortcuts.search) : undefined}
-                aria-label={t("搜索对话与消息")}
-                onClick={() => window.dispatchEvent(new Event("agenta:open-search"))}>
-                <SearchIcon className="size-3" aria-hidden="true" />
-                {shortcuts.search ? <span>{shortcutLabel(shortcuts.search)}</span> : null}
-              </button>
             </div>
           ) : null}
         </ComposerSurface.ContextStrip>

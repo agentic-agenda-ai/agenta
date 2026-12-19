@@ -330,6 +330,7 @@ function createMainWindow(bounds) {
     ...bounds,
     webPreferences: rendererPreferences(),
   });
+  require("./tab-shortcuts.cjs")(mainWindow.webContents);
   mainWindow.once("ready-to-show", () => mainWindow.show());
   mainWindow.on("closed", () => {
     mainWindow = null;
