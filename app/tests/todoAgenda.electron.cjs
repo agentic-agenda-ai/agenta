@@ -723,7 +723,12 @@ async function run() {
     await page(() => window.agendaFixture.setSessionStatus("follow-origin", "running"));
     await settled();
     assert.equal(await exists(`${originTab}[data-active][data-session-state="running"]`), true);
-    assert.match(await textOf(`${composerStatus}[data-tone="active"]`), /Agent 正在运行/);
+    assert.equal(await exists(composerStatus), false, "Running Todo conversation keeps the routine status quiet");
+    assert.equal(await exists(".composer-footer-right"), false, "Running Todo conversation renders no empty status placeholder");
+    assert.equal(await page(() => {
+      const stop = document.querySelector(".composer-send-actions .composer-stop");
+      return Boolean(stop && stop.getClientRects().length && !stop.disabled);
+    }), true, "The stop button remains visible while the Todo conversation runs");
     assert.equal(await exists(followupLine), false, "Actual execution takes precedence in the Todo list");
     assert.deepEqual(await activityCounts(), { results: 0, running: 1, followup: 1 },
       "The same Todo counts as running and scheduled while its turn is active");
@@ -749,7 +754,8 @@ async function run() {
     });
     await settled();
     assert.equal(await exists(`${originTab}[data-active]:not(${waitingFollowup})`), true, "The origin tab clears its scheduled state");
-    assert.equal(await exists(`${composerStatus}[data-tone="idle"]`), true, "The origin composer returns to idle");
+    assert.equal(await exists(composerStatus), false, "The idle Todo composer renders no routine status");
+    assert.equal(await exists(".composer-footer-right"), false, "The idle Todo composer renders no empty status placeholder");
     for (const selector of [followupLine, scheduledStatus]) {
       assert.equal(await exists(selector), false, `${selector} clears after routineRemoved`);
     }
@@ -761,11 +767,14 @@ async function run() {
     await settled();
     assert.equal(await textOf(`${row("follow")} .todo-turn-result[data-outcome="completed"]`), "本轮已完成");
     assert.equal(await exists(".todo-detail-meta .todo-turn-result"), false);
+    assert.equal(await exists(composerStatus), false, "A completed turn does not repeat in the Todo composer");
+    assert.equal(await exists(".composer-footer-right"), false, "A completed turn leaves no status placeholder");
     await page(() => window.agendaFixture.setSessionStatus("follow-origin", "interrupted"));
     await settled();
     assert.equal(await textOf(`${row("follow")} .todo-turn-result[data-outcome="interrupted"]`), "已打断");
     assert.equal(await textOf(".todo-detail-meta .todo-turn-result"), "已打断");
     assert.equal(await exists(`${originTab}[data-session-state="interrupted"]`), true);
+    assert.match(await textOf(composerStatus), /会话已中断/);
     await page(() => window.agendaFixture.setSessionStatus("follow-origin", "waiting_input"));
 
     await page(() => window.agendaFixture.addFollowup());

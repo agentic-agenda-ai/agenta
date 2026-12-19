@@ -227,7 +227,14 @@ async function run() {
       });
     });
     await shows(`${native} [role=status]`, "你可以在回合运行时回答");
-    await shows(".todo-conversation-status", "Agent 正在运行…");
+    await until(() => {
+      const stop = document.querySelector(".composer-send-actions .composer-stop");
+      return Boolean(stop && stop.getClientRects().length && !stop.disabled);
+    });
+    assert.equal(await page(() => Boolean(document.querySelector(".todo-conversation-status"))), false,
+      "Running Todo conversation keeps the routine status quiet");
+    assert.equal(await page(() => Boolean(document.querySelector(".composer-footer-right"))), false,
+      "Running Todo conversation renders no empty status placeholder");
     await page(() => window.questionFixture.setLanguage("en"));
     await shows(`${native} [role=status]`, "You can answer while the turn is running.");
     await page(() => window.questionFixture.setLanguage("zh-CN"));
@@ -243,6 +250,7 @@ async function run() {
       });
     });
     await shows(`${native} [role=status]`, "等待你的回答");
+    await shows(".todo-conversation-status", "等待你的回答");
     await shows(`${native} strong`, "Which source?");
     await shows(`${native} ol code`, "trace.log");
     await shows(`${native} .conversation-option-description em`, "primary");

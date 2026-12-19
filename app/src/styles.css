@@ -2163,10 +2163,6 @@ body[data-pane-resizing="col"] {
   color: var(--text-warning);
 }
 
-.todo-conversation-status[data-tone="completed"] {
-  color: var(--text-success);
-}
-
 .todo-conversation-status[data-tone="error"] {
   color: var(--text-danger);
 }

@@ -2035,6 +2035,10 @@ async function run() {
         call.params?.todoId === todoId && call.params?.initialPrompt === prompt), todoId, prompt);
 
     await openDraft("Draft alpha body");
+    assert.equal(await page(() => Boolean(document.querySelector(".todo-conversation-status"))), false,
+      "Draft Todo composer renders no routine status");
+    assert.equal(await page(() => Boolean(document.querySelector(".composer-footer-right"))), false,
+      "Draft Todo composer renders no empty status placeholder");
     await shows(".composer-agent-trigger", "Default executor");
     await click(".composer-agent-trigger", "Default executor");
     await click('.composer-agent-picker [role="option"]', "Review member");
@@ -3248,7 +3252,14 @@ async function run() {
     await click('.team-entry[data-session-id="failed-turn-member-e2e"]', "验证 Antigravity 失败回合");
     await click(".team-toolbar button", "打开会话");
     await shows(".session-conversation", "Antigravity member failure");
-    await shows(".todo-conversation-status", "Agent 正在运行…");
+    await until(() => {
+      const stop = document.querySelector(".composer-send-actions .composer-stop");
+      return Boolean(stop && stop.getClientRects().length && !stop.disabled);
+    });
+    assert.equal(await page(() => Boolean(document.querySelector(".todo-conversation-status"))), false,
+      "Running Todo conversation keeps the routine status quiet");
+    assert.equal(await page(() => Boolean(document.querySelector(".composer-footer-right"))), false,
+      "Running Todo conversation renders no empty status placeholder");
 
     await page(() => {
       const now = new Date().toISOString();
@@ -3309,8 +3320,14 @@ async function run() {
     assert.equal(await page(() => window.todoDetailFixture.calls.filter((call) => call.method === "session.send").length),
       sendBefore, "Resuming does not send a new message");
     await page(() => window.todoDetailFixture.finishResume());
-    await until(() => Boolean(document.querySelector(".composer-send-actions .composer-stop")));
-    await shows(".todo-conversation-status", "Agent 正在运行…");
+    await until(() => {
+      const stop = document.querySelector(".composer-send-actions .composer-stop");
+      return Boolean(stop && stop.getClientRects().length && !stop.disabled);
+    });
+    assert.equal(await page(() => Boolean(document.querySelector(".todo-conversation-status"))), false,
+      "Running after resume keeps the routine status quiet");
+    assert.equal(await page(() => Boolean(document.querySelector(".composer-footer-right"))), false,
+      "Running after resume renders no empty status placeholder");
     assert.equal(await page(() => window.todoDetailFixture.calls.filter((call) => call.method === "session.resume").length),
       resumeBefore + 1);
 
