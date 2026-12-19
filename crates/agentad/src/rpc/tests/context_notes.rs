@@ -785,3 +785,44 @@ async fn personal_system_prompt_is_injected_only_into_own_agent_context() {
     assert_display_fields_absent(&codex_notes, &display_markers);
     cleanup(state).await;
 }
+
+#[tokio::test]
+async fn session_memory_context_uses_char_budget_and_matches_listed_items() {
+    let state = fixture().await;
+    let (group, lead, _) = group_with_member(&state).await;
+    let (todo, session) =
+        synced_session(&state, &group, &lead.agent_id, "Memory budget", RuntimeKind::Dsh).await;
+    let now = Utc::now();
+    let contents = ["甲".repeat(1500), "乙".repeat(1500), "仅生成草稿".to_string()];
+    let mut expected_ids = Vec::new();
+    for (i, content) in contents.iter().enumerate() {
+        let memory = agenta_core::memory::remember(
+            &state.store, MemoryScope::Todo, &todo.id, content, None,
+            now - chrono::Duration::seconds(i as i64),
+        )
+        .await
+        .unwrap();
+        expected_ids.push(memory.id);
+    }
+    agenta_core::memory::remember(
+        &state.store, MemoryScope::Global, "ignored", "GLOBAL_DISABLED_MEMORY", None, now,
+    )
+    .await
+    .unwrap();
+
+    let mut agent = session_agent(&state, &session).await;
+    agent.inherit_global_memory = false;
+    let context = full_notes(&state, &session, &agent, Some(&todo), true).await;
+    let notes = context.notes.expect("first-turn context notes");
+    let memory = entry(&notes, "agenta_memory");
+    assert!(!memory.trusted);
+    let ids: Vec<_> = context.memory_items.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, expected_ids.iter().map(String::as_str).collect::<Vec<_>>());
+    let positions: Vec<_> = contents
+        .iter()
+        .map(|content| memory.text.find(content.as_str()).expect("memory entry missing"))
+        .collect();
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(!memory.text.contains("GLOBAL_DISABLED_MEMORY"));
+    cleanup(state).await;
+}

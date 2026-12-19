@@ -386,6 +386,9 @@ pub async fn context_with_items(
             "全局公共记忆",
         ),
     ] {
+        if remaining == 0 {
+            break;
+        }
         let Some(id) = id else { continue };
         let entries = list(store, scope, id).await?;
         if entries.is_empty() {
@@ -397,10 +400,11 @@ pub async fn context_with_items(
             if entry.is_empty() {
                 continue;
             }
-            if entry.len() > remaining {
-                break;
+            let entry_chars = entry.chars().count();
+            if entry_chars > remaining {
+                continue;
             }
-            remaining -= entry.len();
+            remaining -= entry_chars;
             section.push_str(&entry);
             items.push(InjectedMemoryItem {
                 id: memory.id,
@@ -408,6 +412,9 @@ pub async fn context_with_items(
                 headline: extract_headline(&memory.content),
                 preview: extract_preview(&memory.content),
             });
+            if remaining == 0 {
+                break;
+            }
         }
         if section.lines().count() > 1 {
             sections.push(section);
@@ -448,6 +455,44 @@ mod tests {
         let root = std::env::temp_dir().join(new_id());
         let store = Store::open(&root.join("db")).await.unwrap();
         (store, root)
+    }
+
+    fn line(marker: &str, chars: usize) -> String {
+        format!("{marker}{}", "x".repeat(chars - 3 - marker.chars().count()))
+    }
+
+    /// Writes candidates oldest-last so `list` returns them in `candidates` order.
+    async fn seed(
+        store: &Store,
+        scope: MemoryScope,
+        scope_id: &str,
+        candidates: &[String],
+    ) -> Vec<String> {
+        let start = Utc::now();
+        let mut ids = vec![String::new(); candidates.len()];
+        for (i, content) in candidates.iter().enumerate().rev() {
+            let now = start + Duration::seconds((candidates.len() - i) as i64);
+            ids[i] = remember(store, scope, scope_id, content, None, now)
+                .await
+                .unwrap()
+                .id;
+        }
+        ids
+    }
+
+    fn picked(ctx: &MemoryContext) -> Vec<&str> {
+        ctx.items.iter().map(|item| item.id.as_str()).collect()
+    }
+
+    fn selected<'a>(ids: &'a [String], indices: &[usize]) -> Vec<&'a str> {
+        indices.iter().map(|&i| ids[i].as_str()).collect()
+    }
+
+    async fn context_for(store: &Store, todo_id: &str) -> MemoryContext {
+        context_with_items(store, Some(todo_id), None, None, false)
+            .await
+            .unwrap()
+            .unwrap()
     }
 
     #[tokio::test]
@@ -579,6 +624,109 @@ mod tests {
         assert_eq!(structured.items[0].headline, "SG:");
         assert_eq!(structured.items[1].headline, "资源");
 
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn context_budget_m1_long_chinese_and_short_tail_share_char_accounting() {
+        let (store, root) = store().await;
+        for (scope_id, long_a, long_b) in [
+            ("m1-zh", "甲".repeat(1500), "乙".repeat(1500)),
+            ("m1-en", "a".repeat(1500), "b".repeat(1500)),
+        ] {
+            let candidates = vec![long_a.clone(), long_b.clone(), "仅生成草稿".to_string()];
+            let formatted: usize = candidates
+                .iter()
+                .map(|text| format_context_entry(text).chars().count())
+                .sum();
+            assert_eq!(formatted, 3014);
+            let ids = seed(&store, MemoryScope::Todo, scope_id, &candidates).await;
+            let ctx = context_for(&store, scope_id).await;
+            assert_eq!(picked(&ctx), selected(&ids, &[0, 1, 2]));
+            assert!(candidates
+                .iter()
+                .all(|text| ctx.rendered.contains(text.as_str())));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn context_budget_m2_skips_oversized_entry_and_continues_scanning() {
+        let (store, root) = store().await;
+        let candidates = vec![
+            line("M2_A", 2000), line("M2_B", 2000), line("M2_C", 2000), line("M2_D", 1500),
+            line("M2_SKIP", 603), "短".to_string(), line("M2_496", 496), "末".to_string(),
+        ];
+        let ids = seed(&store, MemoryScope::Todo, "m2", &candidates).await;
+        let ctx = context_for(&store, "m2").await;
+        let chosen = [0, 1, 2, 3, 5, 6];
+        assert_eq!(picked(&ctx), selected(&ids, &chosen));
+        for (i, text) in candidates.iter().enumerate() {
+            assert_eq!(ctx.rendered.contains(text.as_str()), chosen.contains(&i), "entry {i}");
+        }
+        // The skipped entry stays available through recall.
+        let scopes = [(MemoryScope::Todo, "m2".to_string())];
+        let hits = search(&store, &scopes, Some("M2_SKIP"), 10).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, ids[4]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn context_budget_m3_exact_limit_multiline_and_emoji_scalars() {
+        let (store, root) = store().await;
+        let mut exact = ["甲", "乙", "丙", "丁"].map(|c| line(c, 2000)).to_vec();
+        exact.push("满".to_string());
+        let ids = seed(&store, MemoryScope::Todo, "m3-exact", &exact).await;
+        let ctx = context_for(&store, "m3-exact").await;
+        assert_eq!(picked(&ctx), selected(&ids, &[0, 1, 2, 3]));
+        assert!(ctx.rendered.contains(exact[3].as_str()));
+        assert!(!ctx.rendered.contains("满"));
+
+        let multiline = "标题😀\n第二行😀\n\n末行".to_string();
+        let emoji = "😀😀".to_string();
+        assert_eq!(format_context_entry(&multiline).chars().count(), 19);
+        assert_eq!(format_context_entry(&emoji).chars().count(), 5);
+        let mixed = vec![
+            multiline, emoji,
+            line("M3_F1", 2000), line("M3_F2", 2000), line("M3_F3", 2000),
+            line("M3_TAIL", 1976), "弃".to_string(),
+        ];
+        let ids = seed(&store, MemoryScope::Todo, "m3-mixed", &mixed).await;
+        let ctx = context_for(&store, "m3-mixed").await;
+        assert_eq!(picked(&ctx), selected(&ids, &[0, 1, 2, 3, 4, 5]));
+        assert!(ctx.rendered.contains("- 标题😀\n  第二行😀\n\n  末行\n"));
+        assert!(ctx.rendered.contains("- 😀😀\n"));
+        assert!(ctx.rendered.contains(mixed[5].as_str()));
+        assert!(!ctx.rendered.contains("弃"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn context_budget_m4_shares_budget_across_scopes_and_honors_global_switch() {
+        let (store, root) = store().await;
+        let todo = vec![
+            line("M4_T1", 2000), line("M4_T2", 2000), line("M4_T3", 2000), line("M4_T4", 1500),
+        ];
+        let todo_ids = seed(&store, MemoryScope::Todo, "m4-todo", &todo).await;
+        let group = vec![line("M4_G_SKIP", 603), "组短".to_string()];
+        let group_ids = seed(&store, MemoryScope::Group, "m4-group", &group).await;
+        let now = Utc::now();
+        remember(&store, MemoryScope::Global, "ignored", "M4_GLOBAL_DISABLED", None, now)
+            .await
+            .unwrap();
+
+        let disabled = context_with_items(&store, Some("m4-todo"), Some("m4-group"), None, false)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut chosen = selected(&todo_ids, &[0, 1, 2, 3]);
+        chosen.push(group_ids[1].as_str());
+        assert_eq!(picked(&disabled), chosen);
+        assert!(disabled.rendered.contains("组短"));
+        assert!(!disabled.rendered.contains("M4_G_SKIP"));
+        assert!(!disabled.rendered.contains("M4_GLOBAL_DISABLED"));
+        assert!(!disabled.rendered.contains("## 全局公共记忆"));
         std::fs::remove_dir_all(root).unwrap();
     }
 }
