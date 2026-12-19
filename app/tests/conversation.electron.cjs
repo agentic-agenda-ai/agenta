@@ -67,13 +67,25 @@ function installFixture() {
       ],
     }],
     machines: [], sources: [], todos: [{ id: "todo", status: "in_progress", title: "Original Todo", updatedAt: at }],
-    sessions: [project, other], pendingActions: [], appVersion: "test", home: "/fixture",
+    sessions: [project, other, { ...other, id: "history", status: "waiting_input", title: "Paged history", eventCount: 10 }], pendingActions: [], appVersion: "test", home: "/fixture",
   };
   const report = {
     source: "workspace", path: "report.md", title: "Fixture report", updatedAt: at, format: "markdown",
     sizeBytes: 42,
   };
   const events = {
+    history: [
+      { kind: "user_message", text: "Original question" },
+      { kind: "assistant_message", text: "Original reply" },
+      { kind: "user_message", text: "Older question in same page" },
+      { kind: "assistant_message", text: "Older response. ".repeat(200) },
+      { kind: "user_message", text: "Previous real question" },
+      { kind: "tool_started", tool: "bash", data: { itemId: "long" } },
+      { kind: "tool_completed", tool: "bash", data: { itemId: "long" }, status: "completed" },
+      { kind: "user_message", data: { autoResume: true } },
+      { kind: "user_message", text: "Latest question" },
+      { kind: "assistant_message", text: "Latest response. ".repeat(300) },
+    ].map((event, i) => ({ ...event, id: "history-" + i, sessionId: "history", seq: i + 1, createdAt: at })),
     project: [
       { kind: "user_message", text: "First project prompt", data: { checkpointTurnId: "checkpoint" } },
       { kind: "tool_started", tool: "bash", title: "Run fixture", data: { itemId: "tool" } },
@@ -195,7 +207,9 @@ function installFixture() {
           events: events[params.sessionId]
             .filter(({ seq }) => seq > (params.afterSeq ?? 0) && seq < (params.beforeSeq ?? Infinity))
             // Simulate a byte-limited first page while the socket is reconnecting.
-            .slice(params.pageSize && !params.beforeSeq && params.sessionId === "project" ? -3 : 0),
+            .slice(params.pageSize && params.sessionId === "history"
+              ? (params.beforeSeq === 7 ? -4 : -2)
+              : params.pageSize && !params.beforeSeq && params.sessionId === "project" ? -3 : 0),
         });
         case "session.queue": return respond(fixture.queue);
         case "session.queueSendNow": {
@@ -3768,6 +3782,32 @@ async function run() {
     assert.ok((await navState()).top < 80);
     win.webContents.debugger.detach();
     log("CONV-TURN-NAVIGATOR");
+
+    await click("nav button", "history");
+    await shows(".transcript-rows", "Latest question");
+    await page(() => { document.querySelector(".event-log").scrollTop = 0; });
+    await settleUi();
+    await click(".transcript-history button", "加载上一轮");
+    await shows(".transcript-rows", "Previous real question");
+    await waitActive(5);
+    const previousOffset = () => page(() => {
+      const log = document.querySelector(".event-log");
+      return log.querySelector('article.event.user[data-message-seq="5"]').getBoundingClientRect().top
+        - log.getBoundingClientRect().top;
+    });
+    await settleUi();
+    assert.ok(Math.abs(await previousOffset() - 10) < 2, "Jump to the nearest prompt, not the top of a fetched page");
+    assert.deepEqual(await page(() => window.fixture.calls.filter(({method,params}) =>
+      method === "session.events" && params.sessionId === "history" && params.beforeSeq
+    ).map(({params}) => params.beforeSeq)), [9, 7]);
+    await page(() => window.fixture.event("assistant_message", {}, { text: "Live update" }, true, "history"));
+    await shows(".transcript-rows", "Live update");
+    await settleUi();
+    assert.ok(Math.abs(await previousOffset() - 10) < 2, "New replies must not pull the reader back down");
+    await click(".transcript-history button", "加载全部轮次");
+    await shows(".transcript-rows", "Original question");
+    assert.equal(await page(() => document.querySelector(".transcript-history") === null), true);
+    log("CONV-PREVIOUS-TURN");
   } finally {
     win.destroy();
   }

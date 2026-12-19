@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { historyRequest, mergeEvents, readOlder } from "../src/lib/historyPage.ts";
+import { historyRequest, mergeEvents, readOlder, visibleConversationEvents } from "../src/lib/historyPage.ts";
 import { hideTodos } from "../src/lib/workSnapshot.ts";
 
 const events = (...seqs) => seqs.map(seq => ({ seq }));
@@ -38,4 +38,30 @@ test("pending removal hides only owned data and rollback reveals concurrent edit
   const restored = hideTodos(snapshot, new Set());
   assert.equal(restored.todos[0].title, "newer");
   assert.equal(restored.memories.length, 2);
+});
+
+test("turn paging crosses tool-only pages and ignores system messages and rewound prompts", async () => {
+  const prompt = (seq, data) => ({ seq, kind: "user_message", data });
+  const cut = seq => ({ seq, kind: "notice", data: { historyRewind: { afterSeq: seq - 2, beforeSeq: seq - 1 } } });
+  const pages = {
+    12: [prompt(10, { autoResume: true }), prompt(11)],
+    10: events(8, 9),
+    8: [prompt(6, { delegationFollowup: true }), prompt(7, { scheduledFollowup: true })],
+    6: [prompt(4), cut(5)],
+    4: [prompt(2, { attachments: [{ name: "only.png" }] }), ...events(3)],
+  };
+  const cursors = [];
+  const page = await readOlder("s", 12, "turn", async ({ beforeSeq }) => {
+    cursors.push(beforeSeq);
+    return pages[beforeSeq];
+  }, [cut(12)]);
+  assert.deepEqual(cursors, [12, 10, 8, 6, 4]);
+  assert.equal(page.start, 2);
+  assert.deepEqual(visibleConversationEvents([...page.events, cut(12)]).map(e => e.seq), [2, 3, 6, 7, 8, 9, 10]);
+  assert.deepEqual(page.events.map(e => e.seq), [2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+});
+
+test("turn paging terminates on sparse history without a visible user message", async () => {
+  const result = await readOlder("s", 10, "turn", async ({ beforeSeq }) => beforeSeq === 10 ? events(4, 9) : []);
+  assert.deepEqual(result, { start: 1, events: events(4, 9) });
 });

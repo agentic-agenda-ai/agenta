@@ -30,6 +30,11 @@
   min-width: 0;
 }
 
+/* The transcript restores reading positions and jumps to prompts itself. */
+.event-log:has(.transcript-history[aria-busy="true"]) {
+  overflow-anchor: none;
+}
+
 .transcript-history {
   display: flex;
   justify-content: center;

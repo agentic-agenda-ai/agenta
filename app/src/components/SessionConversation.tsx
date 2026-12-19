@@ -41,6 +41,7 @@ import { useConversationSkills } from "./useConversationSkills";
 import {
   captureConversationScroll, getConversationScrollPosition, restoreConversationScroll, saveConversationScrollPosition,
 } from "../lib/conversation-scroll";
+import type { HistoryTarget } from "../lib/historyPage";
 import { clockTime } from "../lib/format";
 import { t } from "../lib/i18n";
 import { formatMemoryScopeSummary, memoryScopeLabels } from "../lib/memoryContext";
@@ -222,6 +223,7 @@ function collapsedMessageAnchors(entries: readonly InlineEntry[]): ReactNode {
 }
 
 type SessionTurnNavigatorProps = {
+  jumpRef: Ref<(seq: number) => void>;
   turns: readonly ConversationTurn[];
   scrollRef: RefObject<HTMLDivElement | null>;
   contentRef: RefObject<HTMLDivElement | null>;
@@ -231,7 +233,9 @@ type SessionTurnNavigatorProps = {
 
 const SessionTurnNavigator = memo(function SessionTurnNavigator(props: SessionTurnNavigatorProps) {
   const { activeSeq, jumpToTurn } = useActiveTurn(props);
+  useImperativeHandle(props.jumpRef, () => jumpToTurn, [jumpToTurn]);
   const { turns } = props;
+  if (turns.length < 2) return null;
   return <TurnNavigator turns={turns} activeSeq={activeSeq} onJump={jumpToTurn} />;
 });
 
@@ -374,14 +378,16 @@ const ConversationLog = memo(function ConversationLog({
     saveConversationScrollPosition(scrollKey, captureConversationScroll(log, false));
   }, [scrollKey]);
 
+  const jumpToPrompt = useRef<((seq: number) => void) | null>(null);
   const firstSeq = historyStart?.[sessionId] ?? 1;
   const [paging, setPaging] = useState(false);
   const prepend = useRef<{
+    key: string;
     start: number;
     height: number;
     position: ReturnType<typeof captureConversationScroll>;
   } | null>(null);
-  const fetchEarlier = useCallback(async (target?: number) => {
+  const fetchEarlier = useCallback(async (target?: HistoryTarget) => {
     setPaging(true);
     try {
       await loadOlder(sessionId, firstSeq, target);
@@ -402,13 +408,26 @@ const ConversationLog = memo(function ConversationLog({
   useLayoutEffect(() => {
     const saved = prepend.current;
     const log = scrollRef.current;
-    if (!saved || saved.start === firstSeq || !log) return;
+    if (!saved) return;
+    if (!log || saved.key !== scrollKey || finding) {
+      prepend.current = null;
+      return;
+    }
+    if (saved.start === firstSeq) return;
     prepend.current = null;
     if (Math.abs(log.scrollTop - saved.position.scrollTop) > 2) return;
-    if (saved.position.anchor) restoreConversationScroll(log, saved.position);
+    if (turnNavAvailable) {
+      // A single page can contain several prompts. Land on the nearest older one.
+      const previous = turns.filter(turn => turn.seq < saved.start).at(-1);
+      if (previous && jumpToPrompt.current) {
+        jumpToPrompt.current(previous.seq);
+        return;
+      }
+      log.scrollTop = 0;
+    } else if (saved.position.anchor) restoreConversationScroll(log, saved.position);
     else log.scrollTop += log.scrollHeight - saved.height;
     handleTurnJump(log);
-  }, [firstSeq, handleTurnJump]);
+  }, [firstSeq, scrollKey, finding, turnNavAvailable, turns, handleTurnJump]);
 
   useLayoutEffect(syncLatest, [syncLatest, displayRows, unmatchedOptimistic, work]);
   useLayoutEffect(() => {
@@ -452,6 +471,7 @@ const ConversationLog = memo(function ConversationLog({
   }, [anchorSeq, targetSeq, targetRequest, showMessages]);
 
   function jumpToLatest() {
+    prepend.current = null;
     pausedScrollTop.current = null;
     followLatest.current = true;
     syncLatest();
@@ -633,11 +653,11 @@ const ConversationLog = memo(function ConversationLog({
               <button type="button" disabled={paging || connection !== "online"} onClick={() => {
                 const log = scrollRef.current;
                 if (log) {
-                  prepend.current = { start: firstSeq, height: log.scrollHeight, position: captureConversationScroll(log, false) };
+                  prepend.current = { key: scrollKey, start: firstSeq, height: log.scrollHeight, position: captureConversationScroll(log, false) };
                   handleTurnJump(log);
                 }
-                void fetchEarlier();
-              }}>{paging ? t("正在读取会话…") : t("加载更早的消息")}</button>
+                void fetchEarlier(turnNavAvailable ? "turn" : undefined);
+              }}>{paging ? t("正在读取会话…") : turnNavAvailable ? t("加载上一轮") : t("加载更早的消息")}</button>
               {!paging && <button type="button" disabled={connection !== "online"} onClick={() => void fetchEarlier(1)}>
                 {t("加载全部轮次")}
               </button>}
@@ -651,9 +671,10 @@ const ConversationLog = memo(function ConversationLog({
           ) : null}
         </div>
       </div>
-      {showTurnNav ? (
+      {turns.length > 0 ? (
         <SessionTurnNavigator
           key={scrollKey}
+          jumpRef={jumpToPrompt}
           turns={turns}
           scrollRef={scrollRef}
           contentRef={rowsRef}

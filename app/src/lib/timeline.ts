@@ -1,3 +1,4 @@
+import { automaticMessage } from "./historyPage";
 import { t } from "./i18n";
 import type { ApprovalOption, ApprovalRequest, Session, SessionEvent, SessionStatus } from "../protocol";
 import { sessionStatusLabel } from "./format";
@@ -1421,11 +1422,12 @@ function parseUndeliveredQuestionAnswer(value: unknown): UndeliveredQuestionAnsw
     switch (event.kind) {
       case "user_message": {
         const text = event.text ?? "";
-        if (data.delegationFollowup === true) {
+        const notice = automaticMessage(data);
+        if (notice === "delegationFollowup") {
           entries.push({ kind: "notice", text: "成员已回复，Agenta 已通知组长核对交付", noticeTone: "success", ...source });
           break;
         }
-        if (data.scheduledFollowup === true) {
+        if (notice === "scheduledFollowup") {
           entries.push({
             kind: "notice",
             text: "定时跟进已触发",
@@ -1435,7 +1437,7 @@ function parseUndeliveredQuestionAnswer(value: unknown): UndeliveredQuestionAnsw
           });
           break;
         }
-        if (data.autoResume === true) {
+        if (notice === "autoResume") {
           entries.push({
             kind: "notice",
             text: data.reason === "manualResume"

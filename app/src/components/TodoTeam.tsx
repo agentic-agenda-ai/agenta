@@ -10,7 +10,7 @@ import { useApp } from "../state";
 import { Avatar, ModalBackdrop, ResizableDialog } from "./ui";
 import { MarkdownField } from "./MarkdownField";
 import { SessionConversation } from "./SessionConversation";
-import { visibleConversationEvents } from "./useConversationActions";
+import { visibleConversationEvents } from "../lib/historyPage";
 import "./TodoTeam.css";
 
 type Props = {

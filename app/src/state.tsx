@@ -23,7 +23,7 @@ import type {
   Workspace,
 } from "./protocol";
 import { RpcClient, type ConnectionStatus } from "./lib/rpc";
-import { historyRequest, mergeEvents, readOlder } from "./lib/historyPage";
+import { historyRequest, mergeEvents, readOlder, type HistoryTarget } from "./lib/historyPage";
 import { hideTodos, latestWorkRecord, mergeWorkSnapshot } from "./lib/workSnapshot";
 import { normalizeBootstrapCapabilities, normalizeRuntimeInfo } from "./lib/runtimeCapabilities";
 
@@ -48,7 +48,7 @@ type AppContextValue = {
   onEvent: (listener: (event: ServerEvent) => void) => () => void;
   refresh: () => Promise<void>;
   historyStart: Record<string, number>;
-  loadOlder: (sessionId: string, beforeSeq: number, target?: number) => Promise<void>;
+  loadOlder: (sessionId: string, beforeSeq: number, target?: HistoryTarget) => Promise<void>;
   loadEvents: (sessionId: string, options?: RpcOptions) => Promise<void>;
   toast: (message: string, level?: ToastLevel) => void;
   dismissToast: (id: number) => void;
@@ -266,13 +266,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [rpc],
   );
 
-  const loadOlder = useCallback((sessionId: string, beforeSeq: number, target?: number) => {
+  const loadOlder = useCallback((sessionId: string, beforeSeq: number, target?: HistoryTarget) => {
     const pending = olderLoads.current.get(sessionId);
     if (pending) return pending;
     const request = readOlder(sessionId, beforeSeq, target, async params => {
       if (!historyThrough.current.has(sessionId)) return [];
       return (await rpc<SessionEventsResult>("session.events", params)).events;
-    }).then(page => {
+    }, eventsRef.current[sessionId]).then(page => {
       if (olderLoads.current.get(sessionId) !== request) return;
       setEventsBySession(current => ({
         ...current, [sessionId]: mergeEvents(current[sessionId] ?? [], page.events),

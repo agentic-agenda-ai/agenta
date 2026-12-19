@@ -115,7 +115,7 @@ export function canStopConversation(session: Session | undefined) {
   return session?.status === "starting" || session?.status === "running" || session?.status === "waiting_approval";
 }
 
-function TodoConversationStatus({ session, events, connected, submitting, stopping, resuming, recovery, standalone, footer, followupAt }: {
+function TodoConversationStatus({ session, events, connected, submitting, stopping, resuming, recovery, standalone, followupAt }: {
   session: Session | undefined;
   events: SessionEvent[] | undefined;
   connected: boolean;
@@ -124,7 +124,6 @@ function TodoConversationStatus({ session, events, connected, submitting, stoppi
   resuming: boolean;
   recovery: ReturnType<typeof conversationRecovery>;
   standalone?: boolean;
-  footer?: boolean;
   followupAt?: string;
 }) {
   const { rpc } = useApp();
@@ -164,8 +163,8 @@ function TodoConversationStatus({ session, events, connected, submitting, stoppi
     label = recovery.kind === "reconnecting" ? "模型正在重连…" : "模型请求正在重试…";
     tone = "attention";
   } else if (status === "running") {
-    // The stop button and transcript carry routine execution; only exceptional
-    // states above interrupt this quiet state in both composers.
+    // The stop button and transcript already show that the agent is running.
+    return null;
   } else if (recovery?.kind === "scheduled" && !resuming && !submitting) {
     const time = new Date(recovery.retryAt).toTimeString().slice(0, 8);
     label = t("网络中断，{0} 自动续跑", time);
@@ -194,21 +193,17 @@ function TodoConversationStatus({ session, events, connected, submitting, stoppi
   } else if (followupAt && status === "waiting_input") {
     tone = "followup";
   } else if (outcome === "completed" || lastTurn?.status === "completed" || lastTurn?.status === "end_turn") {
-    // Completion stays in the transcript and Todo state instead of repeating here.
+    return null;
   } else if (standalone && status && status !== "waiting_input") {
     label = sessionStatusLabel[status];
   }
-  const showFollowup = tone === "followup" && Boolean(followupAt);
-  const showCancelRetry = Boolean(connected && session && recovery?.kind === "scheduled" && tone === "attention");
-  const showFollowupChip = Boolean((tone === "interrupted" || recovery?.kind === "stopped") && followupAt);
-  const hasContent = showFollowup || Boolean(label) || showCancelRetry || showFollowupChip;
-  if (footer && !hasContent) return null;
+  if (!label && tone !== "followup") return null;
   const statusNode = (
     <div className="todo-conversation-status" data-tone={tone} role="status" title={connected ? recovery?.detail : undefined}>
-      {showFollowup && followupAt ? (
+      {tone === "followup" && followupAt ? (
         <><ClockIcon className="followup-clock" aria-hidden="true" />{followupLabel(followupAt)}</>
       ) : label ? <><span className="todo-status-dot" aria-hidden="true" />{t(label)}</> : null}
-      {showCancelRetry && session && recovery?.kind === "scheduled" ? (
+      {connected && session && recovery?.kind === "scheduled" && tone === "attention" ? (
         <button type="button" className="composer-cancel-retry" disabled={cancelling}
           onClick={async () => {
             setCancelling(true);
@@ -218,14 +213,14 @@ function TodoConversationStatus({ session, events, connected, submitting, stoppi
             finally { setCancelling(false); }
           }}>{t("取消自动续跑")}</button>
       ) : null}
-      {showFollowupChip && followupAt ? (
+      {(tone === "interrupted" || recovery?.kind === "stopped") && followupAt ? (
         <span className="chip blue chip-followup">
           <ClockIcon className="followup-clock" aria-hidden="true" />{t("下次跟进 · {0}", dateTime(followupAt))}
         </span>
       ) : null}
     </div>
   );
-  return footer ? <div className="composer-footer-right">{statusNode}</div> : statusNode;
+  return standalone ? statusNode : <div className="composer-footer-right">{statusNode}</div>;
 }
 
 type ComposerCommand = { name: string; description: string; inputHint?: string };
@@ -3084,7 +3079,7 @@ function SessionComposer(props: ConversationComposerProps) {
             ) : null}
           </div>
           {!standalone ? (
-            <TodoConversationStatus {...{ session, events, connected, stopping, resuming, recovery }} footer
+            <TodoConversationStatus {...{ session, events, connected, stopping, resuming, recovery }}
               submitting={submitting || sending || optimisticBusy} followupAt={props.followup?.nextRunAt ?? props.followupAt} />
           ) : null}
         </ComposerSurface.ContextStrip>

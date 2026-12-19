@@ -54,7 +54,7 @@ function Fixture() {
   return (
     <>
       <nav>
-        {["project", "other", "draft", "files", "multi", "antigravity-agent", "antigravity-draft", "dsh-draft", "agents"].map((id) =>
+        {["project", "other", "history", "draft", "files", "multi", "antigravity-agent", "antigravity-draft", "dsh-draft", "agents"].map((id) =>
           <button key={id} onClick={() => { select(id); setTarget(undefined); }}>{id}</button>)}
         <button onClick={() => openMessage({ sessionId: "project", seq: 1 })}>Find prompt</button>
         <button onClick={() => draft.setDraft({ context: [{ kind: "thread", sessionId: "other", label: "Other transcript" }] })}>Seed reference</button>

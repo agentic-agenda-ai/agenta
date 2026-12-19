@@ -1,4 +1,5 @@
 import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { visibleConversationEvents } from "../lib/historyPage";
 import { t } from "../lib/i18n";
 import type { Session, SessionEvent, UploadAttachment } from "../protocol";
 import { useApp } from "../state";
@@ -23,37 +24,6 @@ import {
 } from "./t3-ui/dialog";
 import "./ConversationFeatures.css";
 import "./conversation-rewind-dialog.css";
-
-export function visibleConversationEvents(
-  events: SessionEvent[] | undefined,
-): SessionEvent[] | undefined {
-  if (!events) return;
-  const cuts = new Map<number, { afterSeq: number; beforeSeq: number }>();
-  for (const event of events) {
-    const marker =
-      event.kind === "notice" &&
-      (event.data as { historyRewind?: { afterSeq: number; beforeSeq: number } } | null)
-        ?.historyRewind;
-    if (
-      marker &&
-      Number.isSafeInteger(marker.afterSeq) &&
-      marker.afterSeq >= 0 &&
-      Number.isSafeInteger(marker.beforeSeq) &&
-      marker.beforeSeq < event.seq &&
-      marker.beforeSeq >= marker.afterSeq
-    ) {
-      cuts.set(event.seq, marker);
-    }
-  }
-  if (!cuts.size) return events;
-  return events.filter(
-    (event) =>
-      !cuts.has(event.seq) &&
-      ![...cuts.values()].some(
-        ({ afterSeq, beforeSeq }) => event.seq > afterSeq && event.seq <= beforeSeq,
-      ),
-  );
-}
 
 function makeFile(upload: UploadAttachment): File {
   const bytes = Uint8Array.from(atob(upload.data), (character) => character.charCodeAt(0));
