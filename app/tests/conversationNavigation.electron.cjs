@@ -276,6 +276,30 @@ async function run() {
       await cdp.sendCommand("Input.dispatchKeyEvent", { ...params, type: "keyUp" });
     };
 
+    await check("Status and close share the trailing slot without moving the title", async () => {
+      await focus(draft + " [role=tab]");
+      await frame();
+      const measure = () => page((selector) => {
+        const row = document.querySelector(selector);
+        const box = (child) => row.querySelector(child).getBoundingClientRect();
+        const label = box(".conversation-tab-label");
+        const icon = box(".conversation-tab-trailing");
+        const close = box(".conversation-tab-close");
+        return {
+          x: close.left + close.width / 2, y: close.top + close.height / 2,
+          labelX: label.left, width: label.width,
+          trailing: icon.left > label.right && Math.abs(icon.left - close.left) < 1,
+        };
+      }, draft);
+      const before = await measure();
+      assert.equal(before.trailing, true);
+      await cdp.sendCommand("Input.dispatchMouseEvent", { type: "mouseMoved", x: before.x, y: before.y });
+      await frame();
+      assert.equal(await page((selector) => document.querySelector(selector).matches(":hover"), draft + " .conversation-tab-close"), true);
+      assert.deepEqual(await measure(), before);
+      await cdp.sendCommand("Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0 });
+    });
+
     await check("Tab enters the selected tab and leaves the strip without visiting every tab or close button", async () => {
       assert.equal(await page((selector) => document.querySelectorAll(selector + '[tabindex="0"]').length, tab), 1);
       await focus("#search-trigger");

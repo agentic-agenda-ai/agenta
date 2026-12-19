@@ -164,16 +164,17 @@
     position: absolute;
     inset-block: 0;
     inset-inline-end: 1px;
+    display: flex;
     flex-direction: column;
     justify-content: center;
-    width: 10px;
-    min-width: 10px;
-    padding-inline-end: 0;
+    width: 12px;
+    height: auto;
     gap: 3px;
   }
 
-  .todo-main[data-agenda-panel] .side-signal-count {
-    display: none;
+  .todo-main[data-agenda-panel] .side-signals [data-sidebar-signal="results"] {
+    align-self: center;
+    box-shadow: none;
   }
 }
 

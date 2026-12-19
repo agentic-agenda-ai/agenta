@@ -1224,6 +1224,30 @@ async function run() {
     assert.equal(await page(() => Boolean(document.querySelector(".pane-resizer-sidebar")?.checkVisibility() &&
       document.querySelector(".pane-resizer-list")?.checkVisibility())), true);
 
+    const setRunningPair = (status) => page((value) => {
+      for (const id of ["unread-0", "unread-1"]) window.agendaFixture.setSessionStatus(id, value);
+    }, status);
+    await setRunningPair("running");
+    await settled();
+    const alignment = await page(() => {
+      const row = document.querySelector('.side-item[aria-label="对话"]');
+      const box = (selector) => document.querySelector(selector).getBoundingClientRect();
+      const rail = box(".side-primary .side-count");
+      const ring = row.querySelector(".running-spinner").getBoundingClientRect();
+      const number = row.querySelector(".side-signal-count");
+      const digit = number.getBoundingClientRect();
+      const dot = row.querySelector('[data-sidebar-signal="results"]').getBoundingClientRect();
+      const center = (rect) => rect.left + rect.width / 2;
+      return {
+        count: number.textContent,
+        centered: Math.abs(center(ring) - center(rail)) < 1 && Math.abs(center(digit) - center(ring)) < 1,
+        separate: dot.left >= digit.right || dot.bottom <= digit.top,
+      };
+    });
+    assert.deepEqual(alignment, { count: "2", centered: true, separate: true });
+    await setRunningPair("waiting_input");
+    await settled();
+
     const beforeSidebar = await page(() => document.querySelector(".sidebar").getBoundingClientRect().width);
     const beforeList = await page(() => document.querySelector(".list-pane").getBoundingClientRect().width);
 

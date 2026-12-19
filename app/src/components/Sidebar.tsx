@@ -73,6 +73,7 @@ function SideLink({
     results, running, followup, draft,
     resultsCount = 0, runningCount = 0, followupCount = 0, draftCount = 0,
   } = activity ?? {};
+  const numbered = !rail && running && runningCount > 1;
   const resultsDetail = results
     ? (resultsCount > 1 ? t("{0} 项有新结果", resultsCount) : t("有新结果"))
     : undefined;
@@ -119,10 +120,10 @@ function SideLink({
       {pinned ? <Pin className="side-pin" size={11} aria-hidden="true" /> : null}
       {count > 0 ? <span className="side-count" aria-hidden="true">{count}</span> : null}
       {results || running || followup || draft ? (
-        <span className="side-signals" aria-hidden="true">
+        <span className="side-signals" aria-hidden="true" data-numbered={numbered || undefined}>
           {results ? <span data-sidebar-signal="results" /> : null}
-          {!results && running && runningCount > 1 ? (
-            <span className="side-signal-count">{runningCount > 99 ? "99+" : runningCount}</span>
+          {numbered ? (
+            <span className="side-signal-count" data-overflow={runningCount > 99 || undefined}>{runningCount > 99 ? "99+" : runningCount}</span>
           ) : null}
           {running ? (
             <span ref={syncElementAnimations} className="running-spinner" data-sidebar-signal="running" />

@@ -498,24 +498,25 @@ body[data-pane-resizing="col"] {
   text-align: center;
 }
 
+/* Keep the trailing indicator centered under the section action, even with a count. */
 .side-signals {
-  display: inline-flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
-  min-width: 20px;
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
   flex: none;
   margin-inline-start: auto;
   pointer-events: none;
 }
 
-.side-signals:has(> :only-child) {
-  justify-content: center;
-  width: 20px;
+.side-signals > * {
+  grid-area: 1 / 1;
 }
 
-.side-signals:not(:has(> :only-child)) {
-  padding-inline-end: 5px;
+.side-signals [data-sidebar-signal="results"]:not(:only-child) {
+  place-self: start end;
+  z-index: 1;
+  box-shadow: 0 0 0 1.5px var(--bg);
 }
 
 .side-signals [data-sidebar-signal="results"] {
@@ -527,9 +528,19 @@ body[data-pane-resizing="col"] {
 }
 
 .side-signals [data-sidebar-signal="running"] {
-  width: 10px;
-  height: 10px;
+  width: 12px;
+  height: 12px;
   border-width: 1.5px;
+}
+
+.side-signals[data-numbered] [data-sidebar-signal="running"] {
+  width: 20px;
+  height: 20px;
+  border-width: 2px;
+}
+
+.side-signals[data-numbered] [data-sidebar-signal="results"] {
+  transform: translate(2px, -2px);
 }
 
 .side-signals [data-sidebar-signal="followup"] {
@@ -547,11 +558,15 @@ body[data-pane-resizing="col"] {
 }
 
 .side-signal-count {
-  color: var(--muted);
-  font-size: 0.78rem;
-  font-weight: 500;
+  color: var(--text-accent);
+  font-size: 10px;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
   line-height: 1;
+}
+
+.side-signal-count[data-overflow] {
+  font-size: 8px;
 }
 
 @media (prefers-reduced-motion: reduce) {

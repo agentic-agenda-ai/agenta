@@ -372,7 +372,16 @@ export function ChatTabStrip({
                       }
                     }}
                   >
-                    <span className="conversation-tab-leading" aria-hidden="true">
+                    <span className="conversation-tab-label">{tab.kind === "artifact" ? tab.artifact.title : label}</span>
+                    {hint && <small className="artifact-tab-hint">
+                      {hint.length <= 24 ? hint : hint.slice(0, 11) + "…" + hint.slice(-12)}
+                    </small>}
+                    {hasDraft ? (
+                      <span className="conversation-tab-draft-badge" title={t("有未发送的草稿")} aria-label={t("草稿")}>
+                        <PencilIcon className="size-2.5" aria-hidden="true" />
+                      </span>
+                    ) : null}
+                    <span className="conversation-tab-trailing" aria-hidden="true">
                       {visibleTabState === "running" ? (
                         <span ref={syncElementAnimations} className="running-spinner conversation-tab-spinner" />
                       ) : visibleTabState === "waiting_approval" || visibleTabState === "waiting_question" ? (
@@ -393,15 +402,6 @@ export function ChatTabStrip({
                         <MessageSquareIcon className="conversation-tab-icon" />
                       )}
                     </span>
-                    <span className="conversation-tab-label">{tab.kind === "artifact" ? tab.artifact.title : label}</span>
-                    {hint && <small className="artifact-tab-hint">
-                      {hint.length <= 24 ? hint : hint.slice(0, 11) + "…" + hint.slice(-12)}
-                    </small>}
-                    {hasDraft ? (
-                      <span className="conversation-tab-draft-badge" title={t("有未发送的草稿")} aria-label={t("草稿")}>
-                        <PencilIcon className="size-2.5" aria-hidden="true" />
-                      </span>
-                    ) : null}
                   </button>
                 )}
                 {closable && !renaming ? (

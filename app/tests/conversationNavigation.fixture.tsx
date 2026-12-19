@@ -109,7 +109,7 @@ function Fixture() {
   return <>
     <button id="search-trigger" onClick={() => setSearch(true)}>Open search</button>
     <div style={{ width: 250 }} className="t3-chat-scope">
-      <ChatTabStrip stripRef={stripRef} {...tabs} initialSessionId={ids.first}
+      <ChatTabStrip stripRef={stripRef} {...tabs}
         sessions={sessions.map((entry) => titles[entry.id] ? { ...entry, title: titles[entry.id] } : entry)}
         canCloseTab={(tab) => tab.kind !== "session"}
         renamingSessionId={rename} canRenameSession={() => writable}

@@ -2214,6 +2214,12 @@ async function run() {
       !document.querySelector('.todo-detail-header .todo-detail-step[data-step="running"]') &&
       !document.querySelector('.todo-detail-header .todo-detail-stage'),
     );
+    assert.ok(await page(() => {
+      const row = document.querySelector('.conversation-reader-tab[data-active]');
+      const label = row.querySelector(".conversation-tab-label").getBoundingClientRect();
+      const spinner = row.querySelector(".running-spinner").getBoundingClientRect();
+      return spinner.left > label.right;
+    }), "The active session spinner follows the title");
     await assertQuietRunningHeader("对话");
 
     // T3-style heading toolbar: pure icons, no duplicated trigger in the tab strip.
