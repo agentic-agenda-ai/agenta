@@ -86,6 +86,14 @@
   list-style: none;
 }
 
+.conversation-overview-artifact-list {
+  max-height: min(240px, 34vh);
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
 .conversation-overview-recent button {
   width: 100%;
   padding: 5px 6px;

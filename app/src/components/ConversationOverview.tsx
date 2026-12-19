@@ -9,8 +9,6 @@ import { ArtifactFileIcon } from "./ArtifactFileIcon";
 import { ConversationFilesDialog } from "./ConversationFiles";
 import "./conversation-overview.css";
 
-const recentLimit = 4;
-
 export type ConversationToolAction = {
   label: string;
   onSelect: () => void;
@@ -29,11 +27,9 @@ export function ConversationOverview({ session, onOpenChanges, actions }: {
   const panel = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const [filesOpen, setFilesOpen] = useState(false);
-  const [showAll, setShowAll] = useState(false);
   const { artifacts, pin, status, activeArtifact, onOverviewToggle, openArtifact, showExecution, toggleExecution } = useConversationWorkspace();
   const canBrowseFiles = session.worktreePath && window.agenta?.listSessionFiles;
   const { primary, references } = artifactGroups(artifacts);
-  const displayed = showAll ? primary : primary.slice(0, recentLimit);
   const hints = disambiguateArtifactLabels(artifacts);
 
   const row = (artifact: typeof artifacts[number]) => {
@@ -94,21 +90,19 @@ export function ConversationOverview({ session, onOpenChanges, actions }: {
         </div>
         <section className="conversation-overview-artifacts" aria-label={t("产物")}>
           <h3>{t("产物")}{artifacts.length > 0 ? <span>{artifacts.length}</span> : null}</h3>
-          {displayed.length > 0 ? (
-            <ul id={artifactsId} className="conversation-overview-recent">
-              {displayed.map(row)}
-            </ul>
-          ) : references.length ? null : <p className="conversation-overview-status" role="status">{status}</p>}
-          {references.length > 0 && <details className="artifact-references">
-            <summary>{t("提及的参考文件")} · {references.length}</summary>
-            <ul className="conversation-overview-recent">{references.map(row)}</ul>
-          </details>}
-          {primary.length > recentLimit ? (
-            <button type="button" className="ghost-button conversation-overview-all" aria-expanded={showAll}
-              aria-controls={artifactsId} onClick={() => setShowAll(!showAll)}>
-              {t(showAll ? "收起产物列表" : "查看全部产物")}
-            </button>
-          ) : null}
+          {primary.length > 0 || references.length > 0 ? (
+            <div className="conversation-overview-artifact-list">
+              {primary.length > 0 ? (
+                <ul id={artifactsId} className="conversation-overview-recent">
+                  {primary.map(row)}
+                </ul>
+              ) : null}
+              {references.length > 0 && <details className="artifact-references">
+                <summary>{t("提及的参考文件")} · {references.length}</summary>
+                <ul className="conversation-overview-recent">{references.map(row)}</ul>
+              </details>}
+            </div>
+          ) : <p className="conversation-overview-status" role="status">{status}</p>}
         </section>
         {actions.length ? (
           <div className="conversation-overview-options" role="group" aria-label={t("对话选项")}>

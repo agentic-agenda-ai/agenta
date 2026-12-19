@@ -365,6 +365,17 @@
   margin-inline-end: 4px;
 }
 
+.conversation-nav-artifact-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  max-height: min(240px, 34vh);
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
 .conversation-nav-session-info {
   display: flex;
   flex-direction: column;

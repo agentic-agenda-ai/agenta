@@ -144,9 +144,17 @@ function installFixture() {
     createdAt: at, updatedAt: at,
   };
   const extraEvents = new Map();
-  const reports = ["alpha", "beta"].map((dir, i) => ({
-    sessionId: i ? "many-member-16" : "many-member-15", agentName: "Author " + dir,
-    source: "workspace", format: "markdown", path: dir + "/REPORT.md", title: "REPORT.md",
+  const reports = [
+    ["alpha", "many-member-15", "REPORT.md"],
+    ["beta", "many-member-16", "REPORT.md"],
+    ["gamma", "many-member-15", "plan.md"],
+    ["delta", "many-member-16", "notes.md"],
+    ["epsilon", "many-member-15", "summary.md"],
+    ["zeta", "many-member-16", "checklist.md"],
+    ["eta", "many-member-17", "REPORT.md"],
+  ].map(([dir, sessionId, title]) => ({
+    sessionId, agentName: "Author " + dir,
+    source: "workspace", format: "markdown", path: dir + "/" + title, title,
     role: "produced", exists: true, pinned: false, updatedAt: at,
   }));
   const snapshot = {
@@ -712,7 +720,12 @@ function installFixture() {
         case "session.resolveFile":
           if (params.sessionId !== origin.id || params.path !== "reports/acceptance.md") return fail("文件不可用");
           return reply({ source: "workspace", format: "markdown", path: params.path, title: "acceptance.md", updatedAt: at });
+        case "session.artifactLocation":
+          return reply("/fixture/" + params.sessionId + "/" + params.path);
         case "session.artifactPreview":
+          if (params.sessionId === "many-member-17" && params.path === "eta/REPORT.md") {
+            return reply({ content: "# Seventh deliverable\n\nOpened from the scrolled Todo overview.", truncated: false });
+          }
           if (reports.some(a => a.sessionId === params.sessionId && a.path === params.path)) {
             return reply({ content: "# Report\n\n![diagram](./fig.svg)", truncated: false });
           }
@@ -3526,6 +3539,73 @@ async function run() {
     assert.equal(await page(() => window.todoDetailFixture.calls.some(c =>
       c.method === "session.artifacts" && c.params.workspaceFiles !== undefined)), false);
     console.log("PASS: Todo artifact scopes, pin, shortest parent hints, distinct sessions and decoded local images");
+
+    // Regression: the compact Todo overview keeps every deliverable in a height-limited
+    // scroll list; the seventh REPORT.md must scroll into view and open from its owner.
+    await openNavigator();
+    const compactArtifacts = ".conversation-navigator:popover-open .conversation-nav-artifact-list";
+    await click(".conversation-navigator:popover-open .artifact-scope button", "本 Todo 全部");
+    await until((selector) => {
+      const list = document.querySelector(selector);
+      return Boolean(list && list.querySelectorAll(":scope > .conversation-nav-artifact-row").length === 7);
+    }, compactArtifacts);
+    assert.deepEqual(await page((selector) => {
+      const popover = document.querySelector(".conversation-navigator:popover-open");
+      const list = popover.querySelector(selector);
+      const rows = [...list.querySelectorAll(":scope > .conversation-nav-artifact-row")];
+      const last = rows.at(-1);
+      const details = popover.querySelector(".artifact-references");
+      return {
+        rows: rows.length,
+        lastTitle: last?.querySelector(".artifact-row-text strong")?.textContent,
+        lastHint: last?.querySelector(".artifact-dir")?.textContent,
+        lastPin: Boolean(last?.querySelector(".artifact-pin")),
+        lastCopy: Boolean(last?.querySelector('button[data-action="copy-path"][aria-label="复制路径"]')),
+        referencesOpen: details?.open,
+        referencesCount: details?.querySelectorAll(".conversation-nav-artifact-row").length,
+        scopeAll: popover.querySelector('.artifact-scope button[aria-pressed="true"]')?.textContent.includes("本 Todo 全部"),
+        viewAll: [...popover.querySelectorAll("button")].some((button) => button.textContent.includes("查看全部产物")),
+      };
+    }, ".conversation-nav-artifact-list"), {
+      rows: 7,
+      lastTitle: "REPORT.md",
+      lastHint: "eta",
+      lastPin: true,
+      lastCopy: true,
+      referencesOpen: false,
+      referencesCount: 1,
+      scopeAll: true,
+      viewAll: true,
+    });
+    const compactMetrics = await page((selector) => {
+      const list = document.querySelector(selector);
+      const row = [...list.querySelectorAll(":scope > .conversation-nav-artifact-row")][6];
+      row.scrollIntoView({ block: "nearest" });
+      return { clientHeight: list.clientHeight, scrollHeight: list.scrollHeight };
+    }, compactArtifacts);
+    assert.ok(compactMetrics.scrollHeight > compactMetrics.clientHeight,
+      "Todo overview artifact list must scroll within its height limit");
+    await until((selector) => {
+      const list = document.querySelector(selector);
+      const row = [...list.querySelectorAll(":scope > .conversation-nav-artifact-row")][6];
+      const listRect = list.getBoundingClientRect();
+      const rowRect = row.getBoundingClientRect();
+      const popoverRect = list.closest(".conversation-navigator").getBoundingClientRect();
+      return list.scrollTop > 0 && rowRect.top >= listRect.top - 0.5 &&
+        rowRect.bottom <= listRect.bottom + 0.5 &&
+        rowRect.top >= popoverRect.top - 0.5 && rowRect.bottom <= popoverRect.bottom + 0.5 &&
+        Boolean(row.querySelector(".conversation-nav-artifact-main")?.getClientRects().length);
+    }, compactArtifacts);
+    await click(compactArtifacts + ' > .conversation-nav-artifact-row:nth-child(7) button[data-action="copy-path"]');
+    await until(() => window.todoDetailFixture.clipboard === "/fixture/many-member-17/eta/REPORT.md");
+    await click(compactArtifacts + ' > .conversation-nav-artifact-row:nth-child(7) .conversation-nav-artifact-main', "REPORT.md");
+    await until(() => [...document.querySelectorAll(".conversation-artifact-preview")]
+      .some((preview) => preview.getClientRects().length && preview.innerText.includes("Seventh deliverable")));
+    assert.equal(await page(() => window.todoDetailFixture.calls.some((call) =>
+      call.method === "session.artifactPreview" && call.params?.sessionId === "many-member-17" &&
+      call.params?.path === "eta/REPORT.md")), true,
+      "The seventh REPORT.md must open from its owner session after scrolling");
+    console.log("PASS: Todo overview keeps seven deliverables scrollable and opens the seventh REPORT.md");
     assert.deepEqual(errors, []);
     console.log("PASS: TASK-001–017, multi-session side-by-side drafts, chief review evidence, and existing Todo flows");
   } finally {

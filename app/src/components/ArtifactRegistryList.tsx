@@ -59,7 +59,17 @@ export function ArtifactRegistryList({ registry, sessions, compact, onOpen, onCo
       </Row>
     );
   }
-  const rows = (items: ConversationArtifact[]) => compact ? items.slice(0, 6).map(renderRow) : <ul>{items.map(renderRow)}</ul>;
+  const rows = (items: ConversationArtifact[]) => compact ? items.map(renderRow) : <ul>{items.map(renderRow)}</ul>;
+  const groups = <>
+    {primary.length > 0 && <>
+      {!compact && <h3 className="artifact-section-title">{t("主要产物")} · {primary.length}</h3>}
+      {rows(primary)}
+    </>}
+    {references.length > 0 && <details key={String(showAll)} className="artifact-references">
+      <summary>{t("提及的参考文件")} · {references.length}</summary>
+      {rows(references)}
+    </details>}
+  </>;
   return <>
     {scope && <div className="artifact-scope" role="group" aria-label={t("产物范围")}>
       <button type="button" aria-pressed={!showAll} onClick={() => scope.select(false)}>
@@ -69,14 +79,9 @@ export function ArtifactRegistryList({ registry, sessions, compact, onOpen, onCo
         {t("本 Todo 全部")} <span>{scope.total ?? "…"}</span>
       </button>
     </div>}
-    {primary.length > 0 && <>
-      {!compact && <h3 className="artifact-section-title">{t("主要产物")} · {primary.length}</h3>}
-      {rows(primary)}
-    </>}
-    {references.length > 0 && <details key={String(showAll)} className="artifact-references">
-      <summary>{t("提及的参考文件")} · {references.length}</summary>
-      {rows(references)}
-    </details>}
+    {compact && (primary.length > 0 || references.length > 0)
+      ? <div className="conversation-nav-artifact-list">{groups}</div>
+      : groups}
     {(!artifacts.length || retry) && <p className="artifact-status" role="status">{status}</p>}
     {retry && <button type="button" className="ghost-button" onClick={retry}>{t("重试")}</button>}
   </>;
