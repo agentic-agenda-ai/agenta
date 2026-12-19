@@ -180,7 +180,15 @@ impl Store {
             "SELECT a.*, r.registered_at FROM session_artifacts a
              LEFT JOIN (
                 SELECT path, MAX(created_at) AS registered_at
-                FROM session_artifact_registrations WHERE session_id=?1 GROUP BY path
+                FROM session_artifact_registrations reg WHERE session_id=?1
+                AND NOT EXISTS (
+                    SELECT 1 FROM session_events m INDEXED BY idx_session_rewinds
+                    WHERE m.session_id=reg.session_id AND m.seq>reg.seq
+                      AND instr(m.data, 'historyRewind') > 0
+                      AND json_extract(m.data,'$.kind')='notice'
+                      AND json_extract(m.data,'$.data.historyRewind.afterSeq') BETWEEN 0 AND reg.seq-1
+                      AND json_extract(m.data,'$.data.historyRewind.beforeSeq') BETWEEN reg.seq AND m.seq-1
+                ) GROUP BY path
              ) r ON a.source='workspace' AND a.role='deliverable' AND a.path=r.path
              WHERE a.session_id=?1",
         )

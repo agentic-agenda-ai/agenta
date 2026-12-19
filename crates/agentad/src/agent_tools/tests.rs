@@ -185,6 +185,16 @@ async fn reregistered_report_moves_up_in_both_scopes_without_changing_first_seen
     let pinned = list().await.unwrap();
     assert_eq!(pinned[0]["path"], "a.md");
     assert_eq!(pinned[1]["path"], "REPORT.md");
+
+    // A later registration must not affect order once its turn has been rewound.
+    register("b.md").await.unwrap();
+    assert_eq!(list().await.unwrap()[1]["path"], "b.md");
+    let mut marker = SessionEvent::new(&session.id, 0, SessionEventKind::Notice);
+    marker.data = Some(json!({"historyRewind":{"afterSeq":mention.seq-1,"beforeSeq":mention.seq}}));
+    state.store.append_event(&mut marker).await.unwrap();
+    let restored = list().await.unwrap();
+    assert_eq!(restored[1]["path"], "REPORT.md");
+    assert_eq!(restored[6]["path"], "b.md");
     cleanup(state).await;
 }
 

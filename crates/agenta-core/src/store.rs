@@ -130,6 +130,9 @@ impl Store {
                 UNIQUE(session_id, seq)
             )",
             "CREATE INDEX IF NOT EXISTS idx_session_events ON session_events(session_id, seq)",
+            // Keep marker lookups off the full transcript. Only candidate rows need JSON parsing.
+            "CREATE INDEX IF NOT EXISTS idx_session_rewinds ON session_events(session_id, seq)
+                WHERE instr(data, 'historyRewind') > 0",
             "CREATE TABLE IF NOT EXISTS session_artifacts (
                 session_id TEXT NOT NULL, todo_id TEXT, source TEXT NOT NULL, path TEXT NOT NULL,
                 role TEXT NOT NULL, title TEXT, pinned INTEGER NOT NULL DEFAULT 0,
