@@ -112,6 +112,7 @@ async fn replacing_a_backlog_keeps_only_the_current_chief_review_live() {
         &state, &mut updates, &group, "滚动交付", "所有单测通过", None,
     ).await;
     let old = submit_complete(&state, &session, "旧版", "待初审").await;
+    let late_pass = crate::chief_review::deferred_pass(&state).await;
     // Simulate older builds which allowed three outstanding submissions.
     for id in ["legacy-1", "legacy-2"] {
         sqlx::query(
@@ -121,9 +122,14 @@ async fn replacing_a_backlog_keeps_only_the_current_chief_review_live() {
     }
     assert_eq!(agenta_core::actions::pending_for_todo(&state.store, &todo.id).await.unwrap().len(), 3);
     let new = submit_complete(&state, &session, "新版", "已验证").await;
+    late_pass.await;
     let pending = agenta_core::actions::pending_for_todo(&state.store, &todo.id).await.unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].id, new.id);
+    assert_eq!(pending[0].chief_review.as_ref().unwrap().status, ChiefReviewStatus::Pending);
+    let replaced = agenta_core::actions::get(&state.store, &old.id).await.unwrap().unwrap();
+    assert_eq!(replaced.status, PendingActionStatus::Superseded);
+    assert_ne!(replaced.chief_review.unwrap().status, ChiefReviewStatus::Passed);
     let queued: Vec<String> = sqlx::query_scalar(
         "SELECT key FROM event_queue WHERE kind='chief_review' AND state IN ('ready','leased')",
     ).fetch_all(state.store.pool()).await.unwrap();
@@ -424,7 +430,7 @@ async fn user_manual_override_and_criteria_drift_are_handled_safely() {
         TodoStatus::Done
     );
 
-    // 2. Criteria edited while chief_review is Pending -> drift escalates to NeedsMe as Failed.
+    // 2. Criteria edited while chief_review is Running -> drift escalates to NeedsMe as Failed.
     let (todo_drift, session_drift) = create_todo_session(
         &state,
         &mut updates,
@@ -435,6 +441,7 @@ async fn user_manual_override_and_criteria_drift_are_handled_safely() {
     )
     .await;
     let drift_action = submit_complete(&state, &session_drift, "按旧标准提交", "ok").await;
+    let late_pass = crate::chief_review::deferred_pass(&state).await;
     dispatch(
         &state,
         "todo.update",
@@ -442,7 +449,7 @@ async fn user_manual_override_and_criteria_drift_are_handled_safely() {
     )
     .await
     .unwrap();
-    assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+    late_pass.await;
     let stored_drift = agenta_core::actions::get(&state.store, &drift_action.id)
         .await
         .unwrap()

@@ -600,9 +600,32 @@ struct RawVerdict {
     #[serde(default)]
     summary: String,
     #[serde(default)]
-    checks: serde_json::Value,
+    checks: Option<RawChecks>,
     #[serde(default)]
     feedback: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawChecks {
+    List(Vec<RawCheck>),
+    Invalid(serde::de::IgnoredAny),
+}
+
+// Deserialize known fields directly: a JSON map would silently keep the last
+// duplicate "passed". Treat only that item as invalid, preserving its siblings.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawCheck {
+    Fields {
+        #[serde(default)]
+        criterion: serde_json::Value,
+        #[serde(default)]
+        passed: serde_json::Value,
+        #[serde(default)]
+        note: serde_json::Value,
+    },
+    Invalid(serde::de::IgnoredAny),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -646,17 +669,19 @@ fn validate_checks(decoded: RawVerdict, passed: bool) -> ParsedVerdict {
     // Validate before filtering or shortening anything for display. A malformed
     // sibling must not erase an identifiable failure or trigger a worker callback.
     let mut reasons = Vec::new();
-    let raw_checks = match &decoded.checks {
-        serde_json::Value::Array(items) if !items.is_empty() => items.as_slice(),
-        value => {
-            reasons.push(
-                match value {
-                    serde_json::Value::Null => "缺少检查清单",
-                    serde_json::Value::Array(_) => "检查清单为空",
-                    _ => "检查清单必须是数组",
-                }
-                .to_string(),
-            );
+    let raw_checks = match decoded.checks.as_ref() {
+        Some(RawChecks::List(items)) => {
+            if items.is_empty() {
+                reasons.push("检查清单为空".to_string());
+            }
+            items.as_slice()
+        }
+        Some(RawChecks::Invalid(_)) => {
+            reasons.push("检查清单必须是数组".to_string());
+            &[]
+        }
+        None => {
+            reasons.push("缺少检查清单".to_string());
             &[]
         }
     };
@@ -672,9 +697,18 @@ fn validate_checks(decoded: RawVerdict, passed: bool) -> ParsedVerdict {
     let mut items = Vec::new();
     for (index, item) in raw_checks.iter().enumerate() {
         let number = index + 1;
-        let criterion = item["criterion"].as_str().unwrap_or_default().trim();
-        let note = item["note"].as_str().unwrap_or_default().trim();
-        let result = item["passed"].as_bool();
+        let RawCheck::Fields {
+            criterion,
+            passed,
+            note,
+        } = item
+        else {
+            incomplete.get_or_insert_with(|| format!("第 {number} 项格式无效或字段重复"));
+            continue;
+        };
+        let criterion = criterion.as_str().unwrap_or_default().trim();
+        let note = note.as_str().unwrap_or_default().trim();
+        let result = passed.as_bool();
         if criterion.is_empty() {
             incomplete.get_or_insert_with(|| format!("第 {number} 项缺少检查标准"));
         } else if note.is_empty() {
@@ -758,7 +792,7 @@ fn strip_json_fences(text: &str) -> Option<&str> {
 fn extract_json_object(text: &str) -> Option<&str> {
     let start = text.find('{')?;
     let end = text.rfind('}')?;
-    (end >= start).then_some(text[start..=end].trim())
+    text.get(start..=end).map(str::trim)
 }
 
 fn truncate_chars(value: &str, limit: usize) -> String {
@@ -772,6 +806,28 @@ fn notify_background(state: &AppState, todo_id: &str) {
     state.broadcast(ServerEvent::BackgroundChanged {
         todo_id: todo_id.to_owned(),
     });
+}
+
+// Split the real queue delivery at the runtime boundary so RPC tests can
+// deterministically edit or replace the submission before the reply arrives.
+#[cfg(test)]
+pub(crate) async fn deferred_pass(state: &AppState) -> impl std::future::Future<Output = ()> + '_ {
+    let event = automation::claim(&state.store, Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    let payload = serde_json::from_value(event.payload.clone()).unwrap();
+    let prepared = prepare_locked(state, &payload).await.unwrap().unwrap();
+    assert_eq!(prepared.review.status, ChiefReviewStatus::Running);
+    async move {
+        let reply = parse_verdict(
+            r#"{"verdict":"pass","checks":[{"criterion":"测试","passed":true,"note":"成功"}]}"#,
+        )
+        .unwrap();
+        finish_locked(state, &payload, prepared.review, Ok(reply), &event)
+            .await
+            .unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -818,6 +874,22 @@ mod tests {
         assert_eq!(mixed.decision, Decision::Manual);
         assert!(mixed.summary.contains("第 2 项「回归测试」未通过"));
         assert_eq!(mixed.checks[0].note.as_deref(), Some("一条失败"));
+    }
+
+    #[test]
+    fn duplicate_fields_cannot_overwrite_a_failed_check() {
+        let result = parse_verdict(
+            r#"{"verdict":"pass","checks":[
+            {"criterion":"回归测试","passed":false,"passed":true,"note":"一条失败"},
+            {"criterion":"编译","passed":true,"note":"成功"}
+        ]}"#,
+        )
+        .unwrap();
+        assert_eq!(result.decision, Decision::Manual);
+        assert!(result.summary.contains("第 1 项格式无效或字段重复"));
+        assert_eq!(result.checks.len(), 1);
+        assert_eq!(result.checks[0].criterion, "编译");
+        assert!(parse_verdict("}x{").is_err());
     }
 
     #[test]
