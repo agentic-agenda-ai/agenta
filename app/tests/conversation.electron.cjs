@@ -746,7 +746,9 @@ async function run() {
 
     await page(() => { window.fixture.fail["session.artifactPreview"] = 1; });
     await openTools();
-    await click(".conversation-overview-recent button", "Fixture report");
+    assert.equal(await page(() => document.querySelector(".conversation-overview-recent .conversation-file-name")?.textContent?.trim()),
+      "report.md", "Overview should show the artifact filename instead of the registration title");
+    await click(".conversation-overview-recent button", "report.md");
     await shows(".conversation-artifact-content", "无法预览产物");
     await click(".conversation-artifact-content button", "重试");
     await shows(".conversation-artifact-content", "Report contents");
@@ -2416,7 +2418,7 @@ async function run() {
     const openedTabs = ".conversation-navigator-tabs .conversation-reader-tab button:first-child";
     const activeArtifact = ".conversation-reader-page:not([hidden]) .conversation-artifact-content";
     await navigateConversation();
-    await click(overviewOptions, "Fixture report");
+    await click(overviewOptions, "report.md");
     await shows(activeArtifact, "Report contents");
     assert.equal((await lastCall("session.artifactPreview")).sessionId, "project");
     await navigateConversation();
@@ -2425,13 +2427,25 @@ async function run() {
     await value(sessionDraft, "");
     await fill(sessionDraft, "second session draft");
     await navigateConversation();
-    await click(overviewOptions, "Fixture report");
+    await click(overviewOptions, "report.md");
     await shows(activeArtifact, "Report contents");
     assert.equal((await lastCall("session.artifactPreview")).sessionId, "other");
     const titles = await page(selector => [...document.querySelectorAll(selector)]
-      .map(button => button.title).filter(title => title.startsWith("Fixture report")), openedTabs);
+      .map(button => button.title).filter(title => title.startsWith("report.md")), openedTabs);
     assert.equal(titles.length, 2);
     assert.equal(new Set(titles).size, 2, "Identical report paths must identify their own sessions");
+    assert.ok(titles.every(title => title.startsWith("report.md · ")),
+      `Duplicate filenames should show a distinguishing session hint, got ${JSON.stringify(titles)}`);
+    const visibleArtifacts = await page(selector => [...document.querySelectorAll(selector)]
+      .filter(button => button.title.startsWith("report.md"))
+      .map(button => ({
+        name: button.querySelector(".conversation-tab-label")?.textContent?.trim(),
+        hint: button.querySelector(".artifact-tab-hint")?.textContent?.trim(),
+      })), openedTabs);
+    assert.deepEqual(visibleArtifacts.map(entry => entry.name), ["report.md", "report.md"],
+      "Duplicate artifact tabs should still show the original filename");
+    assert.equal(new Set(visibleArtifacts.map(entry => entry.hint)).size, 2,
+      "Duplicate artifact tabs should show distinct session hints");
     await click(openedTabs, "Project transcript");
     await shows(".transcript-rows", "First project prompt");
     await value(sessionDraft, "first session draft");

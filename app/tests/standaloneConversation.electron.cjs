@@ -31,11 +31,11 @@ function installFixture() {
   const activity = [];
   const artifact = { source: "workspace", path: "report.md", title: "Fixture report", format: "markdown", updatedAt: at, sizeBytes: 22 };
   const overflowArtifacts = [
-    { source: "workspace", path: "fixture-long-artifact-one.md", title: "Fixture long artifact one with a deliberately verbose title", format: "markdown", updatedAt: at, sizeBytes: 22 },
-    { source: "workspace", path: "fixture-long-artifact-two.md", title: "Fixture long artifact two with another deliberately verbose title", format: "markdown", updatedAt: at, sizeBytes: 22 },
-    { source: "workspace", path: "fixture-long-artifact-three.md", title: "Fixture long artifact three with a third deliberately verbose title", format: "markdown", updatedAt: at, sizeBytes: 22 },
-    { source: "workspace", path: "fixture-long-artifact-image.png", title: "Fixture long image artifact with a deliberately verbose title", format: "image", updatedAt: at, sizeBytes: 22 },
-    { source: "workspace", path: "fixture-long-artifact-binary.bin", title: "Fixture long binary artifact with a deliberately verbose title", format: "file", updatedAt: at, sizeBytes: 22 },
+    { source: "workspace", path: "fixture-long-artifact-one-with-a-deliberately-verbose-filename.md", title: "Fixture long artifact one with a deliberately verbose title", format: "markdown", updatedAt: at, sizeBytes: 22 },
+    { source: "workspace", path: "fixture-long-artifact-two-with-another-deliberately-verbose-filename.md", title: "Fixture long artifact two with another deliberately verbose title", format: "markdown", updatedAt: at, sizeBytes: 22 },
+    { source: "workspace", path: "fixture-long-artifact-three-with-a-third-deliberately-verbose-filename.md", title: "Fixture long artifact three with a third deliberately verbose title", format: "markdown", updatedAt: at, sizeBytes: 22 },
+    { source: "workspace", path: "fixture-long-artifact-image-with-a-deliberately-verbose-filename.png", title: "Fixture long image artifact with a deliberately verbose title", format: "image", updatedAt: at, sizeBytes: 22 },
+    { source: "workspace", path: "fixture-long-artifact-binary-with-a-deliberately-verbose-filename.bin", title: "Fixture long binary artifact with a deliberately verbose title", format: "file", updatedAt: at, sizeBytes: 22 },
   ];
   const htmlContent = [
     "<!doctype html>",
@@ -60,7 +60,7 @@ function installFixture() {
   const htmArtifact = { source: "workspace", path: "legacy.htm", title: "Legacy HTM report", format: "text", updatedAt: at, sizeBytes: htmlContent.length };
   const fixture = window.fixture = {
     calls: [], unexpected: [], fileReplies: [],
-    overflowArtifactTitles: overflowArtifacts.map((entry) => entry.title),
+    overflowArtifactNames: overflowArtifacts.map((entry) => entry.path.split("/").at(-1)),
   };
   fixture.clipboardWrites = [];
   Object.defineProperty(navigator, "clipboard", {
@@ -755,6 +755,10 @@ async function run() {
     };
     await click(`${pane} .transcript-message .conversation-file-link`, "Generated report");
     await shows(`${pane} .conversation-artifact-content`, "Fixture report preview");
+    assert.equal(await page((pane) =>
+      document.querySelector(`${pane} .conversation-reader-page:not([hidden]) .conversation-artifact-preview`)
+        ?.getAttribute("aria-label"), pane), "report.md",
+    "Artifact preview should use the filename as its title");
     assert.deepEqual(await calls("openSessionArtifact"), []);
     assert.equal(await page((pane) =>
       document.querySelector(`${pane} .conversation-artifact-actions button[aria-label="复制路径"]`), pane), null);
@@ -784,8 +788,26 @@ async function run() {
       `${pane} .conversation-navigator:popover-open .conversation-nav-artifact-row button[title="report.md"] svg[data-artifact-icon="document"]`)), pane);
     assert.equal(await page((pane) => Boolean(document.querySelector(
       `${pane} .conversation-navigator .side-icon[data-icon="tasks"]`)), pane), false);
-    await click(`${overview} button`, "Fixture report");
-    await shows(`${tabs}[role="tab"][aria-selected="true"]`, "Fixture report");
+    assert.deepEqual(await page((overview) => {
+      const row = [...document.querySelectorAll(`${overview} .conversation-nav-artifact-row`)]
+        .find((entry) => entry.querySelector("strong")?.textContent === "report.md");
+      return row ? {
+        name: row.querySelector("strong").textContent,
+        description: row.querySelector("strong").title,
+      } : null;
+    }, overview), { name: "report.md", description: "Fixture report" },
+    "Overview should show the artifact filename with the registration title as description");
+    await click(`${overview} button`, "report.md");
+    await shows(`${tabs}[role="tab"][aria-selected="true"]`, "report.md");
+    assert.equal(await page((tabs) =>
+      document.querySelector(`${tabs}[role="tab"][aria-selected="true"] .conversation-tab-label`)?.textContent.trim(), tabs),
+    "report.md", "Visible artifact tab label should be the filename");
+    assert.equal(await page((tabs) => Boolean(document.querySelector(
+      `${tabs}[role="tab"][aria-selected="true"] .artifact-tab-hint`)), tabs), false,
+    "Unique artifact filenames should not show a distinguishing hint");
+    assert.equal(await page((tabs) => Boolean(document.querySelector(
+      `${tabs}[aria-label="关闭标签 report.md"]`)), tabs), true,
+    "Close tab label should use the artifact filename");
     await shows(`${pane} .conversation-artifact-reader`, "Fixture report preview");
     await navigatorIconName("paperclip");
     await click(`${pane} .conversation-navigator-trigger`);
@@ -805,32 +827,44 @@ async function run() {
     assert.deepEqual(tabbedHeader, { inset: 0, sameBackground: true, titleBackground: "rgba(0, 0, 0, 0)" });
     await click(`${pane} .conversation-navigator-trigger`);
     await click(`${overview} button`, "查看全部产物");
-    await shows(`${pane} .conversation-artifact-index`, "Fixture report");
-    assert.equal(await page((pane) => {
+    await shows(`${pane} .conversation-artifact-index`, "report.md");
+    assert.deepEqual(await page((pane) => {
       const row = [...document.querySelectorAll(`${pane} .conversation-artifact-index li`)]
-        .find((entry) => entry.textContent.includes("Fixture report"));
-      return Boolean(row?.querySelector('svg[data-artifact-icon="document"]'));
-    }, pane), true);
+        .find((entry) => entry.querySelector("strong")?.textContent === "report.md");
+      return row ? {
+        name: row.querySelector("strong").textContent,
+        description: [...row.querySelectorAll(".artifact-row-text > small")]
+          .map((entry) => entry.textContent.trim()).find((text) => text === "Fixture report") ?? null,
+        documentIcon: Boolean(row.querySelector('svg[data-artifact-icon="document"]')),
+      } : null;
+    }, pane), { name: "report.md", description: "Fixture report", documentIcon: true },
+    "Artifact index should show the filename title and keep the registration title as description");
     assert.equal(await page((pane) => Boolean(document.querySelector(
       `${pane} .conversation-artifact-index .side-icon[data-icon="tasks"]`)), pane), false);
     await copyArtifactPath(`${pane} .conversation-artifact-index button[aria-label="复制路径"]`);
     assert.equal((await calls("session.artifactLocation")).length, 4);
-    await click(`${pane} .conversation-artifact-index li button`, "Fixture report");
-    await shows(`${tabs}[role="tab"][aria-selected="true"]`, "Fixture report");
+    await click(`${pane} .conversation-artifact-index li button`, "report.md");
+    await shows(`${tabs}[role="tab"][aria-selected="true"]`, "report.md");
     await shows(`${pane} .conversation-artifact-reader`, "Fixture report preview");
-    assert.equal(await page((tabs) => document.querySelectorAll(`${tabs}[title="Fixture report"]`).length, tabs), 1);
+    assert.equal(await page((pane) => [...document.querySelectorAll(
+      `${pane} .conversation-navigator-tabs .conversation-reader-tab[data-tab-kind="artifact"] .conversation-tab-label`)]
+      .filter((label) => label.textContent.trim() === "report.md").length, pane), 1,
+    "Reopening the same artifact should keep one tab labeled with its filename");
     assert.equal(await samePane(), true);
     assert.deepEqual(await calls("session.artifactPreview"), [{ sessionId: "standalone", source: "workspace", path: "report.md" }]);
-    const overflowTitles = await page(() => window.fixture.overflowArtifactTitles);
-    for (const title of overflowTitles) {
+    const overflowNames = await page(() => window.fixture.overflowArtifactNames);
+    for (const name of overflowNames) {
       await click(tabs, "产物");
-      await shows(`${pane} .conversation-artifact-index`, title);
-      await click(`${pane} .conversation-artifact-index li button`, title);
-      await shows(`${tabs}[role="tab"][aria-selected="true"]`, title);
+      await shows(`${pane} .conversation-artifact-index`, name);
+      await click(`${pane} .conversation-artifact-index li button`, name);
+      await shows(`${tabs}[role="tab"][aria-selected="true"]`, name);
+      assert.equal(await page((tabs) =>
+        document.querySelector(`${tabs}[role="tab"][aria-selected="true"] .conversation-tab-label`)?.textContent.trim(), tabs), name,
+      "Long artifact tabs should display their full filename label");
       await until((pane) => Boolean(document.querySelector(
         `${pane} .conversation-artifact-meta button[aria-label="复制路径"]`)), pane);
     }
-    const headingLayout = await page((pane) => {
+    const headingLayout = await page((pane, overflowNames) => {
       const paneElement = document.querySelector(pane);
       const paneRect = paneElement.getBoundingClientRect();
       const heading = document.querySelector(`${pane} .conversation-workspace-heading--tabbed`);
@@ -847,13 +881,17 @@ async function run() {
         headingFirstChildInside: firstChild.left >= headingRect.left && firstChild.right <= headingRect.right + 0.5,
         tabCount: list.querySelectorAll('[role="tab"]').length,
         tabOverflow: list.scrollWidth > list.clientWidth,
+        longLabelTruncated: [...list.querySelectorAll(".conversation-tab-label")].some((label) =>
+          overflowNames.includes(label.textContent.trim()) && label.scrollWidth > label.clientWidth),
         stripOverflow: getComputedStyle(strip).overflowX,
         listOverflow: getComputedStyle(list).overflowX,
         stripInsidePane: strip.getBoundingClientRect().right <= paneRect.right + 0.5,
       };
-    }, pane);
+    }, pane, overflowNames);
     assert.ok(headingLayout.tabCount >= 5);
     assert.equal(headingLayout.tabOverflow, true);
+    assert.equal(headingLayout.longLabelTruncated, true,
+      "Long artifact filenames should truncate within the tab strip");
     assert.equal(headingLayout.stripOverflow, "hidden");
     assert.equal(headingLayout.listOverflow, "auto");
     assert.equal(headingLayout.actionsInsidePane, true);
@@ -861,11 +899,11 @@ async function run() {
     assert.equal(headingLayout.actionsInsideHeading, true);
     assert.equal(headingLayout.headingFirstChildInside, true);
     assert.equal(headingLayout.stripInsidePane, true);
-    for (const title of overflowTitles) {
-      await click(`${tabs}[aria-label="关闭标签 ${title}"]`);
+    for (const name of overflowNames) {
+      await click(`${tabs}[aria-label="关闭标签 ${name}"]`);
     }
-    await click(tabs, "Fixture report");
-    await shows(`${tabs}[role="tab"][aria-selected="true"]`, "Fixture report");
+    await click(tabs, "report.md");
+    await shows(`${tabs}[role="tab"][aria-selected="true"]`, "report.md");
     console.log("Inline artifact path copy and multi-artifact heading pinning passed");
     await click(`${pane} .conversation-navigator-trigger`);
     await click(`${overview} button`, "变更");
@@ -905,17 +943,17 @@ async function run() {
     assert.deepEqual(await fileToasts(), [outsideScope, unavailable]);
 
     await click(fileLink, "Missing report");
-    await click(tabs, "Fixture report");
+    await click(tabs, "report.md");
     await replyFile(4);
     await click(tabs, "会话");
-    await absent(`${tabs}[title="Recovered report"]`);
+    await absent(`${tabs}[title="missing.md"]`);
     await click(fileLink, "Missing report");
     await replyFile(5);
-    await shows(`${tabs}[role="tab"][aria-selected="true"]`, "Recovered report");
+    await shows(`${tabs}[role="tab"][aria-selected="true"]`, "missing.md");
     await shows(`${pane} .conversation-artifact-content`, "Fixture report preview");
-    await click(`${tabs}[aria-label="关闭标签 Recovered report"]`);
+    await click(`${tabs}[aria-label="关闭标签 missing.md"]`);
     await click(tabs, "会话");
-    await click(`${tabs}[aria-label="关闭标签 Fixture report"]`);
+    await click(`${tabs}[aria-label="关闭标签 report.md"]`);
     await click(`${tabs}[aria-label="关闭标签 产物"]`);
     await absent(`${pane} .conversation-navigator-tabs`);
     console.log("Repeated Markdown file clicks share a lookup, suppress duplicate errors, and can retry successfully");
@@ -934,6 +972,9 @@ async function run() {
     const htmlButton = (label) => `${pane} .conversation-artifact-preview button[aria-label="${label}"]`;
     await click(`${pane} .transcript-message .conversation-file-link`, "Interactive report");
     await htmlFrameVisible();
+    await shows(`${tabs}[role="tab"][aria-selected="true"]`, "interactive.html");
+    assert.equal(await page((selector) => document.querySelector(selector)?.getAttribute("title"), htmlFrame), "interactive.html",
+      "HTML preview iframe title should use the artifact filename");
     assert.equal(await page((selector) => document.querySelector(selector)?.getAttribute("sandbox"), htmlFrame), "allow-scripts");
     assert.deepEqual(await page((pane) => {
       const preview = document.querySelector(`${pane} .conversation-artifact-preview`);
@@ -975,12 +1016,15 @@ async function run() {
     await absent(`${pane} .conversation-navigator-tabs`);
     await click(`${pane} .transcript-message .conversation-file-link`, "Legacy report");
     await htmlFrameVisible();
+    await shows(`${tabs}[role="tab"][aria-selected="true"]`, "legacy.htm");
+    assert.equal(await page((selector) => document.querySelector(selector)?.getAttribute("title"), htmlFrame), "legacy.htm",
+      "Legacy HTML preview iframe title should use the artifact filename");
     assert.equal(await page((selector) => document.querySelector(selector)?.getAttribute("sandbox"), htmlFrame), "allow-scripts");
     await page(() => { window.fixture.partialHtml = true; });
     await click(htmlButton("刷新"));
     await shows(`${pane} .conversation-artifact-content`, "仅显示部分源码");
     await absent(htmlFrame);
-    await click(`${tabs}[aria-label="关闭标签 Legacy HTM report"]`);
+    await click(`${tabs}[aria-label="关闭标签 legacy.htm"]`);
     await absent(`${pane} .conversation-navigator-tabs`);
     console.log("Standalone HTML artifacts preview in a sandboxed iframe, toggle source/preview, and open in browser");
 
