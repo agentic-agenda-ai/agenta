@@ -4487,13 +4487,13 @@ label.field-label {
   gap: 8px;
   z-index: 100;
   max-width: min(420px, calc(100vw - 28px));
+  max-height: calc(100dvh - var(--environment-bar-height, 0px) - 28px);
   pointer-events: none;
 }
 
 .toast {
-  flex: none;
   max-width: 100%;
-  max-height: calc(100dvh - var(--environment-bar-height, 0px) - 28px);
+  min-height: calc(1lh + 20px);
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
