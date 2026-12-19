@@ -1048,6 +1048,31 @@ test("memoryContext notice stays visible above chat and selectSessionInjectedMem
   assert.equal(optedOut.items[0].id, "a1");
 });
 
+test("draft memory preview shares the backend Unicode budget across scopes", () => {
+  const preview = (todo, group = []) => {
+    const entries = (scope, contents) => contents.map((content, i) => ({
+      id: scope + i, scope, scopeId: scope, content, updatedAt: "2026-12-01T10:00:00Z",
+    }));
+    return selectSessionInjectedMemories([
+      ...entries("todo", todo), ...entries("group", group), ...entries("global", ["禁用"]),
+    ], { todoId: "todo", groupId: "group", agent: { id: "a", inheritGlobalMemory: false } })
+      .items.map(item => item.id);
+  };
+  const line = size => "x".repeat(size - 3);
+  const firstFour = ["todo0", "todo1", "todo2", "todo3"];
+  for (const [a, b] of [["甲", "乙"], ["a", "b"]]) {
+    assert.deepEqual(preview([a.repeat(1500), b.repeat(1500), "仅生成草稿"]), firstFour.slice(0, 3));
+  }
+  const head = [line(2000), line(2000), line(2000)];
+  const partial = [...head, line(1500)];
+  assert.deepEqual(preview([...partial, line(603), "短", line(497), line(496)]),
+    [...firstFour, "todo5", "todo7"]);
+  assert.deepEqual(preview([...head, line(2000), "满"]), firstFour);
+  assert.deepEqual(preview([...head, "标题😀\r\n第二行😀\n\n末行", "😀😀", line(1976), "弃"]),
+    [...firstFour, "todo4", "todo5"]);
+  assert.deepEqual(preview(partial, [line(603), "组短"]), [...firstFour, "group1"]);
+});
+
 test("questionAnswer metadata and legacy prompt wakeups extract clean Q&A pairs", () => {
   const saved = [
     event(1, "user_message", { text: "Normal user message" }),

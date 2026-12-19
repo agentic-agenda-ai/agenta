@@ -995,6 +995,16 @@ async function run() {
     await until(() => Boolean(document.querySelector('.conversation-reader-tab[data-session-id="live-submit-session"][data-active]')));
     await click(".todo-new-session", "新会话");
     await until(() => Boolean(document.querySelector('.conversation-reader-tab[data-tab-kind="draft"][data-active]')));
+    await page((todoId) => {
+      ["甲".repeat(1500), "乙".repeat(1500), "仅生成草稿"].forEach((content, i) => {
+        const at = `2026-12-04T10:00:0${3 - i}Z`;
+        window.todoDetailFixture.pushEvent({ type: "memoryUpserted", memory: {
+          id: "draft-memory-" + i, scope: "todo", scopeId: todoId, content, createdAt: at, updatedAt: at,
+        } });
+      });
+    }, liveReviewTodo.id);
+    await shows('.draft-memory-hint[data-draft-memory-count="3"]', "首轮将自动带入 3 条记忆");
+    assert.match(await page(() => document.querySelector(".draft-memory-hint").title), /甲.*\n.*乙.*\n.*仅生成草稿/);
     await click('.conversation-reader-tab[data-session-id="live-submit-session"] .conversation-tab-close');
     await until(() => !document.querySelector('.conversation-reader-tab[data-session-id="live-submit-session"]'));
     const liveClosedKey = "agenta:closed-session-tabs:v1:live-review-e2e";

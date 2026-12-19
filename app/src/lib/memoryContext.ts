@@ -16,7 +16,7 @@ export type MemoryContextInfo = {
 };
 
 const CONTEXT_PER_SCOPE = 8;
-const CONTEXT_MAX_BYTES = 8000;
+const CONTEXT_MAX_CHARS = 8000;
 const SCOPE_ORDER: readonly MemoryScope[] = ["todo", "group", "agent", "global"];
 
 export const memoryScopeLabels: Record<MemoryScope, string> = {
@@ -25,12 +25,6 @@ export const memoryScopeLabels: Record<MemoryScope, string> = {
   agent: "Agent 个人",
   global: "全局公共",
 };
-
-const utf8Encoder = new TextEncoder();
-
-function utf8Length(text: string): number {
-  return utf8Encoder.encode(text).length;
-}
 
 function truncateChars(content: string, maxChars: number): string {
   const trimmed = content.trim();
@@ -58,7 +52,9 @@ function extractPreview(content: string): string {
 
 function formatContextEntry(content: string): string {
   if (!content) return "";
-  const lines = content.split("\n");
+  // Match Rust str::lines, including CRLF and a final line terminator.
+  const lines = content.split(/\r?\n/);
+  if (lines.at(-1) === "") lines.pop();
   let out = `- ${lines[0]}\n`;
   for (let i = 1; i < lines.length; i++) {
     out += lines[i] === "" ? "\n" : `  ${lines[i]}\n`;
@@ -86,7 +82,7 @@ export function selectSessionInjectedMemories(
 ): MemoryContextInfo {
   const scopes: MemoryContextScopes = { todo: 0, group: 0, agent: 0, global: 0 };
   const items: MemoryContextItem[] = [];
-  let remaining = CONTEXT_MAX_BYTES;
+  let remaining = CONTEXT_MAX_CHARS;
   const targetByScope: Record<MemoryScope, string | undefined> = {
     todo: options.todoId || undefined,
     group: options.groupId || undefined,
@@ -95,6 +91,7 @@ export function selectSessionInjectedMemories(
   };
 
   for (const scope of SCOPE_ORDER) {
+    if (!remaining) break;
     const scopeId = targetByScope[scope];
     if (!scopeId) continue;
     const entries = memories
@@ -104,9 +101,10 @@ export function selectSessionInjectedMemories(
     for (const entry of entries) {
       const formatted = formatContextEntry(entry.content);
       if (!formatted) continue;
-      const bytes = utf8Length(formatted);
-      if (bytes > remaining) break;
-      remaining -= bytes;
+      // Count Unicode scalars just like memory::context_with_items.
+      const chars = Array.from(formatted).length;
+      if (chars > remaining) continue;
+      remaining -= chars;
       scopes[scope] += 1;
       items.push({
         id: entry.id,
@@ -114,6 +112,7 @@ export function selectSessionInjectedMemories(
         headline: extractHeadline(entry.content),
         preview: extractPreview(entry.content),
       });
+      if (!remaining) break;
     }
   }
 
