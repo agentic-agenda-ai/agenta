@@ -368,8 +368,9 @@
 .conversation-nav-artifact-list {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  grid-auto-rows: max-content;
   align-content: start;
-  max-height: min(240px, 34vh);
+  max-height: min(208px, 34vh);
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;

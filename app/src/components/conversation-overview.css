@@ -87,7 +87,7 @@
 }
 
 .conversation-overview-artifact-list {
-  max-height: min(240px, 34vh);
+  max-height: min(208px, 34vh);
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -102,7 +102,6 @@
 }
 
 .conversation-overview-recent button:is(:hover, :focus-visible, [aria-current="true"]) { background: var(--accent-soft); }
-.conversation-overview-all { margin: 4px 0 0 2px; }
 
 .conversation-overview-options {
   display: flex;

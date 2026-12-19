@@ -22,7 +22,6 @@ export function ConversationOverview({ session, onOpenChanges, actions }: {
 }) {
   const id = useId();
   const titleId = useId();
-  const artifactsId = useId();
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
@@ -93,7 +92,7 @@ export function ConversationOverview({ session, onOpenChanges, actions }: {
           {primary.length > 0 || references.length > 0 ? (
             <div className="conversation-overview-artifact-list">
               {primary.length > 0 ? (
-                <ul id={artifactsId} className="conversation-overview-recent">
+                <ul className="conversation-overview-recent">
                   {primary.map(row)}
                 </ul>
               ) : null}

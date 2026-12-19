@@ -1441,7 +1441,7 @@ async function run() {
     await shows(source, "Default executor");
     await shows(source, "组长");
     await shows(graph, "暂无委派");
-    const clickCanvasButton = async (selector) => {
+    const clickAtCenter = async (selector) => {
       const { x, y, hit } = await page((selector) => {
         const target = document.querySelector(selector);
         const rect = target.getBoundingClientRect();
@@ -1449,12 +1449,12 @@ async function run() {
         const y = Math.round(rect.y + rect.height / 2);
         return { x, y, hit: target.contains(document.elementFromPoint(x, y)) };
       }, selector);
-      assert.equal(hit, true, `Canvas control accepts a pointer click: ${selector}`);
+      assert.equal(hit, true, `Control accepts a pointer click: ${selector}`);
       const params = { x, y, button: "left", clickCount: 1 };
       await cdp.sendCommand("Input.dispatchMouseEvent", { ...params, type: "mousePressed" });
       await cdp.sendCommand("Input.dispatchMouseEvent", { ...params, type: "mouseReleased" });
     };
-    await clickCanvasButton(source);
+    await clickAtCenter(source);
     const soloActivity = 'button[data-activity-id="solo-session"]';
     await shows(soloActivity, "Solo coordination");
     await page(() => document.querySelector(".collaboration-close").focus());
@@ -1491,7 +1491,7 @@ async function run() {
       const label = document.querySelector(edge).getBoundingClientRect();
       return left.right < label.left && label.right < right.left;
     }, source, receiver, delegateEdge);
-    await clickCanvasButton(delegateEdge);
+    await clickAtCenter(delegateEdge);
     await shows(".collaboration-note", "包含推断的委派");
     await click(node("todo:no-session"));
     await shows(taskDetails("no-session"), "暂无可用会话");
@@ -3581,8 +3581,14 @@ async function run() {
       const list = document.querySelector(selector);
       const row = [...list.querySelectorAll(":scope > .conversation-nav-artifact-row")][6];
       row.scrollIntoView({ block: "nearest" });
-      return { clientHeight: list.clientHeight, scrollHeight: list.scrollHeight };
+      const buttons = [...list.querySelectorAll(":scope > .conversation-nav-artifact-row .conversation-nav-artifact-main")];
+      const bounds = buttons.map(button => button.getBoundingClientRect());
+      return {
+        clientHeight: list.clientHeight, scrollHeight: list.scrollHeight,
+        separate: bounds.every((rect, i) => !i || rect.top >= bounds[i - 1].bottom - 0.5),
+      };
     }, compactArtifacts);
+    assert.ok(compactMetrics.separate, "Multiline artifact buttons must not overlap");
     assert.ok(compactMetrics.scrollHeight > compactMetrics.clientHeight,
       "Todo overview artifact list must scroll within its height limit");
     await until((selector) => {
@@ -3596,9 +3602,12 @@ async function run() {
         rowRect.top >= popoverRect.top - 0.5 && rowRect.bottom <= popoverRect.bottom + 0.5 &&
         Boolean(row.querySelector(".conversation-nav-artifact-main")?.getClientRects().length);
     }, compactArtifacts);
-    await click(compactArtifacts + ' > .conversation-nav-artifact-row:nth-child(7) button[data-action="copy-path"]');
+    const seventh = compactArtifacts + " > .conversation-nav-artifact-row:nth-child(7)";
+    cdp.attach("1.3");
+    await clickAtCenter(seventh + ' button[data-action="copy-path"]');
     await until(() => window.todoDetailFixture.clipboard === "/fixture/many-member-17/eta/REPORT.md");
-    await click(compactArtifacts + ' > .conversation-nav-artifact-row:nth-child(7) .conversation-nav-artifact-main', "REPORT.md");
+    await clickAtCenter(seventh + " .conversation-nav-artifact-main");
+    cdp.detach();
     await until(() => [...document.querySelectorAll(".conversation-artifact-preview")]
       .some((preview) => preview.getClientRects().length && preview.innerText.includes("Seventh deliverable")));
     assert.equal(await page(() => window.todoDetailFixture.calls.some((call) =>
