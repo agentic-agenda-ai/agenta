@@ -97,6 +97,7 @@ fn changes_for(
                     pinned: false,
                     created_at: event.created_at,
                     updated_at: event.created_at,
+                    registered_at: None,
                 },
             ));
             Some(())
@@ -258,6 +259,7 @@ pub(super) fn row(
         pinned: false,
         created_at: a.created_at.unwrap_or(a.updated_at),
         updated_at: a.updated_at,
+        registered_at: None,
     }
 }
 
@@ -315,12 +317,18 @@ pub(crate) async fn register_report_links(state: &AppState, session_id: &str, de
     }
 }
 
+// Sort across sessions without changing the wire timestamps used for file previews.
+pub(super) struct RankedArtifact {
+    pub(super) item: ConversationArtifact,
+    rank_at: DateTime<Utc>,
+}
+
 pub(super) fn materialize(
     root: Option<&Path>,
     native: Option<&Path>,
     rows: Vec<IndexedArtifact>,
     legacy: Vec<WorkspaceArtifactReference>,
-) -> Vec<ConversationArtifact> {
+) -> Vec<RankedArtifact> {
     let mut result = Vec::new();
     for entry in rows {
         let found = resolve_artifact(root, native, &entry.path, None, None, Some(entry.source))
@@ -355,22 +363,27 @@ pub(super) fn materialize(
         }
         a.pinned = entry.pinned;
         a.role = entry.role;
-        // Use the live file/sidecar revision for preview invalidation. Ranking
-        // exclusively uses created_at, so editing a file never moves the row.
+        // Mentions and filesystem changes do not count as a new delivery.
         if !a.exists {
             a.updated_at = entry.updated_at;
         }
         a.created_at = Some(entry.created_at);
-        result.push(a);
+        result.push(RankedArtifact {
+            item: a,
+            rank_at: entry.registered_at.unwrap_or(entry.created_at),
+        });
     }
     // Compatibility hints from legacy clients must never undo a rewind or change an indexed role.
     if let Some(root) = root.filter(|_| !legacy.is_empty()) {
         for a in workspace_artifacts(root, legacy) {
             if !result
                 .iter()
-                .any(|old| old.source == a.source && old.path == a.path)
+                .any(|old| old.item.source == a.source && old.item.path == a.path)
             {
-                result.push(a);
+                result.push(RankedArtifact {
+                    rank_at: a.created_at.unwrap_or(a.updated_at),
+                    item: a,
+                });
             }
         }
     }
@@ -381,7 +394,7 @@ pub(super) async fn for_session(
     state: &AppState,
     session: Session,
     legacy: Vec<WorkspaceArtifactReference>,
-) -> Result<Vec<ConversationArtifact>, RpcError> {
+) -> Result<Vec<RankedArtifact>, RpcError> {
     let fresh = catch_up(state, &session.id).await.map_err(internal)?;
     if fresh.todo_id != session.todo_id
         || (fresh.status == SessionStatus::Archived && session.status != SessionStatus::Archived)
@@ -428,25 +441,22 @@ pub(super) async fn for_session(
     .await
     .map_err(internal)?;
     for a in &mut artifacts {
-        a.session_id = Some(session.id.clone());
-        a.session_title = Some(session.title.clone());
+        a.item.session_id = Some(session.id.clone());
+        a.item.session_title = Some(session.title.clone());
     }
     Ok(artifacts)
 }
 
-fn sort(artifacts: &mut [ConversationArtifact]) {
+fn sorted(mut artifacts: Vec<RankedArtifact>) -> Vec<ConversationArtifact> {
     artifacts.sort_by(|a, b| {
-        b.pinned
-            .cmp(&a.pinned)
-            .then(b.role.cmp(&a.role))
-            .then(
-                b.created_at
-                    .unwrap_or(b.updated_at)
-                    .cmp(&a.created_at.unwrap_or(a.updated_at)),
-            )
-            .then(a.path.cmp(&b.path))
-            .then(a.session_id.cmp(&b.session_id))
+        b.item.pinned
+            .cmp(&a.item.pinned)
+            .then(b.item.role.cmp(&a.item.role))
+            .then(b.rank_at.cmp(&a.rank_at))
+            .then_with(|| a.item.path.cmp(&b.item.path))
+            .then_with(|| a.item.session_id.cmp(&b.item.session_id))
     });
+    artifacts.into_iter().map(|a| a.item).collect()
 }
 
 pub(crate) async fn list(
@@ -454,10 +464,9 @@ pub(crate) async fn list(
     params: ListSessionArtifactsParams,
 ) -> Result<Vec<ConversationArtifact>, RpcError> {
     let session = load_session(state, &params.session_id).await?;
-    let mut artifacts =
+    let artifacts =
         for_session(state, session, params.workspace_files.unwrap_or_default()).await?;
-    sort(&mut artifacts);
-    Ok(artifacts)
+    Ok(sorted(artifacts))
 }
 
 pub(crate) async fn list_todo(
@@ -485,12 +494,11 @@ pub(crate) async fn list_todo(
         let name = names.get(&session.agent_id);
         let mut artifacts = for_session(state, session, Vec::new()).await?;
         for a in &mut artifacts {
-            a.agent_name = name.cloned();
+            a.item.agent_name = name.cloned();
         }
         result.extend(artifacts);
     }
-    sort(&mut result);
-    Ok(result)
+    Ok(sorted(result))
 }
 
 pub(crate) async fn pin(state: &AppState, params: PinArtifactParams) -> Result<(), RpcError> {

@@ -13,6 +13,8 @@ pub struct IndexedArtifact {
     pub pinned: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Derived from registration history, independent of file edits and mentions.
+    pub registered_at: Option<DateTime<Utc>>,
 }
 
 pub enum ArtifactChange {
@@ -131,7 +133,8 @@ impl Store {
                         && a.role == ArtifactRole::Deliverable
                     {
                         sqlx::query("INSERT INTO session_artifact_registrations(session_id,seq,path,title,created_at)
-                            VALUES(?,?,?,?,?) ON CONFLICT(session_id,seq,path) DO UPDATE SET title=COALESCE(excluded.title,title)")
+                            VALUES(?,?,?,?,?) ON CONFLICT(session_id,seq,path) DO UPDATE SET
+                            title=COALESCE(excluded.title,title), created_at=MAX(created_at,excluded.created_at)")
                             .bind(id).bind(seq).bind(&a.path).bind(&a.title).bind(a.created_at)
                             .execute(&mut *tx).await?;
                     }
@@ -171,8 +174,19 @@ impl Store {
     }
 
     pub async fn indexed_artifacts(&self, id: &str) -> Result<Vec<IndexedArtifact>> {
-        let rows = sqlx::query("SELECT source,path,title,role,pinned,created_at,updated_at FROM session_artifacts WHERE session_id=?")
-            .bind(id).fetch_all(self.pool()).await?;
+        // Aggregate once per session, including registrations made by older builds.
+        // Never match a native file or a different session sharing the same path.
+        let rows = sqlx::query(
+            "SELECT a.*, r.registered_at FROM session_artifacts a
+             LEFT JOIN (
+                SELECT path, MAX(created_at) AS registered_at
+                FROM session_artifact_registrations WHERE session_id=?1 GROUP BY path
+             ) r ON a.source='workspace' AND a.role='deliverable' AND a.path=r.path
+             WHERE a.session_id=?1",
+        )
+        .bind(id)
+        .fetch_all(self.pool())
+        .await?;
         rows.iter()
             .map(|r| {
                 Ok(IndexedArtifact {
@@ -183,6 +197,7 @@ impl Store {
                     pinned: r.try_get("pinned")?,
                     created_at: r.try_get("created_at")?,
                     updated_at: r.try_get("updated_at")?,
+                    registered_at: r.try_get("registered_at")?,
                 })
             })
             .collect()

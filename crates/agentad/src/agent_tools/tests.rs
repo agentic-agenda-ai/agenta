@@ -135,6 +135,60 @@ async fn main_session_registers_an_existing_workspace_file_as_a_deliverable() {
 }
 
 #[tokio::test]
+async fn reregistered_report_moves_up_in_both_scopes_without_changing_first_seen() {
+    use agenta_protocol::{SessionEvent, SessionEventKind};
+    let state = fixture().await;
+    let (group, lead) = team(&state, "Lead").await;
+    let todo = new_todo(&state, &group, &lead).await;
+    let session = create_session(&state, Some(&todo.id), Some(&group.id), &lead.id).await;
+    let register = |path: &'static str| {
+        crate::conversation_artifacts::register(&state, &session.id, path, None)
+    };
+    let list = || {
+        dispatch(
+            &state,
+            "session.artifacts",
+            Some(json!({"sessionId":session.id})),
+        )
+    };
+    let names = ["REPORT.md", "a.md", "b.md", "c.md", "d.md", "e.md", "f.md"];
+    for name in names {
+        write_report(&session, name);
+        register(name).await.unwrap();
+    }
+    let before = list().await.unwrap();
+    assert_eq!(before[6]["path"], "REPORT.md");
+    // No intervening event: registration upserts at the same sequence must also refresh rank.
+    register("REPORT.md").await.unwrap();
+    write_report(&session, "a.md");
+    let mut mention = SessionEvent::new(&session.id, 0, SessionEventKind::AssistantMessage);
+    mention.text = Some("[a](a.md)".into());
+    state.store.append_event(&mut mention).await.unwrap();
+    let all = dispatch(&state, "todo.artifacts", Some(json!({"todoId":todo.id})))
+        .await
+        .unwrap();
+    for items in [list().await.unwrap(), all] {
+        assert_eq!(items.as_array().unwrap().len(), 7);
+        assert_eq!(items[0]["path"], "REPORT.md");
+        assert_eq!(items[0]["createdAt"], before[6]["createdAt"]);
+        assert_eq!(items[6]["path"], "a.md");
+    }
+    dispatch(
+        &state,
+        "session.pinArtifact",
+        Some(json!({
+            "sessionId":session.id, "source":"workspace", "path":"a.md", "pinned":true
+        })),
+    )
+    .await
+    .unwrap();
+    let pinned = list().await.unwrap();
+    assert_eq!(pinned[0]["path"], "a.md");
+    assert_eq!(pinned[1]["path"], "REPORT.md");
+    cleanup(state).await;
+}
+
+#[tokio::test]
 async fn member_session_can_register_its_own_deliverable() {
     let state = fixture().await;
     let (group, lead) = team(&state, "Lead").await;

@@ -4,7 +4,7 @@ export function artifactKey({ sessionId, source, path }: ConversationArtifact) {
   return JSON.stringify([sessionId ?? "", source, path]);
 }
 
-// Keep the server's first-seen order within each tier. Old daemons return unclassified items.
+// Keep the server's delivery order within each tier. Old daemons return unclassified items.
 export function artifactGroups(items: readonly ConversationArtifact[]) {
   const primary: ConversationArtifact[] = [];
   const references: ConversationArtifact[] = [];

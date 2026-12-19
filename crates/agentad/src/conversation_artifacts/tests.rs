@@ -302,7 +302,7 @@ fn antigravity_reports_are_user_facing_and_bound_to_the_native_session() {
     let mut saved = registry::row(&artifacts[0], agenta_protocol::ArtifactRole::Deliverable, None);
     saved.updated_at = at(1);
     let latest = registry::materialize(None, Some(&root), vec![saved], vec![]);
-    assert_eq!(latest[0].updated_at, artifacts[0].updated_at);
+    assert_eq!(latest[0].item.updated_at, artifacts[0].updated_at);
     let workspace = fixture.0.join("work");
     fixture.write("work/first_report.md", "# Workspace copy");
     let resolve_link =
