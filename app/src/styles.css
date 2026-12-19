@@ -4477,29 +4477,26 @@ label.field-label {
   white-space: pre-wrap;
 }
 
-/* Keep in sync with the rendered .environment-bar height in theme.css. */
-.environment-frame:has(.environment-bar) {
-  --environment-bar-height: 40px;
-}
-
 .toasts {
   position: fixed;
   top: calc(var(--environment-bar-height, 0px) + 10px);
   right: 14px;
   display: flex;
   flex-direction: column;
+  align-items: flex-end;
   gap: 8px;
   z-index: 100;
   max-width: min(420px, calc(100vw - 28px));
-  max-height: calc(100dvh - var(--environment-bar-height, 0px) - 28px);
-  overflow-y: auto;
-  overscroll-behavior: contain;
   pointer-events: none;
-  scrollbar-width: thin;
 }
 
 .toast {
   flex: none;
+  max-width: 100%;
+  max-height: calc(100dvh - var(--environment-bar-height, 0px) - 28px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
   background: var(--panel-3);
   border: 1px solid var(--border-strong);
   border-left: 3px solid var(--accent);
@@ -5796,6 +5793,7 @@ label.field-label {
 }
 
 .environment-frame {
+  --environment-bar-height: 40px;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -5806,7 +5804,7 @@ label.field-label {
   flex: none;
   align-items: center;
   gap: 10px;
-  min-height: 42px;
+  min-height: var(--environment-bar-height, 40px);
   padding: 4px 14px;
   background: var(--panel-2);
   border-bottom: 1px solid var(--border);

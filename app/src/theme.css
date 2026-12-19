@@ -168,7 +168,7 @@
 
 /* ------------------------------------------------------------------ title bar */
 .environment-bar {
-  min-height: 40px;
+  min-height: var(--environment-bar-height, 40px);
   background: var(--bg-deep);
   border-bottom-color: var(--hairline);
 }

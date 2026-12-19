@@ -108,6 +108,7 @@ function installFixture() {
             runtime.loggedIn = authStatus === "authenticated";
             emit({ type: "runtimes", runtimes: [runtime] });
           };
+          window.agendaFixture.toast = (level, message) => emit({ type: "toast", level, message });
           window.agendaFixture.addTodo = (id, title, fields) => {
             const item = todo(id, title, fields);
             todos.push(item);
@@ -942,7 +943,50 @@ async function run() {
     const openSections = await page(() => [...document.querySelectorAll("[data-activity-panel][class='work-activity-section']")]
       .map((section) => section.dataset.activityPanel).sort());
     assert.deepEqual(openSections, ["followup", "results", "running"], "All three activity sections render inside the unified popup");
+    await page(() => { window.agendaFixture.toast("info", "信息提示"); window.agendaFixture.toast("success", "操作成功"); window.agendaFixture.toast("error", "会话运行时仍在运行，请先归档会话"); });
+    await waitFor(".toast.error");
+    const toasts = await page(() => {
+      const rect = (el) => el.getBoundingClientRect();
+      const stack = document.querySelector(".toasts");
+      const boxes = [...document.querySelectorAll(".toast")].map(rect);
+      const popup = rect(document.querySelector('[data-activity-panel="all"]'));
+      const bell = rect(document.querySelector(".work-activity-trigger"));
+      const overlap = boxes.map((b) => ({ l: Math.max(popup.left, b.left), r: Math.min(popup.right, b.right),
+        t: Math.max(popup.top, b.top), b: Math.min(popup.bottom, b.bottom) })).find((b) => b.r > b.l && b.b > b.t);
+      const hit = overlap ? document.elementFromPoint((overlap.l + overlap.r) / 2, (overlap.t + overlap.b) / 2) : null;
+      return { width: innerWidth, barBottom: rect(document.querySelector(".environment-bar")).bottom, stackTop: rect(stack).top,
+        bellBottom: bell.bottom, bellHit: Boolean(document.elementFromPoint(bell.left + bell.width / 2, bell.top + bell.height / 2)?.closest(".work-activity-trigger")),
+        rights: boxes.map((b) => b.right), widths: boxes.map((b) => b.width),
+        stackOverflow: getComputedStyle(stack).overflowY, toastOverflow: getComputedStyle(document.querySelector(".toast")).overflowY,
+        stackEvents: getComputedStyle(stack).pointerEvents, toastEvents: getComputedStyle(document.querySelector(".toast")).pointerEvents,
+        popupAbove: Number(getComputedStyle(document.querySelector('[data-slot="menu-positioner"]')).zIndex) > Number(getComputedStyle(stack).zIndex),
+        overlapHitPopup: Boolean(overlap) && Boolean(hit?.closest('[data-activity-panel="all"]')) };
+    });
+    assert.ok(toasts.stackTop >= toasts.barBottom + 6 && toasts.bellBottom <= toasts.stackTop && toasts.bellHit &&
+      toasts.popupAbove && toasts.overlapHitPopup, "Toasts sit below the titlebar without covering the bell or notification popup");
+    assert.ok(toasts.rights.every((r) => Math.abs(r - (toasts.width - 14)) <= 2) && new Set(toasts.rights.map(Math.round)).size === 1 &&
+      new Set(toasts.widths.map(Math.round)).size > 1, "Multiple toasts keep individual widths and right alignment");
+    assert.ok(toasts.stackOverflow === "visible" && toasts.toastOverflow === "auto" && toasts.stackEvents === "none" && toasts.toastEvents === "auto",
+      "Toasts scroll internally without clipping shadows or stealing container clicks");
+    await click(".toast.error");
+    assert.equal(await exists(".toast.error"), false, "Clicking a toast dismisses it");
+    await page(() => { for (const toast of [...document.querySelectorAll(".toast")]) toast.click(); });
     await click(activityTrigger);
+    window.setContentSize(400, 480);
+    await settled();
+    await page(() => window.agendaFixture.toast("error", "会话运行时仍在运行，请先归档会话。" + "长文本提示".repeat(300)));
+    await waitFor(".toast.error");
+    const narrow = await page(() => {
+      const toast = document.querySelector(".toast.error");
+      const box = toast.getBoundingClientRect();
+      return [innerWidth, innerHeight, box.top, box.left, box.right, box.bottom,
+        toast.scrollHeight > toast.clientHeight, toast.scrollWidth <= toast.clientWidth + 1];
+    });
+    assert.ok(narrow[2] >= 40 && narrow[3] >= 0 && narrow[4] <= narrow[0] - 8 && narrow[5] <= narrow[1] - 8 && narrow[6] && narrow[7],
+      "Long toast wraps and scrolls inside the narrow viewport");
+    await click(".toast.error");
+    window.setContentSize(1200, 780);
+    await settled();
     assert.deepEqual(await sidebarSignals("全部 Todo"), [], "全部 Todo omits duplicate sidebar markers");
     for (const label of ["个人待办", "Agenda group", "对话"]) {
       assert.deepEqual(await sidebarSignals(label), ["results", "running"], `${label} shows both independent markers`);
