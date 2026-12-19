@@ -154,7 +154,8 @@ function installFixture() {
     ["eta", "many-member-17", "REPORT.md"],
   ].map(([dir, sessionId, title]) => ({
     sessionId, agentName: "Author " + dir,
-    source: "workspace", format: "markdown", path: dir + "/" + title, title,
+    source: "workspace", format: "markdown", path: dir + "/" + title,
+    title: dir === "eta" ? "交付报告（修正版）" : title,
     role: "produced", exists: true, pinned: false, updatedAt: at,
   }));
   const snapshot = {
@@ -3412,8 +3413,8 @@ async function run() {
     await openNavigator();
     await until(() => [...document.querySelectorAll(
       ".conversation-navigator:popover-open .conversation-nav-artifact-main",
-    )].some((button) => button.getClientRects().length && button.textContent.includes("Member 15 report")));
-    await click(".conversation-navigator:popover-open .conversation-nav-artifact-main", "Member 15 report");
+    )].some((button) => button.getClientRects().length && button.querySelector("strong")?.textContent === "member-15.md"));
+    await click(".conversation-navigator:popover-open .conversation-nav-artifact-main", "member-15.md");
     await until(() => {
       const preview = document.querySelector(".conversation-artifact-preview");
       return Boolean(preview?.getClientRects().length && preview.innerText.includes("Member 15 report"));
@@ -3431,6 +3432,7 @@ async function run() {
       const tab = [...document.querySelectorAll(selector)].find((entry) => entry.getClientRects().length);
       const key = tab?.querySelector('button[role="tab"]')?.getAttribute("data-tab-key") ?? "";
       return Boolean(tab?.hasAttribute("data-active") &&
+        tab.querySelector(".conversation-tab-label")?.textContent === "member-15.md" &&
         key.includes("many-member-15") && key.includes("reports/member-15.md"));
     }, artifactTabSelector);
     await activeMemberArtifact();
@@ -3525,6 +3527,8 @@ async function run() {
     await click(panel + " .artifact-scope button", "本 Todo 全部");
     await shows(panel + " .artifact-dir", "alpha");
     await shows(panel, "beta");
+    await shows(panel + ' button[title="eta/REPORT.md"] strong', "REPORT.md");
+    await shows(panel + ' button[title="eta/REPORT.md"] small', "交付报告（修正版）");
     assert.equal(await page(() => document.querySelector(".conversation-artifact-index details").open), false);
     await click(panel + " li:first-child .artifact-pin");
     await until(() => Boolean(document.querySelector('.conversation-artifact-index .artifact-pin[aria-pressed="true"]')));

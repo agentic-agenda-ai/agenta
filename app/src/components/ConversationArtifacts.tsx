@@ -45,7 +45,7 @@ import { copyTextWithFeedback } from "../lib/clipboard";
 import { cn } from "../lib/cn";
 import { interfaceLanguage, usePreferences } from "../lib/preferences";
 import { appleShortcuts, matchesShortcut, shortcutAria, shortcutLabel } from "../lib/shortcuts";
-import { artifactKey, artifactLabel, disambiguateArtifactLabels } from "../lib/conversation-artifacts";
+import { artifactFileName, artifactKey, artifactLabel, disambiguateArtifactLabels } from "../lib/conversation-artifacts";
 import { useArtifactRegistry } from "./useArtifactRegistry";
 import { ArtifactRegistryList } from "./ArtifactRegistryList";
 import { assignmentOrigin } from "../lib/teamTasks";
@@ -1645,6 +1645,7 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
             <div className="conversation-reader-tabs" role="group" aria-label={t("已打开的产物")}>
               {current?.tabs.map((artifact) => {
                 const key = artifactKey(artifact);
+                const label = artifactLabel(artifact, hints);
                 return (
                   <div
                     className="conversation-reader-tab"
@@ -1653,15 +1654,15 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
                   >
                     <button
                       type="button"
-                      title={artifact.title}
+                      title={label}
                       aria-pressed={key === activeArtifact}
                       onClick={() => updateReader((state) => ({ ...state, active: key }))}
                     >
-                      {artifactLabel(artifact, hints)}
+                      {label}
                     </button>
                     <button
                       type="button"
-                      aria-label={t("关闭产物 {0}", artifact.title)}
+                      aria-label={t("关闭产物 {0}", label)}
                       onClick={() => closeTab(key)}
                     >
                       ×
@@ -1873,7 +1874,7 @@ export function ArtifactPreview({
   }
 
   return (
-    <article className="conversation-artifact-preview" data-html={html || undefined} aria-label={artifact.title}>
+    <article className="conversation-artifact-preview" data-html={html || undefined} aria-label={artifactFileName(artifact)}>
       <header>
         <div className="conversation-artifact-meta">
           <button
@@ -1943,7 +1944,7 @@ export function ArtifactPreview({
           aria-busy={!streamedImage && !preview && !error && connection === "online"}
         >
           {html && preview && !sourceOnly ? (
-            <HtmlArtifactFrame key={JSON.stringify([sessionId, framePath, endpoint?.port])} path={framePath} sessionId={sessionId} content={preview.content} title={artifact.title} visible={active && showPage} />
+            <HtmlArtifactFrame key={JSON.stringify([sessionId, framePath, endpoint?.port])} path={framePath} sessionId={sessionId} content={preview.content} title={artifactFileName(artifact)} visible={active && showPage} />
           ) : null}
           {html && !showPage && preview?.truncated ? (
             <p role="status">{t("HTML 文件过大，仅显示部分源码。")}</p>

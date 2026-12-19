@@ -1,5 +1,5 @@
 import { CopyIcon, PinIcon, PinOffIcon } from "lucide-react";
-import { artifactGroups, artifactKey, disambiguateArtifactLabels } from "../lib/conversation-artifacts";
+import { artifactFileName, artifactGroups, artifactKey, disambiguateArtifactLabels } from "../lib/conversation-artifacts";
 import { runtimeLabel } from "../lib/format";
 import { t } from "../lib/i18n";
 import type { ConversationArtifact, Session } from "../protocol";
@@ -30,6 +30,8 @@ export function ArtifactRegistryList({ registry, sessions, compact, onOpen, onCo
   const entries = new Map(sessions.map(s => [s.id, s]));
   function renderRow(item: ConversationArtifact) {
     const key = artifactKey(item);
+    const name = artifactFileName(item);
+    const description = item.title !== name ? item.title : undefined;
     const hint = hints.get(key);
     const id = item.sessionId;
     const session = id ? entries.get(id) : undefined;
@@ -43,11 +45,12 @@ export function ArtifactRegistryList({ registry, sessions, compact, onOpen, onCo
           title={item.path} disabled={missing || !id} onClick={() => onOpen(item)}>
           <ArtifactFileIcon artifact={item} className="conversation-nav-icon" size={compact ? 15 : 16} />
           <span className="artifact-row-text">
-            <strong>{item.title}</strong>
+            <strong title={compact ? description : undefined}>{name}</strong>
+            {!compact && description && <small title={description}>{description}</small>}
             {hint && <small className="artifact-dir" title={hint}>{hint}</small>}
             {owner && <small title={owner}>{owner}</small>}
             {missing ? <small className="artifact-missing">{t("文件已移动或删除")}</small>
-              : !compact && !hint ? <small>{item.path}</small> : null}
+              : !compact && !hint && item.path !== name ? <small>{item.path}</small> : null}
           </span>
         </button>
         <ArtifactPin item={item} pin={pin} />

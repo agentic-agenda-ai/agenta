@@ -1,5 +1,5 @@
 import { shortcutAria, shortcutLabel } from "../../lib/shortcuts";
-import { artifactKey, artifactLabel, disambiguateArtifactLabels } from "../../lib/conversation-artifacts";
+import { artifactFileName, artifactKey, artifactLabel, disambiguateArtifactLabels } from "../../lib/conversation-artifacts";
 import {
   CircleCheckIcon,
   CircleXIcon,
@@ -372,7 +372,7 @@ export function ChatTabStrip({
                       }
                     }}
                   >
-                    <span className="conversation-tab-label">{tab.kind === "artifact" ? tab.artifact.title : label}</span>
+                    <span className="conversation-tab-label">{tab.kind === "artifact" ? artifactFileName(tab.artifact) : label}</span>
                     {hint && <small className="artifact-tab-hint">
                       {hint.length <= 24 ? hint : hint.slice(0, 11) + "…" + hint.slice(-12)}
                     </small>}

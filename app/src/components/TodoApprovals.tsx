@@ -5,6 +5,7 @@ import {
 } from "lucide-react";
 import type { AssignmentReceipt, ChiefReview, ConversationArtifact, PendingAction, ResolveActionParams, Session, Todo } from "../protocol";
 import { useApp } from "../state";
+import { artifactFileName } from "../lib/conversation-artifacts";
 import { useConversationDraft } from "../lib/conversation-drafts";
 import { dateTime } from "../lib/format";
 import { t } from "../lib/i18n";
@@ -255,7 +256,7 @@ function ReviewDetails({ action, session, sessions, currentCriteria, onOpenLink,
         </dl>
       </details>
       {artifact && session ? (
-        <Modal title={artifact.title} width={800} onClose={() => setArtifact(undefined)} returnFocus={fileLink}>
+        <Modal title={artifactFileName(artifact)} width={800} onClose={() => setArtifact(undefined)} returnFocus={fileLink}>
           <ArtifactPreview artifact={artifact} sessionId={session.id} active />
         </Modal>
       ) : null}
