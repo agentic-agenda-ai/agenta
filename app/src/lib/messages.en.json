@@ -2012,6 +2012,8 @@
   "已置顶": "Pinned",
   "会话名称不能为空或超过 120 个字符": "Enter a conversation name of 1–120 characters.",
   "会话正在运行，请确认后再归档": "Confirm before archiving a running conversation.",
+  "会话仍在处理消息，请稍后重试": "The conversation is still processing messages. Try again shortly.",
+  "请先回答会话中的问题": "Answer the pending question in this conversation first.",
   "任务 {0}/{1}": "Tasks {0}/{1}",
   "命令 {0} 条": "Commands {0}",
   "已运行 {0} 条命令": "Commands run · {0}",

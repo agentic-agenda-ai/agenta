@@ -365,6 +365,44 @@ async fn copy_uses_committed_visible_history_and_keeps_attachment_lineage() {
 }
 
 #[tokio::test]
+async fn delete_releases_a_connected_idle_session_only_after_commit() {
+    let (state, events) = fixture_with_events().await;
+    let event_task = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let source = temporary_session(&state).await;
+    let id = &source.id;
+    wait_for_input(&mut updates, id).await;
+    sqlx::query(
+        "CREATE TRIGGER reject_delete BEFORE DELETE ON session_events
+         BEGIN SELECT RAISE(ABORT, 'fixture failure'); END",
+    )
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+    let params = json!({"sessionId": id});
+    let err = dispatch(&state, "session.delete", Some(params.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, -32000);
+    assert!(state.runtime_manager.is_running(id).await);
+    sqlx::query("DROP TRIGGER reject_delete")
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+
+    call::<Value>(&state, "session.send", json!({"sessionId": id, "text": "?"})).await;
+    wait_for_input(&mut updates, id).await;
+    assert!(state.runtime_manager.is_running(id).await);
+    assert!(state.store.event_count(id).await.unwrap() > 0);
+    call::<Value>(&state, "session.delete", params).await;
+    assert!(!state.runtime_manager.is_running(id).await);
+    assert!(state.store.get_session(id).await.unwrap().is_none());
+    assert_eq!(state.store.event_count(id).await.unwrap(), 0);
+    event_task.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
 async fn restore_stays_stopped_and_deletion_preserves_files_and_self_contained_forks() {
     let state = fixture().await;
     let mut source = temporary_session(&state).await;
@@ -383,7 +421,8 @@ async fn restore_stays_stopped_and_deletion_preserves_files_and_self_contained_f
     )
     .await;
 
-    delete_error(&state, &source, "请先归档会话").await;
+    // This fixture has no event consumer. Persisted status alone cannot prove idleness.
+    delete_error(&state, &source, "仍在处理消息").await;
     let archived: Session = call(&state, "session.archive", json!({"sessionId": source.id})).await;
     assert_eq!(archived.status, SessionStatus::Archived);
     let active: Vec<Session> = call(&state, "session.list", json!({})).await;

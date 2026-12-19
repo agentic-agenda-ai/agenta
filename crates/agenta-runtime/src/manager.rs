@@ -1081,6 +1081,16 @@ impl RuntimeManager {
             .unwrap_or(false)
     }
 
+    /// A provider can stay connected between turns. The caller holds the
+    /// session update lock through the checked delete and handle retirement.
+    pub async fn idle_or_stopped(&self, session_id: &str) -> bool {
+        self.sessions
+            .read()
+            .await
+            .get(session_id)
+            .is_none_or(|h| h.join.is_finished() || h.events.idle())
+    }
+
     pub async fn is_ready(&self, session_id: &str) -> bool {
         let sessions = self.sessions.read().await;
         sessions

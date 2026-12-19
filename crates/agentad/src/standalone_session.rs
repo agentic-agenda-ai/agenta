@@ -181,10 +181,13 @@ pub(crate) async fn delete(state: &AppState, id: &str) -> Result<(), RpcError> {
     if state.runtime_manager.has_pending_approval(id).await {
         return Err(conflict("请先处理会话的待审批请求"));
     }
-    if state.runtime_manager.is_running(id).await {
-        return Err(conflict("会话运行时仍在运行，请先归档会话"));
+    if state.runtime_manager.awaits_user_input(id).await {
+        return Err(conflict("请先回答会话中的问题"));
     }
     conversation_queue::ensure_no_delivery(state, id).await?;
+    if !state.runtime_manager.idle_or_stopped(id).await {
+        return Err(conflict("会话仍在处理消息，请稍后重试"));
+    }
     state
         .store
         .delete_session_checked(id)
@@ -196,7 +199,7 @@ pub(crate) async fn delete(state: &AppState, id: &str) -> Result<(), RpcError> {
                 internal(error)
             }
         })?;
-    // Even a finished handle may have events waiting on session_updates.
+    // Keep the idle runtime usable if the store rejects deletion.
     state
         .runtime_manager
         .stop_for_history(id)

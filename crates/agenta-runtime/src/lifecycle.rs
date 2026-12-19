@@ -51,6 +51,18 @@ struct Activity {
     running_commands: HashSet<String>,
 }
 
+impl Activity {
+    fn idle(&self) -> bool {
+        !self.retired
+            && !self.preparing
+            && !self.queued_send
+            && !self.approval
+            && self.questions == 0
+            && self.accepts_input
+            && self.applied == self.emitted
+    }
+}
+
 /// Local delivery envelope. Neither process identity nor admission sequence is
 /// part of the persisted or public SessionEvent.
 pub struct RuntimeEvent {
@@ -642,6 +654,10 @@ impl RuntimeEvents {
         !a.retired && !a.preparing && !a.queued_send && a.applied == a.emitted
     }
 
+    pub(crate) fn idle(&self) -> bool {
+        self.activity.lock().unwrap().idle()
+    }
+
     pub(crate) fn completed_turn(&self) -> bool {
         self.activity.lock().unwrap().completed_turn
     }
@@ -688,14 +704,7 @@ impl RuntimeEvents {
     /// watchdog has stopped waiting, leave the process available.
     pub(crate) fn hibernate(&self, reply: oneshot::Sender<()>) -> bool {
         let mut a = self.activity.lock().unwrap();
-        if a.retired
-            || a.preparing
-            || a.queued_send
-            || a.approval
-            || a.questions != 0
-            || !a.accepts_input
-            || a.applied != a.emitted
-        {
+        if !a.idle() {
             return false;
         }
         if reply.send(()).is_err() {
@@ -798,6 +807,28 @@ mod tests {
         running.data = Some(serde_json::json!({"turnId": turn_id}));
         send(events, receiver, running);
         events.quiet_turn().expect("turn should be quiet")
+    }
+
+    #[test]
+    fn idle_requires_applied_events_and_no_interaction_or_admitted_send() {
+        let (events, mut receiver) = test_channel();
+        events.send(status(SessionStatus::WaitingInput));
+        assert!(!events.idle());
+        receiver.try_recv().unwrap();
+        assert!(events.idle());
+        assert!(events.reserve_send());
+        assert!(!events.idle());
+        events.begin_send();
+        assert!(!events.idle());
+        send(&events, &mut receiver, status(SessionStatus::WaitingInput));
+        let mut question = plain(SessionEventKind::QuestionRequested);
+        question.data = Some(serde_json::json!({"requestId": "q", "questions": []}));
+        send(&events, &mut receiver, question);
+        assert!(!events.idle());
+        let mut answer = plain(SessionEventKind::QuestionResolved);
+        answer.data = Some(serde_json::json!({"requestId": "q", "outcome": "answered"}));
+        send(&events, &mut receiver, answer);
+        assert!(events.idle());
     }
 
     #[test]
