@@ -222,6 +222,7 @@ function installFixture() {
           return reply(copy);
         }
         case "session.delete":
+          if (fixture.deleteBlocked) return emit({ error: { code: -32009, message: "会话仍在处理消息，请稍后重试" } });
           snapshot.sessions = snapshot.sessions.filter((entry) => entry.id !== params.sessionId);
           return reply({ ok: true });
         case "session.promoteProject": {
@@ -1071,9 +1072,16 @@ async function run() {
     await click(menu, "删除会话");
     await shows(`${dialog} h2`, "删除会话");
     assert.deepEqual(await calls("session.delete"), []);
+    await page(() => { window.fixture.deleteBlocked = true; });
+    await click(`${dialog} button[type="submit"]`, "删除会话");
+    await shows(".toast.error", "会话仍在处理消息");
+    await shows(copyRow, copyTitle);
+    await page(() => { window.fixture.deleteBlocked = false; });
     await click(`${dialog} button[type="submit"]`, "删除会话");
     await absent(copyRow);
-    assert.deepEqual(await calls("session.delete"), [{ sessionId: "copy" }]);
+    await shows(".toast.success", "已删除会话");
+    assert.deepEqual(await calls("session.delete"), [{ sessionId: "copy" }, { sessionId: "copy" }]);
+    assert.deepEqual(await calls("session.archive"), [{ sessionId: "standalone", stopActive: false }]);
 
     await openMenu(chatRow);
     await click(menu, "转为项目");
