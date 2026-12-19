@@ -410,6 +410,15 @@ pub async fn run(
 }
 
 fn fake_chief_review_reply(prompt: &str) -> &'static str {
+    if prompt.contains("[FAKE_CHIEF_PASS_CONFLICT]") {
+        return r#"{"verdict":"pass","checks":[{"criterion":"编译","passed":true,"note":"成功"},{"criterion":"回归测试","passed":false,"note":"有一条失败"}]}"#;
+    }
+    if prompt.contains("[FAKE_CHIEF_REJECT_CONFLICT]") {
+        return r#"{"verdict":"reject","checks":[{"criterion":"回归测试","passed":true,"note":"全部通过"}],"feedback":"请返工"}"#;
+    }
+    if prompt.contains("[FAKE_CHIEF_NO_CHECKS]") {
+        return r#"{"verdict":"pass"}"#;
+    }
     if prompt.contains("[FAKE_CHIEF_INVALID_JSON]") {
         return "无法解析的纯文本输出";
     }

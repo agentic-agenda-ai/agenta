@@ -20,6 +20,7 @@ const REVIEW_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_PROMPT_DIFF_CHARS: usize = 4000;
 const MAX_RECEIPT_CHARS: usize = 4000;
 const MAX_CRITERIA_CHARS: usize = 2000;
+const MAX_CHECKS: usize = 12;
 const MAX_SUMMARY_CHARS: usize = 1000;
 const MAX_FEEDBACK_CHARS: usize = 2000;
 
@@ -172,6 +173,10 @@ async fn prepare_locked(
     };
     if action.status != PendingActionStatus::Pending
         || !matches!(action.action, ApprovalAction::TodoComplete)
+        // A replayed queue event must not re-review a pending human decision.
+        || action.chief_review.as_ref().is_some_and(|review| {
+            !matches!(review.status, ChiefReviewStatus::Pending | ChiefReviewStatus::Running)
+        })
     {
         return Ok(None);
     }
@@ -199,6 +204,17 @@ async fn prepare_locked(
         return Ok(None);
     }
 
+    // Never let a partial list of requirements decide whether to send work back.
+    let length = todo.done_when.trim().chars().count();
+    if length > MAX_CRITERIA_CHARS {
+        review.status = ChiefReviewStatus::Failed;
+        review.summary = format!(
+            "完成标准共 {length} 个字符，超过自动初审上限 {MAX_CRITERIA_CHARS} 个字符。请查看完整标准并人工验收。"
+        );
+        save_for_user_locked(state, &action.id, &mut review).await?;
+        return Ok(None);
+    }
+
     let chief_agent = if review.agent_id.is_empty() {
         None
     } else {
@@ -214,17 +230,7 @@ async fn prepare_locked(
     let Some(chief_agent) = chief_agent else {
         review.status = ChiefReviewStatus::Failed;
         review.summary = "未找到可用的默认总管 Agent，已转交人工确认。".to_string();
-        review.updated_at = Utc::now();
-        if let Some((updated_action, updated_todo)) =
-            actions::set_chief_review(&state.store, &action.id, &review, true, Utc::now()).await?
-        {
-            state.broadcast(ServerEvent::PendingActionUpserted {
-                action: updated_action,
-            });
-            if let Some(todo) = updated_todo {
-                state.broadcast(ServerEvent::TodoUpserted { todo });
-            }
-        }
+        save_for_user_locked(state, &action.id, &mut review).await?;
         return Ok(None);
     };
 
@@ -272,7 +278,12 @@ async fn finish_locked(
         notify_background(state, &payload.todo_id);
         return Ok(());
     };
-    if action.status != PendingActionStatus::Pending || !todo.status.is_open() {
+    if action.status != PendingActionStatus::Pending
+        || !todo.status.is_open()
+        || !action.chief_review.as_ref().is_some_and(|current| {
+            current.status == ChiefReviewStatus::Running && current.updated_at == review.updated_at
+        })
+    {
         routines::finish(&state.store, event, None, false).await?;
         notify_background(state, &payload.todo_id);
         return Ok(());
@@ -284,55 +295,42 @@ async fn finish_locked(
         return Ok(());
     }
 
-    let now = Utc::now();
     match outcome {
         Ok(verdict) => {
             review.summary = verdict.summary;
             review.checks = verdict.checks;
-            review.updated_at = now;
-            if verdict.passed {
-                review.status = ChiefReviewStatus::Passed;
-                if let Some((updated_action, updated_todo)) =
-                    actions::set_chief_review(&state.store, &action.id, &review, true, now).await?
-                {
-                    state.broadcast(ServerEvent::PendingActionUpserted {
-                        action: updated_action,
-                    });
-                    if let Some(todo) = updated_todo {
-                        state.broadcast(ServerEvent::TodoUpserted { todo });
+            match verdict.decision {
+                Decision::Pass => review.status = ChiefReviewStatus::Passed,
+                Decision::Manual => review.status = ChiefReviewStatus::Failed,
+                Decision::Reject if review.round >= review.max_rounds => {
+                    review.status = ChiefReviewStatus::Escalated;
+                    if review.summary.is_empty() {
+                        review.summary = verdict.feedback;
                     }
                 }
-            } else if review.round < review.max_rounds {
-                review.status = ChiefReviewStatus::Rejected;
-                let feedback = if verdict.feedback.is_empty() {
-                    review.summary.clone()
-                } else {
-                    verdict.feedback
-                };
-                if let Some(resolution) =
-                    actions::reject_by_chief(&state.store, &action.id, &review, &feedback, now)
-                        .await?
-                {
-                    if let Some(todo) = resolution.todo {
-                        state.broadcast(ServerEvent::TodoUpserted { todo });
-                    }
-                    state.broadcast(ServerEvent::PendingActionUpserted {
-                        action: resolution.action,
-                    });
-                }
-            } else {
-                review.status = ChiefReviewStatus::Escalated;
-                if review.summary.is_empty() {
-                    review.summary = verdict.feedback;
-                }
-                if let Some((updated_action, updated_todo)) =
-                    actions::set_chief_review(&state.store, &action.id, &review, true, now).await?
-                {
-                    state.broadcast(ServerEvent::PendingActionUpserted {
-                        action: updated_action,
-                    });
-                    if let Some(todo) = updated_todo {
-                        state.broadcast(ServerEvent::TodoUpserted { todo });
+                Decision::Reject => {
+                    review.status = ChiefReviewStatus::Rejected;
+                    review.updated_at = Utc::now();
+                    let feedback = if verdict.feedback.is_empty() {
+                        &review.summary
+                    } else {
+                        &verdict.feedback
+                    };
+                    if let Some(resolution) = actions::reject_by_chief(
+                        &state.store,
+                        &action.id,
+                        &review,
+                        feedback,
+                        review.updated_at,
+                    )
+                    .await?
+                    {
+                        if let Some(todo) = resolution.todo {
+                            state.broadcast(ServerEvent::TodoUpserted { todo });
+                        }
+                        state.broadcast(ServerEvent::PendingActionUpserted {
+                            action: resolution.action,
+                        });
                     }
                 }
             }
@@ -340,19 +338,11 @@ async fn finish_locked(
         Err(message) => {
             review.status = ChiefReviewStatus::Failed;
             review.summary = truncate_chars(&message, MAX_SUMMARY_CHARS);
-            review.checks = Vec::new();
-            review.updated_at = now;
-            if let Some((updated_action, updated_todo)) =
-                actions::set_chief_review(&state.store, &action.id, &review, true, now).await?
-            {
-                state.broadcast(ServerEvent::PendingActionUpserted {
-                    action: updated_action,
-                });
-                if let Some(todo) = updated_todo {
-                    state.broadcast(ServerEvent::TodoUpserted { todo });
-                }
-            }
+            review.checks.clear();
         }
+    }
+    if review.status != ChiefReviewStatus::Rejected {
+        save_for_user_locked(state, &action.id, &mut review).await?;
     }
 
     routines::finish(&state.store, event, None, false).await?;
@@ -367,10 +357,18 @@ async fn escalate_drift_locked(
 ) -> Result<()> {
     review.status = ChiefReviewStatus::Failed;
     review.summary = "完成标准在初审期间已变更，已转交人工确认。".to_string();
-    review.checks = Vec::new();
+    review.checks.clear();
+    save_for_user_locked(state, action_id, review).await
+}
+
+async fn save_for_user_locked(
+    state: &AppState,
+    action_id: &str,
+    review: &mut ChiefReview,
+) -> Result<()> {
     review.updated_at = Utc::now();
     if let Some((updated_action, updated_todo)) =
-        actions::set_chief_review(&state.store, action_id, review, true, Utc::now()).await?
+        actions::set_chief_review(&state.store, action_id, review, true, review.updated_at).await?
     {
         state.broadcast(ServerEvent::PendingActionUpserted {
             action: updated_action,
@@ -539,7 +537,7 @@ fn build_review_prompt(
         prompt.push('\n');
     }
     prompt.push_str("\n完成标准（Done When）：\n");
-    prompt.push_str(&truncate_chars(todo.done_when.trim(), MAX_CRITERIA_CHARS));
+    prompt.push_str(todo.done_when.trim());
     prompt.push_str("\n\n验收申请标题：\n");
     prompt.push_str(action.title.trim());
     prompt.push_str("\n\n执行 Agent 交付说明与证据：\n");
@@ -577,6 +575,11 @@ fn build_review_prompt(
         prompt.push_str(evidence);
         prompt.push('\n');
     }
+    prompt.push_str(&format!(
+        "\n请逐项覆盖完整标准，给出 1 至 {MAX_CHECKS} 条检查，每条都要有非空标准和依据。\
+         如无法在上限内完整覆盖，请返回空清单转人工，勿省略要求。\
+         全部通过时判 pass，有失败项时判 reject。\n"
+    ));
     prompt.push_str(
         "\n请只输出严格合法的 JSON（不要输出 JSON 以外的解释文字），格式如下：\n\
          {\n  \
@@ -597,21 +600,20 @@ struct RawVerdict {
     #[serde(default)]
     summary: String,
     #[serde(default)]
-    checks: Vec<RawCheck>,
+    checks: serde_json::Value,
     #[serde(default)]
     feedback: String,
 }
 
-#[derive(Deserialize)]
-struct RawCheck {
-    criterion: String,
-    passed: bool,
-    #[serde(default)]
-    note: Option<String>,
+#[derive(Debug, PartialEq, Eq)]
+enum Decision {
+    Pass,
+    Reject,
+    Manual,
 }
 
 struct ParsedVerdict {
-    passed: bool,
+    decision: Decision,
     summary: String,
     checks: Vec<ChiefReviewCheck>,
     feedback: String,
@@ -637,28 +639,108 @@ fn parse_verdict(raw: &str) -> Result<ParsedVerdict> {
         "reject" | "rejected" | "fail" | "failed" => false,
         other => anyhow::bail!("未知的初审 verdict: {other}"),
     };
-    let checks = decoded
-        .checks
+    Ok(validate_checks(decoded, passed))
+}
+
+fn validate_checks(decoded: RawVerdict, passed: bool) -> ParsedVerdict {
+    // Validate before filtering or shortening anything for display. A malformed
+    // sibling must not erase an identifiable failure or trigger a worker callback.
+    let mut reasons = Vec::new();
+    let raw_checks = match &decoded.checks {
+        serde_json::Value::Array(items) if !items.is_empty() => items.as_slice(),
+        value => {
+            reasons.push(
+                match value {
+                    serde_json::Value::Null => "缺少检查清单",
+                    serde_json::Value::Array(_) => "检查清单为空",
+                    _ => "检查清单必须是数组",
+                }
+                .to_string(),
+            );
+            &[]
+        }
+    };
+    let overflow = raw_checks.len() > MAX_CHECKS;
+    if overflow {
+        reasons.push(format!(
+            "检查清单共 {} 项，超过展示上限 {MAX_CHECKS} 项",
+            raw_checks.len()
+        ));
+    }
+    let mut incomplete = None;
+    let mut first_failure = None;
+    let mut items = Vec::new();
+    for (index, item) in raw_checks.iter().enumerate() {
+        let number = index + 1;
+        let criterion = item["criterion"].as_str().unwrap_or_default().trim();
+        let note = item["note"].as_str().unwrap_or_default().trim();
+        let result = item["passed"].as_bool();
+        if criterion.is_empty() {
+            incomplete.get_or_insert_with(|| format!("第 {number} 项缺少检查标准"));
+        } else if note.is_empty() {
+            incomplete.get_or_insert_with(|| format!("第 {number} 项缺少依据"));
+        } else if result.is_none() {
+            incomplete.get_or_insert_with(|| format!("第 {number} 项缺少有效的通过标记"));
+        }
+        if let Some(result) = result {
+            if !result {
+                first_failure.get_or_insert((number, criterion));
+            }
+            if !criterion.is_empty() {
+                items.push((criterion, result, note));
+            }
+        }
+    }
+    let complete = incomplete.is_none();
+    reasons.extend(incomplete);
+    if let Some((number, criterion)) = first_failure {
+        if passed || overflow {
+            let prefix = if passed {
+                "初审结论冲突，总判定为通过，但"
+            } else {
+                ""
+            };
+            let label = if criterion.is_empty() {
+                String::new()
+            } else {
+                format!("「{}」", truncate_chars(criterion, 240))
+            };
+            reasons.push(format!("{prefix}第 {number} 项{label}未通过"));
+        }
+    } else if !passed && complete && !raw_checks.is_empty() {
+        reasons.push("初审结论冲突，总判定为拒绝，但检查项全部通过".to_string());
+    }
+
+    if overflow {
+        items.sort_by_key(|(_, passed, _)| *passed);
+    }
+    let checks = items
         .into_iter()
-        .filter(|item| !item.criterion.trim().is_empty())
-        .take(12)
-        .map(|item| ChiefReviewCheck {
-            criterion: truncate_chars(item.criterion.trim(), 240),
-            passed: item.passed,
-            note: item
-                .note
-                .map(|n| n.trim().to_string())
-                .filter(|n| !n.is_empty())
-                .map(|n| truncate_chars(&n, 400)),
+        .take(MAX_CHECKS)
+        .map(|(criterion, passed, note)| ChiefReviewCheck {
+            criterion: truncate_chars(criterion, 240),
+            passed,
+            note: (!note.is_empty()).then(|| truncate_chars(note, 400)),
         })
         .collect();
-
-    Ok(ParsedVerdict {
-        passed,
-        summary: truncate_chars(decoded.summary.trim(), MAX_SUMMARY_CHARS),
+    let (decision, summary) = if reasons.is_empty() {
+        (
+            if passed {
+                Decision::Pass
+            } else {
+                Decision::Reject
+            },
+            decoded.summary,
+        )
+    } else {
+        (Decision::Manual, reasons.join("。"))
+    };
+    ParsedVerdict {
+        decision,
+        summary: truncate_chars(summary.trim(), MAX_SUMMARY_CHARS),
         checks,
         feedback: truncate_chars(decoded.feedback.trim(), MAX_FEEDBACK_CHARS),
-    })
+    }
 }
 
 fn strip_json_fences(text: &str) -> Option<&str> {
@@ -696,6 +778,69 @@ fn notify_background(state: &AppState, todo_id: &str) {
 mod tests {
     use super::*;
     use agenta_protocol::{Effort, RuntimeKind};
+
+    #[test]
+    fn only_complete_consistent_checks_can_decide_a_review() {
+        let ok = json!({"criterion":"编译", "passed":true, "note":"成功"});
+        let fail = json!({"criterion":"回归测试", "passed":false, "note":"一条失败"});
+        let parse = |verdict: &str, checks: serde_json::Value| {
+            parse_verdict(&json!({"verdict":verdict, "checks":checks}).to_string()).unwrap()
+        };
+        assert_eq!(parse("pass", json!([ok, ok])).decision, Decision::Pass);
+        assert_eq!(
+            parse("reject", json!([ok, fail])).decision,
+            Decision::Reject
+        );
+        for (checks, reason) in [
+            (json!([]), "清单为空"),
+            (json!({}), "必须是数组"),
+            (
+                json!([ok, {"criterion":"  ", "passed":true, "note":"成功"}]),
+                "第 2 项缺少检查标准",
+            ),
+            (
+                json!([ok, {"criterion":"测试", "passed":false, "note":"  "}]),
+                "第 2 项缺少依据",
+            ),
+            (
+                json!([{"criterion":"测试", "passed":"true", "note":"成功"}]),
+                "通过标记",
+            ),
+            (json!([{"criterion":"测试", "passed":true}]), "缺少依据"),
+        ] {
+            for verdict in ["pass", "reject"] {
+                let result = parse(verdict, checks.clone());
+                assert_eq!(result.decision, Decision::Manual);
+                assert!(result.summary.contains(reason), "{}", result.summary);
+            }
+        }
+        let mixed = parse("pass", json!([null, fail]));
+        assert_eq!(mixed.decision, Decision::Manual);
+        assert!(mixed.summary.contains("第 2 项「回归测试」未通过"));
+        assert_eq!(mixed.checks[0].note.as_deref(), Some("一条失败"));
+    }
+
+    #[test]
+    fn check_limit_applies_after_inspecting_the_entire_reply() {
+        let ok = json!({"criterion":"构建","passed":true,"note":"成功"});
+        let parse = |checks: &[serde_json::Value]| {
+            parse_verdict(&json!({"verdict":"pass","checks":checks}).to_string()).unwrap()
+        };
+        let mut checks = vec![ok; 13];
+        assert_eq!(parse(&checks[..12]).decision, Decision::Pass);
+        let excess = parse(&checks);
+        assert_eq!(excess.decision, Decision::Manual);
+        assert!(excess.summary.contains("13 项") && excess.summary.contains("12 项"));
+        assert_eq!(excess.checks.len(), 12);
+        checks[12] = json!({"criterion":"性能回归","passed":false,"note":"耗时翻倍"});
+        let conflict = parse(&checks);
+        assert_eq!(conflict.decision, Decision::Manual);
+        assert!(conflict.summary.contains("第 13 项「性能回归」未通过"));
+        assert!(conflict.summary.contains("上限 12 项"));
+        assert_eq!(conflict.checks.len(), 12);
+        assert_eq!(conflict.checks[0].note.as_deref(), Some("耗时翻倍"));
+        assert!(!conflict.checks[0].passed);
+    }
 
     #[test]
     fn review_uses_frozen_receipts_and_accepts_legacy_snapshots() {
@@ -739,7 +884,8 @@ mod tests {
 
     #[test]
     fn second_review_confirms_current_submission_and_preserves_late_evidence() {
-        let todo = Todo::new("复查");
+        let mut todo = Todo::new("复查");
+        todo.done_when = "验".repeat(1999) + "尾";
         let chief =
             agenta_core::service::default_agent(RuntimeKind::Fake, "fake", Effort::Medium, "总管");
         let review = initial_review(&chief, 2);
@@ -749,6 +895,7 @@ mod tests {
             "action": {"kind": "todoComplete"}, "status": "pending", "createdAt": Utc::now()
         })).unwrap();
         let prompt = build_review_prompt(&todo, &action, &review, None);
+        assert!(prompt.contains(&todo.done_when));
         assert!(prompt.contains("actionId=second-action，status=pending"));
         assert!(prompt.contains("已确认提交成功，尚未通过验收"));
         assert!(prompt.contains("不要要求交付说明提供本次 ID 或成功回执"));

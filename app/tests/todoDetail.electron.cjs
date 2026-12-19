@@ -2435,6 +2435,25 @@ async function run() {
     await shows(".todo-detail-step", "总管初审中");
     await tab("概览");
     await shows(`${chiefCard} .chief-review-badge`, "总管初审中");
+    await page((action) => {
+      window.todoDetailFixture.pushEvent({ type: "pendingActionUpserted", action: {
+        ...action, chiefReview: {
+          ...action.chiefReview, status: "failed", updatedAt: "2026-12-04T10:30:30Z",
+          summary: "初审结论冲突，总判定为通过，但第 2 项「回归测试」未通过",
+          checks: [
+            { criterion: "编译", passed: true, note: "成功" },
+            { criterion: "回归测试", passed: false, note: "有一条失败" },
+          ],
+        },
+      } });
+    }, chiefSubmission);
+    await shows(`${chiefCard} .chief-review-badge`, "初审异常 · 已转人工");
+    await shows(`${chiefCard} .chief-review-summary`, "第 2 项「回归测试」未通过");
+    await click(`${chiefDetails} > summary`, reviewDisclosure);
+    await shows(`${chiefDetails} .chief-review-check.miss`, "有一条失败");
+    await shows(`${chiefCard} .approval-actions`, "退回修改");
+    await shows(`${chiefCard} .approval-actions`, "验收完成");
+    await click(`${chiefDetails} > summary`, reviewDisclosure);
     await page((todo, action) => {
       const now = "2026-12-04T10:31:00Z";
       const { pushEvent } = window.todoDetailFixture;

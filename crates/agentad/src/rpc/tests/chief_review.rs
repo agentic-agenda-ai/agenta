@@ -465,3 +465,109 @@ async fn user_manual_override_and_criteria_drift_are_handled_safely() {
     consumer.abort();
     cleanup(state).await;
 }
+
+#[tokio::test]
+async fn chief_review_conflicts_keep_evidence_and_never_wake_the_worker() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let (_, group) = setup_chief_profile(&state).await;
+    let (todo, session) = create_todo_session(
+        &state,
+        &mut updates,
+        &group,
+        "审核冲突",
+        "编译和回归测试通过",
+        None,
+    )
+    .await;
+
+    for (prompt, reason) in [
+        ("[FAKE_CHIEF_PASS_CONFLICT]", "第 2 项「回归测试」未通过"),
+        ("[FAKE_CHIEF_REJECT_CONFLICT]", "检查项全部通过"),
+        ("[FAKE_CHIEF_NO_CHECKS]", "缺少检查清单"),
+    ] {
+        let action = submit_complete(&state, &session, "请验收", prompt).await;
+        assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+        let stored = agenta_core::actions::get(&state.store, &action.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, PendingActionStatus::Pending);
+        let review = stored.chief_review.unwrap();
+        assert_eq!(review.round, 1);
+        assert_eq!(review.status, ChiefReviewStatus::Failed);
+        assert!(review.summary.contains(reason), "{}", review.summary);
+        if prompt == "[FAKE_CHIEF_PASS_CONFLICT]" {
+            assert_eq!(review.checks[1].criterion, "回归测试");
+            assert_eq!(review.checks[1].note.as_deref(), Some("有一条失败"));
+            assert!(!review.checks[1].passed);
+        }
+        assert_eq!(
+            state
+                .store
+                .get_todo(&todo.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TodoStatus::NeedsMe
+        );
+        assert!(!scheduler::deliver_next_for_test(&state).await.unwrap());
+    }
+    consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn chief_review_checks_trimmed_unicode_length_before_starting_runtime() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let (_, group) = setup_chief_profile(&state).await;
+    for length in [2000, 2001] {
+        let criteria = format!("  {}尾  ", "验".repeat(length - 1));
+        let (todo, session) =
+            create_todo_session(&state, &mut updates, &group, "完整标准", &criteria, None).await;
+        let action = submit_complete(&state, &session, "请验收", "已完成").await;
+        let mut changes = state.broadcast_tx.subscribe();
+        assert!(scheduler::deliver_next_for_test(&state).await.unwrap());
+        let mut ran = false;
+        while let Ok(change) = changes.try_recv() {
+            if let ServerEvent::PendingActionUpserted { action: update } = change {
+                ran |= update.id == action.id
+                    && update
+                        .chief_review
+                        .is_some_and(|r| r.status == ChiefReviewStatus::Running);
+            }
+        }
+        assert_eq!(ran, length == 2000);
+        let stored = agenta_core::actions::get(&state.store, &action.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, PendingActionStatus::Pending);
+        assert_eq!(stored.completion_snapshot.unwrap().done_when, criteria);
+        assert_eq!(
+            state
+                .store
+                .get_todo(&todo.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TodoStatus::NeedsMe
+        );
+        let review = stored.chief_review.unwrap();
+        if length == 2000 {
+            assert_eq!(review.status, ChiefReviewStatus::Passed);
+            assert!(!review.checks.is_empty());
+        } else {
+            assert_eq!(review.status, ChiefReviewStatus::Failed);
+            assert!(review.summary.contains("2001") && review.summary.contains("2000"));
+            assert!(!scheduler::deliver_next_for_test(&state).await.unwrap());
+        }
+    }
+    consumer.abort();
+    cleanup(state).await;
+}
