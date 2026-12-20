@@ -554,22 +554,9 @@ pub(crate) async fn detect_dsh(home: &Path, configured: &BTreeMap<String, String
                         }
                     )
                 }
-                capabilities.resume = probe.resume || probe.load_session;
-                capabilities.mcp = probe.mcp;
-                capabilities.images = probe.images;
-                format!(
-                    "已通过 ACP 验证（{} {}），支持流式输出、审批、打断{}。",
-                    probe.agent_name,
-                    probe.agent_version,
-                    if capabilities.resume {
-                        "、会话恢复"
-                    } else {
-                        ""
-                    }
-                )
+                Err(error) => format!("找到 dsh CLI，但 ACP 探测失败：{error:#}"),
             }
-            Err(error) => format!("找到 dsh CLI，但 ACP 探测失败：{error:#}"),
-        },
+        }
         Err(error) => format!("找到 dsh CLI，但无法准备 ACP 运行环境：{error:#}"),
     };
     let detail = append_proxy_detail(detail, &resolved);

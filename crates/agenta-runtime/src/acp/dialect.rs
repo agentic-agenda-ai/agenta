@@ -13,6 +13,7 @@ use std::path::Path;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+use super::auth::is_authentication_required;
 use super::driver::{
     configure_saved_mode_default, AcpCapabilities, AcpClient, AcpComposerState, AcpLaunch,
     ProbeConnection,
