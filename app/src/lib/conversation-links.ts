@@ -10,7 +10,7 @@ const positionHash = /^#L(\d+)(?:C(\d+)|-L?\d+)?$/i;
 const elidedSegment = /(?:^|\/)(?:\.{3,}|…)(?:\/|$)/;
 const filename = /\.[\p{L}\p{N}_+-]+$/u;
 const commonFilename = /^(?:README|LICENSE|LICENCE|COPYING|NOTICE|CHANGELOG|AUTHORS|CODEOWNERS|Makefile|GNUmakefile|Dockerfile|Containerfile|Justfile|Gemfile|Brewfile|Procfile|Caddyfile|Vagrantfile|Jenkinsfile|Podfile|BUILD|WORKSPACE|\.(?:gitignore|gitattributes|dockerignore|editorconfig|npmrc|env))$/i;
-const commonExtension = /\.(?:md|markdown|txt|log|csv|tsv|docx?|xlsx?|pdf|zip|png|jpe?g|gif|webp|svg|jsonc?|html?|css|scss|vue|svelte|[cm]?[jt]sx?|py|rs|go|sh|java|kt|swift|[ch]|cpp|cc|hpp|rb|sql|xml|ya?ml|toml|ini|conf|lock|diff|patch)$/i;
+const commonExtension = /\.(?:md|markdown|txt|log|csv|tsv|docx?|xlsx?|pdf|zip|png|jpe?g|gif|webp|svg|jsonc?|html?|xml|ya?ml|toml|ini|conf|lock|diff|patch)$/i;
 // Bare code filenames are ordinary inline code unless the artifact registry knows them.
 const sourceCodeExtension = /\.(?:[cm]?[jt]sx?|py|rs|go|sh|java|kt|swift|[ch]|cpp|cc|hpp|rb|vue|svelte|css|scss|sql)$/i;
 const hostname = /^(?:localhost|\d+(?:\.\d+)+|[^/]+\.(?:com|org|net|edu|gov|io|dev|ai|app|co|uk|de|cn|jp))$/i;
@@ -79,8 +79,8 @@ export function conversationFileTarget(value: string, encoded = false): string |
         (/\s/.test(path) && (!explicitPath || !fileShapedName || /(?:^|\/)\.?s?bin\/|\s[-;&]/.test(path)))) return;
     // Keep the static fallback conservative: unknown extensions and bare code
     // filenames stay literal unless the known-artifact matcher recognizes them.
-    if (!explicitPath && !commonFilename.test(basename) && !commonExtension.test(basename)) return;
-    if (!explicitPath && !path.includes("/") && sourceCodeExtension.test(basename)) return;
+    if (!explicitPath && !commonFilename.test(basename) && !commonExtension.test(basename)
+        && !(sourceCodeExtension.test(basename) && (path.includes("/") || line))) return;
     if (!explicitPath && !basename) return;
   } else if (!uriPrefix && !path.includes("/") && !fileShapedName) {
     return;
@@ -206,8 +206,7 @@ export function createKnownArtifactMatcher(artifacts: readonly ConversationArtif
       const { path, directory, locator } = parsed;
       const target = `${path}${directory ? "/" : ""}${locator}`;
       if (!directory && files.has(path)) return target;
-      if (directories.has(path)) return target;
-      if (directory) return;
+      if (directory && directories.has(path)) return target;
       const slash = path.lastIndexOf("/");
       if (slash <= 0) return;
       const parent = path.slice(0, slash);

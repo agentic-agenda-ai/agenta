@@ -1,4 +1,11 @@
 {
+  "链接指向会话目录外的文件：{0}。请让 Agent 将文件保存到当前会话目录。": "Outside this conversation’s directory: {0}. Ask the agent to save the file inside it.",
+  "未找到文件：{0}。请确认文件在当前会话目录中。": "File not found: {0}. Check that it is in this conversation’s directory.",
+  "无法打开文件，请检查连接后重试。": "Could not open the file. Check the connection and try again.",
+  "选择要打开的文件": "Choose a file to open",
+  "已生成": "Generated",
+  "交付物": "Deliverable",
+  "参考文件": "Reference",
   "提及的参考文件": "Referenced files",
   "主要产物": "Main artifacts",
   "本 Todo 全部": "All in this Todo",

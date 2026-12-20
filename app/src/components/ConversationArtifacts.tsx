@@ -43,7 +43,7 @@ import {
 import { detectCodeLanguage } from "../lib/codeLanguage";
 import { copyTextWithFeedback } from "../lib/clipboard";
 import { cn } from "../lib/cn";
-import { interfaceLanguage, usePreferences } from "../lib/preferences";
+import { usePreferences } from "../lib/preferences";
 import { appleShortcuts, matchesShortcut, shortcutAria, shortcutLabel } from "../lib/shortcuts";
 import { artifactFileName, artifactKey, artifactLabel, disambiguateArtifactLabels } from "../lib/conversation-artifacts";
 import { useArtifactRegistry } from "./useArtifactRegistry";
@@ -73,14 +73,13 @@ import type {
   ConversationArtifact,
   ConversationArtifactPreview,
   ReadSessionArtifactParams,
-  ResolveSessionFileParams,
   Session,
 } from "../protocol";
-import { runtimeCapabilities, usesReconnectPermissionSwitch } from "../lib/runtimeCapabilities";
+import { useOpenConversationFile } from "./useOpenConversationFile";
 import { useApp } from "../state";
 import { ChatTabStrip, sessionNavigationIndicator } from "./chat/ChatTabStrip";
 import { ThreadFindBar } from "./chat/ThreadFindBar";
-import { Markdown } from "./Markdown";
+import { KnownArtifactsContext, Markdown } from "./Markdown";
 import { ConversationFilesDialog } from "./ConversationFiles";
 
 import "./conversation-artifacts.css";
@@ -148,7 +147,7 @@ type ConversationWorkspace = {
   artifacts: ConversationArtifact[];
   status: string;
   activeArtifact?: string;
-  onOverviewToggle: (open: boolean) => void;
+  onOverviewToggle?: (open: boolean) => void;
   openArtifact: (artifact: ConversationArtifact) => void;
   openFile?: (path: string) => void;
   openFind?: () => void;
@@ -165,104 +164,6 @@ export function useConversationWorkspace() {
   const workspace = useContext(ConversationWorkspaceContext);
   if (!workspace) throw new Error("Conversation needs a workspace");
   return workspace;
-}
-
-const OUTSIDE_CONVERSATION_FILE_MESSAGE =
-  "链接指向会话目录外的文件。请让 Agent 把文件保存到当前会话目录，再发送链接。";
-const AMBIGUOUS_CONVERSATION_FILE_MESSAGE = "匹配到多个产物，请在当前会话的产物列表中按目录选择。";
-const UNAVAILABLE_CONVERSATION_FILE_MESSAGE = "文件不可用";
-const MAX_CONVERSATION_FILE_PATH = 48;
-
-function shortConversationFilePath(path: string) {
-  const compact = path.replace(/\\/g, "/").replace(/\s+/g, " ").trim();
-  if (compact.length <= MAX_CONVERSATION_FILE_PATH) return compact;
-  const segments = compact.split("/").filter(Boolean);
-  const tail = segments.slice(-2).join("/");
-  const shortened = tail
-    ? `…/${tail}`
-    : `…${compact.slice(-(MAX_CONVERSATION_FILE_PATH - 1))}`;
-  return shortened.length <= MAX_CONVERSATION_FILE_PATH
-    ? shortened
-    : `…${shortened.slice(-(MAX_CONVERSATION_FILE_PATH - 1))}`;
-}
-
-function conversationFileFailureMessage(error: unknown, path: string) {
-  const errorMessage = error instanceof Error ? error.message : undefined;
-  if (errorMessage === OUTSIDE_CONVERSATION_FILE_MESSAGE) {
-    return {
-      "zh-CN": OUTSIDE_CONVERSATION_FILE_MESSAGE,
-      en: "This file is outside the conversation directory. Ask the agent to save it there and resend the link.",
-    };
-  }
-  if (errorMessage === AMBIGUOUS_CONVERSATION_FILE_MESSAGE) {
-    return {
-      "zh-CN": AMBIGUOUS_CONVERSATION_FILE_MESSAGE,
-      en: "Multiple artifacts matched. Choose the file by folder from this conversation's artifact list.",
-    };
-  }
-  if (errorMessage === UNAVAILABLE_CONVERSATION_FILE_MESSAGE) {
-    const pathLabel = shortConversationFilePath(path);
-    return {
-      "zh-CN": `未找到文件：${pathLabel}。请确认文件在当前会话目录中。`,
-      en: `File not found: ${pathLabel}. Check that the file is in the conversation directory.`,
-    };
-  }
-  return {
-    "zh-CN": "无法打开文件。请确认文件在当前会话目录中，连接正常后重试。",
-    en: "Couldn't open the file. Check the conversation directory and your connection, then try again.",
-  };
-}
-
-export function useOpenConversationFile(
-  session: Session | undefined,
-  activeTab: string | undefined,
-  openArtifact: (artifact: ConversationArtifact) => void,
-) {
-  const { bootstrap, rpc, toast } = useApp();
-  const requests = useRef<{ latestPath?: string; pending: Set<string> }>({ pending: new Set() });
-  const failureToastUntil = useRef(new Map<string, number>());
-  const sessionId = session?.id;
-  useLayoutEffect(() => () => {
-    requests.current = { pending: new Set() };
-  }, [activeTab, sessionId]);
-  const openFile = useCallback(
-    async (path: string, base?: ConversationArtifact) => {
-      if (!sessionId) return;
-      const scope = requests.current;
-      scope.latestPath = path;
-      if (scope.pending.has(path)) return;
-      scope.pending.add(path);
-      const params: ResolveSessionFileParams = { sessionId, path,
-        ...(base && { basePath: base.path, baseSource: base.source }) };
-      try {
-        const artifact = await rpc<ConversationArtifact>("session.resolveFile", params, {
-          quiet: true,
-        });
-        if (requests.current === scope && scope.latestPath === path) openArtifact(artifact);
-      } catch (error) {
-        if (requests.current !== scope || scope.latestPath !== path) return;
-        const file = JSON.stringify([sessionId, path]);
-        const now = performance.now();
-        for (const [key, expires] of failureToastUntil.current) {
-          if (expires <= now) failureToastUntil.current.delete(key);
-        }
-        if (failureToastUntil.current.has(file)) return;
-        // Match the app's error toast lifetime.
-        failureToastUntil.current.set(file, now + 7000);
-
-        toast(conversationFileFailureMessage(error, path)[interfaceLanguage()], "error");
-      } finally {
-        scope.pending.delete(path);
-      }
-    },
-    [openArtifact, rpc, sessionId, toast],
-  );
-  const providerSessionFiles = usesReconnectPermissionSwitch(
-    runtimeCapabilities(session?.runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, session?.codexAccountId),
-  );
-  return session?.worktreePath || (providerSessionFiles && session?.nativeSessionId)
-    ? openFile
-    : undefined;
 }
 
 type ArtifactReaderState = {
@@ -786,10 +687,10 @@ function TabbedConversationWorkspace({
 
   const registry = useArtifactRegistry(
     owner,
-    overviewOpen || active?.kind === "artifact" || active?.kind === "artifacts",
-    overviewOpen || active?.kind === "artifacts" ? todoId ?? undefined : undefined,
+    todoId ?? undefined,
+    overviewOpen || active?.kind === "artifacts",
   );
-  const { artifacts, status, pin } = registry;
+  const { artifacts, status, pin, matcher } = registry;
   const ownerId = owner?.id;
   const openTab = tabs.open;
   const closeTab = useCallback(
@@ -884,7 +785,7 @@ function TabbedConversationWorkspace({
     },
     [selectTab, ownerId],
   );
-  const openFile = useOpenConversationFile(owner, tabs.activeKey, openArtifact);
+  const { openFile, linkPanel } = useOpenConversationFile(owner, tabs.activeKey, openArtifact);
 
   const handleWorkspaceKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (!event.defaultPrevented && !event.nativeEvent.isComposing && event.keyCode !== 229 &&
@@ -1471,7 +1372,8 @@ function TabbedConversationWorkspace({
             rightSlot={rightSlot}
           />
         ) : null}
-        {children}
+        <KnownArtifactsContext.Provider value={matcher}>{children}</KnownArtifactsContext.Provider>
+        {linkPanel}
         {active?.kind === "artifacts" && owner ? (
           <ConversationArtifactIndex
             session={owner}
@@ -1549,7 +1451,6 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
   const { shortcuts } = usePreferences();
   const rootRef = useRef<HTMLDivElement>(null);
   const sessionId = session?.id;
-  const [overviewSession, setOverviewSession] = useState<string>();
   const [reader, setReader] = useState<ArtifactReaderState>();
   const [executionSession, setExecutionSession] = useState<string>();
   const [findOpen, setFindOpen] = useState(false);
@@ -1559,10 +1460,7 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
   const hints = disambiguateArtifactLabels(current?.tabs ?? []);
   const reading = Boolean(activeArtifact);
   const renderedHeading = typeof heading === "function" ? heading(null) : heading;
-  const { artifacts, status, pin } = useArtifactRegistry(
-    session,
-    Boolean(activeArtifact || (sessionId && overviewSession === sessionId)),
-  );
+  const { artifacts, status, pin, matcher } = useArtifactRegistry(session);
 
   const openArtifact = useCallback(
     (artifact: ConversationArtifact) => {
@@ -1585,7 +1483,7 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
     },
     [sessionId],
   );
-  const openFile = useOpenConversationFile(session, activeArtifact, openArtifact);
+  const { openFile, linkPanel } = useOpenConversationFile(session, activeArtifact, openArtifact);
 
   function updateReader(update: (state: ArtifactReaderState) => ArtifactReaderState | undefined) {
     setReader((previous) =>
@@ -1655,10 +1553,6 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
           activeArtifact,
           showMessages,
           inlineActivity: false,
-          onOverviewToggle: (open) =>
-            setOverviewSession((previous) =>
-              open ? sessionId : previous === sessionId ? undefined : previous,
-            ),
           showExecution: Boolean(sessionId && executionSession === sessionId),
           toggleExecution: () => {
             setExecutionSession((previous) => (previous === sessionId ? undefined : sessionId));
@@ -1709,7 +1603,8 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
             </div>
           </div>
         ) : null}
-        {children}
+        <KnownArtifactsContext.Provider value={matcher}>{children}</KnownArtifactsContext.Provider>
+        {linkPanel}
       </ConversationWorkspaceContext.Provider>
       {current && sessionId ? (
         <section
@@ -1729,7 +1624,7 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
                   key={artifact.updatedAt}
                   artifact={artifact}
                   onOpenFile={openFile}
-                  sessionId={sessionId}
+                  sessionId={artifact.sessionId ?? sessionId}
                   active={key === activeArtifact}
                 />
               </div>
@@ -1779,7 +1674,7 @@ function ConversationArtifactIndex({
         <ConversationFilesDialog
           session={session}
           close={() => setFilesOpen(false)}
-          onOpenFile={onOpenFile}
+          onOpenFile={onOpenFile && (path => onOpenFile("./" + path))}
         />
       ) : null}
     </section>

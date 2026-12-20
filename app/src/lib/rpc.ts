@@ -145,7 +145,7 @@ export class RpcClient {
         this.pending.delete(id);
         window.clearTimeout(pending.timer);
         if (response.error) {
-          pending.reject(new Error(response.error.message));
+          pending.reject(Object.assign(new Error(response.error.message), { code: response.error.code }));
         } else {
           pending.resolve(response.result);
         }

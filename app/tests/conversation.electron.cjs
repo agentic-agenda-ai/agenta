@@ -226,7 +226,7 @@ function installFixture() {
         case "session.changeSources": return respond(sources);
         case "session.changes": return respond(params.source.kind === "uncommitted" ? { diff: "", stat: "" } : diff);
         case "session.artifacts": return respond([report]);
-        case "session.resolveFile": return respond(report);
+        case "session.resolveLink": return respond({ status:"resolved", artifact:report });
         case "session.artifactPreview": return respond({ content: "Report contents", truncated: false });
         case "conversation.searchFiles": return respond(params.query === "draftfile"
           ? [{ name: "draftfile.md", dir: "notes", path: "notes/draftfile.md" }] : []);
@@ -2768,7 +2768,7 @@ async function run() {
     });
     await click(".user-message .md .conversation-file-link", "report.md");
     await shows(activeArtifact, "Report contents");
-    assert.deepEqual(await lastCall("session.resolveFile"), { sessionId: "project", path: "report.md" });
+    assert.deepEqual(await lastCall("session.resolveLink"), { sessionId: "project", path: "report.md" });
     await click(openedTabs, "Project transcript");
     await shows(".transcript-rows", "请按 加粗 和 inline_code 检查");
     log("CONV-SKILL-TRANSCRIPT");

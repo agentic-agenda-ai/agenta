@@ -13,7 +13,8 @@ import { isAssignmentClosed } from "../lib/teamTasks";
 import { executionLabel } from "../lib/teamRuntime";
 import { compareTodoRequests, isChiefReviewActive } from "../lib/todoLifecycle";
 import { echoesTodoTitle } from "../lib/todoPresentation";
-import { ArtifactPreview, useOpenConversationFile } from "./ConversationArtifacts";
+import { useOpenConversationFile } from "./useOpenConversationFile";
+import { ArtifactPreview } from "./ConversationArtifacts";
 import { Markdown } from "./Markdown";
 import { MarkdownField } from "./MarkdownField";
 import { QuestionAnswer } from "./QuestionAnswer";
@@ -123,7 +124,7 @@ function ReviewDetails({ action, session, sessions, currentCriteria, onOpenLink,
   const { bootstrap } = useApp();
   const [artifact, setArtifact] = useState<ConversationArtifact>();
   const fileLink = useRef<HTMLElement>(null);
-  const openFile = useOpenConversationFile(session, undefined, setArtifact);
+  const { openFile, linkPanel } = useOpenConversationFile(session, undefined, setArtifact);
   const snapshot = action.completionSnapshot;
   const checks = action.chiefReview?.checks ?? [];
   // Legacy reviews can predate the last adoption. Identify those late
@@ -255,9 +256,10 @@ function ReviewDetails({ action, session, sessions, currentCriteria, onOpenLink,
           ) : null}
         </dl>
       </details>
+      {linkPanel}
       {artifact && session ? (
         <Modal title={artifactFileName(artifact)} width={800} onClose={() => setArtifact(undefined)} returnFocus={fileLink}>
-          <ArtifactPreview artifact={artifact} sessionId={session.id} active />
+          <ArtifactPreview artifact={artifact} sessionId={artifact.sessionId ?? session.id} onOpenFile={openFile} active />
         </Modal>
       ) : null}
     </>

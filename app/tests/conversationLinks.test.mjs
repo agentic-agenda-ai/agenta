@@ -100,6 +100,7 @@ test("known artifact matcher links registered paths, suffixes, directories and s
     ["summary.parquet", "summary.parquet"],
     ["weights.safetensors", "weights.safetensors"],
     ["results/business-pa8/", "results/business-pa8/"],
+    ["results/business-pa9/", "results/business-pa9/"],
     ["results/business-pa8", "results/business-pa8"],
     ["business-pa8/", "business-pa8/"],
     ["evidence/results/accuracy-r3/", "evidence/results/accuracy-r3/"],
@@ -175,4 +176,12 @@ test("only external HTTP(S) links without credentials are navigable", () => {
   for (const command of ["curl https://example.com", "https://example.com --help", "  "]) {
     assert.equal(inlineCodeConversationUrl(command), undefined, command);
   }
+});
+
+test("typed file resolution only falls back for missing methods and never branches on localized errors", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const hook = await readFile(new URL("../src/components/useOpenConversationFile.tsx", import.meta.url), "utf8");
+  assert.match(hook, /switch \(result\.status\)/);
+  assert.match(hook, /error\.code === -32601/);
+  assert.doesNotMatch(hook, /(?:\.message|errorMessage)\s*(?:!={1,2}|={2,3})/);
 });

@@ -3,7 +3,8 @@
 // useOpenConversationFile, Markdown, and MarkdownImage render in the DOM.
 import { useCallback, useLayoutEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { ArtifactPreview, useOpenConversationFile } from "../../../src/components/ConversationArtifacts";
+import { useOpenConversationFile } from "../../../src/components/useOpenConversationFile";
+import { ArtifactPreview } from "../../../src/components/ConversationArtifacts";
 import { updatePreferences } from "../../../src/lib/preferences";
 import { AppProvider, useApp } from "../../../src/state";
 import type { Bootstrap, ConversationArtifact, Session } from "../../../src/protocol";
@@ -167,8 +168,8 @@ class FixtureSocket {
         return ok(bootstrap);
       case "session.artifactPreview":
         return ok({ content: state.scenario.content, truncated: false });
-      case "session.resolveFile":
-        return ok(resolvedArtifact(params));
+      case "session.resolveLink":
+        return ok({ status:"resolved", artifact: resolvedArtifact(params) });
       case "session.artifactLocation":
         return ok(`/fixture/worktree/${params?.path ?? ""}`);
       default:
@@ -218,7 +219,7 @@ function Harness() {
   const openArtifact = useCallback((artifact: ConversationArtifact) => {
     state.opened.push(artifact);
   }, []);
-  const openFile = useOpenConversationFile(activeSession, "artifact-golden", openArtifact);
+  const { openFile } = useOpenConversationFile(activeSession, "artifact-golden", openArtifact);
 
   return (
     <main id="artifact-golden-fixture" className="t3-chat-scope" style={{ width: 960, padding: 24 }}>

@@ -503,7 +503,7 @@ async function run() {
     }, needle);
   };
   const resolveCalls = () => page(() => window.artifactGolden.calls
-    .filter((call) => call.method === "session.resolveFile")
+    .filter((call) => call.method === "session.resolveLink")
     .map((call) => call.params));
   // Lazy images need to enter the hidden window's viewport before Chromium loads them.
   const revealAllImages = () => page(async () => {
@@ -722,7 +722,7 @@ async function run() {
       assert.ok(location.startsWith("file://"));
     });
 
-    await check("file links resolve through session.resolveFile with the document base", async () => {
+    await check("file links resolve through session.resolveLink with the document base", async () => {
       await page(() => {
         const link = [...document.querySelectorAll(".conversation-artifact-preview .md .conversation-file-link")]
           .find((node) => (node.textContent || "").includes("Manifest"));
@@ -730,7 +730,7 @@ async function run() {
         link.click();
       });
       await until(() => window.artifactGolden.calls.some((call) =>
-        call.method === "session.resolveFile" && String(call.params?.path ?? "").includes("manifest.json")));
+        call.method === "session.resolveLink" && String(call.params?.path ?? "").includes("manifest.json")));
       await until(() => window.artifactGolden.opened.some((entry) => String(entry.path).endsWith("manifest.json")));
       let calls = await resolveCalls();
       let call = calls.find((params) => String(params.path).includes("manifest.json"));
@@ -746,7 +746,7 @@ async function run() {
         link.click();
       });
       await until(() => window.artifactGolden.calls.some((call) =>
-        call.method === "session.resolveFile" && String(call.params?.path ?? "").includes("run.py")));
+        call.method === "session.resolveLink" && String(call.params?.path ?? "").includes("run.py")));
       await until(() => window.artifactGolden.opened.some((entry) => String(entry.path).endsWith("run.py")));
       calls = await resolveCalls();
       call = calls.find((params) => String(params.path).includes("run.py"));
@@ -779,7 +779,7 @@ async function run() {
         link.click();
       });
       await until(() => window.artifactGolden.calls.some((call) =>
-        call.method === "session.resolveFile" &&
+        call.method === "session.resolveLink" &&
         call.params?.baseSource === "antigravity" &&
         String(call.params?.path ?? "").includes("run.py")));
       const call = (await resolveCalls())

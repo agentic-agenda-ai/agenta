@@ -49,7 +49,6 @@ export function ArtifactRegistryList({ registry, sessions, compact, onOpen, onCo
   const displayItems = groups.map(group => group.primary);
   const { primary, references } = artifactGroups(displayItems);
   const hints = disambiguateArtifactLabels(displayItems);
-  const total = showAll && artifacts.length ? aggregateArtifacts(artifacts).length : scope?.total;
 
   function toggleSources(key: string) {
     setExpanded(previous => {
@@ -160,7 +159,7 @@ export function ArtifactRegistryList({ registry, sessions, compact, onOpen, onCo
       {!compact && <h3 className="artifact-section-title">{t("主要产物")} · {primary.length}</h3>}
       {rows(primary)}
     </>}
-    {references.length > 0 && <details key={String(showAll)} className="artifact-references">
+    {references.length > 0 && <details key={String(showAll)} open={query.trim() ? true : undefined} className="artifact-references">
       <summary>{t("提及的参考文件")} · {references.length}</summary>
       {rows(references)}
     </details>}
@@ -171,7 +170,7 @@ export function ArtifactRegistryList({ registry, sessions, compact, onOpen, onCo
         {t("当前会话")} <span>{scope.current ?? "…"}</span>
       </button>
       <button type="button" aria-pressed={showAll} onClick={() => scope.select(true)}>
-        {t("本 Todo 全部")} <span>{total ?? "…"}</span>
+        {t("本 Todo 全部")} <span>{scope.total ?? "…"}</span>
       </button>
     </div>}
     {!compact && (

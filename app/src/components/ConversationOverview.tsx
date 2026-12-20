@@ -61,7 +61,7 @@ export function ConversationOverview({ session, onOpenChanges, actions }: {
         onToggle={(event) => {
           const next = event.newState === "open";
           setOpen(next);
-          onOverviewToggle(next);
+          onOverviewToggle?.(next);
         }}>
         <header className="conversation-overview-heading">
           <h2 id={titleId}>{t("会话工具")}</h2>

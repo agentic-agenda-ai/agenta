@@ -1,0 +1,30 @@
+.artifact-link-choices {
+  box-sizing: border-box;
+  width: min(360px, 100vw - 16px);
+  max-height: min(380px, 100vh - 16px);
+  overflow: auto;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 8px 28px #0002;
+  font-size: 13px;
+}
+.artifact-link-choices > strong { display: block; padding: 6px 9px; }
+.artifact-link-choices button {
+  display: grid;
+  width: 100%;
+  gap: 2px;
+  text-align: start;
+  border-radius: 7px;
+  padding: 8px 9px;
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.artifact-link-choices button:is(:hover,:focus-visible) { background: var(--bg); }
+.artifact-link-choices button span:first-child { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+.artifact-link-choices b { color: var(--text); font-size: 13px; }
+.artifact-link-choices small { flex-shrink: 0; padding: 1px 6px; background: var(--bg); border-radius: 5px; }
+.artifact-choice-dir { color: var(--accent); }

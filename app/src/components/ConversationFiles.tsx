@@ -13,14 +13,15 @@ export function canPromoteDirectory(session: Session, home: string | undefined) 
   return [`${base}/scratch/${session.id}`, `${base}/worktrees/scratch/${session.id}`].includes(cwd);
 }
 
-export function ConversationFilesDialog({ session, close, onReference, onOpenFile }: {
+export function ConversationFilesDialog({ session, close, onReference, onOpenFile, initialPath }: {
+  initialPath?: string;
   session: Session;
   close: () => void;
   onReference?: (path: string) => void;
   onOpenFile?: (path: string) => void;
 }) {
   const { toast } = useApp();
-  const [parts, setParts] = useState<string[]>([]);
+  const [parts, setParts] = useState<string[]>(() => initialPath?.split("/").filter(Boolean) ?? []);
   const [listing, setListing] = useState<{
     key: string; entries?: Array<{ name: string; directory: boolean }>;
   }>();
