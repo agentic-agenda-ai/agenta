@@ -50,47 +50,12 @@ impl fmt::Display for AssetError {
 impl std::error::Error for AssetError {}
 
 mod registry;
-pub(crate) use registry::{index_after_event, list, list_todo, pin, register, register_report_links};
+pub(crate) use registry::{
+    index_after_event, list, list_todo, pin, register, register_report_links,
+};
 
-pub(crate) async fn resolve_file(
-    state: &AppState,
-    params: ResolveSessionFileParams,
-) -> Result<ConversationArtifact, RpcError> {
-    let ResolveSessionFileParams {
-        session_id,
-        path,
-        base_path,
-        base_source,
-    } = params;
-    let session = load_session(state, &session_id).await?;
-    let home = state.home.clone();
-    let chat_link = base_path.is_none() && base_source.is_none();
-    let requested = path.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let workspace = workspace_root(&session);
-        let native = native_root(&home, &session);
-        resolve_artifact(
-            workspace.as_deref(),
-            native.as_deref(),
-            &requested,
-            base_path.as_deref(),
-            base_source,
-            None,
-        )
-    })
-    .await
-    .map_err(internal)?;
-    let mut artifact = match result {
-        Ok(artifact) => artifact,
-        Err(AssetError::NotFound) if chat_link => {
-            registry::resolve_short_link(state, &session_id, &path).await?
-        }
-        Err(AssetError::OutsideScope) => return Err(not_found(OUTSIDE_WORKSPACE_MESSAGE)),
-        Err(_) => return Err(not_found("文件不可用")),
-    };
-    artifact.session_id = Some(session_id);
-    Ok(artifact)
-}
+mod resolution;
+pub(crate) use resolution::{resolve_file, resolve_link};
 
 /// Opens one whitelisted image inside the session's workspace or native root.
 /// The HTTP layer owns the 20 MB stream limit and response headers.
@@ -246,8 +211,28 @@ fn resolve_document_asset(
     base_source: Option<ArtifactSource>,
     source_hint: Option<ArtifactSource>,
 ) -> Result<(ArtifactSource, PathBuf, PathBuf), AssetError> {
+    resolve_document_target(
+        workspace,
+        native,
+        requested,
+        base_path,
+        base_source,
+        source_hint,
+        false,
+    )
+}
+
+fn resolve_document_target(
+    workspace: Option<&Path>,
+    native: Option<&Path>,
+    requested: &Path,
+    base_path: Option<&str>,
+    base_source: Option<ArtifactSource>,
+    source_hint: Option<ArtifactSource>,
+    directories: bool,
+) -> Result<(ArtifactSource, PathBuf, PathBuf), AssetError> {
     if requested.is_absolute() {
-        return resolve_absolute_asset(workspace, native, requested);
+        return resolve_absolute_asset(workspace, native, requested, directories);
     }
     if workspace.is_none() && native.is_none() {
         return Err(AssetError::NotFound);
@@ -259,7 +244,7 @@ fn resolve_document_asset(
         let base_source = base_source.unwrap_or(ArtifactSource::Workspace);
         if let Some(root) = root_for_source(workspace, native, base_source) {
             if let Some(base_dir) = base_directory(root, base_path) {
-                match resolve_in_root(root, base_source, requested, &base_dir) {
+                match resolve_in_root(root, base_source, requested, &base_dir, directories) {
                     Ok(file) => return Ok((base_source, root.to_path_buf(), file)),
                     Err(AssetError::OutsideScope) => outside_seen = true,
                     Err(_) => {}
@@ -271,7 +256,7 @@ fn resolve_document_asset(
     if base_path.is_none() {
         if let Some(source) = source_hint {
             if let Some(root) = root_for_source(workspace, native, source) {
-                match resolve_in_root(root, source, requested, root) {
+                match resolve_in_root(root, source, requested, root, directories) {
                     Ok(file) => return Ok((source, root.to_path_buf(), file)),
                     Err(AssetError::OutsideScope) => outside_seen = true,
                     Err(_) => {}
@@ -281,7 +266,13 @@ fn resolve_document_asset(
     }
 
     if let Some(root) = workspace {
-        match resolve_in_root(root, ArtifactSource::Workspace, requested, root) {
+        match resolve_in_root(
+            root,
+            ArtifactSource::Workspace,
+            requested,
+            root,
+            directories,
+        ) {
             Ok(file) => return Ok((ArtifactSource::Workspace, root.to_path_buf(), file)),
             Err(AssetError::OutsideScope) => outside_seen = true,
             Err(_) => {}
@@ -290,7 +281,13 @@ fn resolve_document_asset(
 
     if let Some(root) = native {
         if requested.file_name() == Some(requested.as_os_str()) {
-            match resolve_in_root(root, ArtifactSource::Antigravity, requested, root) {
+            match resolve_in_root(
+                root,
+                ArtifactSource::Antigravity,
+                requested,
+                root,
+                directories,
+            ) {
                 Ok(file) => return Ok((ArtifactSource::Antigravity, root.to_path_buf(), file)),
                 Err(AssetError::OutsideScope) => outside_seen = true,
                 Err(_) => {}
@@ -320,6 +317,7 @@ fn resolve_absolute_asset(
     workspace: Option<&Path>,
     native: Option<&Path>,
     requested: &Path,
+    directories: bool,
 ) -> Result<(ArtifactSource, PathBuf, PathBuf), AssetError> {
     let file = match requested.canonicalize() {
         Ok(file) => file,
@@ -343,7 +341,9 @@ fn resolve_absolute_asset(
     };
     if let Some(root) = workspace {
         if file.starts_with(root) {
-            return if workspace_relative(root, &file).is_some() && file.is_file() {
+            return if workspace_relative(root, &file).is_some()
+                && (file.is_file() || (directories && file.is_dir()))
+            {
                 Ok((ArtifactSource::Workspace, root.to_path_buf(), file))
             } else {
                 Err(AssetError::NotFound)
@@ -367,11 +367,19 @@ fn resolve_in_root(
     source: ArtifactSource,
     requested: &Path,
     base_dir: &Path,
+    directories: bool,
 ) -> Result<PathBuf, AssetError> {
     let candidate = lexical_candidate(root, base_dir, requested).ok_or(AssetError::OutsideScope)?;
     let file = candidate.canonicalize().map_err(|_| AssetError::NotFound)?;
     if !file.starts_with(root) {
         return Err(AssetError::OutsideScope);
+    }
+    if directories
+        && source == ArtifactSource::Workspace
+        && file.is_dir()
+        && workspace_relative(root, &file).is_some()
+    {
+        return Ok(file);
     }
     if !allowed_in_root(source, root, &file) {
         return Err(AssetError::NotFound);
@@ -522,7 +530,7 @@ fn resolve_artifact(
 }
 
 #[cfg(test)]
-fn resolve_link(
+fn resolve_test_link(
     workspace: Option<&Path>,
     native: Option<&Path>,
     requested: &Path,
@@ -530,6 +538,12 @@ fn resolve_link(
     let document =
         resolve_path_with_locator(workspace, native, requested, None, None, None).ok()?;
     artifact_from_document(document)
+}
+
+// Keep absolute workspace paths out of list responses.
+fn canonical_id(file: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(file.as_os_str().as_encoded_bytes()))
 }
 
 fn artifact_from_document(document: ResolvedDocument) -> Option<ConversationArtifact> {
@@ -543,7 +557,7 @@ fn artifact_from_document(document: ResolvedDocument) -> Option<ConversationArti
         ArtifactSource::Workspace => {
             workspace_relative(&document.root, &document.file)?;
             Some(ConversationArtifact {
-                canonical_id: None,
+                canonical_id: Some(canonical_id(&document.file)),
                 registered_at: None,
                 session_id: None,
                 agent_name: None,
@@ -569,7 +583,7 @@ fn artifact_from_document(document: ResolvedDocument) -> Option<ConversationArti
             }
             image_mime_type(&document.file)?;
             Some(ConversationArtifact {
-                canonical_id: None,
+                canonical_id: Some(canonical_id(&document.file)),
                 registered_at: None,
                 session_id: None,
                 agent_name: None,
@@ -608,14 +622,21 @@ fn link_locator(path: &str) -> Option<(&str, u32, Option<u32>)> {
     Some((path, position_at_end, None))
 }
 
-fn indexed_format(path: &Path) -> Option<ArtifactFormat> {
+// Discovery is intentionally narrower than explicit registration and link resolution.
+fn indexed_format(path: &Path) -> Option<()> {
     match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-        "md" | "markdown" => Some(ArtifactFormat::Markdown),
-        "txt" | "csv" | "tsv" => Some(ArtifactFormat::Text),
-        "pdf" | "html" | "htm" | "docx" | "xlsx" | "pptx" | "png" | "jpg" | "jpeg" | "gif"
-        | "webp" | "svg" | "avif" => Some(ArtifactFormat::File),
+        "md" | "markdown" | "txt" | "csv" | "tsv" | "pdf" | "html" | "htm" | "docx" | "xlsx"
+        | "pptx" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "avif" | "zip" | "tar"
+        | "gz" | "tgz" | "7z" | "json" | "jsonl" | "ndjson" | "parquet" | "yaml" | "yml"
+        | "ipynb" => Some(()),
         _ => None,
     }
+}
+
+fn is_markdown(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
 }
 
 fn workspace_relative<'a>(root: &Path, file: &'a Path) -> Option<&'a Path> {
@@ -695,7 +716,7 @@ fn workspace_artifacts(
                 return None;
             }
             Some(ConversationArtifact {
-                canonical_id: None,
+                canonical_id: Some(canonical_id(&file)),
                 registered_at: None,
                 session_id: None,
                 agent_name: None,
@@ -725,7 +746,7 @@ struct NativeMetadata {
 
 fn native_metadata(root: &Path, name: &str) -> Option<NativeMetadata> {
     let path = Path::new(name);
-    if path.file_name()?.to_str()? != name || indexed_format(path)? != ArtifactFormat::Markdown {
+    if path.file_name()?.to_str()? != name || !is_markdown(path) {
         return None;
     }
     let file = root.join(path);
@@ -754,10 +775,12 @@ fn native_artifacts(root: &Path) -> Vec<ConversationArtifact> {
 fn native_artifact(root: &Path, name: &str) -> Option<ConversationArtifact> {
     let metadata = native_metadata(root, name)?;
     let modified: DateTime<Utc> = root.join(name).metadata().ok()?.modified().ok()?.into();
-    let updated_at = metadata.updated_at.map_or(modified, |sidecar| sidecar.max(modified));
+    let updated_at = metadata
+        .updated_at
+        .map_or(modified, |sidecar| sidecar.max(modified));
     let title = Path::new(name).file_stem()?.to_str()?.replace('_', " ");
     Some(ConversationArtifact {
-        canonical_id: None,
+        canonical_id: Some(canonical_id(&root.join(name))),
         registered_at: None,
         session_id: None,
         agent_name: None,
@@ -780,18 +803,20 @@ fn preview_format(file: &Path) -> ArtifactFormat {
     if image_mime_type(file).is_some() {
         return ArtifactFormat::Image;
     }
-    match indexed_format(file) {
-        Some(ArtifactFormat::File)
-            if file
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm")
-                }) =>
-        {
-            ArtifactFormat::Text
+    if is_markdown(file) {
+        return ArtifactFormat::Markdown;
+    }
+    match file
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "html" | "htm" | "txt" | "csv" | "tsv" => ArtifactFormat::Text,
+        "pdf" | "docx" | "xlsx" | "pptx" | "zip" | "tar" | "gz" | "tgz" | "7z" | "parquet" => {
+            ArtifactFormat::File
         }
-        Some(format) => format,
         _ if looks_like_text(file) => ArtifactFormat::Text,
         _ => ArtifactFormat::File,
     }

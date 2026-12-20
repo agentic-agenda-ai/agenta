@@ -98,7 +98,8 @@ fn workspace_links_handle_locators_and_literal_path_characters() {
     fixture.write("work/src/main.rs", "fn main() {}\n");
     fixture.write("work/src/main.rs:5:9", "literal name\n");
     let root = fixture.0.join("work");
-    let resolve = |path: &str| resolve_link(Some(&root), None, &link_path(path).unwrap()).unwrap();
+    let resolve =
+        |path: &str| resolve_test_link(Some(&root), None, &link_path(path).unwrap()).unwrap();
 
     let markdown = resolve(url::Url::from_file_path(&heading).unwrap().as_str());
     assert_eq!(markdown.path, "my report #1?.md");
@@ -218,7 +219,7 @@ fn image_preview_is_bounded_and_the_artifact_index_keeps_its_allowlist() {
     fs::write(&png, STANDARD.decode(encoded).unwrap()).unwrap();
     fixture.write("data.bin", "\0binary\0");
     fixture.write("report.html", "<h1>Report</h1>");
-    let resolve = |path: &str| resolve_link(Some(&fixture.0), None, Path::new(path)).unwrap();
+    let resolve = |path: &str| resolve_test_link(Some(&fixture.0), None, Path::new(path)).unwrap();
     assert_eq!(resolve("pixel.png").format, ArtifactFormat::Image);
     assert_eq!(resolve("data.bin").format, ArtifactFormat::File);
     let listed = workspace_artifacts(
@@ -306,7 +307,7 @@ fn antigravity_reports_are_user_facing_and_bound_to_the_native_session() {
     let workspace = fixture.0.join("work");
     fixture.write("work/first_report.md", "# Workspace copy");
     let resolve_link =
-        |path: &str| super::resolve_link(Some(&workspace), Some(&root), Path::new(path));
+        |path: &str| super::resolve_test_link(Some(&workspace), Some(&root), Path::new(path));
     assert_eq!(
         resolve_link("first_report.md").unwrap().source,
         ArtifactSource::Workspace
@@ -860,6 +861,116 @@ async fn open_asset_opens_whitelisted_images_and_rejects_escapes_and_other_files
 }
 
 #[tokio::test]
+async fn typed_link_ranks_deduplicates_and_preserves_todo_owner() {
+    use crate::rpc::{dispatch, tests::fixture_with_events};
+    use agenta_protocol::Effort;
+    use serde_json::json;
+
+    let (state, _events) = fixture_with_events().await;
+    let _fixture = Fixture(state.home.canonicalize().unwrap());
+    let agent =
+        agenta_core::service::default_agent(RuntimeKind::Fake, "fake", Effort::Medium, "Fixture");
+    state.store.save_agent(&agent).await.unwrap();
+    let mut session: Session = serde_json::from_value(
+        dispatch(
+            &state,
+            "session.create",
+            Some(json!({"agentId": agent.id, "temporaryWorkspace": true})),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let root = workspace_root(&session).unwrap();
+    session.todo_id = Some("shared".into());
+    state.store.save_session(&session).await.unwrap();
+    let mut peer = session.clone();
+    peer.id = "peer".into();
+    peer.worktree_path = Some(_fixture.0.join("member").to_str().unwrap().into());
+    state.store.save_session(&peer).await.unwrap();
+    let link = |path: &str| {
+        dispatch(
+            &state,
+            "session.resolveLink",
+            Some(json!({"sessionId":session.id,"path":path})),
+        )
+    };
+    let name = "business-main.md";
+    for n in 3..=6 {
+        let path = format!("run/pa{n}/{name}");
+        _fixture.write(&format!("member/{path}"), "file");
+        register(&state, &peer.id, &path, None).await.unwrap();
+        if n == 3 {
+            let first = link(name).await.unwrap();
+            assert_eq!(first["artifact"]["sessionId"], peer.id);
+            assert_eq!(first["artifact"]["path"], path);
+            assert_eq!(first["artifact"]["role"], "deliverable");
+            assert_eq!(first["artifact"]["source"], "workspace");
+            assert!(first["artifact"]["canonicalId"].is_string());
+            assert_eq!(
+                link("./business-main.md").await.unwrap()["status"],
+                "not_found"
+            );
+            let off = dispatch(
+                &state,
+                "session.resolveLink",
+                Some(json!({"sessionId":session.id,"path":name,"allowTodoFallback":false})),
+            )
+            .await
+            .unwrap();
+            assert_eq!(off["status"], "not_found");
+        }
+    }
+    let mut duplicate = peer.clone();
+    duplicate.id = "duplicate".into();
+    state.store.save_session(&duplicate).await.unwrap();
+    register(&state, &duplicate.id, "run/pa4/business-main.md", None)
+        .await
+        .unwrap();
+    state
+        .store
+        .pin_artifact(
+            &peer.id,
+            ArtifactSource::Workspace,
+            "run/pa3/business-main.md",
+            true,
+        )
+        .await
+        .unwrap();
+    let multi = link(name).await.unwrap();
+    assert_eq!(multi["status"], "ambiguous");
+    let items = multi["candidates"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0]["path"], "run/pa3/business-main.md");
+    assert_eq!(items[0]["pinned"], true);
+    assert_eq!(items[1]["sessionId"], "duplicate");
+    for member in [&mut peer, &mut duplicate] {
+        member.status = agenta_protocol::SessionStatus::Archived;
+        state.store.save_session(member).await.unwrap();
+    }
+    assert_eq!(link(name).await.unwrap()["status"], "not_found");
+    fs::create_dir_all(root.join("sub")).unwrap();
+    for path in [name, "sub/business-main.md"] {
+        fs::write(root.join(path), "data").unwrap();
+        register(&state, &session.id, path, None).await.unwrap();
+    }
+    assert_eq!(link(name).await.unwrap()["status"], "ambiguous");
+    state.runtime_manager.stop_all().await;
+    state.store.pool().close().await;
+}
+
+#[test]
+fn automatic_discovery_does_not_define_preview_or_delivery_eligibility() {
+    for ext in [
+        "zip", "tar", "gz", "tgz", "7z", "json", "jsonl", "ndjson", "parquet", "yaml", "yml",
+        "ipynb",
+    ] {
+        assert!(indexed_format(Path::new(&format!("artifact.{ext}"))).is_some());
+    }
+    assert!(indexed_format(Path::new("model.unknown")).is_none());
+}
+
+#[tokio::test]
 async fn chat_short_links_use_only_unique_live_session_artifacts() {
     use crate::rpc::{dispatch, tests::fixture_with_events};
     use agenta_protocol::Effort;
@@ -895,7 +1006,8 @@ async fn chat_short_links_use_only_unique_live_session_artifacts() {
     fs::write(root.join(detail), "details").unwrap();
     assert!(resolve("REPORT.md").await.is_err());
     register(&state, &session.id, report, None).await.unwrap();
-    let found = resolve("./REPORT.md:7:2").await.unwrap();
+    assert!(resolve("./REPORT.md").await.is_err());
+    let found = resolve("REPORT.md:7:2").await.unwrap();
     assert_eq!(found["sessionId"], session.id);
     assert_eq!(found["path"], report);
     assert_eq!(found["line"], 7);
@@ -920,6 +1032,56 @@ async fn chat_short_links_use_only_unique_live_session_artifacts() {
             .is_err());
     }
 
+    let link = |path: &str| {
+        dispatch(
+            &state,
+            "session.resolveLink",
+            Some(json!({"sessionId":session.id,"path":path})),
+        )
+    };
+    fs::write(root.join("REPORT.md"), "unregistered").unwrap();
+    assert_eq!(link("REPORT.md").await.unwrap()["artifact"]["path"], report);
+    assert_eq!(
+        link("./REPORT.md").await.unwrap()["artifact"]["path"],
+        "REPORT.md"
+    );
+    assert_eq!(resolve("REPORT.md").await.unwrap()["path"], report);
+    fs::remove_file(root.join("REPORT.md")).unwrap();
+    for name in [
+        "archive.zip",
+        "archive.tar.gz",
+        "metrics.jsonl",
+        "model.unknown",
+        "README",
+    ] {
+        let target = format!("runs/a/results/{name}");
+        fs::write(root.join(&target), "data").unwrap();
+        assert_eq!(
+            link(&format!("results/{name}")).await.unwrap()["artifact"]["path"],
+            target
+        );
+    }
+    for path in [
+        "results/",
+        "./runs/a/results",
+        root.join("runs/a/results").to_str().unwrap(),
+    ] {
+        assert_eq!(
+            link(path).await.unwrap(),
+            json!({"status":"directory","path":"runs/a/results","source":"workspace","sessionId":session.id})
+        );
+    }
+    assert_eq!(link("../other").await.unwrap()["status"], "outside_scope");
+    assert_eq!(link("oops.md").await.unwrap()["status"], "not_found");
+    fs::create_dir_all(root.join("runs/a/.git")).unwrap();
+    fs::write(root.join("runs/a/.git/private.md"), "private").unwrap();
+    assert_ne!(link(".git/private.md").await.unwrap()["status"], "resolved");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&root, root.join("runs/a/escape")).unwrap();
+        assert_eq!(link("escape/").await.unwrap()["status"], "outside_scope");
+    }
+
     let other = "runs/b/REPORT.md";
     fs::create_dir_all(root.join("runs/b")).unwrap();
     fs::write(root.join(other), "second").unwrap();
@@ -935,7 +1097,8 @@ async fn chat_short_links_use_only_unique_live_session_artifacts() {
     );
     assert_eq!(resolve("b/REPORT.md").await.unwrap()["path"], other);
     fs::write(root.join("REPORT.md"), "exact").unwrap();
-    assert_eq!(resolve("REPORT.md").await.unwrap()["path"], "REPORT.md");
+    assert!(resolve("REPORT.md").await.is_err());
+    assert_eq!(resolve("./REPORT.md").await.unwrap()["path"], "REPORT.md");
     fs::remove_file(root.join("REPORT.md")).unwrap();
     fs::remove_file(root.join(other)).unwrap();
     assert_eq!(resolve("REPORT.md").await.unwrap()["path"], report);

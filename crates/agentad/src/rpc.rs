@@ -987,6 +987,9 @@ async fn dispatch_inner(
         "session.artifacts" => {
             to_value(crate::conversation_artifacts::list(state, parse(params)?).await?)
         }
+        "session.resolveLink" => {
+            to_value(crate::conversation_artifacts::resolve_link(state, parse(params)?).await?)
+        }
         "session.resolveFile" => {
             to_value(crate::conversation_artifacts::resolve_file(state, parse(params)?).await?)
         }
