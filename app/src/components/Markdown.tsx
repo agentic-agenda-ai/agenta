@@ -2,7 +2,7 @@
 // apps/web/src/components/ChatMarkdown.tsx, chat/MarkdownCodeBlock*.ts*, and hooks/useCopyToClipboard.ts.
 import { DocumentSession, MarkdownImage, type MarkdownDocumentContext } from "./MarkdownImage";
 export type { MarkdownDocumentContext } from "./MarkdownImage";
-import { createElement } from "react";
+import { createContext, createElement } from "react";
 import { jsx, jsxs } from "react/jsx-runtime";
 import { toJsxRuntime } from "hast-util-to-jsx-runtime";
 import type { Element, RootContent } from "hast";
@@ -12,7 +12,7 @@ import { compileDocument, type DocumentRender, type MarkdownBlock } from "../lib
 import "katex/dist/katex.min.css";
 import { CheckIcon, CopyIcon, WrapTextIcon } from "lucide-react";
 import { Fragment, lazy, memo, Suspense, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
-import { conversationFileTarget, externalConversationUrl, inlineCodeConversationUrl, proseConversationFiles } from "../lib/conversation-links";
+import { conversationFileTarget, externalConversationUrl, inlineCodeConversationUrl, proseConversationFiles, type KnownArtifactMatcher } from "../lib/conversation-links";
 
 import { t } from "../lib/i18n";
 import { interfaceLanguage } from "../lib/preferences";
@@ -23,6 +23,8 @@ import "./markdown.css";
 const HighlightedCode = lazy(() => import("./MarkdownCodeTokens"));
 const Mermaid = lazy(() => import("./MarkdownMermaid"));
 type OpenFile = (path: string) => void;
+
+export const KnownArtifactsContext = createContext<KnownArtifactMatcher | undefined>(undefined);
 
 async function copyToClipboard(value: string) {
   try {
@@ -290,7 +292,9 @@ function renderMarkdown(blocks: MarkdownBlock[], scope: string, doc: MarkdownDoc
         const code = <code dir="ltr">{value}</code>;
         const href = !linked && inlineCodeConversationUrl(value);
         if (href) return <a key={key} href={href} target="_blank" rel="noreferrer noopener" className="md-inline-code-link">{code}</a>;
-        return <Fragment key={key}>{linked ? code : linkedFile(conversationFileTarget(value), code)}</Fragment>;
+        if (linked) return <Fragment key={key}>{code}</Fragment>;
+        const target = doc.knownArtifacts?.matches(value) ?? conversationFileTarget(value);
+        return <Fragment key={key}>{linkedFile(target, code)}</Fragment>;
       }
       case "img": return <MarkdownImage key={key} doc={doc} linked={linked}
         src={String(props.src ?? "")} alt={String(props.alt ?? "")} title={props.title?.toString()}
@@ -392,8 +396,14 @@ export const Markdown = memo(function Markdown({
 }) {
   const scope = useId();
   const sessionId = useContext(DocumentSession);
-  const doc = useMemo<MarkdownDocumentContext>(() => ({ mode: "chat", sessionId, onOpenFile, ...documentContext }),
-    [documentContext, sessionId, onOpenFile]);
+  const inheritedKnownArtifacts = useContext(KnownArtifactsContext);
+  const doc = useMemo<MarkdownDocumentContext>(() => {
+    const base: MarkdownDocumentContext = { mode: "chat", sessionId, onOpenFile, ...documentContext };
+    // Documents previewed from a basePath resolve relative links against their
+    // own directory; only chat messages use the session artifact index.
+    if (base.documentPath || base.mode !== "chat") return base;
+    return { ...base, knownArtifacts: base.knownArtifacts ?? inheritedKnownArtifacts };
+  }, [documentContext, inheritedKnownArtifacts, sessionId, onOpenFile]);
   const previous = useRef<DocumentRender | undefined>(undefined);
   // A pair of $skill mentions must not turn the intervening prose into math.
   // Escape only known mentions, preserving literal code and the saved source.

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   conversationFileTarget,
+  createKnownArtifactMatcher,
   externalConversationUrl,
   inlineCodeConversationUrl,
   proseConversationFiles,
@@ -54,6 +55,97 @@ test("inline file references recognize filenames without turning ordinary code i
   for (const source of [
     "str.length", "a/b", "I/W217:220", "192.168.0.1:5000", "example.com/a.ts",
     "npm install ./lib.js", "/usr/local/bin/node server.js", "./tool --read file.ts",
+  ]) assert.equal(conversationFileTarget(source), undefined, source);
+});
+
+const artifact = (path, role = "deliverable", extra = {}) => ({
+  path,
+  role,
+  source: "workspace",
+  exists: true,
+  pinned: false,
+  format: "file",
+  title: path.split("/").at(-1) || path,
+  updatedAt: "2026-12-20T00:00:00Z",
+  ...extra,
+});
+
+test("known artifact matcher links registered paths, suffixes, directories and same-directory files", () => {
+  const run = "_workspace/runs/20261218-q4b40-71af2e90";
+  const matcher = createKnownArtifactMatcher([
+    artifact(`${run}/REPORT.md`),
+    artifact(`${run}/REPRODUCE.md`),
+    artifact(`${run}/qwen4-b40-repro.zip`),
+    artifact(`${run}/results/business-pa8/business-main.md`),
+    artifact(`${run}/results/round3-pd.md`),
+    artifact(`${run}/results/archive.tar.gz`),
+    artifact(`${run}/results/My Report Final.md`),
+    artifact(`${run}/evidence/results/accuracy-r3/summary.parquet`, "produced"),
+    artifact(`${run}/evidence/results/accuracy-r3/weights.safetensors`, "produced"),
+    artifact(`${run}/inputs/pa1.jsonl`, "referenced"),
+  ]);
+  for (const [source, expected] of [
+    [`${run}/REPORT.md`, `${run}/REPORT.md`],
+    ["REPORT.md", "REPORT.md"],
+    ["REPRODUCE.md", "REPRODUCE.md"],
+    ["qwen4-b40-repro.zip", "qwen4-b40-repro.zip"],
+    ["results/business-pa8/business-main.md", "results/business-pa8/business-main.md"],
+    ["business-pa8/business-main.md", "business-pa8/business-main.md"],
+    ["business-main.md", "business-main.md"],
+    ["results/archive.tar.gz", "results/archive.tar.gz"],
+    ["archive.tar.gz", "archive.tar.gz"],
+    ["results/My Report Final.md", "results/My Report Final.md"],
+    ["My Report Final.md", "My Report Final.md"],
+    ["evidence/results/accuracy-r3/summary.parquet", "evidence/results/accuracy-r3/summary.parquet"],
+    ["summary.parquet", "summary.parquet"],
+    ["weights.safetensors", "weights.safetensors"],
+    ["results/business-pa8/", "results/business-pa8/"],
+    ["results/business-pa8", "results/business-pa8"],
+    ["business-pa8/", "business-pa8/"],
+    ["evidence/results/accuracy-r3/", "evidence/results/accuracy-r3/"],
+    ["results/", "results/"],
+    ["results/round3-nonpd.md", "results/round3-nonpd.md"],
+    ["REPORT.md:12", "REPORT.md:12"],
+    ["results/round3-nonpd.md#L7", "results/round3-nonpd.md:7"],
+  ]) assert.equal(matcher.matches(source), expected, source);
+});
+
+test("known artifact matcher rejects wildcards, commands, URLs and unregistered code", () => {
+  const matcher = createKnownArtifactMatcher([
+    artifact("results/business-pa8/business-main.md"),
+    artifact("results/round3-pd.md"),
+    artifact("inputs/pa1.jsonl", "referenced"),
+    artifact("REPORT.md"),
+    artifact("missing.bin", "deliverable", { exists: false }),
+  ]);
+  for (const source of [
+    "service.py", "env.sh", "inputs/pa6.jsonl", "scripts/service.py",
+    "results/*.md", "results/?.md", "results/[ab].md", "results/{a,b}.md",
+    "cat results/round3-nonpd.md", "results/round3-nonpd.md --help",
+    "results/round3-nonpd.md; rm -rf /", "results/round3-nonpd.md | cat",
+    "results/round3-nonpd.md && rm", "npm install ./lib.js", "curl https://example.com/a.md",
+    "https://example.com/REPORT.md", "http://example.com/a.parquet",
+    "file:///tmp/REPORT.md", "sandbox:/tmp/REPORT.md", "//host/REPORT.md",
+    "mailto:user@example.com", "C:/tmp/REPORT.md",
+    "./REPORT.md", "../REPORT.md", "/tmp/REPORT.md", "~/REPORT.md",
+    "missing.bin",
+  ]) assert.equal(matcher.matches(source), undefined, source);
+});
+
+test("static fallback keeps explicit links while ignoring unregistered code and unknown extensions", () => {
+  for (const [source, expected] of [
+    ["src/main.ts", "src/main.ts"],
+    ["src/a%20b.ts", "src/a%20b.ts"],
+    ["(group)/[id]/+page.svelte", "(group)/[id]/+page.svelte"],
+    ["REPORT.md", "REPORT.md"],
+    ["qwen4-b40-repro.zip", "qwen4-b40-repro.zip"],
+    ["Makefile:7-9", "Makefile:7"],
+    ["README:12", "README:12"],
+    ["./service.py", "./service.py"],
+    ["/tmp/script.sh", "/tmp/script.sh"],
+  ]) assert.equal(conversationFileTarget(source), expected, source);
+  for (const source of [
+    "service.py", "env.sh", "inputs/pa6.jsonl", "data.parquet", "archive.tar.gz", "**/*.ts",
   ]) assert.equal(conversationFileTarget(source), undefined, source);
 });
 

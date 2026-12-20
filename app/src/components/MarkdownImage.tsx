@@ -1,5 +1,5 @@
 import { createContext, useContext, useState } from "react";
-import { conversationFileTarget } from "../lib/conversation-links";
+import { conversationFileTarget, type KnownArtifactMatcher } from "../lib/conversation-links";
 import { t } from "../lib/i18n";
 import type { ArtifactSource } from "../protocol";
 
@@ -9,6 +9,7 @@ export type MarkdownDocumentContext = {
   source?: ArtifactSource;
   documentPath?: string;
   onOpenFile?: (path: string) => void;
+  knownArtifacts?: KnownArtifactMatcher;
 };
 
 export const DocumentSession = createContext<string | undefined>(undefined);
