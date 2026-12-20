@@ -802,6 +802,11 @@ async fn scenario_04_interaction_lifecycle() {
             .as_str()
             .unwrap()
             .to_string();
+        // This question is answered with a new prompt. Its tool update
+        // precedes the response to the original session/prompt.
+        let question_turn = events.wait_turn_completed().await;
+        assert_eq!(event_data(&question_turn)["waitingQuestion"], true);
+        assert_eq!(question_turn.status.as_deref(), Some("end_turn"));
         let mut answers = BTreeMap::new();
         answers.insert("q1".to_string(), vec!["Option 1".to_string()]);
         manager
