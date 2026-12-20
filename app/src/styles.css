@@ -1560,15 +1560,6 @@ body[data-pane-resizing="col"] {
   border-top: 1px solid var(--border-strong);
 }
 
-.todo-full-title > summary {
-  color: var(--muted);
-  cursor: pointer;
-}
-
-.todo-full-title > .todo-field-content {
-  margin-top: 8px;
-}
-
 .todo-field-content {
   line-height: 1.65;
   white-space: pre-wrap;

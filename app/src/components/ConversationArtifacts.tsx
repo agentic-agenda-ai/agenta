@@ -311,6 +311,8 @@ export interface ConversationSessionManagement {
 
 export type WorkspaceNavigation = {
   todoId?: string;
+  /** Keep the Todo header tools available while another page owns the body. */
+  headingOnly?: boolean;
   sessions: readonly Session[];
   sessionFollowups?: ReadonlyMap<string, string>;
   tabs: ReturnType<typeof useConversationTabs>;
@@ -590,6 +592,7 @@ function TabbedConversationWorkspace({
 }: WorkspaceProps & { navigation: WorkspaceNavigation }) {
   const {
     todoId,
+    headingOnly = false,
     sessions,
     sessionFollowups,
     tabs,
@@ -606,7 +609,7 @@ function TabbedConversationWorkspace({
     sessionManagement,
   } = navigation;
   const singleSessionMode = !sessionManagement && sessions.length <= 1 && !onNewDraft;
-  const showTabStrip = !singleSessionMode || Boolean(tabStripRight) || tabs.tabs.length > 1;
+  const showTabStrip = !headingOnly && (!singleSessionMode || Boolean(tabStripRight) || tabs.tabs.length > 1);
   const { shortcuts } = usePreferences();
   const copyArtifactPath = useCopyArtifactPath();
   const rootRef = useRef<HTMLDivElement>(null);
@@ -635,12 +638,19 @@ function TabbedConversationWorkspace({
     return () => cancelAnimationFrame(frame);
   }, [popoverRenamingId]);
 
-  const active = tabs.active;
+  const active = headingOnly ? undefined : tabs.active;
   const reading = Boolean(active && active.kind !== "session" && active.kind !== "draft");
-  const activeSessionId = active && active.kind !== "draft" ? active.sessionId : undefined;
+  const activeSessionId = tabs.active && tabs.active.kind !== "draft" ? tabs.active.sessionId : undefined;
   const owner =
     sessions.find((entry) => entry.id === activeSessionId) ??
-    (active?.kind === "draft" ? undefined : session);
+    (tabs.active?.kind === "draft" ? undefined : session);
+  useLayoutEffect(() => {
+    if (!headingOnly) return;
+    setFindOpen(false);
+    setTabMenu(null);
+    setRenamingTabSessionId(null);
+    overview.current?.hidePopover();
+  }, [headingOnly]);
   const groupAssignments = Boolean(todoId && sessionManagement);
   const assignmentGroups = useMemo(() => {
     if (!groupAssignments) return sessions.map((entry) => ({ session: entry, assignments: [] as Session[] }));
@@ -744,8 +754,11 @@ function TabbedConversationWorkspace({
 
   const showMessages = useCallback(() => {
     const targetId = ownerId ?? session?.id;
-    if (targetId) openTab({ kind: "session", sessionId: targetId });
-  }, [openTab, ownerId, session?.id]);
+    if (!targetId) return;
+    const target = { kind: "session", sessionId: targetId } as const;
+    if (headingOnly) selectTab(target);
+    else openTab(target);
+  }, [headingOnly, selectTab, openTab, ownerId, session?.id]);
 
   const openFind = useCallback(() => {
     showMessages();
@@ -785,9 +798,10 @@ function TabbedConversationWorkspace({
     },
     [selectTab, ownerId],
   );
-  const { openFile, linkPanel } = useOpenConversationFile(owner, tabs.activeKey, openArtifact);
+  const { openFile, linkPanel } = useOpenConversationFile(owner, headingOnly ? undefined : tabs.activeKey, openArtifact);
 
   const handleWorkspaceKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (headingOnly && !ownerId) return;
     if (!event.defaultPrevented && !event.nativeEvent.isComposing && event.keyCode !== 229 &&
         matchesShortcut(event, shortcuts.find)) {
       event.preventDefault();
@@ -1383,7 +1397,7 @@ function TabbedConversationWorkspace({
             onOpenFile={openFile}
           />
         ) : null}
-        {changes && tabs.tabs.some((tab) => tab.kind === "changes" && tab.sessionId === owner?.id) ? (
+        {!headingOnly && changes && tabs.tabs.some((tab) => tab.kind === "changes" && tab.sessionId === owner?.id) ? (
           <section
             className="conversation-workspace-page conversation-workspace-changes"
             aria-label={t("变更")}
@@ -1394,7 +1408,7 @@ function TabbedConversationWorkspace({
           </section>
         ) : null}
       </ConversationWorkspaceContext.Provider>
-      {tabs.tabs.some((tab) => tab.kind === "artifact") ? (
+      {!headingOnly && tabs.tabs.some((tab) => tab.kind === "artifact") ? (
         <section
           className="conversation-artifact-reader"
           hidden={active?.kind !== "artifact"}

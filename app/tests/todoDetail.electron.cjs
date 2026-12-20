@@ -200,6 +200,7 @@ function installFixture() {
     return fixture.confirm;
   };
   window.todoDetailFixture = fixture;
+  fixture.setReviewTitle = (title) => fixture.pushEvent({ type: "todoUpserted", todo: { ...reviewTodo, title } });
   Object.defineProperty(navigator, "clipboard", { value: {
     async writeText(text) {
       if (fixture.clipboardBlocked) throw new Error("Clipboard unavailable");
@@ -913,6 +914,26 @@ async function run() {
       document.documentElement.dataset.textSize = "large";
     });
     assert.deepEqual(await reviewLayout(), { overflow: [], sideBySide: false });
+    for (const title of ["跨会话交付与验收的详细标题".repeat(3), "Long title ".repeat(14) + "\n第二行"]) {
+      await page((text) => window.todoDetailFixture.setReviewTitle(text), title);
+      await until((text) => document.querySelector(".todo-full-title .todo-field-content")?.innerText === text, title);
+      const layout = await page(() => {
+        const h = document.querySelector("h1.todo-heading");
+        const meta = document.querySelector(".todo-detail-meta");
+        const style = getComputedStyle(h);
+        const mid = (item) => item.getBoundingClientRect().top + item.getBoundingClientRect().height / 2;
+        return {
+          tooltip: h.title, clipped: h.clientWidth > 0 && h.scrollWidth > h.clientWidth,
+          ellipsis: style.textOverflow, singleLine: h.clientHeight <= Math.ceil(parseFloat(style.lineHeight)),
+          aligned: Math.abs(mid(h) - mid(meta)) < 1, wrap: getComputedStyle(meta).flexWrap,
+        };
+      });
+      assert.deepEqual(layout, { tooltip: title, clipped: true, ellipsis: "ellipsis",
+        singleLine: true, aligned: true, wrap: "nowrap" });
+      assert.deepEqual((await reviewLayout()).overflow, []);
+    }
+    await page(() => window.todoDetailFixture.setReviewTitle("Review fixture"));
+    await shows("h1.todo-heading", "Review fixture");
     await page(() => {
       document.documentElement.dataset.colorScheme = "dark";
       document.documentElement.dataset.textSize = "default";
@@ -952,7 +973,7 @@ async function run() {
     assert.equal(await page(() => Boolean(document.querySelector(".artifact-link-choices")
       ?.checkVisibility({ visibilityProperty: true }))), false);
     await click('[role="dialog"] .modal-head button', "×");
-    await until(() => !document.querySelector('[role="dialog"]'));
+    await until(() => !document.querySelector('[role="dialog"]:not([popover])'));
 
     await click(`${reviewMarkdown} .conversation-file-link`, "旧版报告");
     await shows('[role="dialog"] .conversation-artifact-preview', "Loaded through the legacy resolveFile fallback.");
@@ -963,7 +984,7 @@ async function run() {
       .map(({ params }) => ({ sessionId: params.sessionId, path: params.path }))),
       [{ sessionId: "origin", path: "legacy-review.md" }]);
     await click('[role="dialog"] .modal-head button', "×");
-    await until(() => !document.querySelector('[role="dialog"]'));
+    await until(() => !document.querySelector('[role="dialog"]:not([popover])'));
     // TASK-009, TASK-010: retry history in place and distinguish a closed question from an answer.
     await shows(".todo-approvals [role=alert]", "History read unavailable");
     await click(".todo-approvals button", "重试");
@@ -1820,7 +1841,7 @@ async function run() {
     });
     assert.equal(headerLayers.lead, true, "Title and meta share the heading lead");
     assert.equal(headerLayers.display, "flex");
-    assert.equal(headerLayers.wrap, "wrap");
+    assert.equal(headerLayers.wrap, "nowrap");
     assert.equal(headerLayers.align, "center");
     assert.equal(headerLayers.gap, "4px 10px");
     assert.equal(headerLayers.actionsAligned, true,
@@ -2291,12 +2312,22 @@ async function run() {
       !document.querySelector('.todo-detail-header .todo-detail-step[data-step="running"]') &&
       !document.querySelector('.todo-detail-header .todo-detail-stage'),
     );
+    const headerGeometry = () => page(() => ({
+      height: document.querySelector(".todo-detail-header").getBoundingClientRect().height,
+      tools: [...document.querySelectorAll(".todo-heading-icon-tools .header-icon-tool")]
+        .map(button => [button.getAttribute("aria-label"), button.getBoundingClientRect().right]),
+    }));
+    const conversationHeader = await headerGeometry();
     for (const pageLabel of nonConversationTabs) {
       await tab(pageLabel);
       await shows(".todo-detail-nav [aria-pressed=true]", pageLabel);
       await assertQuietRunningHeader(pageLabel);
+      assert.deepEqual(await headerGeometry(), conversationHeader, pageLabel);
+      assert.equal(await page(() => !!document.querySelector(".conversation-navigator-tabs")), false);
     }
-    await tab("对话");
+    await click('.todo-heading-icon-tools .header-icon-tool[aria-label="在会话中查找"]');
+    await shows(".todo-detail-nav [aria-pressed=true]", "对话");
+    await until(() => Boolean(document.querySelector("[data-thread-find-bar]")));
     await until(() =>
       Boolean(document.querySelector('.conversation-reader-tab[data-session-id="session-running"][data-active][data-session-state="running"] .running-spinner')) &&
       !document.querySelector('.todo-detail-header .todo-detail-step[data-step="running"]') &&
@@ -3487,11 +3518,13 @@ async function run() {
     await openMiddleAssignment();
     await shows(".session-conversation", "Member 15");
     await shows(".team-back", "组长");
+    await tab("概览");
     await openNavigator();
     await until(() => [...document.querySelectorAll(
       ".conversation-navigator:popover-open .conversation-nav-artifact-main",
     )].some((button) => button.getClientRects().length && button.querySelector("strong")?.textContent === "member-15.md"));
     await click(".conversation-navigator:popover-open .conversation-nav-artifact-main", "member-15.md");
+    await shows(".todo-detail-nav [aria-pressed=true]", "对话");
     await until(() => {
       const preview = document.querySelector(".conversation-artifact-preview");
       return Boolean(preview?.getClientRects().length && preview.innerText.includes("Member 15 report"));
@@ -3512,6 +3545,12 @@ async function run() {
         tab.querySelector(".conversation-tab-label")?.textContent === "member-15.md" &&
         key.includes("many-member-15") && key.includes("reports/member-15.md"));
     }, artifactTabSelector);
+    await activeMemberArtifact();
+
+    await tab("概览");
+    await until(() => Boolean(document.querySelector(".todo-overview-content")?.getClientRects().length));
+    await page(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "w", metaKey: true, bubbles: true, cancelable: true })));
+    await tab("对话");
     await activeMemberArtifact();
 
     // A plain Todo round-trip must keep the open artifact tab and its active preview,

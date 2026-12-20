@@ -316,7 +316,18 @@ export function TodoDetail({
   const mounted = useRef(false);
   const title = summarizeTodoTitle(todo.title);
   const fullTitle = todo.title.trim();
-  const showFullTitle = title !== fullTitle && !todo.description.includes(fullTitle);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const [titleClipped, setTitleClipped] = useState(false);
+  const showFullTitle = (title !== fullTitle || titleClipped) && !todo.description.includes(fullTitle);
+  useLayoutEffect(() => {
+    const heading = headingRef.current;
+    if (!heading || tab !== "overview") return;
+    const measure = () => setTitleClipped(heading.scrollWidth > heading.clientWidth);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(heading);
+    return () => observer.disconnect();
+  }, [tab, fullTitle]);
 
   const sessions = useMemo(() => {
     const byId = new Map<string, Session>();
@@ -532,11 +543,15 @@ export function TodoDetail({
   const readOnly = Boolean(archived || evidenceSession || historySession);
   const displayedAssignment = displayedSession?.assignment;
   const displayedAssignmentClosed = isAssignmentClosed(displayedAssignment);
-  const showTabbedSessions = tab === "sessions" && !evidenceSession && !historySession;
+  // Read-only evidence keeps its own previews, without remounting the page
+  // that owns the return focus, approval draft or background run list.
+  const reviewSession = tab === "sessions" ? evidenceSession ?? historySession : undefined;
+  const reviewTabs = useConversationTabs(reviewSession?.id);
+  useLayoutEffect(() => reviewTabs.reset(), [reviewSession?.id, reviewTabs.reset]);
   const diff = loadedDiff?.sessionId === displayedSessionId ? loadedDiff : null;
   const openChanges = displayedSession?.worktreePath
     ? () => {
-        if (showTabbedSessions) sessionTabs.open({ kind: "changes", sessionId: displayedSession.id });
+        if (tab === "sessions" && !reviewSession) sessionTabs.open({ kind: "changes", sessionId: displayedSession.id });
         else setTab("diff");
       }
     : undefined;
@@ -1492,7 +1507,7 @@ export function TodoDetail({
   }
   const targetRequester = approvalTarget && approvalRequester(approvalTarget);
 
-  const sessionManagement = showTabbedSessions
+  const sessionManagement = !reviewSession
     ? {
         archivedSessions: archived ? undefined : archivedSessions,
         attentionSessionIds,
@@ -1538,9 +1553,10 @@ export function TodoDetail({
     <ConversationArtifactWorkspace
       session={tab === "sessions" ? displayedSession : undefined}
       navigation={
-        showTabbedSessions
+        !reviewSession
           ? {
               todoId: todo.id,
+              headingOnly: tab !== "sessions",
               sessions: archived ? sortedAllSessions : sortedActiveSessions,
               sessionFollowups,
               tabs: sessionTabs,
@@ -1552,6 +1568,9 @@ export function TodoDetail({
                 return sessionTabs.tabs.length > 1;
               },
               onOpenTab: (entry) => {
+                setTab("sessions");
+                setHistorySessionId(null);
+                setEvidence(undefined);
                 settleDraftRestore();
                 if (entry.kind === "draft") {
                   setSelectedSessionId(null);
@@ -1583,14 +1602,14 @@ export function TodoDetail({
               tabStripRight: inlineTeam,
               sessionManagement,
             }
-          : undefined
+          : { sessions: [reviewSession], tabs: reviewTabs }
       }
       heading={(workspaceControls) => (
         <div className="todo-detail-heading-stack">
           <div className="detail-header todo-detail-header">
         <div className="todo-heading-row">
           <div className="todo-heading-lead">
-          <h1 className="todo-heading" title={title}>{title}</h1>
+          <h1 ref={headingRef} className="todo-heading" title={fullTitle}>{title}</h1>
         <div className="detail-meta todo-detail-meta">
           {/* "需要我 + 待验收" or "进行中 + 执行中" say the same thing twice; the step chip is the more specific one. */}
           {hideDetailStage ? null : (
@@ -1983,6 +2002,12 @@ export function TodoDetail({
               </section>
             ) : null}
             <div className="card todo-overview-content">
+              {showFullTitle ? (
+                <section className="todo-full-title">
+                  <h3>{t("完整标题")}</h3>
+                  <div className="todo-field-content">{fullTitle}</div>
+                </section>
+              ) : null}
               {todo.doneWhen && !showingReview ? (
                 <section>
                   <h3><ListChecks size={15} aria-hidden="true" />{t("完成标准")}</h3>
@@ -1999,12 +2024,6 @@ export function TodoDetail({
                     <Markdown text={todo.description} />
                   </div>
                 </section>
-              ) : null}
-              {showFullTitle ? (
-                <details className="todo-full-title">
-                  <summary>{t("完整标题")}</summary>
-                  <div className="todo-field-content">{todo.title}</div>
-                </details>
               ) : null}
               {progress ? (
                 <section className="todo-progress-section">
