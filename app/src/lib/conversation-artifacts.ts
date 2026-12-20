@@ -68,3 +68,79 @@ export function artifactLabel(item: ConversationArtifact, labels: Map<string, st
   const name = artifactFileName(item);
   return hint ? `${name} · ${hint}` : name;
 }
+
+const ROLE_ORDER: Record<ConversationArtifact["role"], number> = {
+  referenced: 0,
+  produced: 1,
+  deliverable: 2,
+};
+
+function registrationTime(item: ConversationArtifact) {
+  const time = item.registeredAt ? Date.parse(item.registeredAt) : NaN;
+  return Number.isFinite(time) ? time : 0;
+}
+
+// Pinned items stay on top like the server, then the strongest role, then the
+// latest registration. Equal records retain the server's order.
+function preferRecord(a: ConversationArtifact, b: ConversationArtifact) {
+  return Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))
+    || (ROLE_ORDER[b.role] ?? 0) - (ROLE_ORDER[a.role] ?? 0)
+    || registrationTime(b) - registrationTime(a);
+}
+
+// The daemon shares canonicalId only for the same verified file from the same
+// source. Without it, sessions stay separate even when paths match.
+export function artifactCanonicalKey(item: ConversationArtifact) {
+  return item.canonicalId
+    ? JSON.stringify([item.source, item.canonicalId])
+    : artifactKey(item);
+}
+
+export type ArtifactGroup = {
+  key: string;
+  primary: ConversationArtifact;
+  others: ConversationArtifact[];
+  otherSessions: number;
+};
+
+// Collapse one canonical file seen from several sessions into a single main
+// row while keeping every source session available for switching.
+export function aggregateArtifacts(items: readonly ConversationArtifact[]): ArtifactGroup[] {
+  const grouped = new Map<string, ConversationArtifact[]>();
+  for (const item of items) {
+    const key = artifactCanonicalKey(item);
+    const group = grouped.get(key);
+    if (group) group.push(item);
+    else grouped.set(key, [item]);
+  }
+  return [...grouped.entries()].map(([key, group]) => {
+    const [primary, ...others] = [...group].sort(preferRecord);
+    const sessions = new Set(others
+      .map(item => item.sessionId)
+      .filter((id): id is string => Boolean(id)));
+    if (primary.sessionId) sessions.delete(primary.sessionId);
+    return { key, primary, others, otherSessions: sessions.size || others.length };
+  });
+}
+
+export function artifactSearchText(item: ConversationArtifact, owner?: string) {
+  return [artifactFileName(item), item.path, item.title, item.agentName, item.sessionTitle, owner]
+    .filter((value): value is string => Boolean(value))
+    .join("\n")
+    .toLowerCase();
+}
+
+// Every whitespace-separated term must match the file name, path, registration
+// description, or the source session/member.
+export function filterArtifacts(
+  items: readonly ConversationArtifact[],
+  query: string,
+  owner?: (item: ConversationArtifact) => string | undefined,
+) {
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!terms.length) return [...items];
+  return items.filter(item => {
+    const text = artifactSearchText(item, owner?.(item));
+    return terms.every(term => text.includes(term));
+  });
+}

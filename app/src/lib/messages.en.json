@@ -2680,5 +2680,9 @@
   "由组长接管这项工作": "The lead takes over this work",
   "确认取消": "Confirm cancellation",
   "重试成员": "Retry member",
-  "接管分工": "Take over assignment"
+  "接管分工": "Take over assignment",
+  "搜索文件名、路径、说明或会话": "Search names, paths, descriptions, or sessions",
+  "没有匹配的产物": "No matching artifacts",
+  "另见于 {0} 个会话": "In {0} other sessions",
+  "来源会话": "Source sessions"
 }

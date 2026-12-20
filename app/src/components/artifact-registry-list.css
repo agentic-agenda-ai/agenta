@@ -1,0 +1,119 @@
+/* Artifact list search and canonical-source groups. */
+
+.artifact-search {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 32px;
+  margin-block: 8px 2px;
+  padding: 2px 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg);
+  color: var(--muted);
+}
+
+.artifact-search:focus-within {
+  border-color: var(--accent);
+}
+
+.artifact-search-icon {
+  flex: none;
+}
+
+.artifact-search input {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+}
+
+.artifact-search input::placeholder {
+  color: var(--dim);
+}
+
+.artifact-source-toggle {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 7px;
+  border-radius: 999px;
+  background: var(--t3-contrast-accent);
+  color: var(--t3-contrast-muted-foreground);
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.artifact-source-toggle:is(:hover, :focus-visible, [aria-expanded="true"]) {
+  background: color-mix(in srgb, var(--t3-contrast-foreground) 10%, transparent);
+  color: var(--t3-contrast-foreground);
+}
+
+/* Expanded sources wrap below the main row instead of becoming flex columns. */
+.conversation-artifact-index li.artifact-registry-group {
+  flex-wrap: wrap;
+}
+
+.conversation-artifact-index li.artifact-registry-group:hover {
+  background: transparent;
+}
+
+.conversation-artifact-index li.artifact-registry-group > button:first-child:hover {
+  background: var(--t3-contrast-accent);
+}
+
+.artifact-source-list {
+  display: grid;
+  flex: 1 0 100%;
+  gap: 2px;
+  min-width: 0;
+  margin-block-end: 6px;
+  padding-inline-start: 32px;
+}
+
+.artifact-source-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  border-radius: 7px;
+}
+
+.artifact-source-row:hover {
+  background: var(--t3-contrast-accent);
+}
+
+.artifact-source-main {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 7px;
+  text-align: start;
+  font-size: 12px;
+  color: var(--t3-contrast-muted-foreground);
+}
+
+.artifact-source-main:is(:hover, :focus-visible) {
+  color: var(--t3-contrast-foreground);
+}
+
+.artifact-source-owner {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.artifact-source-main .artifact-missing {
+  flex: none;
+  color: var(--danger);
+}
