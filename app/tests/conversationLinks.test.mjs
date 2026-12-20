@@ -45,6 +45,7 @@ test("file recognition rejects remote authorities, unsafe schemes and incomplete
 
 test("inline file references recognize filenames without turning ordinary code into controls", () => {
   for (const [source, expected] of [
+    ["REPORT.md", "REPORT.md"], ["qwen4-b40-repro.zip", "qwen4-b40-repro.zip"],
     [" Dockerfile ", "Dockerfile"], [".gitignore", ".gitignore"],
     ["src/Makefile", "src/Makefile"], ["README:12", "README:12"],
     ["./design notes.md", "./design notes.md"], ["(group)/[id]/+page.svelte", "(group)/[id]/+page.svelte"],

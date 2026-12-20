@@ -8,7 +8,7 @@ const positionHash = /^#L(\d+)(?:C(\d+)|-L?\d+)?$/i;
 const elidedSegment = /(?:^|\/)(?:\.{3,}|…)(?:\/|$)/;
 const filename = /\.[\p{L}\p{N}_+-]+$/u;
 const commonFilename = /^(?:README|LICENSE|LICENCE|COPYING|NOTICE|CHANGELOG|AUTHORS|CODEOWNERS|Makefile|GNUmakefile|Dockerfile|Containerfile|Justfile|Gemfile|Brewfile|Procfile|Caddyfile|Vagrantfile|Jenkinsfile|Podfile|BUILD|WORKSPACE|\.(?:gitignore|gitattributes|dockerignore|editorconfig|npmrc|env))$/i;
-const commonExtension = /\.(?:md|markdown|txt|log|csv|tsv|docx?|xlsx?|pdf|png|jpe?g|gif|webp|svg|jsonc?|html?|css|scss|vue|svelte|[cm]?[jt]sx?|py|rs|go|sh|java|kt|swift|[ch]|cpp|cc|hpp|rb|sql|xml|ya?ml|toml|ini|conf|lock|diff|patch)$/i;
+const commonExtension = /\.(?:md|markdown|txt|log|csv|tsv|docx?|xlsx?|pdf|zip|png|jpe?g|gif|webp|svg|jsonc?|html?|css|scss|vue|svelte|[cm]?[jt]sx?|py|rs|go|sh|java|kt|swift|[ch]|cpp|cc|hpp|rb|sql|xml|ya?ml|toml|ini|conf|lock|diff|patch)$/i;
 const hostname = /^(?:localhost|\d+(?:\.\d+)+|[^/]+\.(?:com|org|net|edu|gov|io|dev|ai|app|co|uk|de|cn|jp))$/i;
 const proseRoot = /^\/(?:Users|home|tmp|var|etc|opt|mnt|Volumes|private|root|usr|srv|workspaces?)\//;
 const scriptPunctuation = /(?=[　-〿＀-￯،؛؟۔])[\p{P}\p{S}]/u;
