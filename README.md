@@ -1,6 +1,6 @@
 # Agenta
 
-Agenta 是一款面向个人和团队的 macOS 待办应用（Agentic Agenda）。把灵感、收件箱消息或一段对话变成 Todo，自己推进，也可以交给 Agent。进度、审批、代码变更和交付结果都跟着原 Todo。连接本机已安装并登录的 Codex、Antigravity 或 DSH 运行时即可开始。
+Agenta 是一款面向个人和团队的 macOS 待办应用（Agentic Agenda）。把灵感、收件箱消息或一段对话变成 Todo，自己推进，也可以交给 Agent。进度、审批、代码变更和交付结果都跟着原 Todo。连接本机已安装并登录的 Codex、Antigravity、DSH 或 Claude Code 运行时即可开始。
 
 [从源码试用](#从源码启动) · [参与贡献](#参与贡献)
 
@@ -59,7 +59,7 @@ env \
 ./scripts/package-mac.sh
 ```
 
-首次启动前，先在终端安装并登录 Codex、Antigravity 或 DSH 中的至少一个。Agenta 会自动检测本机运行时，在引导页选择对应的运行时和模型即可。工作目录可以留空。在「个人待办」新建一条 Todo，在「交给谁」选择「默认组」，然后点「创建并开始」。打开会话查看计划、工具调用和审批，完成后回到 Todo 标记完成。数据目录还没有 Todo 时，也可以在「设置 → 通用 → 本地数据」载入演示数据。
+首次启动前，先在终端安装并配置 Codex、Antigravity、DSH 或 Claude Code 中的至少一个。Agenta 会自动检测本机运行时，在引导页选择对应的运行时和模型即可。工作目录可以留空。在「个人待办」新建一条 Todo，在「交给谁」选择「默认组」，然后点「创建并开始」。打开会话查看计划、工具调用和审批，完成后回到 Todo 标记完成。
 
 也可以新建协作空间，在「共享待办」里为 Todo 填写完成标准，从「执行成员」添加本机 Agent。指派后在本机确认开工和回传，再回到项目验收。
 
@@ -70,8 +70,19 @@ env \
 | Codex | 安装 Codex CLI 后，在「设置 → 运行时与账号」使用 ChatGPT 或 OpenAI API 密钥登录。添加账号时只填别名即可创建独立目录，也可导入已登录的 `CODEX_HOME`。在 Agent 库中为不同 Agent 指定账号。Agenta 通过 app-server 运行会话，支持流式输出、审批和打断。 |
 | DeepSeek Harness（DSH） | 安装并配置本机 DSH，通过 ACP 探测后可用。可用 `AGENTA_DSH_BIN` 指定可执行文件。 |
 | Antigravity | 需要可用的 ACP 入口。本机支持通过运行时登录 Google 个人账号、Gemini Enterprise、Gemini API 密钥或 Agent Platform，具体以安装版本为准。通过登录表单输入的 Gemini 密钥由 Agenta 保存到 macOS 钥匙串。可用 `AGENTA_ANTIGRAVITY_ACP_CMD` 指定本地桥接命令，接入能力以运行时探测结果为准。 |
+| Claude Code | 安装 [Claude ACP 适配器](https://github.com/agentclientprotocol/claude-agent-acp)，配置可供 Agent SDK 使用的 API 凭据，然后在「设置 → 运行时与账号」重新检测。可执行文件应指向 `claude-agent-acp`。 |
 | 飞书 | 安装 `lark-cli`，在「设置 → Agent 库」为 Agent 绑定已授权的 Bot。可以接收消息并按绑定规则分拣，回复需要对应权限。 |
 | GitHub | 安装并登录 `gh`，在「设置 → 执行目录」添加带有 GitHub remote 的本地仓库。Agenta 可以轮询指派给你的 Issue、请求你审阅的 PR 和已关联 Todo 的 PR 状态。创建 PR 还需要 Git 推送权限。分支已推送时也可用比较链接手动建 PR。 |
+
+#### Claude Code 本机接入
+
+安装 Node.js 后，可以将适配器单独放到 Agenta 的工具目录。以下命令使用本次验证的版本。
+
+```sh
+npm install --prefix "${AGENTA_HOME:-$HOME/.agenta}/tools/claude-acp" --save-exact @agentclientprotocol/claude-agent-acp@0.118.1
+```
+
+如果已有全局安装，可在设置中指定适配器绝对路径，或用 `AGENTA_CLAUDE_BIN` 覆盖自动发现。Agenta 依次检查设置、环境变量、工具目录和 PATH。只安装交互式 `claude` 命令不足以启动 ACP。适配器使用 `--hide-claude-auth`，请配置 SDK 支持的 API 凭据，不能仅凭 Claude 订阅登录判断可用。Agenta 不会从登录 shell 额外导入 API 密钥。开启技能隔离的会话使用单独的 `CLAUDE_CONFIG_DIR`，需要该环境可用的凭据。检测结果只表示适配器报告的状态，模型可调用性仍取决于服务端授权。
 
 会话恢复取决于运行时提供的能力。Codex 使用原生线程 ID，ACP 按运行时声明的能力尝试恢复或加载会话。 [会话恢复设计](docs/adr/0005-provider-native-session-resume.md)
 

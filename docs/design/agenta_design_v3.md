@@ -8,7 +8,7 @@
 |---|---|
 | 形态 | Mac 桌面 App，先在本机跑；从第一天就把"控制中心"（管 Todo 和编排）和"执行节点"（真正跑 Agent 的机器）分开，以后可以扩展到 Mac mini 和 GPU devbox |
 | 技术栈 | **Electron + React（界面）+ Rust 守护进程 `agentad`（核心）**。这是这类 App 的主流做法，依据见 §4 |
-| 运行时 | Codex（走 app-server 协议）、DeepSeek Harness 和 Antigravity（都走 ACP 协议）；暂不接 Claude |
+| 运行时 | Codex 使用 app-server，DeepSeek Harness、Antigravity 和 Claude Code 使用 ACP |
 | 触发 | 第一版只响应本人 |
 | 日历 | 不联动 |
 | 配置 | **全部可配置**；首次启动只需选运行时、模型、思考强度，就能开始对话和建 Todo；高级功能按需再配 |
@@ -205,7 +205,8 @@ Agent 在 Git 仓库中默认使用 worktree（独立分支和目录）隔离改
 - 设置各页的内容在左栏右侧水平居中，统一标题、内容宽度和控件样式。Agent 库、小组、工作区、路由规则和来源在标题下简述用途。Agent 库、小组和工作区在设置导航旁并排显示列表和详情，长列表和详情内容可以独立滚动。Agent 列表显示名称与模型，简介与历史描述仅供展示，详情单独显示行为指令（系统提示词）、权限、技能、飞书绑定和所在小组。行为指令仅传给该 Agent。小组列表显示名称与成员数，详情显示成员、授予的技能、允许的工作区和组规。小组简介仅供展示。职责传给本人和组长，空职责不回退到简介。新选成员的简介可作为职责草稿，保存后才生效。组规全组共享。组长视角可预览实际小组上下文，权限交集另列。工作区列表显示名称和类型，详情显示目录路径、Git 信息和新建 Todo 的默认小组。路由规则和来源按行显示，点开查看匹配条件或连接细节。
 - 「设置 → 通用」显示界面语言、默认值和运行时状态。默认 Agent、默认小组和默认工作区各自在名称下方说明何时生效。每个运行时先显示版本、模型数和可用状态，诊断说明与路径逐项展开。通用页不再展示数据目录、演示数据或重置入口。「设置 → 外观」可用缩略图选择主题，并实时预览字体和字号。界面语言支持简体中文、English 和跟随系统。界面偏好保存在当前设备，主窗口和快速录入共用。
 - 「设置 → 运行时与账号」支持本机登录、取消授权、切换和退出账号。Codex 的登录与模型目录按账号隔离。退出后保留账号目录与 Agent 关联，重新登录后可继续使用。Antigravity 共享本机登录。切换登录前提示对已有会话的影响。可执行文件路径可手动选择或恢复自动检测。
-- Antigravity 的接入状态和登录状态独立显示。收到会话启动或恢复返回的登录要求后，守护进程立即更新「设置 → 运行时」。探测未得到明确结论时显示「登录状态未确认」。
+- Claude Code 通过本地 `claude-agent-acp` 适配器接入。使用适配器上报的模型、推理强度、权限模式和原生审批选项。技能隔离时，仅向会话配置目录复制授权技能，并限制 SDK 的设置来源和 MCP 配置。Claude 的自动接受编辑需要同时具备写入和执行命令权限。
+- Antigravity 和 Claude Code 的接入状态和登录状态独立显示。收到会话启动或恢复返回的登录要求后，守护进程立即更新「设置 → 运行时」。探测未得到明确结论时显示「登录状态未确认」。
 - 侧栏默认隐藏小组和 Agent，可在「设置 → 外观 → 侧栏」分别开启。点小组或 Agent 可查看对应的 Todo。关闭当前查看的入口时，继续使用同一个执行者筛选。管理入口在「设置 → 小组」和「设置 → Agent 库」。
 - 标题栏集中显示新结果、执行中和定时跟进，各项可直接打开对应列表。从列表可跳到交付概览、运行会话或定时跟进。新结果和执行中包含 Todo 与独立会话，定时跟进按 Todo 取下一次时间。委派活动汇总到主 Todo，同一个 Todo 可以同时出现在多项活动中。「需要我」显示待处理的人工事项。
 - 侧栏右侧的计数与状态图标居中对齐。圆环表示有会话正在执行，多项并行时在环内显示数量。实心点提示有未读结果，同时执行时显示在圆环右上角。两个提示可以同时出现，查看对应交付或回复后清除未读提示。标题栏列出任务名称、执行者或下次跟进时间。
@@ -400,6 +401,7 @@ flowchart TB
     CX["codex app-server"]
     DSH["dsh（ACP）"]
     AG["antigravity acp"]
+    CC["claude-agent-acp"]
     LK["lark-cli event consume（每个 Bot 一个）"]
   end
   Lark["飞书 OpenAPI"]
@@ -410,6 +412,7 @@ flowchart TB
   Node --> CX
   Node --> DSH
   Node --> AG
+  Node --> CC
   Src --> LK
   Core -->|"回写 / 卡片（reqwest）"| Lark
 ```
@@ -423,7 +426,7 @@ agenta/
     agenta-core/        # Todo、状态机、事件、存储
     agenta-orch/        # 分拣、小组编排、看门狗、组长 MCP 工具
     agenta-node/        # 运行时管理、worktree、skill 物化
-    agenta-runtime/     # codex（app-server）、acp（DSH / Antigravity）适配器
+    agenta-runtime/     # codex（app-server）、acp（DSH / Antigravity / Claude Code）适配器
     agenta-source/      # 来源适配器宿主（NDJSON 子进程）、飞书 REST
     agenta-protocol/    # JSON-RPC 类型，用 ts-rs 导出到 app/src/protocol
     fake-agent/         # 假运行时：按剧本输出事件，供开发和测试使用
@@ -449,7 +452,7 @@ agenta/
 | **M4 飞书与 GitHub** | Agent 绑定 Bot、私聊 Bot 派活、我 @我自己、别人 @我进收件箱、卡片回写、在飞书卡片上批准；GitHub 指派的 Issue 和 review 请求 | 手机上在飞书里私聊 Bot 建 Todo，在卡片上批准，最后在原话题收到结论 |
 | **M5 远程与多机** | agentad 部署到 Mac mini；MacBook 通过 Tailscale 连接；控制中心和节点拆分；GPU devbox 作为节点接入；手机浏览器访问同一套界面 | 合上 MacBook，在手机上看到 Mac mini 上的 Todo 继续推进；压测员在 GPU devbox 上跑 |
 | **M6 周回顾** | 每周一自动回顾上一周，见 [ADR 0006](adr/0006-always-on-workflows.md) | 已交付 |
-| **M7 体验与扩展** | 四象限 / 看板、Claude 运行时、更多来源、iOS App、多机 | 按需 |
+| **M7 体验与扩展** | 四象限 / 看板、更多来源、iOS App、多机 | 按需 |
 
 ### 推进方式（沿用 v2 的原则）
 

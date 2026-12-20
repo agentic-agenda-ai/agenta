@@ -35,6 +35,10 @@ For a failed handoff, inspect the origin session's `undeliveredQuestionAnswer` n
 
 ## Adding a provider
 
-Register the runtime kind, declare its capabilities and add discovery. Implement `RuntimeAdapter` and register it in `RuntimeAdapterRegistry`. ACP providers share the transport and implement `AcpDialect` for provider-specific launch, authentication, permission options and tools. Keep project data out of drivers. Pass prepared context and only the fields needed for execution. Model new behavior as a capability when existing fields do not describe it.
+Declare the runtime kind and capabilities in `agenta-protocol`. Register display order, setup guidance and legacy capability defaults in `app/src/lib/runtimeRegistry.ts`. Use `permissionSwitch` for when a change takes effect and `permissionPreset` for provider-specific persisted defaults. A hot switch alone implies no preset.
+
+For ACP, implement `AcpDialect` and add one entry in `acp/dialects/mod.rs`. Discovery and execution use that same registration. Probes take the runtime explicitly. The shared driver applies the dialect's session metadata to catalog, new, load and resume requests. It dispatches provider approval IDs unchanged. Claude Code uses this path with ACP v1, its own auth status and native config choices. A new transport instead implements `RuntimeAdapter` and registers in `RuntimeAdapterRegistry`.
+
+Keep project data out of drivers. Pass prepared context and only the fields needed for execution. Model new behavior as a capability when existing fields do not describe it.
 
 Extend the harness in `crates/agenta-runtime/tests/conformance/`. Run `python3 scripts/check-runtime-boundaries.py` and the configured remote build from a clean checkout of the commit under test. Check the protocol bindings on the build host when changing the wire format. See [repository instructions](../../AGENTS.md) for desktop verification.
