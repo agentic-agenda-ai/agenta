@@ -315,7 +315,7 @@ pub async fn probe(
     timeout: Duration,
 ) -> Result<AcpProbe> {
     let dialect = dialects::for_acp_runtime(runtime).context("此运行时不使用 ACP")?;
-    probe_with_dialect(launch, cwd, timeout, dialect).await
+    probe_with_dialect(launch, cwd, timeout, dialect, false).await
 }
 
 pub(super) async fn probe_with_dialect(
@@ -323,11 +323,12 @@ pub(super) async fn probe_with_dialect(
     cwd: &Path,
     timeout: Duration,
     dialect: Arc<dyn AcpDialect>,
+    native: bool,
 ) -> Result<AcpProbe> {
     let (init, composer, auth_status) =
-        probe_inner(launch, cwd, dialect.as_ref(), false, timeout).await?;
+        probe_inner(launch, cwd, dialect.as_ref(), None, false, timeout).await?;
     let capabilities = capabilities_from_init(&init);
-    dialect.validate_probe(launch, &capabilities)?;
+    dialect.validate_probe(native, &capabilities)?;
     let options: Vec<_> = composer
         .selectors()
         .map(|(option, _)| option.clone())
@@ -358,6 +359,7 @@ pub(super) async fn probe_inner(
     launch: &AcpLaunch,
     cwd: &Path,
     dialect: &dyn AcpDialect,
+    meta: Option<Value>,
     wait_for_updates: bool,
     timeout: Duration,
 ) -> Result<(Value, AcpComposerState, Option<RuntimeAuthStatus>)> {
@@ -382,8 +384,12 @@ pub(super) async fn probe_inner(
         let auth_status = dialect.detect_auth(&mut probe, &init, deadline).await?;
         // Antigravity may return a session ID and model options without a login.
         // Keep this probe non-interactive and use explicit auth evidence only.
+        let mut params = json!({"cwd": cwd, "mcpServers": []});
+        if let Some(meta) = meta {
+            params["_meta"] = meta;
+        }
         let (session, updates) = probe
-            .request(2, "session/new", json!({"cwd": cwd, "mcpServers": []}))
+            .request(2, "session/new", params)
             .await?;
         Ok::<_, anyhow::Error>((init, session, updates, auth_status))
     })
@@ -3027,6 +3033,14 @@ pub(super) fn choose_option(option: &Value, wanted: &str) -> Option<String> {
     None
 }
 
+fn session_params(dialect: &dyn AcpDialect, ctx: &RuntimeContext) -> Value {
+    let mut params = json!({"cwd": ctx.cwd, "mcpServers": mcp_servers(ctx)});
+    if let Some(meta) = dialect.session_meta(ctx) {
+        params["_meta"] = meta;
+    }
+    params
+}
+
 async fn open_new_acp_session(
     client: &mut AcpClient,
     msg_rx: &mut mpsc::UnboundedReceiver<Value>,
@@ -3034,14 +3048,9 @@ async fn open_new_acp_session(
     ctx: &RuntimeContext,
 ) -> Result<Value> {
     client.setup_composer_updates.clear();
+    let params = session_params(client.dialect.as_ref(), ctx);
     client
-        .request_until(
-            msg_rx,
-            "session/new",
-            json!({"cwd": ctx.cwd, "mcpServers": mcp_servers(ctx)}),
-            tx,
-            ctx,
-        )
+        .request_until(msg_rx, "session/new", params, tx, ctx)
         .await
 }
 
@@ -3472,6 +3481,7 @@ pub async fn conversation_catalog(
         &prepared.launch,
         Path::new(&ctx.cwd),
         dialect.as_ref(),
+        dialect.session_meta(ctx),
         true,
         timeout,
     )
@@ -3647,8 +3657,8 @@ pub(super) async fn run_inner(
     let resume_id = ctx.resume_session_id.clone();
     let (session_result, resumed) = match resume_id.as_deref() {
         Some(native_id) if capabilities.resume || capabilities.load_session => {
-            let params =
-                json!({"sessionId": native_id, "cwd": ctx.cwd, "mcpServers": mcp_servers(&ctx)});
+            let mut params = session_params(client.dialect.as_ref(), &ctx);
+            params["sessionId"] = json!(native_id);
             let mut restored = if capabilities.resume {
                 client
                     .request_until(&mut msg_rx, "session/resume", params.clone(), &tx, &ctx)

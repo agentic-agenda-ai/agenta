@@ -894,7 +894,7 @@ while IFS= read -r request; do
 done
 "#,
         );
-        let result = probe_inner(&launch, &cwd, &DshDialect, true, Duration::from_secs(4)).await;
+        let result = probe_inner(&launch, &cwd, &DshDialect, None, true, Duration::from_secs(4)).await;
         let requests = tokio::fs::read_to_string(cwd.join("requests.jsonl")).await?;
         tokio::fs::remove_dir_all(root).await?;
         let (_, catalog, _) = result?;
@@ -927,6 +927,7 @@ done
             &launch,
             &std::env::temp_dir(),
             &DshDialect,
+            None,
             true,
             Duration::from_millis(100),
         )

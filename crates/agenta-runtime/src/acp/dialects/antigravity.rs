@@ -244,7 +244,7 @@ pub(crate) async fn probe_antigravity(
             .await?;
         }
         apply_runtime_env(&mut launch, RuntimeKind::Antigravity, configured_env);
-        probe_with_dialect(&launch, &cwd, timeout, Arc::new(AntigravityDialect))
+        probe_with_dialect(&launch, &cwd, timeout, Arc::new(AntigravityDialect), native)
             .await
             .map(Some)
     }
@@ -767,8 +767,8 @@ impl AcpDialect for AntigravityDialect {
         true
     }
 
-    fn validate_probe(&self, launch: &AcpLaunch, capabilities: &AcpCapabilities) -> Result<()> {
-        if launch.label == "Antigravity ACP"
+    fn validate_probe(&self, native: bool, capabilities: &AcpCapabilities) -> Result<()> {
+        if native
             && (!capabilities.load_session
                 || !capabilities.resume
                 || !capabilities.auth_logout

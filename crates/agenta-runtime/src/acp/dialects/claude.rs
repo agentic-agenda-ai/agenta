@@ -89,6 +89,20 @@ impl AcpDialect for ClaudeDialect {
         self.runtime().display_name()
     }
 
+    fn session_meta(&self, ctx: &RuntimeContext) -> Option<serde_json::Value> {
+        let mut options = serde_json::Map::new();
+        if ctx.agent.skill_isolation {
+            // Only the staged user catalog. Project and local settings can add
+            // skills, hooks and servers independently of CLAUDE_CONFIG_DIR.
+            options.insert("settingSources".into(), serde_json::json!(["user"]));
+            options.insert("strictMcpConfig".into(), true.into());
+        }
+        if !super::super::permissions::all_permissions_granted(&ctx.agent.permissions) {
+            options.insert("allowDangerouslySkipPermissions".into(), false.into());
+        }
+        (!options.is_empty()).then(|| serde_json::json!({"claudeCode":{"options":options}}))
+    }
+
     // Claude can also auto-approve filesystem commands in acceptEdits.
     fn edits_require_commands(&self) -> bool {
         true

@@ -232,12 +232,25 @@ async fn scenario_01_context_isolation_matrix() {
         manager.start(ctx).await.unwrap();
 
         if kind == RuntimeKind::Fake {
-            let request=events.wait_kind(SessionEventKind::ApprovalRequested).await;
+            let request = events.wait_kind(SessionEventKind::ApprovalRequested).await;
             events.wait_status("waiting_approval").await;
-            manager.approve(&id,event_data(&request)["id"].as_str().unwrap().into(),"decline".into(),None).await.unwrap();
+            manager
+                .approve(
+                    &id,
+                    event_data(&request)["id"].as_str().unwrap().into(),
+                    "decline".into(),
+                    None,
+                )
+                .await
+                .unwrap();
             events.wait_status("waiting_input").await;
-            assert!(events.seen.iter().any(|e| e.kind==SessionEventKind::Notice &&
-                e.text.as_deref().is_some_and(|text|text.contains("KICKOFF_TASK_BODY"))));
+            assert!(events
+                .seen
+                .iter()
+                .any(|e| e.kind == SessionEventKind::Notice
+                    && e.text
+                        .as_deref()
+                        .is_some_and(|text| text.contains("KICKOFF_TASK_BODY"))));
         } else {
             events.wait_turn_completed().await;
         }
@@ -349,7 +362,10 @@ async fn scenario_01_context_isolation_matrix() {
             } else {
                 let blocks = acp_prompt_blocks(&requests[1]);
                 let all = blocks.join("\n");
-                assert!(!all.contains("SYSTEM_PROMPT_LAYER"), "do not repeat persona on followup");
+                assert!(
+                    !all.contains("SYSTEM_PROMPT_LAYER"),
+                    "do not repeat persona on followup"
+                );
                 assert!(all.contains("<agenta_tools kind=\"application\">"));
                 assert!(all.contains("<agenta_memory kind=\"background\">"));
                 assert_eq!(all.matches("<agenta_tools kind=\"application\"").count(), 1);
@@ -746,7 +762,9 @@ async fn scenario_04_interaction_lifecycle() {
             matches!(outcome.as_deref(), Some("cancelled" | "expired")),
             "codex crash question outcome: {outcome:?}"
         );
-        tokio::time::timeout(WAIT,manager.wait_for_exit(id)).await.expect("driver channel still open after crash");
+        tokio::time::timeout(WAIT, manager.wait_for_exit(id))
+            .await
+            .expect("driver channel still open after crash");
         assert!(!manager.is_running(id).await);
         manager.stop(id).await.unwrap();
     }
@@ -1024,7 +1042,8 @@ async fn scenario_05_permission_switch_matrix() {
         let err = manager
             .start_permission_switch(ctx, "accept-edits".to_string())
             .await
-            .err().expect("switch without native thread");
+            .err()
+            .expect("switch without native thread");
         assert!(format!("{err:#}").contains("原生 ID"), "{err:#}");
     }
 
@@ -1366,7 +1385,10 @@ async fn scenario_07_long_output_and_late_events() {
                         == Some("turn-1")
             })
             .await;
-        assert!(!events.seen.iter().any(|event| event.text.as_deref() == Some("LATE_TURN_ONE")));
+        assert!(!events
+            .seen
+            .iter()
+            .any(|event| event.text.as_deref() == Some("LATE_TURN_ONE")));
         assert_eq!(
             manager.interruptible_turn(id).await,
             anchor,
@@ -1720,7 +1742,14 @@ async fn scenario_10_claude_launch_contract() {
     let id = "s10-claude-launch";
     let (manager, mut events) = harness.manager();
     let mut ctx = harness.context(id);
+    let source = harness.home.join("configured");
+    std::fs::create_dir_all(source.join("skills/allowed")).unwrap();
+    std::fs::write(source.join("skills/allowed/SKILL.md"), "approved").unwrap();
+    ctx.runtime_env
+        .insert("CLAUDE_CONFIG_DIR".into(), source.display().to_string());
+    ctx.agent.skills = vec!["allowed".into()];
     ctx.agent.skill_isolation = true;
+    ctx.agent.permissions.can_run_commands = false;
     ctx.initial_prompt = Some("launch contract".to_string());
     manager.start(ctx).await.unwrap();
     events.wait_turn_completed().await;
@@ -1744,6 +1773,11 @@ async fn scenario_10_claude_launch_contract() {
             .any(|line| line == "CLAUDE_AGENT_ACP_PROTOCOL=v1"),
         "Claude ACP must stay on ACP v1: {env}"
     );
+    let requests = captured_requests(&harness.capture, "session/new").await;
+    let options = &requests[0]["params"]["_meta"]["claudeCode"]["options"];
+    assert_eq!(options["settingSources"], serde_json::json!(["user"]));
+    assert_eq!(options["strictMcpConfig"], true);
+    assert_eq!(options["allowDangerouslySkipPermissions"], false);
     let config_dir = env
         .lines()
         .find_map(|line| line.strip_prefix("CLAUDE_CONFIG_DIR="))
@@ -1751,6 +1785,11 @@ async fn scenario_10_claude_launch_contract() {
     assert!(
         std::path::Path::new(config_dir).starts_with(&harness.home),
         "isolated Claude config must stay under Agenta home: {config_dir}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(std::path::Path::new(config_dir).join("skills/allowed/SKILL.md"))
+            .unwrap(),
+        "approved"
     );
     assert!(
         config_dir.contains(id),

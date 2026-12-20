@@ -165,8 +165,18 @@ impl<'a> Catalog<'a> {
         workspace: Option<&Path>,
         env: &Env,
     ) -> io::Result<Self> {
+        let mut roots = conversation_roots(agent.runtime, agent.skill_isolation, source, env);
+        let mut workspace = workspace;
+        if agent.runtime == RuntimeKind::Claude {
+            if let Some(cwd) = workspace.take().filter(|_| !agent.skill_isolation) {
+                let path = cwd.canonicalize()?.join(".claude/skills");
+                if path.canonicalize().is_ok_and(|root| root == path) {
+                    roots.insert(0, path);
+                }
+            }
+        }
         Self::new(
-            conversation_roots(agent.runtime, agent.skill_isolation, source, env),
+            roots,
             workspace,
             agent.skill_isolation.then_some(agent.skills.as_slice()),
         )

@@ -52,6 +52,11 @@ pub(super) trait AcpDialect: Send + Sync {
 
     fn display_name(&self) -> &'static str;
 
+    /// Attach provider extensions consistently on new, load, resume and catalog requests.
+    fn session_meta(&self, _ctx: &RuntimeContext) -> Option<Value> {
+        None
+    }
+
     fn edits_require_commands(&self) -> bool {
         false
     }
@@ -151,7 +156,7 @@ pub(super) trait AcpDialect: Send + Sync {
     }
 
     /// Validate initialize capabilities after an ACP probe.
-    fn validate_probe(&self, _launch: &AcpLaunch, _capabilities: &AcpCapabilities) -> Result<()> {
+    fn validate_probe(&self, _native: bool, _capabilities: &AcpCapabilities) -> Result<()> {
         Ok(())
     }
 
