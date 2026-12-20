@@ -167,6 +167,52 @@ export function useConversationWorkspace() {
   return workspace;
 }
 
+const OUTSIDE_CONVERSATION_FILE_MESSAGE =
+  "链接指向会话目录外的文件。请让 Agent 把文件保存到当前会话目录，再发送链接。";
+const AMBIGUOUS_CONVERSATION_FILE_MESSAGE = "匹配到多个产物，请在当前会话的产物列表中按目录选择。";
+const UNAVAILABLE_CONVERSATION_FILE_MESSAGE = "文件不可用";
+const MAX_CONVERSATION_FILE_PATH = 48;
+
+function shortConversationFilePath(path: string) {
+  const compact = path.replace(/\\/g, "/").replace(/\s+/g, " ").trim();
+  if (compact.length <= MAX_CONVERSATION_FILE_PATH) return compact;
+  const segments = compact.split("/").filter(Boolean);
+  const tail = segments.slice(-2).join("/");
+  const shortened = tail
+    ? `…/${tail}`
+    : `…${compact.slice(-(MAX_CONVERSATION_FILE_PATH - 1))}`;
+  return shortened.length <= MAX_CONVERSATION_FILE_PATH
+    ? shortened
+    : `…${shortened.slice(-(MAX_CONVERSATION_FILE_PATH - 1))}`;
+}
+
+function conversationFileFailureMessage(error: unknown, path: string) {
+  const errorMessage = error instanceof Error ? error.message : undefined;
+  if (errorMessage === OUTSIDE_CONVERSATION_FILE_MESSAGE) {
+    return {
+      "zh-CN": OUTSIDE_CONVERSATION_FILE_MESSAGE,
+      en: "This file is outside the conversation directory. Ask the agent to save it there and resend the link.",
+    };
+  }
+  if (errorMessage === AMBIGUOUS_CONVERSATION_FILE_MESSAGE) {
+    return {
+      "zh-CN": AMBIGUOUS_CONVERSATION_FILE_MESSAGE,
+      en: "Multiple artifacts matched. Choose the file by folder from this conversation's artifact list.",
+    };
+  }
+  if (errorMessage === UNAVAILABLE_CONVERSATION_FILE_MESSAGE) {
+    const pathLabel = shortConversationFilePath(path);
+    return {
+      "zh-CN": `未找到文件：${pathLabel}。请确认文件在当前会话目录中。`,
+      en: `File not found: ${pathLabel}. Check that the file is in the conversation directory.`,
+    };
+  }
+  return {
+    "zh-CN": "无法打开文件。请确认文件在当前会话目录中，连接正常后重试。",
+    en: "Couldn't open the file. Check the conversation directory and your connection, then try again.",
+  };
+}
+
 export function useOpenConversationFile(
   session: Session | undefined,
   activeTab: string | undefined,
@@ -204,17 +250,7 @@ export function useOpenConversationFile(
         // Match the app's error toast lifetime.
         failureToastUntil.current.set(file, now + 7000);
 
-        const outsideScope = "链接指向会话目录外的文件。请让 Agent 把文件保存到当前会话目录，再发送链接。";
-        const message = error instanceof Error && error.message === outsideScope
-          ? {
-              "zh-CN": outsideScope,
-              en: "This file is outside the conversation directory. Ask the agent to save it there and resend the link.",
-            }
-          : {
-              "zh-CN": "无法打开文件。请确认文件在当前会话目录中，连接正常后重试。",
-              en: "Couldn't open the file. Check the conversation directory and your connection, then try again.",
-            };
-        toast(message[interfaceLanguage()], "error");
+        toast(conversationFileFailureMessage(error, path)[interfaceLanguage()], "error");
       } finally {
         scope.pending.delete(path);
       }

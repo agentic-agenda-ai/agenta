@@ -181,7 +181,9 @@ function installFixture() {
         case "session.resolveFile":
           if (params.path === "interactive.html") return reply(htmlArtifact);
           if (params.path === "legacy.htm") return reply(htmArtifact);
-          if (params.path === "/tmp/fixture-report.md" || params.path === "missing.md") {
+          if (params.path === "/tmp/fixture-report.md" || params.path === "missing.md" ||
+              params.path === "ambiguous.md" ||
+              params.path === "/tmp/fixture-very-long-directory-name/nested/missing-report.md") {
             fixture.fileReplies.push((message) => message
               ? emit({ error: { message } })
               : reply({ ...artifact, path: "missing.md", title: "Recovered report" }));
@@ -659,6 +661,8 @@ async function run() {
       window.fixture.pushActivity({ kind: "assistant_message", createdAt: window.fixture.turnTime(52),
         text: "The fixture finished. [Generated report](report.md) · [Report line](report.md#L2C3) · " +
           "[Temporary report](/tmp/fixture-report.md) · [Missing report](missing.md) · " +
+          "[Ambiguous report](ambiguous.md) · " +
+          "[Long missing report](/tmp/fixture-very-long-directory-name/nested/missing-report.md) · " +
           "[Interactive report](interactive.html) · [Legacy report](legacy.htm)" });
       window.fixture.pushActivity({ kind: "turn_completed", status: "completed", createdAt: window.fixture.turnTime(55),
         data: { turnId: "live" } },
@@ -924,7 +928,9 @@ async function run() {
     const fileLink = `${pane} .transcript-message .conversation-file-link`;
     const fileToast = ".toast.error";
     const outsideScope = "链接指向会话目录外的文件。请让 Agent 把文件保存到当前会话目录，再发送链接。";
-    const unavailable = "无法打开文件。请确认文件在当前会话目录中，连接正常后重试。";
+    const ambiguous = "匹配到多个产物，请在当前会话的产物列表中按目录选择。";
+    const unavailable = "未找到文件：missing.md。请确认文件在当前会话目录中。";
+    const longMissing = "未找到文件：…/nested/missing-report.md。请确认文件在当前会话目录中。";
     const fileToasts = () => page((selector) => [...document.querySelectorAll(selector)].map((toast) => toast.textContent), fileToast);
     const replyFile = (index, message) => page((index, message) => window.fixture.fileReplies[index](message), index, message);
     await click(fileLink, "Temporary report");
@@ -957,6 +963,14 @@ async function run() {
     await click(`${tabs}[aria-label="关闭标签 report.md"]`);
     await click(`${tabs}[aria-label="关闭标签 产物"]`);
     await absent(`${pane} .conversation-navigator-tabs`);
+    await click(fileLink, "Ambiguous report");
+    await replyFile(6, ambiguous);
+    await shows(fileToast, ambiguous);
+    assert.ok((await fileToasts()).includes(ambiguous));
+    await click(fileLink, "Long missing report");
+    await replyFile(7, "文件不可用");
+    await shows(fileToast, longMissing);
+    assert.ok((await fileToasts()).includes(longMissing));
     console.log("Repeated Markdown file clicks share a lookup, suppress duplicate errors, and can retry successfully");
 
     await page(() => {
