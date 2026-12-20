@@ -263,6 +263,75 @@ pub(super) fn row(
     }
 }
 
+/// Chat often quotes just the name or a delivery-relative path. Only consult
+/// this session's index after an exact miss. Never walk the shared workspace.
+pub(super) async fn resolve_short_link(
+    state: &AppState,
+    id: &str,
+    raw: &str,
+) -> Result<ConversationArtifact, RpcError> {
+    let (name, line, column) = link_locator(raw).map_or((raw, None, None), |(path, line, col)| {
+        (path, Some(line), col)
+    });
+    let name = name.strip_prefix("./").unwrap_or(name);
+    if name.contains([':', '\\', '*', '?', '#'])
+        || name.chars().any(char::is_control)
+        || name
+            .split('/')
+            .any(|part| matches!(part, "" | "." | "..") || part.eq_ignore_ascii_case(".git"))
+    {
+        return Err(not_found("文件不可用"));
+    }
+    let short = PathBuf::from(name);
+    let session = catch_up(state, id).await.map_err(internal)?;
+    let rows = state.store.indexed_artifacts(id).await.map_err(internal)?;
+    tokio::task::spawn_blocking(move || {
+        let root = workspace_root(&session).ok_or_else(|| not_found("文件不可用"))?;
+        let mut candidates = HashSet::new();
+        // A qualified path like results/round3.md may not itself be indexed.
+        // Only anchor it at real, registered delivery directories.
+        let qualified = short.components().count() > 1 && indexed_format(&short).is_some();
+        for row in rows {
+            if row.source != ArtifactSource::Workspace {
+                continue;
+            }
+            let path = Path::new(&row.path);
+            if path.ends_with(&short) {
+                candidates.insert(path.to_owned());
+            } else if qualified && row.role == ArtifactRole::Deliverable {
+                if let Some(parent) = path.parent() {
+                    if workspace_file(&root, &row.path) == Some(root.join(path)) {
+                        candidates.insert(parent.join(&short));
+                    }
+                }
+            }
+        }
+        let mut matches = candidates.into_iter().filter_map(|path| {
+            let file = workspace_file(&root, path.to_str()?)?;
+            // Do not follow an indexed path replaced by a symlink to another file.
+            if file != root.join(&path) {
+                return None;
+            }
+            artifact_from_document(ResolvedDocument {
+                source: ArtifactSource::Workspace,
+                root: root.clone(),
+                file,
+                line,
+                column,
+            })
+        });
+        let artifact = matches.next().ok_or_else(|| not_found("文件不可用"))?;
+        if matches.next().is_some() {
+            return Err(crate::rpc::conflict(
+                "匹配到多个产物，请在当前会话的产物列表中按目录选择。",
+            ));
+        }
+        Ok(artifact)
+    })
+    .await
+    .map_err(internal)?
+}
+
 pub(crate) async fn register(
     state: &AppState,
     session_id: &str,

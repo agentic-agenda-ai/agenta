@@ -860,6 +860,96 @@ async fn open_asset_opens_whitelisted_images_and_rejects_escapes_and_other_files
 }
 
 #[tokio::test]
+async fn chat_short_links_use_only_unique_live_session_artifacts() {
+    use crate::rpc::{dispatch, tests::fixture_with_events};
+    use agenta_protocol::Effort;
+    use serde_json::json;
+
+    let (state, _events) = fixture_with_events().await;
+    let _fixture = Fixture(state.home.canonicalize().unwrap());
+    let agent =
+        agenta_core::service::default_agent(RuntimeKind::Fake, "fake", Effort::Medium, "Fixture");
+    state.store.save_agent(&agent).await.unwrap();
+    let session: Session = serde_json::from_value(
+        dispatch(
+            &state,
+            "session.create",
+            Some(json!({"agentId": agent.id, "temporaryWorkspace": true})),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let root = workspace_root(&session).unwrap();
+    let resolve = |path: &str| {
+        dispatch(
+            &state,
+            "session.resolveFile",
+            Some(json!({"sessionId": session.id, "path": path})),
+        )
+    };
+    let report = "runs/a/REPORT.md";
+    let detail = "runs/a/results/round3.md";
+    fs::create_dir_all(root.join("runs/a/results")).unwrap();
+    fs::write(root.join(report), "# Report").unwrap();
+    fs::write(root.join(detail), "details").unwrap();
+    assert!(resolve("REPORT.md").await.is_err());
+    register(&state, &session.id, report, None).await.unwrap();
+    let found = resolve("./REPORT.md:7:2").await.unwrap();
+    assert_eq!(found["sessionId"], session.id);
+    assert_eq!(found["path"], report);
+    assert_eq!(found["line"], 7);
+    assert_eq!(found["column"], 2);
+    assert_eq!(resolve("results/round3.md").await.unwrap()["path"], detail);
+    for path in ["round3.md", "PORT.md", "wrong/REPORT.md", "x/../REPORT.md"] {
+        assert!(resolve(path).await.is_err(), "{path}");
+    }
+    assert_eq!(
+        resolve("../REPORT.md").await.unwrap_err().message,
+        OUTSIDE_WORKSPACE_MESSAGE
+    );
+    for base in [
+        json!({"basePath":"other.md"}),
+        json!({"baseSource":"workspace"}),
+    ] {
+        let mut params = base;
+        params["sessionId"] = json!(session.id);
+        params["path"] = json!("REPORT.md");
+        assert!(dispatch(&state, "session.resolveFile", Some(params))
+            .await
+            .is_err());
+    }
+
+    let other = "runs/b/REPORT.md";
+    fs::create_dir_all(root.join("runs/b")).unwrap();
+    fs::write(root.join(other), "second").unwrap();
+    let mut sibling = session.clone();
+    sibling.id = uuid::Uuid::new_v4().to_string();
+    state.store.save_session(&sibling).await.unwrap();
+    register(&state, &sibling.id, other, None).await.unwrap();
+    assert_eq!(resolve("REPORT.md").await.unwrap()["path"], report);
+    register(&state, &session.id, other, None).await.unwrap();
+    assert_eq!(
+        resolve("REPORT.md").await.unwrap_err().message,
+        "匹配到多个产物，请在当前会话的产物列表中按目录选择。"
+    );
+    assert_eq!(resolve("b/REPORT.md").await.unwrap()["path"], other);
+    fs::write(root.join("REPORT.md"), "exact").unwrap();
+    assert_eq!(resolve("REPORT.md").await.unwrap()["path"], "REPORT.md");
+    fs::remove_file(root.join("REPORT.md")).unwrap();
+    fs::remove_file(root.join(other)).unwrap();
+    assert_eq!(resolve("REPORT.md").await.unwrap()["path"], report);
+    fs::remove_file(root.join(report)).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join(detail), root.join(report)).unwrap();
+    assert!(resolve("REPORT.md").await.is_err());
+    assert!(resolve("results/round3.md").await.is_err());
+
+    state.runtime_manager.stop_all().await;
+    state.store.pool().close().await;
+}
+
+#[tokio::test]
 async fn session_file_rpc_uses_document_base_path_and_base_source() {
     use crate::rpc::{dispatch, tests::fixture_with_events};
     use agenta_protocol::Effort;

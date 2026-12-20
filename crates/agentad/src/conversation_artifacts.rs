@@ -64,27 +64,32 @@ pub(crate) async fn resolve_file(
     } = params;
     let session = load_session(state, &session_id).await?;
     let home = state.home.clone();
-    tokio::task::spawn_blocking(move || {
+    let chat_link = base_path.is_none() && base_source.is_none();
+    let requested = path.clone();
+    let result = tokio::task::spawn_blocking(move || {
         let workspace = workspace_root(&session);
         let native = native_root(&home, &session);
-        match resolve_artifact(
+        resolve_artifact(
             workspace.as_deref(),
             native.as_deref(),
-            &path,
+            &requested,
             base_path.as_deref(),
             base_source,
             None,
-        ) {
-            Ok(mut artifact) => {
-                artifact.session_id = Some(session.id.clone());
-                Ok(artifact)
-            },
-            Err(AssetError::OutsideScope) => Err(not_found(OUTSIDE_WORKSPACE_MESSAGE)),
-            Err(_) => Err(not_found("文件不可用")),
-        }
+        )
     })
     .await
-    .map_err(internal)?
+    .map_err(internal)?;
+    let mut artifact = match result {
+        Ok(artifact) => artifact,
+        Err(AssetError::NotFound) if chat_link => {
+            registry::resolve_short_link(state, &session_id, &path).await?
+        }
+        Err(AssetError::OutsideScope) => return Err(not_found(OUTSIDE_WORKSPACE_MESSAGE)),
+        Err(_) => return Err(not_found("文件不可用")),
+    };
+    artifact.session_id = Some(session_id);
+    Ok(artifact)
 }
 
 /// Opens one whitelisted image inside the session's workspace or native root.
