@@ -1174,6 +1174,19 @@ async fn catalog_cache_key_tracks_group_permission_intersection() {
 #[cfg(unix)]
 #[tokio::test]
 async fn active_acp_mode_updates_check_latest_permissions_and_confirmations() {
+    exercise_active_permissions(RuntimeKind::Antigravity, None).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tightened_claude_policy_applies_to_live_direct_and_queued_turns() {
+    for queued in [false, true] {
+        exercise_active_permissions(RuntimeKind::Claude, Some(queued)).await;
+    }
+}
+
+#[cfg(unix)]
+async fn exercise_active_permissions(kind: RuntimeKind, tighten_before_send: Option<bool>) {
     use agenta_protocol::{GroupPermissions, ModelInfo, RuntimeCapabilities, RuntimeInfo};
     use std::os::unix::fs::PermissionsExt;
 
@@ -1181,7 +1194,7 @@ async fn active_acp_mode_updates_check_latest_permissions_and_confirmations() {
     let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
     let bin = state.home.join("antigravity-acp");
     let script = r#"#!/usr/bin/env python3
-import json, sys
+import json, sys, pathlib
 
 model = "gemini-4-neon"
 mode = "default"
@@ -1205,6 +1218,8 @@ for line in sys.stdin:
     if method == "initialize":
         result = {"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"resume": {}}}}
     elif method in ("session/new", "session/resume"):
+        if method == "session/resume":
+            mode = "accept-edits"
         result = {"sessionId": "ag-native-active", "configOptions": options()}
     elif method == "session/set_config_option":
         cid, val = req["params"]["configId"], req["params"]["value"]
@@ -1221,6 +1236,8 @@ for line in sys.stdin:
             continue
         result = {"configOptions": options()}
     elif method == "session/prompt":
+        with pathlib.Path(__file__).with_suffix(".modes").open("a") as log:
+            print(mode, file=log)
         print(json.dumps({"id": rid, "result": {"stopReason": "end_turn"}}), flush=True)
         continue
     elif method == "session/close":
@@ -1237,7 +1254,7 @@ for line in sys.stdin:
     dispatch(
         &state,
         "settings.update",
-        Some(json!({"runtimeConfig": {"antigravity": {"binaryPath": bin}}})),
+        Some(json!({"runtimeConfig": {(kind.as_str()): {"binaryPath": bin}}})),
     )
     .await
     .unwrap();
@@ -1245,7 +1262,7 @@ for line in sys.stdin:
         account_label: None,
         checked_at: Some(chrono::Utc::now()),
         model_source: None,
-        kind: RuntimeKind::Antigravity,
+        kind,
         name: "Antigravity".into(),
         available: true,
         logged_in: true,
@@ -1267,7 +1284,7 @@ for line in sys.stdin:
     }];
 
     let mut agent =
-        service::default_agent(RuntimeKind::Antigravity, "gemini-4-neon", Effort::High, "AG");
+        service::default_agent(kind, "gemini-4-neon", Effort::High, "AG");
     agent.permissions.can_write = true;
     agent.permissions.can_run_commands = true;
     agent.permissions.can_network = true;
@@ -1311,6 +1328,30 @@ for line in sys.stdin:
     assert!(updated.acp_options.as_ref().unwrap().iter().any(|selection| {
         selection.config_id == "tool-mode" && selection.value == "accept-edits"
     }));
+
+    if let Some(queued) = tighten_before_send {
+        assert!(state.runtime_manager.is_running(&session.id).await);
+        let mut updates = state.broadcast_tx.subscribe();
+        if queued {
+            state.store.save_conversation_queue(&session.id, &json!({
+                "entries": [{"id": "held", "text": "queued", "attachments": []}],
+                "paused": true,
+            })).await.unwrap();
+            group.permissions.can_run_commands = false;
+            state.store.save_group(&group).await.unwrap();
+            dispatch(&state, "session.queueResume", Some(json!({"sessionId": session.id}))).await.unwrap();
+        } else {
+            agent.permissions.can_run_commands = false;
+            state.store.save_agent(&agent).await.unwrap();
+            dispatch(&state, "session.send", Some(json!({"sessionId": session.id, "text": "direct"}))).await.unwrap();
+        }
+        let resumed = wait_for_input(&mut updates, &session.id).await;
+        assert_eq!(resumed.native_session_id, session.native_session_id);
+        assert_eq!(tokio::fs::read_to_string(bin.with_extension("modes")).await.unwrap(), "default\ndefault\n");
+        consumer.abort();
+        cleanup(state).await;
+        return;
+    }
 
     let mut tight = state.store.get_group(&group.id).await.unwrap().unwrap();
     tight.permissions.can_write = false;

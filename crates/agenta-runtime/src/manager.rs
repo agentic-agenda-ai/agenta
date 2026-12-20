@@ -268,6 +268,7 @@ impl std::fmt::Display for SteerError {
 impl std::error::Error for SteerError {}
 
 struct SessionHandle {
+    launch_permissions: agenta_protocol::AgentPermissions,
     permission_switch: agenta_protocol::PermissionSwitchMode,
     tx: mpsc::Sender<RuntimeCommand>,
     join: JoinHandle<()>,
@@ -663,6 +664,7 @@ impl RuntimeManager {
         // Start RPCs return before native setup completes. Waiting for the
         // ready handshake in the spawned task bounds a hung new-session setup
         // without blocking the caller. Fake has no setup handshake to guard.
+        let launch_permissions = ctx.agent.permissions.clone();
         let permission_switch = adapter.capabilities().permission_switch;
         let wait_ready = adapter.waits_for_ready(require_resume);
         let setup_timeout = self.setup_timeout_for(adapter.as_ref(), require_resume, restart_only);
@@ -792,6 +794,7 @@ impl RuntimeManager {
         sessions.insert(
             handle_id,
             SessionHandle {
+                launch_permissions,
                 permission_switch,
                 tx: cmd_tx,
                 join,
@@ -1071,6 +1074,34 @@ impl RuntimeManager {
         if let Some(tx) = sender {
             tx.closed().await;
         }
+    }
+
+    /// A persistent process may still hold a previously authorized native mode.
+    /// Reconnect only at a turn boundary, never in the middle of an interaction.
+    pub async fn retire_if_restricted(
+        &self,
+        session_id: &str,
+        current: &agenta_protocol::AgentPermissions,
+        can_resume: bool,
+    ) -> Result<bool> {
+        let handle = {
+            let mut sessions = self.sessions.write().await;
+            let Some(handle) = sessions.get(session_id) else { return Ok(false) };
+            let previous = &handle.launch_permissions;
+            let tightened = (previous.can_write && !current.can_write)
+                || (previous.can_network && !current.can_network)
+                || (previous.can_run_commands && !current.can_run_commands);
+            if !tightened {
+                return Ok(false);
+            }
+            anyhow::ensure!(can_resume, "权限已收紧，缺少原生会话 ID，消息尚未发送");
+            anyhow::ensure!(handle.events.idle(), "权限已收紧，请等待当前会话空闲后再发送");
+            sessions.remove(session_id).expect("checked under write lock")
+        };
+        handle.events.retire();
+        handle.join.abort();
+        let _ = handle.join.await;
+        Ok(true)
     }
 
     pub async fn is_running(&self, session_id: &str) -> bool {

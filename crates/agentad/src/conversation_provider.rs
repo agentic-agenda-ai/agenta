@@ -854,7 +854,7 @@ fn option_has_choice(option: &Value, value: &str) -> bool {
     })
 }
 
-async fn effective_acp_permissions(
+pub(crate) async fn effective_acp_permissions(
     state: &AppState,
     session: &Session,
 ) -> Result<AgentPermissions, RpcError> {

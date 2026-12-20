@@ -2631,7 +2631,7 @@ async fn admit_turn_locked(
     }
     let setup = async {
         if resuming {
-            if !state.runtime_manager.is_running(&session.id).await {
+            if !reusable_runtime(state, &session).await? {
                 // Use the strict attach path. Its idle setup status must not
                 // reopen the composer or drain the queue before continuation.
                 let ctx = Box::pin(runtime_recovery_context(state, &session)).await?;
@@ -4141,12 +4141,30 @@ pub(crate) async fn ensure_runtime_started(
     ensure_runtime_started_with_resume(state, session, false).await
 }
 
+/// Callers hold session_updates through turn admission. Group and Agent edits
+/// use the same lock, so a new turn cannot reuse an obsolete permission ceiling.
+async fn reusable_runtime(state: &AppState, session: &Session) -> Result<bool, RpcError> {
+    if !state.runtime_manager.is_running(&session.id).await {
+        return Ok(false);
+    }
+    if session.runtime.capabilities().acp_options() {
+        let permissions = crate::conversation_provider::effective_acp_permissions(state, session).await?;
+        let can_resume = session.native_session_id.as_deref().is_some_and(|id| !id.trim().is_empty());
+        if state.runtime_manager.retire_if_restricted(&session.id, &permissions, can_resume)
+            .await.map_err(conflict)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) async fn ensure_runtime_started_with_resume(
     state: &AppState,
     session: &Session,
     require_original: bool,
 ) -> Result<(), RpcError> {
-    if state.runtime_manager.is_running(&session.id).await {
+    if reusable_runtime(state, session).await? {
         return Ok(());
     }
     let require_original =
