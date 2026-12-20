@@ -955,6 +955,24 @@ async fn typed_link_ranks_deduplicates_and_preserves_todo_owner() {
         register(&state, &session.id, path, None).await.unwrap();
     }
     assert_eq!(link(name).await.unwrap()["status"], "ambiguous");
+    // A produced root file must compete with a nested delivery, not be shadowed.
+    let mut produced = agenta_protocol::SessionEvent::new(
+        &session.id,
+        0,
+        agenta_protocol::SessionEventKind::FileChange,
+    );
+    fs::write(root.join("summary.md"), "produced").unwrap();
+    produced.data = Some(json!({"changes":[{"path":"summary.md","kind":"add"}]}));
+    state.store.append_event(&mut produced).await.unwrap();
+    fs::write(root.join("sub/summary.md"), "delivery").unwrap();
+    register(&state, &session.id, "sub/summary.md", None)
+        .await
+        .unwrap();
+    let summary = link("summary.md").await.unwrap();
+    assert_eq!(summary["candidates"][0]["role"], "deliverable");
+    assert_eq!(summary["candidates"][1]["role"], "produced");
+    assert_eq!(link("sub/").await.unwrap()["status"], "directory");
+
     state.runtime_manager.stop_all().await;
     state.store.pool().close().await;
 }

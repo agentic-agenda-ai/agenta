@@ -393,16 +393,38 @@ pub(super) fn materialize(
     result
 }
 
-pub(super) async fn for_session(
+pub(super) struct SessionIndex {
+    pub session: Session,
+    pub root: Option<PathBuf>,
+    native: Option<PathBuf>,
+    pub rows: Vec<IndexedArtifact>,
+}
+
+impl SessionIndex {
+    pub fn materialize(self, legacy: Vec<WorkspaceArtifactReference>) -> Vec<RankedArtifact> {
+        let mut artifacts = materialize(
+            self.root.as_deref(),
+            self.native.as_deref(),
+            self.rows,
+            legacy,
+        );
+        for a in &mut artifacts {
+            a.item.session_id = Some(self.session.id.clone());
+            a.item.session_title = Some(self.session.title.clone());
+        }
+        artifacts
+    }
+}
+
+pub(super) async fn load_index(
     state: &AppState,
     session: Session,
-    legacy: Vec<WorkspaceArtifactReference>,
-) -> Result<Vec<RankedArtifact>, RpcError> {
+) -> Result<Option<SessionIndex>, RpcError> {
     let fresh = catch_up(state, &session.id).await.map_err(internal)?;
     if fresh.todo_id != session.todo_id
         || (fresh.status == SessionStatus::Archived && session.status != SessionStatus::Archived)
     {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let session = fresh;
     let mut rows = state
@@ -438,16 +460,25 @@ pub(super) async fn for_session(
                 .map_err(internal)?;
         }
     }
-    let mut artifacts = tokio::task::spawn_blocking(move || {
-        materialize(root.as_deref(), native.as_deref(), rows, legacy)
-    })
-    .await
-    .map_err(internal)?;
-    for a in &mut artifacts {
-        a.item.session_id = Some(session.id.clone());
-        a.item.session_title = Some(session.title.clone());
-    }
-    Ok(artifacts)
+    Ok(Some(SessionIndex {
+        session,
+        root,
+        native,
+        rows,
+    }))
+}
+
+pub(super) async fn for_session(
+    state: &AppState,
+    session: Session,
+    legacy: Vec<WorkspaceArtifactReference>,
+) -> Result<Vec<RankedArtifact>, RpcError> {
+    let Some(index) = load_index(state, session).await? else {
+        return Ok(Vec::new());
+    };
+    tokio::task::spawn_blocking(move || index.materialize(legacy))
+        .await
+        .map_err(internal)
 }
 
 pub(super) fn sorted(mut artifacts: Vec<RankedArtifact>) -> Vec<ConversationArtifact> {

@@ -469,44 +469,37 @@ fn resolve_path_with_locator(
     base_path: Option<&str>,
     base_source: Option<ArtifactSource>,
     source_hint: Option<ArtifactSource>,
+    directories: bool,
 ) -> Result<ResolvedDocument, AssetError> {
-    match resolve_document_asset(
-        workspace,
-        native,
-        requested,
-        base_path,
-        base_source,
-        source_hint,
-    ) {
-        Ok((source, root, file)) => Ok(ResolvedDocument {
-            source,
-            root,
-            file,
-            line: None,
-            column: None,
-        }),
+    let lookup = |path: &Path| {
+        resolve_document_target(
+            workspace,
+            native,
+            path,
+            base_path,
+            base_source,
+            source_hint,
+            directories,
+        )
+    };
+    let ((source, root, file), line, column) = match lookup(requested) {
+        Ok(target) => (target, None, None),
         Err(AssetError::NotFound) => {
-            let Some((path, line, column)) = requested.to_str().and_then(link_locator) else {
-                return Err(AssetError::NotFound);
-            };
-            let (source, root, file) = resolve_document_asset(
-                workspace,
-                native,
-                Path::new(path),
-                base_path,
-                base_source,
-                source_hint,
-            )?;
-            Ok(ResolvedDocument {
-                source,
-                root,
-                file,
-                line: Some(line),
-                column,
-            })
+            let (name, line, column) = requested
+                .to_str()
+                .and_then(link_locator)
+                .ok_or(AssetError::NotFound)?;
+            (lookup(Path::new(name))?, Some(line), column)
         }
-        Err(error) => Err(error),
-    }
+        Err(error) => return Err(error),
+    };
+    Ok(ResolvedDocument {
+        source,
+        root,
+        file,
+        line,
+        column,
+    })
 }
 
 fn resolve_artifact(
@@ -525,6 +518,7 @@ fn resolve_artifact(
         base_path,
         base_source,
         source_hint,
+        false,
     )?;
     artifact_from_document(document).ok_or(AssetError::NotFound)
 }
@@ -536,7 +530,7 @@ fn resolve_test_link(
     requested: &Path,
 ) -> Option<ConversationArtifact> {
     let document =
-        resolve_path_with_locator(workspace, native, requested, None, None, None).ok()?;
+        resolve_path_with_locator(workspace, native, requested, None, None, None, false).ok()?;
     artifact_from_document(document)
 }
 

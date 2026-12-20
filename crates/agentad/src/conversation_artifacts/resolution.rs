@@ -43,36 +43,24 @@ fn exact(
 ) -> Result<Outcome, AssetError> {
     let workspace = workspace_root(session);
     let native = native_root(home, session);
-    let lookup = |target: &Path| {
-        resolve_document_target(
-            workspace.as_deref(),
-            native.as_deref(),
-            target,
-            p.base_path.as_deref(),
-            p.base_source,
-            None,
-            true,
-        )
-    };
-    let ((source, root, file), line, column) = match lookup(path) {
-        Ok(target) => (target, None, None),
-        Err(AssetError::NotFound) => {
-            let (name, line, column) = path
-                .to_str()
-                .and_then(link_locator)
-                .ok_or(AssetError::NotFound)?;
-            (lookup(Path::new(name))?, Some(line), column)
-        }
-        Err(error) => return Err(error),
-    };
-    if file.is_dir() {
-        let path = file
-            .strip_prefix(root)
+    let doc = resolve_path_with_locator(
+        workspace.as_deref(),
+        native.as_deref(),
+        path,
+        p.base_path.as_deref(),
+        p.base_source,
+        None,
+        true,
+    )?;
+    if doc.file.is_dir() {
+        let path = doc
+            .file
+            .strip_prefix(&doc.root)
             .ok()
             .and_then(Path::to_str)
             .ok_or(AssetError::NotFound)?;
         return Ok(Outcome::Directory {
-            source,
+            source: doc.source,
             path: path.into(),
             session_id: session.id.clone(),
         });
@@ -80,14 +68,7 @@ fn exact(
     if p.path.ends_with('/') {
         return Err(AssetError::NotFound);
     }
-    let mut artifact = artifact_from_document(ResolvedDocument {
-        source,
-        root,
-        file,
-        line,
-        column,
-    })
-    .ok_or(AssetError::NotFound)?;
+    let mut artifact = artifact_from_document(doc).ok_or(AssetError::NotFound)?;
     artifact.session_id = Some(session.id.clone());
     Ok(Outcome::Resolved { artifact })
 }
@@ -142,43 +123,51 @@ impl Matches {
         }
     }
 
-    fn collect(
-        &mut self,
-        session: &Session,
-        indexed: Vec<RankedArtifact>,
-        raw: &str,
-        agent: Option<&String>,
-    ) {
+    fn collect(&mut self, mut index: registry::SessionIndex, raw: &str, agent: Option<&String>) {
         let (name, line, column) =
             link_locator(raw).map_or((raw, None, None), |(n, l, c)| (n, Some(l), c));
         let short = Path::new(name);
+        let id = index.session.id.clone();
+        let title = index.session.title.clone();
+        let root = index.root.clone();
         let mut parents = HashSet::new();
-        for row in indexed {
-            let mut item = row.item;
-            if !item.exists {
-                continue;
-            }
-            let path = Path::new(&item.path);
-            if item.source == ArtifactSource::Workspace && item.role != ArtifactRole::Referenced {
-                if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-                    parents.insert(parent.to_owned());
+        // Only hydrate suffix hits. An unrelated file must not be opened or
+        // sampled merely to identify a delivery directory. Validate one live
+        // anchor per parent, ignoring stale pins and replaced symlinks.
+        index.rows.retain(|row| {
+            let path = Path::new(&row.path);
+            if row.source == ArtifactSource::Workspace && row.role != ArtifactRole::Referenced {
+                if let (Some(root), Some(parent)) = (&root, path.parent()) {
+                    if !parent.as_os_str().is_empty()
+                        && !parents.contains(parent)
+                        && workspace_file(root, &row.path) == Some(root.join(path))
+                    {
+                        parents.insert(parent.to_owned());
+                    }
                 }
             }
-            if !name.ends_with('/') && path.ends_with(short) {
-                item.line = line;
-                item.column = column;
-                item.agent_name = agent.cloned();
-                self.files.push(RankedArtifact {
-                    item,
-                    rank_at: row.rank_at,
-                });
+            !name.ends_with('/') && path.ends_with(short)
+        });
+        for mut row in index.materialize(vec![]) {
+            if row.item.exists {
+                row.item.line = line;
+                row.item.column = column;
+                row.item.agent_name = agent.cloned();
+                self.files.push(row);
             }
         }
-        let Some(root) = workspace_root(session) else {
-            return;
-        };
+        let Some(root) = root else { return };
         for parent in parents {
-            let dir = root.join(parent);
+            let dir = root.join(&parent);
+            if parent.ends_with(short) {
+                self.directories
+                    .entry(dir.clone())
+                    .or_insert_with(|| Outcome::Directory {
+                        session_id: id.clone(),
+                        source: ArtifactSource::Workspace,
+                        path: parent.to_string_lossy().into_owned(),
+                    });
+            }
             // Never let a delivery-relative symlink point at another project
             // folder, even if that folder also happens to be in this workspace.
             let file = match resolve_in_root(&dir, ArtifactSource::Workspace, short, &dir, true) {
@@ -196,7 +185,7 @@ impl Matches {
                 self.directories
                     .entry(file.clone())
                     .or_insert_with(|| Outcome::Directory {
-                        session_id: session.id.clone(),
+                        session_id: id.clone(),
                         source: ArtifactSource::Workspace,
                         path: path.into(),
                     });
@@ -208,8 +197,8 @@ impl Matches {
                     line,
                     column,
                 }) {
-                    item.session_id = Some(session.id.clone());
-                    item.session_title = Some(session.title.clone());
+                    item.session_id = Some(id.clone());
+                    item.session_title = Some(title.clone());
                     item.agent_name = agent.cloned();
                     self.add(item);
                 }
@@ -229,30 +218,40 @@ pub(crate) async fn resolve_link(
         });
     };
     let home = state.home.clone();
-    let (session, params, direct) = tokio::task::spawn_blocking(move || {
-        let result = exact(&home, &session, &params, &path);
-        (session, params, result)
-    })
-    .await
-    .map_err(internal)?;
-    let requested = params.path;
-    let short = requested.trim_end_matches('/');
-    if params.base_path.is_some()
+    let short = params.path.trim_end_matches('/');
+    let anchored = params.base_path.is_some()
         || params.base_source.is_some()
         || short.is_empty()
         || short
             .split('/')
             .any(|p| matches!(p, "" | "." | "..") || p.eq_ignore_ascii_case(".git"))
         || short.contains(['\\', '*', '?', '#'])
-        || short.chars().any(char::is_control)
-        || matches!(direct, Err(AssetError::OutsideScope))
-    {
+        || short.chars().any(char::is_control);
+    let current = session.clone();
+    let (direct, index) = tokio::join!(
+        tokio::task::spawn_blocking(move || {
+            let result = exact(&home, &current, &params, &path);
+            (params, result)
+        }),
+        async {
+            if anchored {
+                Ok(None)
+            } else {
+                registry::load_index(state, session.clone()).await
+            }
+        }
+    );
+    let (params, direct) = direct.map_err(internal)?;
+    let requested = params.path;
+    if anchored || matches!(direct, Err(AssetError::OutsideScope)) {
         return Ok(direct.unwrap_or_else(|e| miss(requested, e)));
     }
-    let indexed = registry::for_session(state, session.clone(), vec![]).await?;
+    let Some(index) = index? else {
+        return Ok(Outcome::NotFound { requested });
+    };
     let (mut found, session, requested) = tokio::task::spawn_blocking(move || {
         let mut found = Matches::default();
-        found.collect(&session, indexed, &requested, None);
+        found.collect(index, &requested, None);
         match direct {
             Ok(Outcome::Resolved { artifact }) => found.add(artifact),
             Ok(dir @ Outcome::Directory { .. }) => {
@@ -288,13 +287,15 @@ pub(crate) async fn resolve_link(
                     .iter()
                     .find(|a| a.id == peer.agent_id)
                     .map(|a| a.name.clone());
-                let indexed = registry::for_session(state, peer.clone(), vec![]).await?;
-                if indexed.is_empty() {
+                let Some(index) = registry::load_index(state, peer).await? else {
+                    continue;
+                };
+                if index.rows.is_empty() {
                     continue;
                 }
                 let raw = requested.clone();
                 found = tokio::task::spawn_blocking(move || {
-                    found.collect(&peer, indexed, &raw, name.as_ref());
+                    found.collect(index, &raw, name.as_ref());
                     found
                 })
                 .await
