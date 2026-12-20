@@ -19,6 +19,13 @@ finish_file="${FINISH_FILE:-}"
 args_file="${ARGS_FILE:-}"
 env_file="${ENV_FILE:-}"
 long_output_file="${LONG_OUTPUT_FILE:-}"
+wait_for_finish() {
+  waited=0
+  while [ ! -f "$finish_file" ] && [ "$waited" -lt 1500 ]; do
+    sleep 0.02
+    waited=$((waited + 1))
+  done
+}
 if [ -n "$args_file" ]; then printf '%s\n' "$*" >> "$args_file"; fi
 if [ -n "$env_file" ]; then
   printf 'DSH_PERMISSION_MODE=%s\n' "${DSH_PERMISSION_MODE:-}" >> "$env_file"
@@ -80,13 +87,13 @@ while IFS= read -r request; do
       prompt_count=$((prompt_count + 1))
       pending_prompt_id="$id"
       if [ "$scenario" = "hang_prompt" ]; then
-        while [ ! -f "$finish_file" ]; do sleep 0.02; done
+        wait_for_finish
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"held"}}}}\n'
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
         pending_prompt_id=""
       elif [ "$scenario" = "stream_hold" ] && [ "$prompt_count" -eq 1 ]; then
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"part-one"}}}}\n'
-        while [ ! -f "$finish_file" ]; do sleep 0.02; done
+        wait_for_finish
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"-part-two"}}}}\n'
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
         pending_prompt_id=""
@@ -129,7 +136,7 @@ while IFS= read -r request; do
         pending_prompt_id=""
       elif [ "$scenario" = "late_foreign" ] && [ "$prompt_count" -eq 2 ]; then
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-other","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"LATE_FOREIGN"}}}}\n'
-        while [ ! -f "$finish_file" ]; do sleep 0.02; done
+        wait_for_finish
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok-%s"}}}}\n' "$prompt_count"
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
         pending_prompt_id=""
@@ -163,6 +170,13 @@ scenario="${SCENARIO:-normal}"
 pid_file="${PID_FILE:-}"
 finish_file="${FINISH_FILE:-}"
 long_output_file="${LONG_OUTPUT_FILE:-}"
+wait_for_finish() {
+  waited=0
+  while [ ! -f "$finish_file" ] && [ "$waited" -lt 1500 ]; do
+    sleep 0.02
+    waited=$((waited + 1))
+  done
+}
 if [ -n "$pid_file" ]; then printf '%s' "$$" > "$pid_file"; fi
 turn=0
 while IFS= read -r request; do
@@ -236,7 +250,7 @@ while IFS= read -r request; do
         printf '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"codex-thread-1","turn":{"id":"turn-2"}}}\n'
         printf '{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"codex-thread-1","turnId":"turn-1","item":{"type":"agentMessage","id":"late-msg","text":"LATE_TURN_ONE"}}}\n'
         printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"codex-thread-1","turn":{"id":"turn-1","status":"completed"}}}\n'
-        while [ ! -f "$finish_file" ]; do sleep 0.02; done
+        wait_for_finish
         printf '{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"codex-thread-1","turnId":"turn-2","item":{"type":"agentMessage","id":"msg-2","text":"ok-2"}}}\n'
         printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"codex-thread-1","turn":{"id":"turn-2","status":"completed"}}}\n'
       else

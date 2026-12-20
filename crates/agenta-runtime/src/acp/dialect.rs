@@ -52,6 +52,10 @@ pub(super) trait AcpDialect: Send + Sync {
 
     fn display_name(&self) -> &'static str;
 
+    fn edits_require_commands(&self) -> bool {
+        false
+    }
+
     fn capabilities(&self) -> RuntimeCapabilities {
         self.runtime().capabilities()
     }
@@ -320,6 +324,7 @@ pub(super) trait AcpDialect: Send + Sync {
         _offer_native_full_access: bool,
     ) {
         permissions::bound_mode_choices(
+            self.runtime(),
             data,
             permissions,
             &[permissions::RESERVED_NATIVE_FULL_ACCESS],

@@ -733,7 +733,7 @@ pub(crate) fn validate_initial_acp_options(
         if options.iter().filter(|s| looks_like_other_mode(s)).count() != 1 {
             return Err(invalid_params("DeepSeek Harness 只能选择一种启动权限"));
         }
-        if !acp::mode_allowed(&selection.value, &agent.permissions) {
+        if !acp::mode_allowed_for(agent.runtime, &selection.value, &agent.permissions) {
             return Err(conflict("当前 Agent 或小组权限不允许此 DeepSeek Harness 权限模式"));
         }
     }
@@ -1102,7 +1102,7 @@ async fn validate_antigravity_switch_state(
         if !has_authorized_launch_mode(session.acp_options.as_deref()) {
             return Err(conflict("当前会话没有合法的启动型完全访问，无法退出"));
         }
-        if !acp::mode_allowed(target_mode, &permissions) {
+        if !acp::mode_allowed_for(session.runtime, target_mode, &permissions) {
             return Err(conflict("当前 Agent 或小组权限不允许所选权限模式"));
         }
     }
@@ -1324,7 +1324,7 @@ pub(crate) async fn configure_acp_option(
                 }
             }
             let permissions = effective_acp_permissions(&state, &previous).await?;
-            if !acp::mode_allowed(&params.value, &permissions) {
+            if !acp::mode_allowed_for(previous.runtime, &params.value, &permissions) {
                 return Err(conflict("当前 Agent 或小组权限不允许所选权限模式"));
             }
         }
@@ -1350,7 +1350,7 @@ pub(crate) async fn configure_acp_option(
             }
             if is_mode {
                 let permissions = effective_acp_permissions(&state, &previous).await?;
-                if !acp::mode_allowed(&params.value, &permissions) {
+                if !acp::mode_allowed_for(previous.runtime, &params.value, &permissions) {
                     return Err(conflict("当前 Agent 或小组权限不允许所选权限模式"));
                 }
             }

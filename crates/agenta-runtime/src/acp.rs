@@ -29,7 +29,7 @@ pub use driver::{
     conversation_catalog, format_acp_question_answers, probe, run, AcpLaunch,
     AcpOptionConfirmation, AcpProbe,
 };
-pub use permissions::mode_allowed;
+pub use permissions::mode_allowed_for;
 
 pub(crate) fn is_permission_selector(id: &str) -> bool {
     matches!(id, "mode" | DSH_LAUNCH_PERMISSION)
@@ -1352,6 +1352,11 @@ done
             can_run_commands: false,
             ..all.clone()
         };
+        for mode in ["acceptEdits", "auto-accept-edits"] {
+            assert!(!permissions::mode_allowed_for(agenta_protocol::RuntimeKind::Claude, mode, &no_commands));
+            assert!(permissions::mode_allowed_for(agenta_protocol::RuntimeKind::Claude, mode, &no_network));
+            assert!(permissions::mode_allowed_for(agenta_protocol::RuntimeKind::Antigravity, mode, &no_commands));
+        }
         for mode in ["default", "plan", "ask-for-approval", "read-only", "custom"] {
             assert!(permissions::mode_allowed(mode, &no_write), "{mode}");
             assert!(permissions::mode_allowed(mode, &no_network), "{mode}");

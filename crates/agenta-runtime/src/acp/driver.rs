@@ -1604,7 +1604,7 @@ impl AcpClient {
             }
             selector.ok_or_else(|| anyhow!("此会话未提供原生权限模式"))?;
             anyhow::ensure!(
-                permissions::mode_allowed(value, &ctx.agent.permissions),
+                permissions::mode_allowed_for(ctx.agent.runtime, value, &ctx.agent.permissions),
                 "所选权限模式超出 Agent 或小组权限"
             );
             // A native mode switch while a tool is waiting for approval is
@@ -2580,7 +2580,7 @@ impl AcpClient {
             return Ok(());
         };
         anyhow::ensure!(
-            permissions::mode_allowed(&mode, &ctx.agent.permissions),
+            permissions::mode_allowed_for(ctx.agent.runtime, &mode, &ctx.agent.permissions),
             "当前权限模式 {mode} 超出 Agent 或小组权限上限，未发送消息"
         );
         Ok(())
@@ -3312,7 +3312,7 @@ pub(super) async fn configure_saved_mode_default(
     let available = selector
         .as_ref()
         .is_some_and(|option| has_config_choice(option, &selection.value));
-    let allowed = permissions::mode_allowed(&selection.value, &ctx.agent.permissions);
+    let allowed = permissions::mode_allowed_for(ctx.agent.runtime, &selection.value, &ctx.agent.permissions);
     if selector.is_none() || !available || !allowed {
         let (reason, detail) = if !allowed {
             ("restricted", "受 Agent 或小组权限限制")
@@ -3383,7 +3383,7 @@ async fn ensure_session_permission_ceiling(
     let Some(effective) = client.effective_permission_mode() else {
         return Ok(());
     };
-    if permissions::mode_allowed(&effective, &ctx.agent.permissions) {
+    if permissions::mode_allowed_for(ctx.agent.runtime, &effective, &ctx.agent.permissions) {
         return Ok(());
     }
     if client.native_full_access {
@@ -3407,7 +3407,7 @@ async fn ensure_session_permission_ceiling(
                 let confirmed = client.effective_permission_mode();
                 if confirmed
                     .as_deref()
-                    .is_some_and(|mode| permissions::mode_allowed(mode, &ctx.agent.permissions))
+                    .is_some_and(|mode| permissions::mode_allowed_for(ctx.agent.runtime, mode, &ctx.agent.permissions))
                 {
                     emit_permission_ceiling_fallback_notice(
                         tx,

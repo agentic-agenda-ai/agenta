@@ -51,11 +51,19 @@ async fn session_launch(ctx: &RuntimeContext, root: &Path) -> Result<AcpLaunch> 
     if ctx.agent.skill_isolation {
         // Keep native transcripts across resumes. Rebuild only Agenta's skill
         // directory, never link or overwrite the user's config or credentials.
-        let sources = skill_catalog::roots(Some(RuntimeKind::Claude), &ctx.codex_source_home);
+        let sources = skill_catalog::configured_roots(
+            Some(RuntimeKind::Claude),
+            &ctx.codex_source_home,
+            &ctx.runtime_env,
+        );
         let grants = ctx.agent.skills.clone();
         let dir = root.to_owned();
         tokio::task::spawn_blocking(move || {
             std::fs::create_dir_all(&dir)?;
+            anyhow::ensure!(
+                !dir.symlink_metadata()?.is_symlink(),
+                "无效的 Claude 配置目录"
+            );
             let skills = dir.join("skills");
             if skills.try_exists()? {
                 std::fs::remove_dir_all(&skills)?;
@@ -81,6 +89,11 @@ impl AcpDialect for ClaudeDialect {
         self.runtime().display_name()
     }
 
+    // Claude can also auto-approve filesystem commands in acceptEdits.
+    fn edits_require_commands(&self) -> bool {
+        true
+    }
+
     fn reports_auth_status(&self) -> bool {
         true
     }
@@ -91,7 +104,9 @@ impl AcpDialect for ClaudeDialect {
 
     async fn launch_spec(&self, ctx: &RuntimeContext) -> Result<AcpLaunch> {
         anyhow::ensure!(
-            Path::new(&ctx.session_id).file_name().is_some_and(|id| id == ctx.session_id.as_str()),
+            Path::new(&ctx.session_id)
+                .file_name()
+                .is_some_and(|id| id == ctx.session_id.as_str()),
             "无效的 Claude 会话标识"
         );
         let root = ctx

@@ -313,7 +313,7 @@ pub(crate) async fn configure_target(
                             .map(|entry| entry.id.clone())
                     })
                     .or_else(|| fallback_default_model(target_runtime).map(str::to_owned))
-                    .ok_or_else(|| invalid_params("没有可选的 Codex 模型，请刷新模型目录"))?
+                    .ok_or_else(|| invalid_params(format!("没有可选的 {} 模型，请刷新模型目录", target_runtime.display_name())))?
             }
         } else {
             initial.model.clone()

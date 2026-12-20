@@ -44,19 +44,21 @@ pub(super) async fn lookup(
         .as_deref()
         .filter(|_| agent.runtime.capabilities().isolated_account());
     let source = codex_accounts::source_home(state, account).await?;
+    let env = state.runtime_env_for(agent.runtime).await;
     tokio::task::spawn_blocking(move || {
         let cwd = cwd.as_deref().map(Path::new);
         match name {
-            None => {
-                to_value(skill_catalog::for_conversation(&agent, &source, cwd).map_err(internal)?)
-            }
+            None => to_value(
+                skill_catalog::for_conversation(&agent, &source, &env, cwd).map_err(internal)?,
+            ),
             Some(name) => {
-                let detail = skill_catalog::detail_for_conversation(&agent, &source, cwd, &name)
-                    .map_err(|error| match error.kind() {
-                        std::io::ErrorKind::InvalidInput => invalid_params("技能名称无效"),
-                        _ => internal(error),
-                    })?
-                    .ok_or_else(|| not_found("当前会话中没有此技能"))?;
+                let detail =
+                    skill_catalog::detail_for_conversation(&agent, &source, &env, cwd, &name)
+                        .map_err(|error| match error.kind() {
+                            std::io::ErrorKind::InvalidInput => invalid_params("技能名称无效"),
+                            _ => internal(error),
+                        })?
+                        .ok_or_else(|| not_found("当前会话中没有此技能"))?;
                 to_value(detail)
             }
         }

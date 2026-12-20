@@ -8,19 +8,11 @@ use agenta_protocol::{
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-const RUNTIMES: [RuntimeKind; 5] = [
-    RuntimeKind::Fake,
-    RuntimeKind::Codex,
-    RuntimeKind::Antigravity,
-    RuntimeKind::Dsh,
-    RuntimeKind::Claude,
-];
-
-const ACP_RUNTIMES: [RuntimeKind; 3] = [
-    RuntimeKind::Antigravity,
-    RuntimeKind::Dsh,
-    RuntimeKind::Claude,
-];
+fn acp_runtimes() -> impl Iterator<Item = RuntimeKind> {
+    RuntimeKind::ALL
+        .into_iter()
+        .filter(|kind| kind.capabilities().acp_options())
+}
 
 fn resolution_outcome(events: &[SessionEvent], id: &str) -> Option<String> {
     events.iter().rev().find_map(|event| match event.kind {
@@ -229,7 +221,7 @@ fn scenario_00_capability_matrix_matches_contract() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scenario_01_context_isolation_matrix() {
-    for kind in RUNTIMES {
+    for kind in RuntimeKind::ALL {
         let harness = Harness::new(kind, "normal");
         let id = format!("s1-{}", kind.as_str());
         let (manager, mut events) = harness.manager();
@@ -373,7 +365,7 @@ async fn scenario_01_context_isolation_matrix() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scenario_02_recovery_matrix_and_failed_answer_delivery() {
-    for kind in RUNTIMES {
+    for kind in RuntimeKind::ALL {
         assert_followup_matrix(kind);
     }
 
@@ -475,7 +467,7 @@ async fn scenario_02_recovery_matrix_and_failed_answer_delivery() {
     }
 
     // ACP runtimes: same Failed answer and DaemonRestart resume flows.
-    for kind in ACP_RUNTIMES {
+    for kind in acp_runtimes() {
         let harness = Harness::new(kind, "failed_once");
         let id = format!("s2-{}-live", kind.as_str());
         let (manager, mut events) = harness.manager();
@@ -609,7 +601,7 @@ async fn scenario_02_recovery_matrix_and_failed_answer_delivery() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scenario_03_undelivered_answer_gate_and_metadata() {
-    for kind in RUNTIMES {
+    for kind in RuntimeKind::ALL {
         let caps = kind.capabilities();
         let lost = session(kind, SessionStatus::Failed, None);
         let recovered = session(kind, SessionStatus::Failed, Some("native-1"));
@@ -847,8 +839,8 @@ async fn scenario_04_interaction_lifecycle() {
         manager.stop(id).await.unwrap();
     }
 
-    // DSH and Claude approval round-trip, interrupt and crash expiry.
-    for kind in [RuntimeKind::Dsh, RuntimeKind::Claude] {
+    // ACP approval round-trip, interrupt and crash expiry.
+    for kind in acp_runtimes() {
         {
             let harness = Harness::new(kind, "approval");
             let id = format!("s4-{}-approval", kind.as_str());
@@ -879,7 +871,7 @@ async fn scenario_04_interaction_lifecycle() {
         }
         {
             let harness = Harness::new(kind, "approval");
-            let id = format!("s4-{}-approval-interrupt", kind.as_str());
+            let id = format!("s4-{}-approval-cancel", kind.as_str());
             let (manager, mut events) = harness.manager();
             let mut ctx = harness.context(&id);
             ctx.initial_prompt = Some("run".to_string());
@@ -917,9 +909,12 @@ async fn scenario_04_interaction_lifecycle() {
         }
     }
 
-    // Fake and Claude have no native question channel and must not leave
-    // interactions open.
-    for kind in [RuntimeKind::Fake, RuntimeKind::Claude] {
+    // Fake and ACP runtimes without question interception have no native
+    // question channel and must not leave interactions open.
+    for kind in std::iter::once(RuntimeKind::Fake).chain(
+        acp_runtimes()
+            .filter(|kind| kind.capabilities().question_protocol == QuestionProtocol::None),
+    ) {
         let harness = Harness::new(kind, "normal");
         let id = format!("s4-{}-no-question", kind.as_str());
         let (manager, mut events) = harness.manager();
@@ -1210,7 +1205,7 @@ async fn scenario_06_steer_queue_and_concurrency_lock() {
 
     // ACP runtimes do not advertise mid-turn steer; a busy session rejects a
     // concurrent send and the daemon queue delivers messages in order.
-    for kind in ACP_RUNTIMES {
+    for kind in acp_runtimes() {
         let harness = Harness::new(kind, "hang_prompt");
         let id = format!("s6-{}", kind.as_str());
         let (manager, mut events) = harness.manager();
@@ -1397,7 +1392,7 @@ async fn scenario_07_long_output_and_late_events() {
         manager.stop(id).await.unwrap();
     }
 
-    for kind in ACP_RUNTIMES {
+    for kind in acp_runtimes() {
         let harness = Harness::new(kind, "long_output");
         let id = format!("s7-{}-long", kind.as_str());
         let (manager, mut events) = harness.manager();
@@ -1522,12 +1517,10 @@ async fn scenario_07_long_output_and_late_events() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scenario_08_lifecycle_cleanup_and_startup_cancel() {
-    for kind in [
-        RuntimeKind::Codex,
-        RuntimeKind::Antigravity,
-        RuntimeKind::Dsh,
-        RuntimeKind::Claude,
-    ] {
+    for kind in RuntimeKind::ALL
+        .into_iter()
+        .filter(|kind| *kind != RuntimeKind::Fake)
+    {
         // Cancelling an unready Starting session reaps its process immediately.
         let harness = Harness::new(kind, "hang_init");
         let id = format!("s8-{}-cancel", kind.as_str());
@@ -1608,7 +1601,7 @@ async fn scenario_08_lifecycle_cleanup_and_startup_cancel() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scenario_09_acp_streaming_and_interrupt() {
-    for kind in ACP_RUNTIMES {
+    for kind in acp_runtimes() {
         // Streamed chunks surface before turn completion and the final
         // assistant message joins the same turn.
         let harness = Harness::new(kind, "stream_hold");
@@ -1637,7 +1630,11 @@ async fn scenario_09_acp_streaming_and_interrupt() {
         );
         tokio::fs::write(&harness.finish_file, b"go").await.unwrap();
         let completed = events.wait_turn_completed().await;
-        assert_eq!(completed.status.as_deref(), Some("completed"), "{kind:?}");
+        assert_eq!(
+            completed.status.as_deref(),
+            Some("end_turn"),
+            "{kind:?}: ACP end_turn maps to the native stop reason"
+        );
         events.wait_status("waiting_input").await;
         let assistant = events
             .seen
@@ -1697,7 +1694,12 @@ async fn scenario_09_acp_streaming_and_interrupt() {
             )
             .await
             .unwrap();
-        events.wait_turn_completed().await;
+        let follow_up = events.wait_turn_completed().await;
+        assert_eq!(
+            follow_up.status.as_deref(),
+            Some("end_turn"),
+            "{kind:?}: follow-up after interrupt must end with end_turn"
+        );
         events.wait_status("waiting_input").await;
         let prompts = captured_requests(&harness.capture, "session/prompt").await;
         assert_eq!(prompts.len(), 2, "{kind:?}: follow-up after interrupt");

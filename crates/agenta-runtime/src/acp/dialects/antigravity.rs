@@ -351,7 +351,7 @@ pub(crate) fn antigravity_catalog_mode_choices(
     permissions: &AgentPermissions,
     offer_native_full_access: bool,
 ) {
-    permissions::bound_mode_choices(data, permissions, &[NATIVE_FULL_ACCESS]);
+    permissions::bound_mode_choices(RuntimeKind::Antigravity, data, permissions, &[NATIVE_FULL_ACCESS]);
     if !offer_native_full_access || !permissions::all_permissions_granted(permissions) {
         return;
     }

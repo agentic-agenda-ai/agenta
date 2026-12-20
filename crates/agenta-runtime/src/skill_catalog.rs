@@ -44,26 +44,43 @@ fn gemini_roots(home: Option<&Path>) -> Vec<PathBuf> {
     .collect()
 }
 
-fn claude_skills(home: Option<&Path>) -> Option<PathBuf> {
-    std::env::var_os("CLAUDE_CONFIG_DIR")
+type Env = BTreeMap<String, String>;
+
+fn claude_skills(home: Option<&Path>, env: &Env) -> Option<PathBuf> {
+    env.get("CLAUDE_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
+        .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
         .or_else(|| home.map(|home| home.join(".claude")))
         .map(|root| root.join("skills"))
 }
 
 pub(crate) fn roots(runtime: Option<RuntimeKind>, source_codex: &Path) -> Vec<PathBuf> {
+    configured_roots(runtime, source_codex, &Env::new())
+}
+
+pub(crate) fn configured_roots(
+    runtime: Option<RuntimeKind>,
+    source_codex: &Path,
+    env: &Env,
+) -> Vec<PathBuf> {
     let home = dirs::home_dir();
     let shared = home.iter().map(|home| home.join(".agents/skills"));
     let codex = source_codex.join("skills");
     let dsh = dsh_roots(home.as_deref());
     let gemini = gemini_roots(home.as_deref());
     let mut roots = match runtime {
-        Some(RuntimeKind::Claude) => claude_skills(home.as_deref()).into_iter().collect(),
+        Some(RuntimeKind::Claude) => claude_skills(home.as_deref(), env).into_iter().collect(),
         Some(RuntimeKind::Dsh) => dsh.clone(),
         Some(RuntimeKind::Antigravity) => gemini.clone(),
         _ => vec![codex.clone()],
     };
-    for root in shared.chain([codex]).chain(dsh).chain(gemini) {
+    let extra = if runtime.is_none() {
+        claude_skills(home.as_deref(), env)
+    } else {
+        None
+    };
+    for root in shared.chain([codex]).chain(dsh).chain(gemini).chain(extra) {
         if !roots.contains(&root) {
             roots.push(root);
         }
@@ -71,33 +88,48 @@ pub(crate) fn roots(runtime: Option<RuntimeKind>, source_codex: &Path) -> Vec<Pa
     roots
 }
 
-pub fn list(runtime: Option<RuntimeKind>, source_codex: &Path) -> io::Result<Vec<InstalledSkill>> {
-    Catalog::new(roots(runtime, source_codex), None, None)?.summaries(false)
+pub fn list(
+    runtime: Option<RuntimeKind>,
+    source_codex: &Path,
+    environments: &BTreeMap<String, Env>,
+) -> io::Result<Vec<InstalledSkill>> {
+    let empty = Env::new();
+    let env = environments
+        .get(runtime.unwrap_or(RuntimeKind::Claude).as_str())
+        .unwrap_or(&empty);
+    Catalog::new(configured_roots(runtime, source_codex, env), None, None)?.summaries(false)
 }
 
 pub fn for_conversation(
     agent: &Agent,
     source_codex: &Path,
+    env: &Env,
     workspace: Option<&Path>,
 ) -> io::Result<Vec<InstalledSkill>> {
-    Catalog::conversation(agent, source_codex, workspace)?.summaries(true)
+    Catalog::conversation(agent, source_codex, workspace, env)?.summaries(true)
 }
 
 pub fn detail_for_conversation(
     agent: &Agent,
     source_codex: &Path,
+    env: &Env,
     workspace: Option<&Path>,
     name: &str,
 ) -> io::Result<Option<ConversationSkillDetail>> {
     if !valid_name(name) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "技能名称无效"));
     }
-    Catalog::conversation(agent, source_codex, workspace)?.detail(name)
+    Catalog::conversation(agent, source_codex, workspace, env)?.detail(name)
 }
 
-fn conversation_roots(runtime: RuntimeKind, isolated: bool, source_codex: &Path) -> Vec<PathBuf> {
+fn conversation_roots(
+    runtime: RuntimeKind,
+    isolated: bool,
+    source_codex: &Path,
+    env: &Env,
+) -> Vec<PathBuf> {
     if runtime == RuntimeKind::Claude && !isolated {
-        return claude_skills(dirs::home_dir().as_deref())
+        return claude_skills(dirs::home_dir().as_deref(), env)
             .into_iter()
             .collect();
     }
@@ -109,7 +141,7 @@ fn conversation_roots(runtime: RuntimeKind, isolated: bool, source_codex: &Path)
         }
         paths
     } else {
-        roots(Some(runtime), source_codex)
+        configured_roots(Some(runtime), source_codex, env)
     }
 }
 
@@ -121,15 +153,20 @@ fn valid_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
-struct Catalog<'a> {
+pub(crate) struct Catalog<'a> {
     roots: Vec<PathBuf>,
     grants: Option<&'a [String]>,
 }
 
 impl<'a> Catalog<'a> {
-    fn conversation(agent: &'a Agent, source: &Path, workspace: Option<&Path>) -> io::Result<Self> {
+    fn conversation(
+        agent: &'a Agent,
+        source: &Path,
+        workspace: Option<&Path>,
+        env: &Env,
+    ) -> io::Result<Self> {
         Self::new(
-            conversation_roots(agent.runtime, agent.skill_isolation, source),
+            conversation_roots(agent.runtime, agent.skill_isolation, source, env),
             workspace,
             agent.skill_isolation.then_some(agent.skills.as_slice()),
         )
@@ -240,6 +277,20 @@ impl<'a> Catalog<'a> {
         Ok(installed.into_values().collect())
     }
 
+    pub(crate) fn installed(paths: &[PathBuf]) -> io::Result<Self> {
+        Self::new(paths.to_vec(), None, None)
+    }
+
+    pub(crate) fn granted_file(&self, name: &str) -> Option<(PathBuf, File)> {
+        if !valid_name(name) {
+            return None;
+        }
+        self.roots.iter().find_map(|root| {
+            let (path, file) = self.open_skill(&root.join(name), name)?;
+            Some((PathBuf::from(path).parent()?.to_owned(), file))
+        })
+    }
+
     fn open_skill(&self, directory: &Path, name: &str) -> Option<(String, File)> {
         // A shared directory may be linked between catalogs, but an alias must
         // never turn a grant for one skill into access to a different one.
@@ -314,13 +365,13 @@ mod tests {
     #[test]
     fn codex_conversation_only_includes_other_runtimes_for_explicit_grants() {
         let account = Path::new("/fixture/account");
-        let paths = conversation_roots(RuntimeKind::Codex, false, account);
+        let paths = conversation_roots(RuntimeKind::Codex, false, account, &Env::new());
         assert_eq!(paths[0], account.join("skills"));
         assert!(paths[1..]
             .iter()
             .all(|path| path.ends_with(".agents/skills")));
 
-        let granted = conversation_roots(RuntimeKind::Codex, true, account);
+        let granted = conversation_roots(RuntimeKind::Codex, true, account, &Env::new());
         assert_eq!(granted, roots(Some(RuntimeKind::Codex), account));
     }
 
@@ -439,6 +490,13 @@ mod tests {
         for name in ["alias", "linked-file", "escape", "hard-link", "denied"] {
             assert!(catalog.detail(name)?.is_none(), "{name}");
         }
+        symlink(&denied, project.join("demo/linked-resource"))?;
+        fs::hard_link(&denied, project.join("demo/hard-resource"))?;
+        let target = root.join("isolated");
+        crate::acp_skills::materialize(&target, &grants, &catalog.roots).unwrap();
+        assert_eq!(fs::read_to_string(target.join("demo/SKILL.md"))?, "shared");
+        assert_eq!(fs::read_dir(&target)?.count(), 1);
+        assert_eq!(fs::read_dir(target.join("demo"))?.count(), 1);
         let redirected = root.join("redirected");
         fs::create_dir_all(redirected.join(".agents"))?;
         symlink(outside, redirected.join(".agents/skills"))?;

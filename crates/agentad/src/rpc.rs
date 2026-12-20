@@ -1555,8 +1555,9 @@ async fn dispatch_inner(
                 .and_then(|v| v["codexAccountId"].as_str())
                 .filter(|_| runtime.is_some_and(|kind| kind.capabilities().isolated_account()));
             let source = codex_accounts::source_home(state, account_id).await?;
+            let environments = state.store.settings(&state.home.to_string_lossy()).await.map_err(internal)?.runtime_env;
             let skills = tokio::task::spawn_blocking(move || {
-                agenta_runtime::skill_catalog::list(runtime, &source)
+                agenta_runtime::skill_catalog::list(runtime, &source, &environments)
             })
             .await
             .map_err(internal)?
@@ -3339,7 +3340,7 @@ pub(crate) async fn create_scoped_session_locked(
                     .map(|entry| entry.id.clone())
             })
             .or_else(|| crate::conversation_target::fallback_default_model(agent.runtime).map(str::to_owned))
-            .ok_or_else(|| invalid_params("没有可选的 Codex 模型，请刷新模型目录"))?;
+            .ok_or_else(|| invalid_params(format!("没有可选的 {} 模型，请刷新模型目录", agent.runtime.display_name())))?;
     }
     let mut session_codex_options = params.codex_options.clone();
     if let Some(options) = session_codex_options.as_mut() {
