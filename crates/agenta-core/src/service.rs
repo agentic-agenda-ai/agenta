@@ -1207,6 +1207,67 @@ pub async fn auto_resumable_restart_sessions(store: &Store) -> Result<Vec<(Sessi
     Ok(resumable)
 }
 
+const PROMOTED_TITLE_LIMIT: usize = 40;
+const PROMOTED_MESSAGE_SCAN_LIMIT: i64 = 16;
+
+fn promoted_title_summary(text: &str) -> Option<String> {
+    let line = text
+        .split(['\r', '\n'])
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() <= PROMOTED_TITLE_LIMIT {
+        return Some(line.to_string());
+    }
+    let head: String = chars[..PROMOTED_TITLE_LIMIT - 1].iter().collect();
+    Some(format!("{}…", head.trim_end()))
+}
+
+/// Read only the conversation facts promotion needs, keeping long transcripts
+/// with large tool outputs out of memory.
+async fn promoted_session_user_messages(
+    store: &Store,
+    session_id: &str,
+) -> Result<(bool, Option<String>)> {
+    let texts: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT json_extract(data, '$.text') FROM session_events
+         WHERE session_id = ?1 AND json_extract(data, '$.kind') = 'user_message'
+         ORDER BY seq DESC LIMIT ?2",
+    )
+    .bind(session_id)
+    .bind(PROMOTED_MESSAGE_SCAN_LIMIT)
+    .fetch_all(store.pool())
+    .await?;
+    let has_user_message = !texts.is_empty();
+    let last_user_message = texts.into_iter().flatten().find_map(|text| {
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    });
+    Ok((has_user_message, last_user_message))
+}
+
+fn promoted_session_description(
+    original_title: &str,
+    title: &str,
+    last_user_message: Option<&str>,
+) -> String {
+    let mut description = String::from("由未归档会话升级。");
+    let title_compressed = !original_title.is_empty() && original_title != title;
+    // A compressed title is usually derived from the only user message.
+    // Keep one copy when both carry the same text.
+    let title_repeated = title_compressed
+        && last_user_message.is_some_and(|text| text == original_title);
+    if title_compressed && !title_repeated {
+        description.push_str("\n\n原始标题：\n");
+        description.push_str(original_title);
+    }
+    if let Some(text) = last_user_message {
+        description.push_str("\n\n最后一条用户消息：\n");
+        description.push_str(text);
+    }
+    description
+}
+
 pub async fn promote_session(store: &Store, session_id: &str) -> Result<Todo> {
     let mut session = store
         .get_session(session_id)
@@ -1221,26 +1282,30 @@ pub async fn promote_session(store: &Store, session_id: &str) -> Result<Todo> {
         }
     }
 
-    let events = store.list_events(session_id, None).await?;
-    let last_user_message = events
-        .iter()
-        .rev()
-        .find(|event| event.kind == SessionEventKind::UserMessage)
-        .and_then(|event| event.text.as_deref())
-        .map(str::trim)
-        .filter(|text| !text.is_empty());
-    let title = if session.title.trim().is_empty() {
-        last_user_message
-            .and_then(|text| text.lines().next())
-            .map(|line| line.chars().take(80).collect::<String>())
-            .filter(|line| !line.trim().is_empty())
-            .unwrap_or_else(|| "从会话升级的 Todo".to_string())
-    } else {
-        session.title.trim().to_string()
-    };
-    let description = match last_user_message {
-        Some(text) => format!("由未归档会话升级。\n\n最后一条用户消息：\n{text}"),
-        None => "由未归档会话升级。".to_string(),
+    let (has_user_message, last_user_message) =
+        promoted_session_user_messages(store, session_id).await?;
+    let original_title = session.title.trim();
+    let title = promoted_title_summary(original_title)
+        .or_else(|| last_user_message.as_deref().and_then(promoted_title_summary))
+        .unwrap_or_else(|| "从会话升级的 Todo".to_string());
+    let description = promoted_session_description(
+        original_title,
+        &title,
+        last_user_message.as_deref(),
+    );
+    let status = match session.status {
+        SessionStatus::Starting
+        | SessionStatus::Running
+        | SessionStatus::WaitingApproval
+        | SessionStatus::Completed => TodoStatus::InProgress,
+        SessionStatus::WaitingInput => {
+            if has_user_message {
+                TodoStatus::InProgress
+            } else {
+                TodoStatus::Ready
+            }
+        }
+        _ => TodoStatus::Ready,
     };
 
     let (checkout_mode, base_branch) = if session.branch.is_some() {
@@ -1266,7 +1331,7 @@ pub async fn promote_session(store: &Store, session_id: &str) -> Result<Todo> {
             title,
             description: Some(description),
             done_when: None,
-            status: Some(TodoStatus::Ready),
+            status: Some(status),
             priority: Some(Priority::Medium),
             quadrant: Some(priority_to_quadrant(Priority::Medium)),
             due_at: None,
@@ -1961,14 +2026,10 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
-    #[tokio::test]
-    async fn promotes_a_standalone_session_into_a_todo() {
-        use agenta_protocol::{Session, SessionEvent, SessionStatus};
-        let dir = temp_dir("promote-session");
-        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+    fn promotable_session(id: &str, status: SessionStatus, title: &str) -> Session {
         let now = Utc::now();
-        let session = Session {
-            id: new_id(),
+        Session {
+            id: id.to_string(),
             todo_id: None,
             agent_id: "agent-1".to_string(),
             group_id: Some("group-1".to_string()),
@@ -1983,8 +2044,8 @@ mod tests {
             reasoning_effort: None,
             codex_options: None,
             acp_options: None,
-            status: SessionStatus::WaitingInput,
-            title: "独立会话".to_string(),
+            status,
+            title: title.to_string(),
             native_session_id: None,
             turn_id: None,
             pending_approval: None,
@@ -2000,7 +2061,14 @@ mod tests {
             assignment: None,
             assignment_history: Vec::new(),
             default_approval_reviewer: Default::default(),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn promotes_a_standalone_session_into_a_todo() {
+        let dir = temp_dir("promote-session");
+        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+        let session = promotable_session("promote-session", SessionStatus::WaitingInput, "独立会话");
         store.save_session(&session).await.unwrap();
         let mut event = SessionEvent::new(&session.id, 1, SessionEventKind::UserMessage)
             .text("帮我把这个会话变成 Todo");
@@ -2008,6 +2076,7 @@ mod tests {
 
         let todo = promote_session(&store, &session.id).await.unwrap();
         assert_eq!(todo.title, "独立会话");
+        assert_eq!(todo.status, TodoStatus::InProgress);
         assert!(todo.description.contains("帮我把这个会话变成 Todo"));
         assert_eq!(todo.assignee_agent_id.as_deref(), Some("agent-1"));
         assert_eq!(todo.group_id.as_deref(), Some("group-1"));
@@ -2017,6 +2086,180 @@ mod tests {
         assert_eq!(updated.todo_id.as_deref(), Some(todo.id.as_str()));
         let again = promote_session(&store, &session.id).await.unwrap();
         assert_eq!(again.id, todo.id);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn promoting_sessions_picks_status_from_activity_and_user_input() {
+        let dir = temp_dir("promote-status");
+        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+        let cases = [
+            (SessionStatus::Starting, false, TodoStatus::InProgress),
+            (SessionStatus::Running, false, TodoStatus::InProgress),
+            (SessionStatus::WaitingApproval, false, TodoStatus::InProgress),
+            (SessionStatus::Completed, false, TodoStatus::InProgress),
+            (SessionStatus::WaitingInput, false, TodoStatus::Ready),
+            (SessionStatus::WaitingInput, true, TodoStatus::InProgress),
+            (SessionStatus::Failed, true, TodoStatus::Ready),
+            (SessionStatus::Interrupted, true, TodoStatus::Ready),
+        ];
+        for (index, (status, has_user_message, expected)) in cases.into_iter().enumerate() {
+            let id = format!("promote-status-{index}");
+            let session = promotable_session(&id, status, "状态会话");
+            store.save_session(&session).await.unwrap();
+            if has_user_message {
+                let mut event = SessionEvent::new(&id, 0, SessionEventKind::UserMessage)
+                    .text("已经开始对话");
+                store.append_event(&mut event).await.unwrap();
+            } else if status == SessionStatus::WaitingInput {
+                // A blank pending session may already carry notices or a greeting,
+                // but it has no actual user conversation yet.
+                let mut notice = SessionEvent::new(&id, 0, SessionEventKind::Notice)
+                    .text("准备开始");
+                store.append_event(&mut notice).await.unwrap();
+                let mut greeting = SessionEvent::new(&id, 0, SessionEventKind::AssistantMessage)
+                    .text("你好");
+                store.append_event(&mut greeting).await.unwrap();
+            }
+            let todo = promote_session(&store, &id).await.unwrap();
+            assert_eq!(todo.status, expected, "case {index} ({status:?})");
+        }
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn promoting_long_title_keeps_a_single_line_summary_and_full_context() {
+        let dir = temp_dir("promote-long-title");
+        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+        let long_title = format!(
+            "这是一个非常长的独立会话标题，用来验证升级成 Todo 时会压缩成单行约四十字的摘要并保留完整原始标题与最后一条用户消息{}",
+            "！".repeat(8)
+        );
+        assert!(long_title.chars().count() > 40);
+        let session = promotable_session("promote-long-title", SessionStatus::WaitingInput, &long_title);
+        store.save_session(&session).await.unwrap();
+        let mut event = SessionEvent::new(&session.id, 0, SessionEventKind::UserMessage)
+            .text("最后一条用户消息：请继续处理这个任务");
+        store.append_event(&mut event).await.unwrap();
+
+        let todo = promote_session(&store, &session.id).await.unwrap();
+        assert_eq!(todo.status, TodoStatus::InProgress);
+        assert!(todo.title.chars().count() <= 40, "{}", todo.title);
+        assert!(todo.title.ends_with('…'));
+        assert!(!todo.title.contains('\n'));
+        let head: String = long_title.chars().take(39).collect();
+        assert_eq!(todo.title, format!("{}…", head.trim_end()));
+        assert!(todo.description.contains(long_title.as_str()));
+        assert!(todo.description.contains("最后一条用户消息：请继续处理这个任务"));
+        assert_eq!(todo.description.matches(long_title.as_str()).count(), 1);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn promoting_long_title_equal_to_last_message_keeps_one_copy() {
+        let dir = temp_dir("promote-long-title-same");
+        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+        let long_text = "同一段很长的标题和最后消息".repeat(8);
+        assert!(long_text.chars().count() > 40);
+        let session = promotable_session("promote-long-title-same", SessionStatus::WaitingInput, &long_text);
+        store.save_session(&session).await.unwrap();
+        let mut event = SessionEvent::new(&session.id, 0, SessionEventKind::UserMessage)
+            .text(long_text.as_str());
+        store.append_event(&mut event).await.unwrap();
+
+        let todo = promote_session(&store, &session.id).await.unwrap();
+        assert!(todo.title.chars().count() <= 40);
+        assert!(todo.description.contains(long_text.as_str()));
+        assert_eq!(todo.description.matches(long_text.as_str()).count(), 1);
+        assert!(!todo.description.contains("原始标题"));
+        assert!(todo.description.contains("最后一条用户消息："));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn promoting_multiline_and_blank_titles_use_single_line_summaries() {
+        let dir = temp_dir("promote-title-lines");
+        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+
+        let multiline = "第一行标题\n第二行标题\n第三行标题";
+        let session = promotable_session("promote-multiline", SessionStatus::WaitingInput, multiline);
+        store.save_session(&session).await.unwrap();
+        let mut event = SessionEvent::new(&session.id, 0, SessionEventKind::UserMessage)
+            .text("说明");
+        store.append_event(&mut event).await.unwrap();
+        let todo = promote_session(&store, &session.id).await.unwrap();
+        assert_eq!(todo.title, "第一行标题");
+        assert!(todo.description.contains(multiline));
+        assert!(todo.description.contains("说明"));
+
+        let long_message = "没有标题时用最后一条用户消息生成摘要".repeat(5);
+        let blank = promotable_session("promote-blank-title", SessionStatus::WaitingInput, "  ");
+        store.save_session(&blank).await.unwrap();
+        let mut event = SessionEvent::new(&blank.id, 0, SessionEventKind::UserMessage)
+            .text(long_message.as_str());
+        store.append_event(&mut event).await.unwrap();
+        let todo = promote_session(&store, &blank.id).await.unwrap();
+        assert!(todo.title.chars().count() <= 40);
+        assert!(todo.title.ends_with('…'));
+        assert!(todo.description.contains(long_message.as_str()));
+        assert_eq!(todo.description.matches(long_message.as_str()).count(), 1);
+        assert!(!todo.description.contains("原始标题"));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn archived_sessions_cannot_promote_and_repeated_promotion_keeps_the_todo() {
+        let dir = temp_dir("promote-archived");
+        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+        let archived = promotable_session("promote-archived", SessionStatus::Archived, "归档会话");
+        store.save_session(&archived).await.unwrap();
+        let error = promote_session(&store, &archived.id).await.unwrap_err();
+        assert!(error.to_string().contains("已归档"));
+        assert!(store.list_todos().await.unwrap().is_empty());
+
+        let session = promotable_session("promote-repeat", SessionStatus::WaitingInput, "重复升级");
+        store.save_session(&session).await.unwrap();
+        let mut event = SessionEvent::new(&session.id, 0, SessionEventKind::UserMessage)
+            .text("先创建");
+        store.append_event(&mut event).await.unwrap();
+        let first = promote_session(&store, &session.id).await.unwrap();
+        assert_eq!(first.status, TodoStatus::InProgress);
+
+        let mut finished = store.get_session(&session.id).await.unwrap().unwrap();
+        finished.status = SessionStatus::Completed;
+        store.save_session(&finished).await.unwrap();
+        let again = promote_session(&store, &session.id).await.unwrap();
+        assert_eq!(again.id, first.id);
+        assert_eq!(again.status, first.status);
+        assert_eq!(again.description, first.description);
+        assert_eq!(store.list_todos().await.unwrap().len(), 1);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn promoting_uses_last_non_empty_user_message_without_reading_tool_outputs() {
+        let dir = temp_dir("promote-last-message");
+        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+        let session = promotable_session("promote-last-message", SessionStatus::WaitingInput, "历史会话");
+        store.save_session(&session).await.unwrap();
+        let mut first = SessionEvent::new(&session.id, 0, SessionEventKind::UserMessage)
+            .text("第一条消息");
+        store.append_event(&mut first).await.unwrap();
+        let mut huge = SessionEvent::new(&session.id, 0, SessionEventKind::ToolOutputDelta)
+            .text("x".repeat(200_000));
+        store.append_event(&mut huge).await.unwrap();
+        let mut last = SessionEvent::new(&session.id, 0, SessionEventKind::UserMessage)
+            .text("最后一条消息");
+        store.append_event(&mut last).await.unwrap();
+        let mut blank = SessionEvent::new(&session.id, 0, SessionEventKind::UserMessage)
+            .text("   ");
+        store.append_event(&mut blank).await.unwrap();
+
+        let todo = promote_session(&store, &session.id).await.unwrap();
+        assert_eq!(todo.status, TodoStatus::InProgress);
+        assert!(todo.description.contains("最后一条消息"));
+        assert!(!todo.description.contains("第一条消息"));
+        assert_eq!(todo.description.matches("最后一条消息").count(), 1);
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
