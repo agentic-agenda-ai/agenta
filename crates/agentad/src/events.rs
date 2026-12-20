@@ -54,8 +54,29 @@ fn apply_permission_fallback_notice(session: &mut Session, event: &SessionEvent)
     else {
         return;
     };
-    if fallback.get("requestedMode").and_then(serde_json::Value::as_str)
-        != Some(crate::conversation_provider::NATIVE_FULL_ACCESS)
+    let Some(requested) = fallback["requestedMode"].as_str() else {
+        return;
+    };
+    if requested != crate::conversation_provider::NATIVE_FULL_ACCESS {
+        // Strict reattach can emit its composer snapshot before begin_send.
+        // Persist a confirmed downgrade only while the rejected choice is still saved.
+        if fallback["reason"] == "restricted"
+            && fallback["saved"] == true
+            && fallback["confirmed"] == true
+            && fallback["runtime"] == session.runtime.as_str()
+            && fallback["effectiveMode"] == "default"
+        {
+            if let Some(option) = session.acp_options.iter_mut().flatten().find(|option| {
+                Some(option.config_id.as_str()) == fallback["configId"].as_str()
+                    && option.value == requested
+            }) {
+                option.value = "default".into();
+            }
+        }
+        return;
+    }
+    if session.runtime.capabilities().permission_preset
+        != agenta_protocol::PermissionPreset::Antigravity
     {
         return;
     }
@@ -310,10 +331,7 @@ async fn persist_locked(
                 }
             }
             SessionEventKind::Notice => {
-                // Native startup fallback is process-level config and can arrive before begin_send.
-                if session.runtime.capabilities().permission_preset
-                    == agenta_protocol::PermissionPreset::Antigravity
-                {
+                if session.runtime.capabilities().acp_options() {
                     apply_permission_fallback_notice(&mut session, event);
                 }
             }

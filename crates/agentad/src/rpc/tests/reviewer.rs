@@ -1367,6 +1367,9 @@ for line in sys.stdin:
         }
         let resumed = wait_for_input(&mut updates, &session.id).await;
         assert_eq!(resumed.native_session_id, session.native_session_id);
+        assert!(resumed.acp_options.iter().flatten().any(|option| {
+            option.config_id == "tool-mode" && option.value == "default"
+        }), "saved mode after tightening: {:?}", resumed.acp_options);
         let expected = if queued { "default\naccept-edits\ndefault\n" } else { "default\ndefault\n" };
         assert_eq!(tokio::fs::read_to_string(bin.with_extension("modes")).await.unwrap(), expected);
         consumer.abort();
