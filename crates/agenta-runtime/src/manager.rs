@@ -751,7 +751,7 @@ impl RuntimeManager {
                 let auth_required = adapter.is_authentication_error(&error);
                 let detail = format!("{error:#}");
                 let failed_before_ready = event_tx.confirm_resume(Err(if auth_required {
-                    "Antigravity 需要登录，消息尚未发送。".into()
+                    format!("{} 需要登录，消息尚未发送。", adapter.kind().display_name())
                 } else {
                     detail.clone()
                 }));
@@ -764,7 +764,7 @@ impl RuntimeManager {
                 let before_send = failed_before_ready && !new_session_start;
                 let mut event = SessionEvent::new(&session_id, 0, SessionEventKind::Error);
                 event.text = Some(if auth_required {
-                    "Antigravity 需要登录。".into()
+                    format!("{} 需要登录。", adapter.kind().display_name())
                 } else {
                     format!("运行时出错：{detail}")
                 });
@@ -2421,36 +2421,38 @@ done
             env: Vec::new(),
             label: "ACP cold wake auth failure fixture".into(),
         };
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let manager = RuntimeManager::new(tx, std::env::temp_dir()).with_acp_launch(launch);
-        let mut ctx = acp_context("session-wake-auth-fail", None);
-        ctx.agent.runtime = RuntimeKind::Antigravity;
-        ctx.resume_session_id = Some("native-1".into());
-        manager.start_with_resume(ctx, false).await.unwrap();
-        let reservation = manager.reserve_send("session-wake-auth-fail").await.unwrap();
+        for kind in [RuntimeKind::Antigravity, RuntimeKind::Claude] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let manager = RuntimeManager::new(tx, std::env::temp_dir()).with_acp_launch(launch.clone());
+            let mut ctx = acp_context("session-wake-auth-fail", None);
+            ctx.agent.runtime = kind;
+            ctx.resume_session_id = Some("native-1".into());
+            manager.start_with_resume(ctx, false).await.unwrap();
+            let reservation = manager.reserve_send("session-wake-auth-fail").await.unwrap();
 
-        let err = reservation.wait_ready().await.unwrap_err();
-        assert_eq!(err.to_string(), "Antigravity 需要登录，消息尚未发送。");
+            let err = reservation.wait_ready().await.unwrap_err();
+            assert_eq!(err.to_string(), format!("{} 需要登录，消息尚未发送。", kind.display_name()));
 
-        let mut errors = 0;
-        while let Ok(delivery) = rx.try_recv() {
-            delivery.applied();
-            let event = delivery.event;
-            assert_ne!(event.kind, SessionEventKind::UserMessage);
-            assert_ne!(event.kind, SessionEventKind::TurnStarted);
-            if event.kind == SessionEventKind::Status {
-                assert_ne!(event.status.as_deref(), Some("failed"));
+            let mut errors = 0;
+            while let Ok(delivery) = rx.try_recv() {
+                delivery.applied();
+                let event = delivery.event;
+                assert_ne!(event.kind, SessionEventKind::UserMessage);
+                assert_ne!(event.kind, SessionEventKind::TurnStarted);
+                if event.kind == SessionEventKind::Status {
+                    assert_ne!(event.status.as_deref(), Some("failed"));
+                }
+                if event.kind == SessionEventKind::Error {
+                    errors += 1;
+                    assert_eq!(
+                        event.data,
+                        Some(serde_json::json!({"phase": "before_send", "reason": "authentication_required"})),
+                    );
+                }
             }
-            if event.kind == SessionEventKind::Error {
-                errors += 1;
-                assert_eq!(
-                    event.data,
-                    Some(serde_json::json!({"phase": "before_send", "reason": "authentication_required"})),
-                );
-            }
+            assert_eq!(errors, 1);
+            let _ = manager.stop("session-wake-auth-fail").await;
         }
-        assert_eq!(errors, 1);
-        let _ = manager.stop("session-wake-auth-fail").await;
     }
 
     #[tokio::test]

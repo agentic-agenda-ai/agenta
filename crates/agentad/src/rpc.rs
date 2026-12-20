@@ -4340,7 +4340,7 @@ async fn acp_recovery_merges_only_the_sessions_group_and_membership_grants() {
         .await
         .unwrap();
 
-    for runtime in [RuntimeKind::Dsh, RuntimeKind::Antigravity] {
+    for runtime in RuntimeKind::ALL.into_iter().filter(|kind| kind.capabilities().acp_options()) {
         let mut agent = service::default_agent(runtime, "test", Effort::Medium, "test");
         agent.skills = vec!["agent".into(), "shared".into()];
         store.save_agent(&agent).await.unwrap();

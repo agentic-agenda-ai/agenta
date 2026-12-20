@@ -2,17 +2,24 @@ use super::harness::*;
 use agenta_core::service::{can_deliver_followup, FollowupDeliveryKind};
 use agenta_protocol::{
     AccountIsolationMode, ApprovalReviewer, ContextInjectionMode, ModelCatalogMode,
-    PermissionSwitchMode, QuestionProtocol, RuntimeKind, SessionEvent, SessionEventKind,
-    SessionStatus,
+    PermissionPreset, PermissionSwitchMode, QuestionProtocol, RuntimeKind, SessionEvent,
+    SessionEventKind, SessionStatus,
 };
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-const RUNTIMES: [RuntimeKind; 4] = [
+const RUNTIMES: [RuntimeKind; 5] = [
     RuntimeKind::Fake,
     RuntimeKind::Codex,
     RuntimeKind::Antigravity,
     RuntimeKind::Dsh,
+    RuntimeKind::Claude,
+];
+
+const ACP_RUNTIMES: [RuntimeKind; 3] = [
+    RuntimeKind::Antigravity,
+    RuntimeKind::Dsh,
+    RuntimeKind::Claude,
 ];
 
 fn resolution_outcome(events: &[SessionEvent], id: &str) -> Option<String> {
@@ -149,6 +156,7 @@ fn scenario_00_capability_matrix_matches_contract() {
     assert!(!fake.supports_async_midturn_messages);
     assert_eq!(fake.account_isolation, AccountIsolationMode::None);
     assert_eq!(fake.model_catalog_source, ModelCatalogMode::Static);
+    assert_eq!(fake.permission_preset, PermissionPreset::None);
 
     let codex = RuntimeKind::Codex.capabilities();
     assert_eq!(
@@ -166,6 +174,7 @@ fn scenario_00_capability_matrix_matches_contract() {
         AccountIsolationMode::HomeDirOverride
     );
     assert_eq!(codex.model_catalog_source, ModelCatalogMode::RuntimeRpc);
+    assert_eq!(codex.permission_preset, PermissionPreset::None);
 
     let antigravity = RuntimeKind::Antigravity.capabilities();
     assert_eq!(
@@ -187,6 +196,7 @@ fn scenario_00_capability_matrix_matches_contract() {
         antigravity.model_catalog_source,
         ModelCatalogMode::AcpConfigOptions
     );
+    assert_eq!(antigravity.permission_preset, PermissionPreset::Antigravity);
 
     let dsh = RuntimeKind::Dsh.capabilities();
     assert_eq!(dsh.context_injection, ContextInjectionMode::PromptEnvelope);
@@ -196,6 +206,25 @@ fn scenario_00_capability_matrix_matches_contract() {
     assert!(dsh.requires_native_session_id);
     assert_eq!(dsh.account_isolation, AccountIsolationMode::None);
     assert_eq!(dsh.model_catalog_source, ModelCatalogMode::AcpConfigOptions);
+    assert_eq!(dsh.permission_preset, PermissionPreset::Dsh);
+
+    let claude = RuntimeKind::Claude.capabilities();
+    assert_eq!(
+        claude.context_injection,
+        ContextInjectionMode::PromptEnvelope
+    );
+    assert_eq!(claude.permission_switch, PermissionSwitchMode::HotReload);
+    assert_eq!(claude.permission_preset, PermissionPreset::None);
+    assert_eq!(claude.question_protocol, QuestionProtocol::None);
+    assert!(claude.resume_from_failed);
+    assert!(claude.requires_native_session_id);
+    assert!(!claude.mid_turn_steer);
+    assert!(!claude.supports_async_midturn_messages);
+    assert_eq!(claude.account_isolation, AccountIsolationMode::None);
+    assert_eq!(
+        claude.model_catalog_source,
+        ModelCatalogMode::AcpConfigOptions
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -446,7 +475,7 @@ async fn scenario_02_recovery_matrix_and_failed_answer_delivery() {
     }
 
     // ACP runtimes: same Failed answer and DaemonRestart resume flows.
-    for kind in [RuntimeKind::Antigravity, RuntimeKind::Dsh] {
+    for kind in ACP_RUNTIMES {
         let harness = Harness::new(kind, "failed_once");
         let id = format!("s2-{}-live", kind.as_str());
         let (manager, mut events) = harness.manager();
@@ -818,76 +847,101 @@ async fn scenario_04_interaction_lifecycle() {
         manager.stop(id).await.unwrap();
     }
 
-    // DSH approval round-trip and crash expiry.
-    {
-        let harness = Harness::new(RuntimeKind::Dsh, "approval");
-        let id = "s4-dsh-approval";
-        let (manager, mut events) = harness.manager();
-        let mut ctx = harness.context(id);
-        ctx.initial_prompt = Some("run".to_string());
-        manager.start(ctx).await.unwrap();
-        let requested = events.wait_kind(SessionEventKind::ApprovalRequested).await;
-        let approval_id = event_data(&requested)["id"].as_str().unwrap().to_string();
-        manager
-            .approve(id, approval_id.clone(), "allow".to_string(), None)
-            .await
-            .unwrap();
-        let resolved = events.wait_kind(SessionEventKind::ApprovalResolved).await;
-        assert_eq!(
-            event_data(&resolved)["approvalId"].as_str(),
-            Some(approval_id.as_str())
-        );
-        events.wait_turn_completed().await;
-        let lines = captured_lines(&harness.capture).await;
-        assert!(lines.iter().any(|value| {
-            value["id"] == "700"
-                && value["result"]["outcome"]["outcome"] == "selected"
-                && value["result"]["outcome"]["optionId"] == "allow"
-        }));
-        assert_all_interactions_resolved(&events.seen, "dsh approval answered");
-        manager.stop(id).await.unwrap();
-    }
-    {
-        let harness = Harness::new(RuntimeKind::Dsh, "approval_crash");
-        let id = "s4-dsh-approval-crash";
-        let (manager, mut events) = harness.manager();
-        let mut ctx = harness.context(id);
-        ctx.initial_prompt = Some("run".to_string());
-        manager.start(ctx).await.unwrap();
-        let requested = events.wait_kind(SessionEventKind::ApprovalRequested).await;
-        let approval_id = event_data(&requested)["id"].as_str().unwrap().to_string();
-        events.wait_status("failed").await;
-        events.drain();
-        assert_all_interactions_resolved(&events.seen, "dsh approval crash");
-        let outcome = resolution_outcome(&events.seen, &approval_id);
-        assert!(matches!(outcome.as_deref(), Some("cancelled" | "expired")));
-        manager.stop(id).await.unwrap();
+    // DSH and Claude approval round-trip, interrupt and crash expiry.
+    for kind in [RuntimeKind::Dsh, RuntimeKind::Claude] {
+        {
+            let harness = Harness::new(kind, "approval");
+            let id = format!("s4-{}-approval", kind.as_str());
+            let (manager, mut events) = harness.manager();
+            let mut ctx = harness.context(&id);
+            ctx.initial_prompt = Some("run".to_string());
+            manager.start(ctx).await.unwrap();
+            let requested = events.wait_kind(SessionEventKind::ApprovalRequested).await;
+            let approval_id = event_data(&requested)["id"].as_str().unwrap().to_string();
+            manager
+                .approve(&id, approval_id.clone(), "allow".to_string(), None)
+                .await
+                .unwrap();
+            let resolved = events.wait_kind(SessionEventKind::ApprovalResolved).await;
+            assert_eq!(
+                event_data(&resolved)["approvalId"].as_str(),
+                Some(approval_id.as_str())
+            );
+            events.wait_turn_completed().await;
+            let lines = captured_lines(&harness.capture).await;
+            assert!(lines.iter().any(|value| {
+                value["id"] == "700"
+                    && value["result"]["outcome"]["outcome"] == "selected"
+                    && value["result"]["outcome"]["optionId"] == "allow"
+            }));
+            assert_all_interactions_resolved(&events.seen, &format!("{kind:?} approval answered"));
+            manager.stop(&id).await.unwrap();
+        }
+        {
+            let harness = Harness::new(kind, "approval");
+            let id = format!("s4-{}-approval-interrupt", kind.as_str());
+            let (manager, mut events) = harness.manager();
+            let mut ctx = harness.context(&id);
+            ctx.initial_prompt = Some("run".to_string());
+            manager.start(ctx).await.unwrap();
+            let requested = events.wait_kind(SessionEventKind::ApprovalRequested).await;
+            let approval_id = event_data(&requested)["id"].as_str().unwrap().to_string();
+            manager.interrupt(&id, None).await.unwrap();
+            let completed = events.wait_turn_completed().await;
+            assert_eq!(completed.status.as_deref(), Some("cancelled"), "{kind:?}");
+            events.wait_status("interrupted").await;
+            events.drain();
+            assert_all_interactions_resolved(&events.seen, &format!("{kind:?} approval interrupt"));
+            let outcome = resolution_outcome(&events.seen, &approval_id);
+            assert!(
+                matches!(outcome.as_deref(), Some("cancelled" | "expired")),
+                "{kind:?} interrupt approval outcome: {outcome:?}"
+            );
+            manager.stop(&id).await.unwrap();
+        }
+        {
+            let harness = Harness::new(kind, "approval_crash");
+            let id = format!("s4-{}-approval-crash", kind.as_str());
+            let (manager, mut events) = harness.manager();
+            let mut ctx = harness.context(&id);
+            ctx.initial_prompt = Some("run".to_string());
+            manager.start(ctx).await.unwrap();
+            let requested = events.wait_kind(SessionEventKind::ApprovalRequested).await;
+            let approval_id = event_data(&requested)["id"].as_str().unwrap().to_string();
+            events.wait_status("failed").await;
+            events.drain();
+            assert_all_interactions_resolved(&events.seen, &format!("{kind:?} approval crash"));
+            let outcome = resolution_outcome(&events.seen, &approval_id);
+            assert!(matches!(outcome.as_deref(), Some("cancelled" | "expired")));
+            manager.stop(&id).await.unwrap();
+        }
     }
 
-    // Fake has no native question channel and must not leave interactions open.
-    {
-        let harness = Harness::new(RuntimeKind::Fake, "normal");
-        let id = "s4-fake";
+    // Fake and Claude have no native question channel and must not leave
+    // interactions open.
+    for kind in [RuntimeKind::Fake, RuntimeKind::Claude] {
+        let harness = Harness::new(kind, "normal");
+        let id = format!("s4-{}-no-question", kind.as_str());
         let (manager, mut events) = harness.manager();
-        let mut ctx = harness.context(id);
+        let mut ctx = harness.context(&id);
         ctx.send_initial_prompt = false;
         manager.start(ctx).await.unwrap();
         events.wait_status("waiting_input").await;
         assert_eq!(
-            RuntimeKind::Fake.capabilities().question_protocol,
+            kind.capabilities().question_protocol,
             QuestionProtocol::None
         );
         assert!(manager
-            .answer_question(id, "missing".to_string(), BTreeMap::new())
+            .answer_question(&id, "missing".to_string(), BTreeMap::new())
             .await
             .is_err());
-        manager.stop(id).await.unwrap();
+        manager.stop(&id).await.unwrap();
         events.drain();
         assert!(events.seen.iter().all(|event| !matches!(
             event.kind,
             SessionEventKind::QuestionRequested | SessionEventKind::ApprovalRequested
         )));
-        assert_all_interactions_resolved(&events.seen, "fake");
+        assert_all_interactions_resolved(&events.seen, &format!("{kind:?} no question"));
     }
 }
 
@@ -1028,6 +1082,49 @@ async fn scenario_05_permission_switch_matrix() {
         manager.stop(id).await.unwrap();
     }
 
+    // Claude HotReload: the ACP mode config option changes live without a
+    // reconnect and rejects values the runtime did not offer.
+    {
+        let harness = Harness::new(RuntimeKind::Claude, "normal");
+        let id = "s5-claude";
+        let (manager, mut events) = harness.manager();
+        let mut ctx = harness.context(id);
+        ctx.send_initial_prompt = false;
+        manager.start(ctx).await.unwrap();
+        events.wait_status("waiting_input").await;
+        assert_eq!(
+            RuntimeKind::Claude.capabilities().permission_switch,
+            PermissionSwitchMode::HotReload
+        );
+        assert_eq!(
+            RuntimeKind::Claude.capabilities().permission_preset,
+            PermissionPreset::None
+        );
+        let confirmed = manager
+            .configure_acp_option(id, "mode".to_string(), "accept-edits".to_string())
+            .await
+            .unwrap();
+        assert!(confirmed.selections.iter().any(|selection| {
+            selection.config_id == "mode" && selection.value == "accept-edits"
+        }));
+        let updates = captured_requests(&harness.capture, "session/set_config_option").await;
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0]["params"]["configId"], "mode");
+        assert_eq!(updates[0]["params"]["value"], "accept-edits");
+        let err = manager
+            .configure_acp_option(id, "mode".to_string(), "not-a-mode".to_string())
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("没有提供所选配置值"), "{err:#}");
+        assert_eq!(
+            captured_requests(&harness.capture, "session/set_config_option")
+                .await
+                .len(),
+            1
+        );
+        manager.stop(id).await.unwrap();
+    }
+
     // Fake has no native permission channel; rejecting keeps the session usable.
     {
         let harness = Harness::new(RuntimeKind::Fake, "normal");
@@ -1113,7 +1210,7 @@ async fn scenario_06_steer_queue_and_concurrency_lock() {
 
     // ACP runtimes do not advertise mid-turn steer; a busy session rejects a
     // concurrent send and the daemon queue delivers messages in order.
-    for kind in [RuntimeKind::Antigravity, RuntimeKind::Dsh] {
+    for kind in ACP_RUNTIMES {
         let harness = Harness::new(kind, "hang_prompt");
         let id = format!("s6-{}", kind.as_str());
         let (manager, mut events) = harness.manager();
@@ -1300,7 +1397,7 @@ async fn scenario_07_long_output_and_late_events() {
         manager.stop(id).await.unwrap();
     }
 
-    for kind in [RuntimeKind::Antigravity, RuntimeKind::Dsh] {
+    for kind in ACP_RUNTIMES {
         let harness = Harness::new(kind, "long_output");
         let id = format!("s7-{}-long", kind.as_str());
         let (manager, mut events) = harness.manager();
@@ -1429,6 +1526,7 @@ async fn scenario_08_lifecycle_cleanup_and_startup_cancel() {
         RuntimeKind::Codex,
         RuntimeKind::Antigravity,
         RuntimeKind::Dsh,
+        RuntimeKind::Claude,
     ] {
         // Cancelling an unready Starting session reaps its process immediately.
         let harness = Harness::new(kind, "hang_init");
@@ -1506,4 +1604,160 @@ async fn scenario_08_lifecycle_cleanup_and_startup_cancel() {
             .iter()
             .all(|event| !is_status(event, "interrupted")));
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_09_acp_streaming_and_interrupt() {
+    for kind in ACP_RUNTIMES {
+        // Streamed chunks surface before turn completion and the final
+        // assistant message joins the same turn.
+        let harness = Harness::new(kind, "stream_hold");
+        let id = format!("s9-{}-stream", kind.as_str());
+        let (manager, mut events) = harness.manager();
+        let mut ctx = harness.context(&id);
+        ctx.initial_prompt = Some("stream it".to_string());
+        manager.start(ctx).await.unwrap();
+        let delta = events
+            .wait_for("acp streamed delta", |event| {
+                event.kind == SessionEventKind::AssistantDelta
+                    && event.text.as_deref() == Some("part-one")
+            })
+            .await;
+        assert_eq!(delta.session_id, id);
+        assert!(
+            events
+                .seen
+                .iter()
+                .all(|event| event.kind != SessionEventKind::TurnCompleted),
+            "{kind:?}: streamed delta must arrive before the turn completes"
+        );
+        assert!(
+            manager.interruptible_turn(&id).await.is_some(),
+            "{kind:?}: streamed turn should be interruptible"
+        );
+        tokio::fs::write(&harness.finish_file, b"go").await.unwrap();
+        let completed = events.wait_turn_completed().await;
+        assert_eq!(completed.status.as_deref(), Some("completed"), "{kind:?}");
+        events.wait_status("waiting_input").await;
+        let assistant = events
+            .seen
+            .iter()
+            .find(|event| event.kind == SessionEventKind::AssistantMessage)
+            .expect("acp assistant message");
+        assert_eq!(
+            assistant.text.as_deref(),
+            Some("part-one-part-two"),
+            "{kind:?}: streamed chunks must accumulate into one assistant message"
+        );
+        manager.stop(&id).await.unwrap();
+
+        // Interrupt a held turn: session/cancel resolves the prompt as
+        // cancelled, expires pending state, and the session accepts a follow-up.
+        let harness = Harness::new(kind, "cancel_hold");
+        let id = format!("s9-{}-interrupt", kind.as_str());
+        let (manager, mut events) = harness.manager();
+        let mut ctx = harness.context(&id);
+        ctx.initial_prompt = Some("interrupt me".to_string());
+        manager.start(ctx).await.unwrap();
+        events
+            .wait_for("acp running turn", |event| {
+                is_status(event, "running") && event_data(event)["turnId"].is_string()
+            })
+            .await;
+        events
+            .wait_for("acp held delta", |event| {
+                event.kind == SessionEventKind::AssistantDelta
+                    && event.text.as_deref() == Some("streaming")
+            })
+            .await;
+        let anchor = manager
+            .interruptible_turn(&id)
+            .await
+            .expect("held ACP turn should be interruptible");
+        manager.interrupt(&id, Some(anchor)).await.unwrap();
+        let cancelled = events.wait_turn_completed().await;
+        assert_eq!(cancelled.status.as_deref(), Some("cancelled"), "{kind:?}");
+        events.wait_status("interrupted").await;
+        assert!(manager.interruptible_turn(&id).await.is_none(), "{kind:?}");
+        let cancels = captured_requests(&harness.capture, "session/cancel").await;
+        assert_eq!(
+            cancels.len(),
+            1,
+            "{kind:?}: interrupt must send session/cancel"
+        );
+        assert_eq!(cancels[0]["params"]["sessionId"], "native-acp-1");
+        manager
+            .send(
+                &id,
+                "after interrupt".to_string(),
+                vec![],
+                None,
+                None,
+                ApprovalReviewer::User,
+            )
+            .await
+            .unwrap();
+        events.wait_turn_completed().await;
+        events.wait_status("waiting_input").await;
+        let prompts = captured_requests(&harness.capture, "session/prompt").await;
+        assert_eq!(prompts.len(), 2, "{kind:?}: follow-up after interrupt");
+        assert!(acp_prompt_blocks(&prompts[1])
+            .iter()
+            .any(|block| block.contains("after interrupt")));
+        assert!(events.seen.iter().any(|event| {
+            event.kind == SessionEventKind::AssistantMessage
+                && event.text.as_deref() == Some("ok-2")
+        }));
+        manager.stop(&id).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_10_claude_launch_contract() {
+    let harness = Harness::new(RuntimeKind::Claude, "normal");
+    let id = "s10-claude-launch";
+    let (manager, mut events) = harness.manager();
+    let mut ctx = harness.context(id);
+    ctx.agent.skill_isolation = true;
+    ctx.initial_prompt = Some("launch contract".to_string());
+    manager.start(ctx).await.unwrap();
+    events.wait_turn_completed().await;
+    events.wait_status("waiting_input").await;
+
+    let args = tokio::fs::read_to_string(&harness.args_file)
+        .await
+        .unwrap_or_default();
+    assert!(
+        args.lines().any(|line| {
+            line.split_whitespace()
+                .any(|arg| arg == "--hide-claude-auth")
+        }),
+        "Claude ACP launch must hide interactive auth: {args}"
+    );
+    let env = tokio::fs::read_to_string(&harness.env_file)
+        .await
+        .unwrap_or_default();
+    assert!(
+        env.lines()
+            .any(|line| line == "CLAUDE_AGENT_ACP_PROTOCOL=v1"),
+        "Claude ACP must stay on ACP v1: {env}"
+    );
+    let config_dir = env
+        .lines()
+        .find_map(|line| line.strip_prefix("CLAUDE_CONFIG_DIR="))
+        .expect("Claude config dir must be recorded");
+    assert!(
+        std::path::Path::new(config_dir).starts_with(&harness.home),
+        "isolated Claude config must stay under Agenta home: {config_dir}"
+    );
+    assert!(
+        config_dir.contains(id),
+        "isolated Claude config must belong to the session: {config_dir}"
+    );
+    let prompts = captured_requests(&harness.capture, "session/prompt").await;
+    assert_eq!(prompts.len(), 1);
+    assert!(acp_prompt_blocks(&prompts[0])
+        .iter()
+        .any(|block| block.contains("launch contract")));
+    manager.stop(id).await.unwrap();
 }

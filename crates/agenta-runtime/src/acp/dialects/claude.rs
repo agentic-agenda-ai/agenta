@@ -90,6 +90,10 @@ impl AcpDialect for ClaudeDialect {
     }
 
     async fn launch_spec(&self, ctx: &RuntimeContext) -> Result<AcpLaunch> {
+        anyhow::ensure!(
+            Path::new(&ctx.session_id).file_name().is_some_and(|id| id == ctx.session_id.as_str()),
+            "无效的 Claude 会话标识"
+        );
         let root = ctx
             .agenta_home
             .join("runtimes/claude-sessions")

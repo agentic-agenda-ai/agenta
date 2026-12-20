@@ -20,7 +20,11 @@ args_file="${ARGS_FILE:-}"
 env_file="${ENV_FILE:-}"
 long_output_file="${LONG_OUTPUT_FILE:-}"
 if [ -n "$args_file" ]; then printf '%s\n' "$*" >> "$args_file"; fi
-if [ -n "$env_file" ]; then printf 'DSH_PERMISSION_MODE=%s\n' "${DSH_PERMISSION_MODE:-}" >> "$env_file"; fi
+if [ -n "$env_file" ]; then
+  printf 'DSH_PERMISSION_MODE=%s\n' "${DSH_PERMISSION_MODE:-}" >> "$env_file"
+  printf 'CLAUDE_CONFIG_DIR=%s\n' "${CLAUDE_CONFIG_DIR:-}" >> "$env_file"
+  printf 'CLAUDE_AGENT_ACP_PROTOCOL=%s\n' "${CLAUDE_AGENT_ACP_PROTOCOL:-}" >> "$env_file"
+fi
 dump_config=0
 for arg in "$@"; do
   if [ "$arg" = "--dump-config" ]; then dump_config=1; fi
@@ -80,6 +84,14 @@ while IFS= read -r request; do
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"held"}}}}\n'
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
         pending_prompt_id=""
+      elif [ "$scenario" = "stream_hold" ] && [ "$prompt_count" -eq 1 ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"part-one"}}}}\n'
+        while [ ! -f "$finish_file" ]; do sleep 0.02; done
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"-part-two"}}}}\n'
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+        pending_prompt_id=""
+      elif [ "$scenario" = "cancel_hold" ] && [ "$prompt_count" -eq 1 ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"streaming"}}}}\n'
       elif [ "$scenario" = "failed_once" ] && [ "$prompt_count" -eq 1 ]; then
         printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"usage limit exceeded"}}\n' "$id"
         pending_prompt_id=""
@@ -128,9 +140,16 @@ while IFS= read -r request; do
       fi
       ;;
     *'"id":"700"'*)
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"approved"}}}}\n'
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$pending_prompt_id"
-      pending_prompt_id=""
+      case "$request" in
+        *'"cancelled"'*) ;;
+        *)
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"approved"}}}}\n'
+          if [ -n "$pending_prompt_id" ]; then
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$pending_prompt_id"
+            pending_prompt_id=""
+          fi
+          ;;
+      esac
       ;;
     *'"method":"initialized"'*) ;;
     *) ;;
@@ -287,6 +306,7 @@ impl Harness {
             RuntimeKind::Antigravity => {
                 Some(write_script(&root, "antigravity-acp-mock.sh", ACP_MOCK))
             }
+            RuntimeKind::Claude => Some(write_script(&root, "claude-acp-mock.sh", ACP_MOCK)),
         };
         Self {
             kind,
