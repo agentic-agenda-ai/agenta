@@ -70,7 +70,9 @@ async fn remind(state: &AppState, session: &Session) -> Result<()> {
 
     // One transaction makes retry after a partial write safe. The anchor is the
     // first running event in this turn; dismissing a reminder cannot rearm it.
-    let mut tx = state.store.pool().begin().await?;
+    // Reserve the writer before reading MAX(seq), as in the normal event
+    // append path. A concurrent commit can invalidate a deferred read snapshot.
+    let mut tx = state.store.pool().begin_with("BEGIN IMMEDIATE").await?;
     let seq: i64 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(seq), 0) + 1 FROM session_events WHERE session_id = ?",
     )
