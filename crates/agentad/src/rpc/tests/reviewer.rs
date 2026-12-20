@@ -1238,6 +1238,11 @@ for line in sys.stdin:
     elif method == "session/prompt":
         with pathlib.Path(__file__).with_suffix(".modes").open("a") as log:
             print(mode, file=log)
+        gate = pathlib.Path(__file__).with_suffix(".gate")
+        if gate.exists():
+            import socket
+            with socket.create_connection(("127.0.0.1", int(gate.read_text())), timeout=5) as sock:
+                sock.recv(1)
         print(json.dumps({"id": rid, "result": {"stopReason": "end_turn"}}), flush=True)
         continue
     elif method == "session/close":
@@ -1333,13 +1338,28 @@ for line in sys.stdin:
         assert!(state.runtime_manager.is_running(&session.id).await);
         let mut updates = state.broadcast_tx.subscribe();
         if queued {
-            state.store.save_conversation_queue(&session.id, &json!({
-                "entries": [{"id": "held", "text": "queued", "attachments": []}],
-                "paused": true,
-            })).await.unwrap();
+            // Hold the allowed turn open until both immediate-send paths reject
+            // the stale permission ceiling. Its natural end must drain the queue.
+            let gate = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let path = bin.with_extension("gate");
+            tokio::fs::write(&path, gate.local_addr().unwrap().port().to_string()).await.unwrap();
+            dispatch(&state, "session.send", Some(json!({"sessionId": session.id, "text": "hold"}))).await.unwrap();
+            let (stream, _) = tokio::time::timeout(std::time::Duration::from_secs(5), gate.accept()).await.unwrap().unwrap();
+            tokio::fs::remove_file(path).await.unwrap();
+            let queued = dispatch(&state, "session.queueAdd", Some(json!({
+                "sessionId": session.id, "text": "queued",
+            }))).await.unwrap();
             group.permissions.can_run_commands = false;
             state.store.save_group(&group).await.unwrap();
-            dispatch(&state, "session.queueResume", Some(json!({"sessionId": session.id}))).await.unwrap();
+            for method in ["session.steer", "session.queueSendNow"] {
+                let err = dispatch(&state, method, Some(json!({
+                    "sessionId": session.id, "text": "steer", "expectedTurnId": "",
+                    "id": queued["messages"][0]["id"],
+                }))).await.unwrap_err();
+                assert!(err.message.contains("权限已收紧"), "{method}: {}", err.message);
+            }
+            drop(stream);
+            wait_for_input(&mut updates, &session.id).await;
         } else {
             agent.permissions.can_run_commands = false;
             state.store.save_agent(&agent).await.unwrap();
@@ -1347,7 +1367,8 @@ for line in sys.stdin:
         }
         let resumed = wait_for_input(&mut updates, &session.id).await;
         assert_eq!(resumed.native_session_id, session.native_session_id);
-        assert_eq!(tokio::fs::read_to_string(bin.with_extension("modes")).await.unwrap(), "default\ndefault\n");
+        let expected = if queued { "default\naccept-edits\ndefault\n" } else { "default\ndefault\n" };
+        assert_eq!(tokio::fs::read_to_string(bin.with_extension("modes")).await.unwrap(), expected);
         consumer.abort();
         cleanup(state).await;
         return;

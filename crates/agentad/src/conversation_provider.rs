@@ -854,6 +854,16 @@ fn option_has_choice(option: &Value, value: &str) -> bool {
     })
 }
 
+/// ACP immediate send cancels and replaces the running prompt in the same
+/// process. Never cancel it if the replacement needs a stricter launch.
+pub(crate) async fn check_steer_permissions(state: &AppState, session: &Session) -> Result<(), RpcError> {
+    if session.runtime.capabilities().acp_options() {
+        let permissions = effective_acp_permissions(state, session).await?;
+        state.runtime_manager.check_steer_permissions(&session.id, &permissions).await.map_err(conflict)?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn effective_acp_permissions(
     state: &AppState,
     session: &Session,

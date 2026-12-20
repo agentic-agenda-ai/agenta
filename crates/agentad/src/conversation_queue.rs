@@ -561,6 +561,7 @@ async fn deliver(
     if !steer {
         return deliver_prompt(state, session, queue, index).await;
     }
+    crate::conversation_provider::check_steer_permissions(state, session).await?;
     let entry = begin_delivery(
         state,
         session,

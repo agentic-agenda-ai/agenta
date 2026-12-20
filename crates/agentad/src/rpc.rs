@@ -821,6 +821,16 @@ async fn dispatch_inner(
                 let staged = attachments::stage(&state.home, &session.id, uploads)
                     .await
                     .map_err(internal)?;
+                if !codex {
+                    let check = {
+                        let _update = state.session_updates.lock().await;
+                        crate::conversation_provider::check_steer_permissions(&state, &session).await
+                    };
+                    if let Err(error) = check {
+                        attachments::remove_turn(&staged).await;
+                        return Err(error);
+                    }
+                }
                 let result = if invalid_turn || (codex && !state.runtime_manager.is_ready(&session.id).await) {
                     Err(SteerError::TurnUnavailable.into())
                 } else {

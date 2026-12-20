@@ -275,6 +275,15 @@ struct SessionHandle {
     events: RuntimeEvents,
 }
 
+impl SessionHandle {
+    fn permissions_exceed(&self, current: &agenta_protocol::AgentPermissions) -> bool {
+        let previous = &self.launch_permissions;
+        (previous.can_write && !current.can_write)
+            || (previous.can_network && !current.can_network)
+            || (previous.can_run_commands && !current.can_run_commands)
+    }
+}
+
 /// Keeps the readiness result tied to the runtime that was actually started.
 pub struct RestartReadiness(RuntimeEvents);
 
@@ -1076,6 +1085,18 @@ impl RuntimeManager {
         }
     }
 
+    pub async fn check_steer_permissions(
+        &self,
+        session_id: &str,
+        current: &agenta_protocol::AgentPermissions,
+    ) -> Result<()> {
+        let sessions = self.sessions.read().await;
+        if sessions.get(session_id).is_some_and(|handle| handle.permissions_exceed(current)) {
+            anyhow::bail!("权限已收紧，无法立即发送。请等当前回合结束，或将消息排队。");
+        }
+        Ok(())
+    }
+
     /// A persistent process may still hold a previously authorized native mode.
     /// Reconnect only at a turn boundary, never in the middle of an interaction.
     pub async fn retire_if_restricted(
@@ -1087,11 +1108,7 @@ impl RuntimeManager {
         let handle = {
             let mut sessions = self.sessions.write().await;
             let Some(handle) = sessions.get(session_id) else { return Ok(false) };
-            let previous = &handle.launch_permissions;
-            let tightened = (previous.can_write && !current.can_write)
-                || (previous.can_network && !current.can_network)
-                || (previous.can_run_commands && !current.can_run_commands);
-            if !tightened {
+            if !handle.permissions_exceed(current) {
                 return Ok(false);
             }
             anyhow::ensure!(can_resume, "权限已收紧，缺少原生会话 ID，消息尚未发送");

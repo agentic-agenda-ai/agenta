@@ -119,8 +119,11 @@ pub(crate) async fn apply_delivery(
     let _update = state.session_updates.lock().await;
     if !delivery.is_retired() {
         let current = delivery.projects_current_turn();
-        record_locked(state, &mut delivery.event, current).await?;
+        let projection = persist_locked(state, &mut delivery.event, current).await?;
+        // A waiting_input event is durable now. Mark it applied before the
+        // queue checks whether the old process can be safely retired.
         delivery.applied();
+        advance_queue(state, &delivery.event, projection).await;
     }
     Ok(())
 }
@@ -140,10 +143,34 @@ pub(crate) async fn record_locked(
     event: &mut SessionEvent,
     current: bool,
 ) -> anyhow::Result<()> {
+    let projection = persist_locked(state, event, current).await?;
+    advance_queue(state, event, projection).await;
+    Ok(())
+}
+
+async fn advance_queue(
+    state: &AppState,
+    event: &SessionEvent,
+    projection: Option<(Session, bool)>,
+) {
+    if let Some((session, current_turn)) = projection {
+        if let Err(error) =
+            crate::conversation_queue::after_event(state, &session, event, current_turn).await
+        {
+            tracing::warn!(error = %error.message, session_id = session.id, "failed to advance conversation queue");
+        }
+    }
+}
+
+async fn persist_locked(
+    state: &AppState,
+    event: &mut SessionEvent,
+    current: bool,
+) -> anyhow::Result<Option<(Session, bool)>> {
     let tier_warning = tier_notice_key(event);
     if let Some(key) = &tier_warning {
         if state.store.kv_get(key).await?.is_some() {
-            return Ok(());
+            return Ok(None);
         }
     }
     if event.kind == SessionEventKind::Notice {
@@ -162,7 +189,7 @@ pub(crate) async fn record_locked(
         .is_some_and(|w| w.cancelled_at.is_some())
     {
         // Cancellation already persisted the expiry of every pending interaction.
-        return Ok(());
+        return Ok(None);
     }
     if let Some(session) = session.as_ref().filter(|_| current) {
         let turn = event
@@ -179,7 +206,7 @@ pub(crate) async fn record_locked(
             crate::conversation_checkpoints::on_event(state, session, event).await;
         }
     }
-    if let Some(mut session) = session {
+    let projection = if let Some(mut session) = session {
         let previous_status = session.status;
         let completed_turn_id = event
             .data
@@ -424,23 +451,18 @@ pub(crate) async fn record_locked(
         state.broadcast(ServerEvent::SessionUpserted {
             session: session.clone(),
         });
-        if current {
-            if let Err(error) =
-                crate::conversation_queue::after_event(state, &session, event, current_turn).await
-            {
-                tracing::warn!(error = %error.message, session_id = session.id, "failed to advance conversation queue");
-            }
-        }
+        current.then_some((session, current_turn))
     } else {
         state.store.append_event(event).await?;
         state.broadcast(ServerEvent::SessionEvent {
             event: event.clone(),
         });
-    }
+        None
+    };
     if let Some(key) = tier_warning {
         state.store.kv_set(&key, "shown").await?;
     }
-    Ok(())
+    Ok(projection)
 }
 
 async fn sync_todo(
