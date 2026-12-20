@@ -220,7 +220,9 @@ pub async fn login_runtime(
             )
             .await
         }
-        RuntimeKind::Dsh => Err(anyhow!("DeepSeek Harness 暂不支持在应用内登录")),
+        RuntimeKind::Dsh | RuntimeKind::Claude => {
+            Err(anyhow!("{} 暂不支持在应用内登录", runtime.display_name()))
+        }
         RuntimeKind::Fake => Ok(()),
     }
 }
@@ -239,7 +241,10 @@ pub async fn logout_runtime(
     match runtime {
         RuntimeKind::Antigravity => logout_antigravity(home, configured_env, settings).await,
         RuntimeKind::Codex => logout_codex(configured_env, settings).await,
-        RuntimeKind::Dsh => Err(anyhow!("DeepSeek Harness 暂不支持在应用内退出登录")),
+        RuntimeKind::Dsh | RuntimeKind::Claude => Err(anyhow!(
+            "{} 暂不支持在应用内退出登录",
+            runtime.display_name()
+        )),
         RuntimeKind::Fake => Ok(()),
     }
 }

@@ -256,6 +256,7 @@ export type { RuntimeAuthLogoutParams } from "./RuntimeAuthLogoutParams";
 export type { RuntimeAuthCancelParams } from "./RuntimeAuthCancelParams";
 export type { RuntimeAuthStatusParams } from "./RuntimeAuthStatusParams";
 export type { ContextInjectionMode } from "./ContextInjectionMode";
+export type { PermissionPreset } from "./PermissionPreset";
 export type { PermissionSwitchMode } from "./PermissionSwitchMode";
 export type { QuestionProtocol } from "./QuestionProtocol";
 export type { AccountIsolationMode } from "./AccountIsolationMode";

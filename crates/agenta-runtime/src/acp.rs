@@ -4,6 +4,8 @@
 //! loop live in [`driver`], vendor behavior in [`dialects`], and shared
 //! permission, tool, context, and auth helpers in their own modules.
 
+mod registered;
+pub(crate) use registered::{adapters, detect_all};
 mod agenta_tools;
 mod auth;
 mod context;
@@ -19,10 +21,9 @@ pub(crate) use dialects::antigravity::{
 };
 pub use dialects::antigravity::{
     antigravity_binary, antigravity_launch_access_supported, antigravity_question_prompts,
-    run_antigravity,
 };
 pub use dialects::dsh::{
-    dsh_binary, dsh_descriptor, is_dsh_preset, prepare_dsh_home, run_dsh, DSH_LAUNCH_PERMISSION,
+    dsh_binary, dsh_descriptor, is_dsh_preset, prepare_dsh_home, DSH_LAUNCH_PERMISSION,
 };
 pub use driver::{
     conversation_catalog, format_acp_question_answers, probe, run, AcpLaunch,
@@ -977,11 +978,15 @@ done
             launch
                 .env
                 .push(("AGENTA_AUTH_FIXTURE".into(), scenario.into()));
-            let result = probe(&launch, &std::env::temp_dir(), Duration::from_secs(4))
-                .await
-                .map(|probe| probe.auth_status.unwrap())
-                .map_err(|error| is_authentication_required(&error));
-            assert_eq!(result, expected, "{scenario}");
+            // The display label cannot choose the auth policy.
+            launch.label = "Unrelated bridge name".into();
+            for kind in [RuntimeKind::Claude, RuntimeKind::Antigravity] {
+                let result = probe(kind, &launch, &std::env::temp_dir(), Duration::from_secs(4))
+                    .await
+                    .map(|probe| probe.auth_status.unwrap())
+                    .map_err(|error| is_authentication_required(&error));
+                assert_eq!(result, expected, "{scenario}");
+            }
         }
         Ok(())
     }

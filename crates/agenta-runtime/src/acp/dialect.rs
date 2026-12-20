@@ -5,10 +5,12 @@ use crate::RuntimeEvents;
 use agenta_protocol::{
     AcpOptionSelection, AgentPermissions, RuntimeAuthStatus, RuntimeCapabilities, RuntimeKind,
 };
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 use super::driver::{
@@ -53,6 +55,16 @@ pub(super) trait AcpDialect: Send + Sync {
         self.runtime().capabilities()
     }
 
+    async fn detect(
+        &self,
+        home: &Path,
+        configured: &BTreeMap<String, String>,
+    ) -> agenta_protocol::RuntimeInfo;
+
+    fn launch_notice(&self, _ctx: &RuntimeContext) -> Option<&'static str> {
+        None
+    }
+
     /// Build the launch descriptor for a new session.
     async fn launch_spec(&self, ctx: &RuntimeContext) -> Result<AcpLaunch>;
 
@@ -92,14 +104,45 @@ pub(super) trait AcpDialect: Send + Sync {
         options
     }
 
-    /// Detect provider-specific login state during an ACP probe.
+    fn reports_auth_status(&self) -> bool {
+        false
+    }
+
     async fn detect_auth(
         &self,
-        _connection: &mut ProbeConnection,
-        _init: &Value,
-        _deadline: tokio::time::Instant,
+        connection: &mut ProbeConnection,
+        init: &Value,
+        deadline: tokio::time::Instant,
     ) -> Result<Option<RuntimeAuthStatus>> {
-        Ok(None)
+        if !self.reports_auth_status() {
+            return Ok(None);
+        }
+        let mut auth_status = Some(RuntimeAuthStatus::Unverified);
+        if init
+            .pointer("/agentCapabilities/auth/status")
+            .is_some_and(Value::is_object)
+        {
+            let status_deadline =
+                deadline.min(tokio::time::Instant::now() + Duration::from_secs(2));
+            let result = tokio::time::timeout_at(
+                status_deadline,
+                connection.request(4, "auth/status", json!({})),
+            )
+            .await;
+            if let Ok(result) = result {
+                match result {
+                    Ok((status, _)) if status["state"] == "unauthenticated" => {
+                        return Err(anyhow!("Authentication required"));
+                    }
+                    Ok((status, _)) if status["state"] == "authenticated" => {
+                        auth_status = Some(RuntimeAuthStatus::Authenticated);
+                    }
+                    Err(error) if is_authentication_required(&error) => return Err(error),
+                    _ => {}
+                }
+            }
+        }
+        Ok(auth_status)
     }
 
     /// Validate initialize capabilities after an ACP probe.

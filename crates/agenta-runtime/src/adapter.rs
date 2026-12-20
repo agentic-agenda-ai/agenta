@@ -116,46 +116,6 @@ impl RuntimeAdapter for CodexAdapter {
     }
 }
 
-pub struct AcpDshAdapter;
-
-#[async_trait]
-impl RuntimeAdapter for AcpDshAdapter {
-    fn kind(&self) -> RuntimeKind {
-        RuntimeKind::Dsh
-    }
-
-    async fn run(
-        &self,
-        ctx: RuntimeContext,
-        cmd_rx: mpsc::Receiver<RuntimeCommand>,
-        tx: RuntimeEvents,
-    ) -> Result<()> {
-        crate::acp::run_dsh(ctx, cmd_rx, tx).await
-    }
-}
-
-pub struct AcpAntigravityAdapter;
-
-#[async_trait]
-impl RuntimeAdapter for AcpAntigravityAdapter {
-    fn kind(&self) -> RuntimeKind {
-        RuntimeKind::Antigravity
-    }
-
-    fn is_authentication_error(&self, error: &anyhow::Error) -> bool {
-        acp::is_authentication_required(error)
-    }
-
-    async fn run(
-        &self,
-        ctx: RuntimeContext,
-        cmd_rx: mpsc::Receiver<RuntimeCommand>,
-        tx: RuntimeEvents,
-    ) -> Result<()> {
-        crate::acp::run_antigravity(ctx, cmd_rx, tx).await
-    }
-}
-
 /// The manager resolves every runtime through this Arc registry.
 #[derive(Clone)]
 pub struct RuntimeAdapterRegistry {
@@ -175,8 +135,9 @@ impl RuntimeAdapterRegistry {
         };
         registry.insert(Arc::new(FakeAdapter));
         registry.insert(Arc::new(CodexAdapter));
-        registry.insert(Arc::new(AcpDshAdapter));
-        registry.insert(Arc::new(AcpAntigravityAdapter));
+        for adapter in acp::adapters() {
+            registry.insert(adapter);
+        }
         registry
     }
 
@@ -199,12 +160,7 @@ impl RuntimeAdapterRegistry {
         let mut registry = Self {
             adapters: HashMap::new(),
         };
-        for kind in [
-            RuntimeKind::Fake,
-            RuntimeKind::Codex,
-            RuntimeKind::Dsh,
-            RuntimeKind::Antigravity,
-        ] {
+        for kind in RuntimeKind::ALL {
             registry.insert(Arc::new(AcpLaunchAdapter {
                 kind,
                 launch: launch.clone(),
@@ -232,7 +188,7 @@ impl RuntimeAdapter for AcpLaunchAdapter {
     }
 
     fn is_authentication_error(&self, error: &anyhow::Error) -> bool {
-        self.kind == RuntimeKind::Antigravity && acp::is_authentication_required(error)
+        acp::adapters().any(|a| a.kind() == self.kind && a.is_authentication_error(error))
     }
 
     fn oneshot_cleanup_path(&self, ctx: &RuntimeContext) -> Option<PathBuf> {
@@ -257,19 +213,10 @@ impl RuntimeAdapter for AcpLaunchAdapter {
 mod tests {
     use super::*;
 
-    fn runtime_kinds() -> [RuntimeKind; 4] {
-        [
-            RuntimeKind::Fake,
-            RuntimeKind::Codex,
-            RuntimeKind::Dsh,
-            RuntimeKind::Antigravity,
-        ]
-    }
-
     #[test]
     fn registry_resolves_every_runtime_and_its_capabilities() {
         let registry = RuntimeAdapterRegistry::new();
-        for kind in runtime_kinds() {
+        for kind in RuntimeKind::ALL {
             let adapter = registry.get(kind).unwrap();
             assert_eq!(adapter.kind(), kind);
             assert_eq!(adapter.capabilities(), kind.capabilities());
@@ -279,7 +226,10 @@ mod tests {
     #[test]
     fn setup_timeout_derives_from_capabilities_and_keeps_attach_budget() {
         let registry = RuntimeAdapterRegistry::new();
-        for kind in [RuntimeKind::Antigravity, RuntimeKind::Dsh] {
+        for kind in RuntimeKind::ALL
+            .into_iter()
+            .filter(|kind| kind.capabilities().acp_options())
+        {
             let adapter = registry.get(kind).unwrap();
             assert_eq!(adapter.setup_timeout(true, true), Duration::from_secs(90));
             assert_eq!(adapter.setup_timeout(true, false), Duration::from_secs(45));
@@ -334,7 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn only_antigravity_translates_authentication_errors() {
+    fn dialects_opt_into_authentication_errors() {
         let registry = RuntimeAdapterRegistry::new();
         let error = anyhow!("Authentication required");
         assert!(registry
@@ -423,7 +373,7 @@ mod tests {
 
 pub fn fallback_default_model(runtime: RuntimeKind) -> Option<&'static str> {
     match runtime {
-        RuntimeKind::Codex => None,
+        RuntimeKind::Codex | RuntimeKind::Claude => None,
         RuntimeKind::Dsh => Some("deepseek-v4.1-flash"),
         RuntimeKind::Antigravity => Some("gemini-pro"),
         RuntimeKind::Fake => Some("fake-smart"),

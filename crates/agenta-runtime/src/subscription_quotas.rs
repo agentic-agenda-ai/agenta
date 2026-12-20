@@ -84,7 +84,9 @@ impl SubscriptionQuotas {
                 )
                 .await
             }
-            RuntimeKind::Dsh | RuntimeKind::Fake => missing_quota(runtime, Unsupported),
+            RuntimeKind::Dsh | RuntimeKind::Claude | RuntimeKind::Fake => {
+                missing_quota(runtime, Unsupported)
+            }
         }
     }
 }

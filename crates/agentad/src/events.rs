@@ -284,8 +284,8 @@ pub(crate) async fn record_locked(
             }
             SessionEventKind::Notice => {
                 // Native startup fallback is process-level config and can arrive before begin_send.
-                if session.runtime.capabilities().permission_switch
-                    == agenta_protocol::PermissionSwitchMode::ReconnectSameSession
+                if session.runtime.capabilities().permission_preset
+                    == agenta_protocol::PermissionPreset::Antigravity
                 {
                     apply_permission_fallback_notice(&mut session, event);
                 }
@@ -333,12 +333,13 @@ pub(crate) async fn record_locked(
             }
             None
         } else {
-            state.store.save_session_with_event(&mut session, event).await?;
+            state
+                .store
+                .save_session_with_event(&mut session, event)
+                .await?;
             None
         };
-        if session.runtime.capabilities().permission_switch
-            == agenta_protocol::PermissionSwitchMode::ReconnectSameSession
-        {
+        if session.runtime.capabilities().acp_options() {
             let data = event.data.as_ref();
             let auth_status = match event.kind {
                 SessionEventKind::Error
@@ -359,7 +360,9 @@ pub(crate) async fn record_locked(
             if let Some(auth_status) = auth_status {
                 // An auth rejection can arrive before the subprocess has
                 // begun projecting turn status.
-                state.observe_antigravity_auth(auth_status).await;
+                state
+                    .observe_runtime_auth(session.runtime, auth_status)
+                    .await;
             }
         }
         let terminal_status = event.kind == SessionEventKind::Status

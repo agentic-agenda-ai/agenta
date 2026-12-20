@@ -44,6 +44,13 @@ fn gemini_roots(home: Option<&Path>) -> Vec<PathBuf> {
     .collect()
 }
 
+fn claude_skills(home: Option<&Path>) -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| home.map(|home| home.join(".claude")))
+        .map(|root| root.join("skills"))
+}
+
 pub(crate) fn roots(runtime: Option<RuntimeKind>, source_codex: &Path) -> Vec<PathBuf> {
     let home = dirs::home_dir();
     let shared = home.iter().map(|home| home.join(".agents/skills"));
@@ -51,6 +58,7 @@ pub(crate) fn roots(runtime: Option<RuntimeKind>, source_codex: &Path) -> Vec<Pa
     let dsh = dsh_roots(home.as_deref());
     let gemini = gemini_roots(home.as_deref());
     let mut roots = match runtime {
+        Some(RuntimeKind::Claude) => claude_skills(home.as_deref()).into_iter().collect(),
         Some(RuntimeKind::Dsh) => dsh.clone(),
         Some(RuntimeKind::Antigravity) => gemini.clone(),
         _ => vec![codex.clone()],
@@ -88,6 +96,11 @@ pub fn detail_for_conversation(
 }
 
 fn conversation_roots(runtime: RuntimeKind, isolated: bool, source_codex: &Path) -> Vec<PathBuf> {
+    if runtime == RuntimeKind::Claude && !isolated {
+        return claude_skills(dirs::home_dir().as_deref())
+            .into_iter()
+            .collect();
+    }
     if runtime == RuntimeKind::Codex && !isolated {
         // prepare_codex_home links skills from other runtimes only for explicit grants.
         let mut paths = vec![source_codex.join("skills")];

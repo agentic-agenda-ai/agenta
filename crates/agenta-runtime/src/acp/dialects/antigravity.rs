@@ -5,9 +5,7 @@
 
 use crate::manager::RuntimeContext;
 use crate::{skill_catalog, RuntimeEvents};
-use agenta_protocol::{
-    AcpOptionSelection, AgentPermissions, RuntimeAuthStatus, RuntimeKind, SessionEventKind,
-};
+use agenta_protocol::{AcpOptionSelection, AgentPermissions, RuntimeKind};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
@@ -19,13 +17,12 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
-use super::super::auth::is_authentication_required;
 use super::super::dialect::{AcpDialect, AcpQuestionCall, CatalogLaunch};
 use super::super::driver::{
     apply_runtime_env, configure_saved_mode_default, confirmed_permission_mode,
     emit_permission_fallback_notice, fallback_to_supervised_mode, has_config_choice,
-    has_mode_selection, probe_with_dialect, run_inner, simple_event, AcpCapabilities, AcpClient,
-    AcpLaunch, AcpProbe, PermissionFallback, ProbeConnection, RunOptions,
+    has_mode_selection, probe_with_dialect, AcpCapabilities, AcpClient, AcpLaunch, AcpProbe,
+    PermissionFallback,
 };
 use super::super::permissions;
 
@@ -745,6 +742,20 @@ impl AcpDialect for AntigravityDialect {
         "Antigravity"
     }
 
+    async fn detect(
+        &self,
+        home: &Path,
+        configured: &BTreeMap<String, String>,
+    ) -> agenta_protocol::RuntimeInfo {
+        crate::detect::detect_antigravity(home, configured).await
+    }
+
+    fn launch_notice(&self, ctx: &RuntimeContext) -> Option<&'static str> {
+        let native = antigravity_entry(&ctx.runtime_env).is_some_and(|(_, native)| native);
+        (!native && ctx.agent.skill_isolation)
+            .then_some("当前使用自定义 Antigravity ACP bridge。技能发现和白名单由该 bridge 管理。")
+    }
+
     async fn launch_spec(&self, ctx: &RuntimeContext) -> Result<AcpLaunch> {
         let target = crate::antigravity_skills::session_home(&ctx.agenta_home, &ctx.session_id);
         antigravity_launch(ctx, target)
@@ -752,38 +763,8 @@ impl AcpDialect for AntigravityDialect {
             .map(|(launch, _)| launch)
     }
 
-    async fn detect_auth(
-        &self,
-        connection: &mut ProbeConnection,
-        init: &Value,
-        deadline: tokio::time::Instant,
-    ) -> Result<Option<RuntimeAuthStatus>> {
-        let mut auth_status = Some(RuntimeAuthStatus::Unverified);
-        if init
-            .pointer("/agentCapabilities/auth/status")
-            .is_some_and(Value::is_object)
-        {
-            let status_deadline =
-                deadline.min(tokio::time::Instant::now() + Duration::from_secs(2));
-            let result = tokio::time::timeout_at(
-                status_deadline,
-                connection.request(4, "auth/status", json!({})),
-            )
-            .await;
-            if let Ok(result) = result {
-                match result {
-                    Ok((status, _)) if status["state"] == "unauthenticated" => {
-                        return Err(anyhow!("Authentication required"));
-                    }
-                    Ok((status, _)) if status["state"] == "authenticated" => {
-                        auth_status = Some(RuntimeAuthStatus::Authenticated);
-                    }
-                    Err(error) if is_authentication_required(&error) => return Err(error),
-                    _ => {}
-                }
-            }
-        }
-        Ok(auth_status)
+    fn reports_auth_status(&self) -> bool {
+        true
     }
 
     fn validate_probe(&self, launch: &AcpLaunch, capabilities: &AcpCapabilities) -> Result<()> {
@@ -980,31 +961,4 @@ impl AcpDialect for AntigravityDialect {
         (!prepared.native && ctx.agent.skill_isolation)
             .then(|| "技能和指令的可见范围由 Antigravity ACP bridge 管理。".to_string())
     }
-}
-
-pub async fn run_antigravity(
-    ctx: RuntimeContext,
-    cmd_rx: mpsc::Receiver<crate::manager::RuntimeCommand>,
-    tx: RuntimeEvents,
-) -> Result<()> {
-    let dialect = AntigravityDialect;
-    let launch = dialect.launch_spec(&ctx).await?;
-    let native = antigravity_entry(&ctx.runtime_env).is_some_and(|(_, native)| native);
-    if !native && ctx.agent.skill_isolation {
-        simple_event(
-            &tx,
-            &ctx.session_id,
-            SessionEventKind::Notice,
-            "当前使用自定义 Antigravity ACP bridge。技能发现和白名单由该 bridge 管理。",
-        );
-    }
-    run_inner(
-        ctx,
-        cmd_rx,
-        tx,
-        launch,
-        Arc::new(dialect),
-        RunOptions::default(),
-    )
-    .await
 }

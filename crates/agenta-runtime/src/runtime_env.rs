@@ -1,6 +1,6 @@
 //! Per-runtime proxy and environment variable resolution.
 //!
-//! Agenta lets each runtime (`antigravity`, `codex`, `dsh`) opt into explicit
+//! Agenta lets each runtime opt into explicit
 //! proxy or environment overrides via `AppSettings.runtime_env` or
 //! `AGENTA_<RUNTIME>_*` process environment variables, without requiring global
 //! shell proxy exports.
@@ -11,7 +11,12 @@ use std::collections::BTreeMap;
 const PROXY_KEYS: [&str; 3] = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"];
 const SCOPED_PROXY_SUFFIXES: [&str; 4] = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"];
 const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
-const ALLOWED_RUNTIMES: [&str; 3] = ["antigravity", "codex", "dsh"];
+fn configurable(key: &str) -> bool {
+    RuntimeKind::ALL
+        .into_iter()
+        .any(|kind| kind != RuntimeKind::Fake && kind.as_str() == key)
+}
+
 const RESERVED_ENV_KEYS: [&str; 9] = [
     BINARY_OVERRIDE,
     "AGENTA_HOME",
@@ -52,7 +57,7 @@ pub fn normalize_runtime_env_patch(
     let mut normalized = BTreeMap::new();
     for (runtime, vars) in patch {
         let runtime_key = runtime.trim();
-        if !ALLOWED_RUNTIMES.contains(&runtime_key) {
+        if !configurable(runtime_key) {
             return Err(format!("不支持为运行时「{runtime}」配置环境变量"));
         }
         let mut inner = BTreeMap::new();
@@ -112,7 +117,7 @@ pub fn normalize_runtime_config_patch(
     let mut normalized = BTreeMap::new();
     for (runtime, raw) in patch {
         let runtime_key = runtime.trim();
-        if !ALLOWED_RUNTIMES.contains(&runtime_key) {
+        if !configurable(runtime_key) {
             return Err(format!("不支持为运行时「{runtime}」配置运行环境"));
         }
         let binary_path = clean_setting_field("binaryPath", raw.binary_path)?;
@@ -196,7 +201,8 @@ pub fn resolve_runtime_env_with_env(
     let mut entries: BTreeMap<String, String> = BTreeMap::new();
 
     // Layer 1: Process-level runtime-scoped env overrides (AGENTA_<RUNTIME>_*).
-    if let Some(prefix) = runtime_env_prefix(runtime) {
+    {
+        let prefix = format!("AGENTA_{}_", runtime.as_str().to_ascii_uppercase());
         for suffix in SCOPED_PROXY_SUFFIXES {
             let scoped_key = format!("{prefix}{suffix}");
             if let Some(raw_val) = process_env(&scoped_key) {
@@ -233,15 +239,6 @@ pub fn resolve_runtime_env_with_env(
     ResolvedRuntimeEnv {
         vars,
         proxy_display,
-    }
-}
-
-fn runtime_env_prefix(runtime: RuntimeKind) -> Option<&'static str> {
-    match runtime {
-        RuntimeKind::Antigravity => Some("AGENTA_ANTIGRAVITY_"),
-        RuntimeKind::Codex => Some("AGENTA_CODEX_"),
-        RuntimeKind::Dsh => Some("AGENTA_DSH_"),
-        RuntimeKind::Fake => None,
     }
 }
 
@@ -353,7 +350,10 @@ mod tests {
 
     #[test]
     fn empty_config_returns_no_vars_for_any_runtime() {
-        for runtime in [RuntimeKind::Antigravity, RuntimeKind::Codex, RuntimeKind::Dsh] {
+        for runtime in RuntimeKind::ALL
+            .into_iter()
+            .filter(|kind| *kind != RuntimeKind::Fake)
+        {
             let resolved =
                 resolve_runtime_env_with_env(runtime, &BTreeMap::new(), &env_lookup(&[]));
             assert!(resolved.vars.is_empty());

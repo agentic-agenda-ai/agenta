@@ -724,8 +724,7 @@ pub(crate) fn validate_initial_acp_options(
         .iter()
         .find(|s| s.config_id == acp::DSH_LAUNCH_PERMISSION)
     {
-        if agent.runtime.capabilities().permission_switch
-            != agenta_protocol::PermissionSwitchMode::LaunchOnly
+        if agent.runtime.capabilities().permission_preset != agenta_protocol::PermissionPreset::Dsh
             || shared
             || !acp::is_dsh_preset(&selection.value)
         {
@@ -745,8 +744,8 @@ pub(crate) fn validate_initial_acp_options(
     if launch_selections.is_empty() {
         return Ok(());
     }
-    if agent.runtime.capabilities().permission_switch
-        != agenta_protocol::PermissionSwitchMode::ReconnectSameSession
+    if agent.runtime.capabilities().permission_preset
+        != agenta_protocol::PermissionPreset::Antigravity
         || shared
     {
         return Err(invalid_params("原生完全访问仅适用于个人 Antigravity 会话"));
@@ -1057,8 +1056,8 @@ async fn validate_antigravity_switch_state(
     if session.status == SessionStatus::Archived {
         return Err(conflict("会话已归档"));
     }
-    if session.runtime.capabilities().permission_switch
-        != agenta_protocol::PermissionSwitchMode::ReconnectSameSession
+    if session.runtime.capabilities().permission_preset
+        != agenta_protocol::PermissionPreset::Antigravity
     {
         return Err(conflict("原生完全访问切换仅适用于 Antigravity 会话"));
     }
@@ -1257,8 +1256,8 @@ pub(crate) async fn configure_acp_option(
         if previous.status == SessionStatus::Archived {
             return Err(conflict("会话已归档"));
         }
-        if previous.runtime.capabilities().permission_switch
-            == agenta_protocol::PermissionSwitchMode::ReconnectSameSession
+        if previous.runtime.capabilities().permission_preset
+            == agenta_protocol::PermissionPreset::Antigravity
         {
             if params.value == NATIVE_FULL_ACCESS {
                 if params.config_id != "mode" {

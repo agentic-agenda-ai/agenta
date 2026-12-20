@@ -3582,12 +3582,12 @@ pub(crate) async fn create_scoped_session_locked(
 
     let runtime_env = state.runtime_env_for(agent.runtime).await;
     let initial_antigravity_permission_mode = agent.antigravity_permission_mode.filter(|_| {
-        agent.runtime.capabilities().permission_switch == PermissionSwitchMode::ReconnectSameSession
+        agent.runtime.capabilities().permission_preset == PermissionPreset::Antigravity
             && !shared
             && !runtime_changed
     });
     let initial_dsh_permission_mode = agent.dsh_permission_mode.filter(|_| {
-        agent.runtime.capabilities().permission_switch == PermissionSwitchMode::LaunchOnly
+        agent.runtime.capabilities().permission_preset == PermissionPreset::Dsh
             && !shared
             && !runtime_changed
     });
@@ -4644,12 +4644,12 @@ async fn handle_agent_create(state: &AppState, params: Option<Value>) -> Result<
     {
         return Err(invalid_params("自动审查仅适用于 Codex"));
     }
-    if params.runtime.capabilities().permission_switch != PermissionSwitchMode::ReconnectSameSession
+    if params.runtime.capabilities().permission_preset != PermissionPreset::Antigravity
         && params.antigravity_permission_mode.is_some()
     {
         return Err(invalid_params("此默认权限模式仅适用于 Antigravity"));
     }
-    if params.runtime.capabilities().permission_switch != PermissionSwitchMode::LaunchOnly
+    if params.runtime.capabilities().permission_preset != PermissionPreset::Dsh
         && params.dsh_permission_mode.is_some()
     {
         return Err(invalid_params("此默认权限模式仅适用于 DeepSeek Harness"));
@@ -4778,23 +4778,19 @@ async fn handle_agent_update(state: &AppState, params: Option<Value>) -> Result<
         agent.approval_reviewer = ApprovalReviewer::User;
     }
     if let Some(mode) = params.antigravity_permission_mode {
-        if agent.runtime.capabilities().permission_switch
-            != PermissionSwitchMode::ReconnectSameSession
-        {
+        if agent.runtime.capabilities().permission_preset != PermissionPreset::Antigravity {
             return Err(invalid_params("此默认权限模式仅适用于 Antigravity"));
         }
         agent.antigravity_permission_mode = Some(mode);
-    } else if agent.runtime.capabilities().permission_switch
-        != PermissionSwitchMode::ReconnectSameSession
-    {
+    } else if agent.runtime.capabilities().permission_preset != PermissionPreset::Antigravity {
         agent.antigravity_permission_mode = None;
     }
     if let Some(mode) = params.dsh_permission_mode {
-        if agent.runtime.capabilities().permission_switch != PermissionSwitchMode::LaunchOnly {
+        if agent.runtime.capabilities().permission_preset != PermissionPreset::Dsh {
             return Err(invalid_params("此默认权限模式仅适用于 DeepSeek Harness"));
         }
         agent.dsh_permission_mode = Some(mode);
-    } else if agent.runtime.capabilities().permission_switch != PermissionSwitchMode::LaunchOnly {
+    } else if agent.runtime.capabilities().permission_preset != PermissionPreset::Dsh {
         agent.dsh_permission_mode = None;
     }
     if let Some(system_prompt) = params.system_prompt {

@@ -1,6 +1,7 @@
 //! Concrete ACP vendor dialects.
 
 pub(super) mod antigravity;
+pub(super) mod claude;
 pub(super) mod dsh;
 
 use crate::manager::RuntimeContext;
@@ -19,31 +20,22 @@ use dsh::DshDialect;
 /// Resolve the dialect for a runtime kind. Non-ACP runtimes get a
 /// transport-only generic dialect so injected ACP test fixtures still work.
 pub(super) fn for_runtime(runtime: RuntimeKind) -> Arc<dyn AcpDialect> {
-    match runtime {
-        RuntimeKind::Antigravity => Arc::new(AntigravityDialect),
-        RuntimeKind::Dsh => Arc::new(DshDialect),
-        other => Arc::new(GenericDialect { runtime: other }),
-    }
+    for_acp_runtime(runtime).unwrap_or_else(|| Arc::new(GenericDialect { runtime }))
 }
 
-/// Resolve a dialect that must actually speak ACP.
+/// Discovery, probes, catalogs and live dispatch share this list. A process
+/// label is diagnostic text only and must never choose a permission policy.
+pub(super) fn registered() -> impl Iterator<Item = Arc<dyn AcpDialect>> {
+    let dialects: [Arc<dyn AcpDialect>; 3] = [
+        Arc::new(DshDialect),
+        Arc::new(AntigravityDialect),
+        Arc::new(claude::ClaudeDialect),
+    ];
+    dialects.into_iter()
+}
+
 pub(super) fn for_acp_runtime(runtime: RuntimeKind) -> Option<Arc<dyn AcpDialect>> {
-    match runtime {
-        RuntimeKind::Antigravity => Some(Arc::new(AntigravityDialect)),
-        RuntimeKind::Dsh => Some(Arc::new(DshDialect)),
-        _ => None,
-    }
-}
-
-/// Infer the dialect for a launch descriptor. Detection and probes label
-/// Antigravity entries explicitly; everything else speaks the shared ACP
-/// defaults used by DSH.
-pub(super) fn for_launch(launch: &AcpLaunch) -> Arc<dyn AcpDialect> {
-    if launch.label.starts_with("Antigravity") {
-        Arc::new(AntigravityDialect)
-    } else {
-        Arc::new(DshDialect)
-    }
+    registered().find(|dialect| dialect.runtime() == runtime)
 }
 
 pub(super) struct GenericDialect {
@@ -58,6 +50,14 @@ impl AcpDialect for GenericDialect {
 
     fn display_name(&self) -> &'static str {
         "ACP"
+    }
+
+    async fn detect(
+        &self,
+        _: &Path,
+        _: &std::collections::BTreeMap<String, String>,
+    ) -> agenta_protocol::RuntimeInfo {
+        unreachable!("fixture dialects cannot be registered")
     }
 
     fn reports_permission_mode(&self) -> bool {

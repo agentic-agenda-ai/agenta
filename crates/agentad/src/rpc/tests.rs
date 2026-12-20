@@ -111,7 +111,16 @@ async fn subscription_quotas_accept_a_provider_filter() {
 }
 
 #[tokio::test]
-async fn antigravity_auth_rejection_updates_runtime_and_keeps_retryable_session() {
+async fn acp_auth_rejection_updates_only_its_runtime_and_keeps_retryable_session() {
+    for (kind, other) in [
+        (RuntimeKind::Claude, RuntimeKind::Antigravity),
+        (RuntimeKind::Antigravity, RuntimeKind::Claude),
+    ] {
+        check_runtime_auth_rejection(kind, other).await;
+    }
+}
+
+async fn check_runtime_auth_rejection(kind: RuntimeKind, other: RuntimeKind) {
     let state = fixture().await;
     let (group, _) = team(&state, "test", Vec::new()).await;
     let mut session = launch(
@@ -120,15 +129,15 @@ async fn antigravity_auth_rejection_updates_runtime_and_keeps_retryable_session(
     )
     .await
     .unwrap();
-    session.runtime = RuntimeKind::Antigravity;
+    session.runtime = kind;
     session.status = SessionStatus::Starting;
     session.native_session_id = Some("original".into());
     state.store.save_session(&session).await.unwrap();
     state.runtimes.write().await.push(RuntimeInfo {
         account_label: None,
         checked_at: Some(chrono::Utc::now()),
-        kind: RuntimeKind::Antigravity,
-        name: "Antigravity".into(),
+        kind,
+        name: kind.display_name().into(),
         available: true,
         logged_in: true,
         auth_status: Some(RuntimeAuthStatus::Authenticated),
@@ -138,23 +147,42 @@ async fn antigravity_auth_rejection_updates_runtime_and_keeps_retryable_session(
         version: None,
         detail: String::new(),
         models: Vec::new(),
-        capabilities: RuntimeCapabilities::default(),
+        capabilities: kind.capabilities(),
     });
+    let mut sibling = state.runtimes.read().await[0].clone();
+    sibling.kind = other;
+    sibling.name = other.display_name().into();
+    sibling.capabilities = other.capabilities();
+    state.runtimes.write().await.push(sibling);
     let mut changes = state.broadcast_tx.subscribe();
     let mut failure = SessionEvent::new(&session.id, 0, SessionEventKind::Error);
-    failure.text = Some("Antigravity 需要登录。".into());
+    failure.text = Some(format!("{} 需要登录。", kind.display_name()));
     failure.data = Some(json!({"phase": "before_send", "reason": "authentication_required"}));
-    crate::events::record_locked(&state, &mut failure, true).await.unwrap();
+    crate::events::record_locked(&state, &mut failure, true)
+        .await
+        .unwrap();
     let ServerEvent::Runtimes { runtimes } = changes.try_recv().unwrap() else {
         panic!("authentication updates should reach connected settings");
     };
-    assert_eq!(runtimes[0].auth_status, Some(RuntimeAuthStatus::AuthenticationRequired));
+    assert_eq!(
+        runtimes[0].auth_status,
+        Some(RuntimeAuthStatus::AuthenticationRequired)
+    );
     assert!(!runtimes[0].logged_in);
+    assert!(runtimes[1].logged_in);
+    assert!(runtimes[0].detail.contains(kind.display_name()));
     assert!(runtimes[0].adapter_ready);
 
-    let history: SessionEventsResult = serde_json::from_value(dispatch(
-        &state, "session.events", Some(json!({"sessionId": session.id})),
-    ).await.unwrap()).unwrap();
+    let history: SessionEventsResult = serde_json::from_value(
+        dispatch(
+            &state,
+            "session.events",
+            Some(json!({"sessionId": session.id})),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
     assert_eq!(history.session.status, SessionStatus::WaitingInput);
     assert_eq!(history.session.native_session_id, session.native_session_id);
     assert!(history.events.iter().any(|event| event.id == failure.id && event.data == failure.data));

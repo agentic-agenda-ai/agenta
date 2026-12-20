@@ -17,12 +17,11 @@ pub async fn detect_runtimes(
     runtime_env: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> Vec<RuntimeInfo> {
     let empty = BTreeMap::new();
-    let (codex, dsh, antigravity) = tokio::join!(
+    let (codex, acp) = tokio::join!(
         detect_codex(runtime_env.get("codex").unwrap_or(&empty), None),
-        detect_dsh(home, runtime_env.get("dsh").unwrap_or(&empty)),
-        detect_antigravity(home, runtime_env.get("antigravity").unwrap_or(&empty)),
+        acp::detect_all(home, runtime_env),
     );
-    build_detected_runtimes(codex, dsh, antigravity, fake_runtime_enabled())
+    build_detected_runtimes(codex, acp, fake_runtime_enabled())
 }
 
 pub fn fake_runtime_enabled() -> bool {
@@ -38,11 +37,11 @@ fn fake_runtime_enabled_value(value: Option<&str>) -> bool {
 
 fn build_detected_runtimes(
     codex: RuntimeInfo,
-    dsh: RuntimeInfo,
-    antigravity: RuntimeInfo,
+    acp: Vec<RuntimeInfo>,
     include_fake: bool,
 ) -> Vec<RuntimeInfo> {
-    let mut runtimes = vec![codex, dsh, antigravity];
+    let mut runtimes = vec![codex];
+    runtimes.extend(acp);
     if include_fake {
         runtimes.push(fake_runtime_info());
     }
@@ -133,7 +132,7 @@ pub(crate) fn codex_binary(configured: &BTreeMap<String, String>) -> Option<Path
     )
 }
 
-fn append_proxy_detail(detail: String, resolved: &ResolvedRuntimeEnv) -> String {
+pub(crate) fn append_proxy_detail(detail: String, resolved: &ResolvedRuntimeEnv) -> String {
     let Some(proxy) = resolved.proxy_display.as_deref() else {
         return detail;
     };
@@ -481,7 +480,7 @@ async fn cached_models(home: &Path) -> Vec<ModelInfo> {
     Vec::new()
 }
 
-async fn detect_dsh(home: &Path, configured: &BTreeMap<String, String>) -> RuntimeInfo {
+pub(crate) async fn detect_dsh(home: &Path, configured: &BTreeMap<String, String>) -> RuntimeInfo {
     let path = crate::runtime_env::configured_binary(configured).or_else(acp::dsh_binary);
     let version = match &path {
         Some(path) => command_version(path, &["--version"]).await,
@@ -533,12 +532,27 @@ async fn detect_dsh(home: &Path, configured: &BTreeMap<String, String>) -> Runti
     };
     let resolved = resolve_runtime_env(RuntimeKind::Dsh, configured);
     let detail = match acp::dsh_descriptor(home, None, configured).await {
-        Ok(launch) => match acp::probe(&launch, home, Duration::from_secs(18)).await {
-            Ok(probe) => {
-                adapter_ready = true;
-                logged_in = true;
-                if !probe.models.is_empty() {
-                    models = probe.models;
+        Ok(launch) => {
+            match acp::probe(RuntimeKind::Dsh, &launch, home, Duration::from_secs(18)).await {
+                Ok(probe) => {
+                    adapter_ready = true;
+                    logged_in = true;
+                    if !probe.models.is_empty() {
+                        models = probe.models;
+                    }
+                    capabilities.resume = probe.resume || probe.load_session;
+                    capabilities.mcp = probe.mcp;
+                    capabilities.images = probe.images;
+                    format!(
+                        "已通过 ACP 验证（{} {}），支持流式输出、审批、打断{}。",
+                        probe.agent_name,
+                        probe.agent_version,
+                        if capabilities.resume {
+                            "、会话恢复"
+                        } else {
+                            ""
+                        }
+                    )
                 }
                 capabilities.resume = probe.resume || probe.load_session;
                 capabilities.mcp = probe.mcp;
@@ -578,7 +592,10 @@ async fn detect_dsh(home: &Path, configured: &BTreeMap<String, String>) -> Runti
     }
 }
 
-async fn detect_antigravity(home: &Path, configured: &BTreeMap<String, String>) -> RuntimeInfo {
+pub(crate) async fn detect_antigravity(
+    home: &Path,
+    configured: &BTreeMap<String, String>,
+) -> RuntimeInfo {
     let path = crate::runtime_env::configured_binary(configured).or_else(acp::antigravity_binary);
     let fallback = vec![ModelInfo {
         id: "gemini-pro".to_string(),
@@ -777,8 +794,11 @@ mod tests {
         };
         let real = build_detected_runtimes(
             runtime(RuntimeKind::Codex),
-            runtime(RuntimeKind::Dsh),
-            runtime(RuntimeKind::Antigravity),
+            vec![
+                runtime(RuntimeKind::Dsh),
+                runtime(RuntimeKind::Antigravity),
+                runtime(RuntimeKind::Claude),
+            ],
             false,
         );
         assert_eq!(
@@ -786,18 +806,22 @@ mod tests {
             [
                 RuntimeKind::Codex,
                 RuntimeKind::Dsh,
-                RuntimeKind::Antigravity
+                RuntimeKind::Antigravity,
+                RuntimeKind::Claude
             ]
         );
         assert!(!real.iter().any(|entry| entry.kind == RuntimeKind::Fake));
 
         let with_fake = build_detected_runtimes(
             runtime(RuntimeKind::Codex),
-            runtime(RuntimeKind::Dsh),
-            runtime(RuntimeKind::Antigravity),
+            vec![
+                runtime(RuntimeKind::Dsh),
+                runtime(RuntimeKind::Antigravity),
+                runtime(RuntimeKind::Claude),
+            ],
             true,
         );
-        assert_eq!(with_fake.len(), 4);
+        assert_eq!(with_fake.len(), RuntimeKind::ALL.len());
         assert_eq!(
             with_fake.last().map(|entry| entry.kind),
             Some(RuntimeKind::Fake)

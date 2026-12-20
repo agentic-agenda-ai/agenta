@@ -265,9 +265,11 @@ impl AppState {
         runtimes
     }
 
-    pub async fn observe_antigravity_auth(&self, auth_status: RuntimeAuthStatus) {
+    pub async fn observe_runtime_auth(&self, kind: RuntimeKind, auth_status: RuntimeAuthStatus) {
         let mut runtimes = self.runtimes.write().await;
-        let Some(runtime) = runtimes.iter_mut().find(|info| info.kind == RuntimeKind::Antigravity)
+        let Some(runtime) = runtimes
+            .iter_mut()
+            .find(|info| info.kind == kind && info.auth_status.is_some())
         else {
             return;
         };
@@ -278,11 +280,13 @@ impl AppState {
         runtime.logged_in = auth_status == RuntimeAuthStatus::Authenticated;
         runtime.adapter_ready = true;
         runtime.detail = if runtime.logged_in {
-            "Antigravity 会话通过了登录验证。".into()
+            format!("{} 会话通过了登录验证。", runtime.name)
         } else {
-            "Antigravity 需要登录。登录后可重新检测。".into()
+            format!("{} 需要登录。登录后可重新检测。", runtime.name)
         };
-        self.broadcast(ServerEvent::Runtimes { runtimes: runtimes.clone() });
+        self.broadcast(ServerEvent::Runtimes {
+            runtimes: runtimes.clone(),
+        });
     }
 
     pub async fn runtime_env_for(&self, runtime: RuntimeKind) -> BTreeMap<String, String> {

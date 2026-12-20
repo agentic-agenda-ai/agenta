@@ -13,15 +13,14 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
 use super::super::dialect::{AcpDialect, CatalogLaunch, DialectSession};
 use super::super::driver::{
     apply_runtime_env, confirmed_permission_mode, emit_permission_fallback_notice,
-    fallback_to_supervised_mode, has_config_choice, has_mode_selection, run_inner, AcpClient,
-    AcpComposerState, AcpLaunch, PermissionFallback, RunOptions,
+    fallback_to_supervised_mode, has_config_choice, has_mode_selection, AcpClient,
+    AcpComposerState, AcpLaunch, PermissionFallback,
 };
 use super::super::permissions;
 
@@ -507,6 +506,14 @@ impl AcpDialect for DshDialect {
         "DeepSeek Harness"
     }
 
+    async fn detect(
+        &self,
+        home: &Path,
+        configured: &BTreeMap<String, String>,
+    ) -> agenta_protocol::RuntimeInfo {
+        crate::detect::detect_dsh(home, configured).await
+    }
+
     async fn launch_spec(&self, ctx: &RuntimeContext) -> Result<AcpLaunch> {
         dsh_descriptor(&ctx.agenta_home, Some(&ctx.agent.id), &ctx.runtime_env).await
     }
@@ -599,35 +606,4 @@ impl AcpDialect for DshDialect {
             native: false,
         })
     }
-}
-
-pub async fn run_dsh(
-    mut ctx: RuntimeContext,
-    cmd_rx: mpsc::Receiver<crate::manager::RuntimeCommand>,
-    tx: RuntimeEvents,
-) -> Result<()> {
-    let dialect = DshDialect;
-    let mut launch = dialect.launch_spec(&ctx).await?;
-    let skills = ctx.agenta_home.join("runtimes/dsh-sessions").join(format!(
-        "{}-{}",
-        ctx.session_id,
-        uuid::Uuid::new_v4()
-    ));
-    let result = async {
-        let session = dialect
-            .prepare_session(&mut ctx, &mut launch, &skills)
-            .await?;
-        let options = RunOptions {
-            resume_required: session.resume_required,
-            permission_override: session.permission_override,
-        };
-        run_inner(ctx, cmd_rx, tx, launch, Arc::new(dialect), options).await
-    }
-    .await;
-    if let Err(error) = tokio::fs::remove_dir_all(&skills).await {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            tracing::warn!(path = %skills.display(), %error, "remove DSH session skills");
-        }
-    }
-    result
 }

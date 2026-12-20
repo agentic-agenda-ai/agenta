@@ -24,8 +24,7 @@ def check(path, pattern, *, rust=False):
 for path in (ROOT / "crates/agentad/src").rglob("*.rs"):
     if "tests" in path.parts or path.name in {"tests.rs", "runtime_auth.rs", "codex_accounts.rs"}:
         continue
-    if path.name != "state.rs":  # provider login observers
-        check(path, r"\bRuntimeKind::", rust=True)
+    check(path, r"\bRuntimeKind::", rust=True)
     check(path, r"\.status\s*=\s*SessionStatus::|\bsession\.turn_id\s*=(?!=)", rust=True)
 
 for name in ("manager.rs", "acp/driver.rs"):
@@ -33,7 +32,7 @@ for name in ("manager.rs", "acp/driver.rs"):
 
 for path in (ROOT / "app/src").rglob("*.ts*"):
     if path.name != "RuntimeIcon.tsx":
-        check(path, r'''\bruntime\s*[!=]==\s*["'](?:codex|antigravity|dsh|fake)["']''')
+        check(path, r'''\bruntime\s*[!=]==\s*["'](?:codex|antigravity|dsh|claude|fake)["']''')
 
 if violations:
     print("Use capabilities, a runtime adapter, or a session decision:", *violations, sep="\n")

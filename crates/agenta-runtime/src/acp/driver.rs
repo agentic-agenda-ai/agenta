@@ -308,8 +308,13 @@ pub(super) fn capabilities_from_init(init: &Value) -> AcpCapabilities {
     }
 }
 
-pub async fn probe(launch: &AcpLaunch, cwd: &Path, timeout: Duration) -> Result<AcpProbe> {
-    let dialect = dialects::for_launch(launch);
+pub async fn probe(
+    runtime: RuntimeKind,
+    launch: &AcpLaunch,
+    cwd: &Path,
+    timeout: Duration,
+) -> Result<AcpProbe> {
+    let dialect = dialects::for_acp_runtime(runtime).context("此运行时不使用 ACP")?;
     probe_with_dialect(launch, cwd, timeout, dialect).await
 }
 

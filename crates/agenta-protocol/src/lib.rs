@@ -46,15 +46,25 @@ pub enum RuntimeKind {
     Codex,
     Dsh,
     Antigravity,
+    Claude,
     Fake,
 }
 
 impl RuntimeKind {
+    pub const ALL: [Self; 5] = [
+        Self::Codex,
+        Self::Dsh,
+        Self::Antigravity,
+        Self::Claude,
+        Self::Fake,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Codex => "codex",
             Self::Dsh => "dsh",
             Self::Antigravity => "antigravity",
+            Self::Claude => "claude",
             Self::Fake => "fake",
         }
     }
@@ -64,6 +74,7 @@ impl RuntimeKind {
             Self::Codex => "Codex",
             Self::Dsh => "DeepSeek Harness",
             Self::Antigravity => "Antigravity",
+            Self::Claude => "Claude Code",
             Self::Fake => "Fake Agent",
         }
     }
@@ -77,6 +88,7 @@ impl std::str::FromStr for RuntimeKind {
             "codex" => Ok(Self::Codex),
             "dsh" | "deepseek" => Ok(Self::Dsh),
             "antigravity" => Ok(Self::Antigravity),
+            "claude" => Ok(Self::Claude),
             "fake" => Ok(Self::Fake),
             other => Err(format!("unknown runtime: {other}")),
         }
@@ -124,8 +136,19 @@ pub struct ModelInfo {
 #[ts(export, rename_all = "snake_case")]
 pub enum ContextInjectionMode {
     #[default]
-    PromptEnvelope,          // ACP / Fake：三层 XML/Boundary 注入
+    PromptEnvelope, // ACP / Fake：三层 XML/Boundary 注入
     NativeAdditionalContext, // Codex：开发者消息 + user additionalContext
+}
+
+/// Provider-specific persisted presets are independent of when modes can change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum PermissionPreset {
+    #[default]
+    None,
+    Dsh,
+    Antigravity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
@@ -185,6 +208,8 @@ pub struct RuntimeCapabilities {
     #[serde(default)]
     pub permission_switch: PermissionSwitchMode,
     #[serde(default)]
+    pub permission_preset: PermissionPreset,
+    #[serde(default)]
     pub question_protocol: QuestionProtocol,
     #[serde(default)]
     pub resume_from_failed: bool,
@@ -211,6 +236,7 @@ impl Default for RuntimeCapabilities {
             context_injection: ContextInjectionMode::PromptEnvelope,
             mid_turn_steer: false,
             permission_switch: PermissionSwitchMode::HotReload,
+            permission_preset: PermissionPreset::None,
             question_protocol: QuestionProtocol::None,
             resume_from_failed: false,
             requires_native_session_id: false,
@@ -266,12 +292,15 @@ impl RuntimeKind {
                 model_catalog_source: ModelCatalogMode::RuntimeRpc,
                 ..Default::default()
             },
+            Self::Claude => acp,
             Self::Antigravity => RuntimeCapabilities {
+                permission_preset: PermissionPreset::Antigravity,
                 question_protocol: QuestionProtocol::ToolCallIntercept,
                 permission_switch: PermissionSwitchMode::ReconnectSameSession,
                 ..acp
             },
             Self::Dsh => RuntimeCapabilities {
+                permission_preset: PermissionPreset::Dsh,
                 permission_switch: PermissionSwitchMode::LaunchOnly,
                 ..acp
             },
