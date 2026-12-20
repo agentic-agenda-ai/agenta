@@ -3,4 +3,8 @@ import type { ArtifactFormat } from "./ArtifactFormat";
 import type { ArtifactRole } from "./ArtifactRole";
 import type { ArtifactSource } from "./ArtifactSource";
 
-export type ConversationArtifact = { sessionId?: string, agentName?: string, sessionTitle?: string, role: ArtifactRole, pinned: boolean, exists: boolean, createdAt?: string, source: ArtifactSource, format: ArtifactFormat, path: string, title: string, updatedAt: string, line?: number, column?: number, };
+export type ConversationArtifact = { 
+/**
+ * Opaque identity of a verified file, shared across sessions with the same root.
+ */
+canonicalId?: string, registeredAt?: string, sessionId?: string, agentName?: string, sessionTitle?: string, role: ArtifactRole, pinned: boolean, exists: boolean, createdAt?: string, source: ArtifactSource, format: ArtifactFormat, path: string, title: string, updatedAt: string, line?: number, column?: number, };
