@@ -3554,6 +3554,13 @@ pub struct ListTodoArtifactsParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct ConversationArtifact {
+    /// Opaque identity of a verified file, shared across sessions with the same root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub canonical_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub registered_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub session_id: Option<Id>,
@@ -3614,6 +3621,40 @@ pub struct ResolveSessionFileParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub base_source: Option<ArtifactSource>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ResolveSessionLinkParams {
+    pub session_id: Id,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub base_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub base_source: Option<ArtifactSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub allow_todo_fallback: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(tag = "status", rename_all = "snake_case")]
+#[ts(export, tag = "status", rename_all = "snake_case")]
+pub enum FileResolutionOutcome {
+    Resolved { artifact: ConversationArtifact },
+    Ambiguous { candidates: Vec<ConversationArtifact> },
+    Directory {
+        source: ArtifactSource,
+        path: String,
+        #[serde(rename = "sessionId")]
+        #[ts(rename = "sessionId")]
+        session_id: Id,
+    },
+    NotFound { requested: String },
+    OutsideScope { requested: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

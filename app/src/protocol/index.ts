@@ -1,3 +1,5 @@
+export type { FileResolutionOutcome } from "./FileResolutionOutcome";
+export type { ResolveSessionLinkParams } from "./ResolveSessionLinkParams";
 export type { AcceptDelegationParams } from "./AcceptDelegationParams";
 export type { ArchiveSessionParams } from "./ArchiveSessionParams";
 export type { AssignmentReceipt } from "./AssignmentReceipt";

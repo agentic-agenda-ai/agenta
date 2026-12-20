@@ -406,6 +406,8 @@ pub(super) fn materialize(
         let mut a = match found {
             Some(a) => a,
             None if entry.pinned => ConversationArtifact {
+                canonical_id: None,
+                registered_at: None,
                 session_id: None,
                 agent_name: None,
                 session_title: None,

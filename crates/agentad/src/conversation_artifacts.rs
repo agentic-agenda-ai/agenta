@@ -543,6 +543,8 @@ fn artifact_from_document(document: ResolvedDocument) -> Option<ConversationArti
         ArtifactSource::Workspace => {
             workspace_relative(&document.root, &document.file)?;
             Some(ConversationArtifact {
+                canonical_id: None,
+                registered_at: None,
                 session_id: None,
                 agent_name: None,
                 session_title: None,
@@ -567,6 +569,8 @@ fn artifact_from_document(document: ResolvedDocument) -> Option<ConversationArti
             }
             image_mime_type(&document.file)?;
             Some(ConversationArtifact {
+                canonical_id: None,
+                registered_at: None,
                 session_id: None,
                 agent_name: None,
                 session_title: None,
@@ -691,6 +695,8 @@ fn workspace_artifacts(
                 return None;
             }
             Some(ConversationArtifact {
+                canonical_id: None,
+                registered_at: None,
                 session_id: None,
                 agent_name: None,
                 session_title: None,
@@ -751,6 +757,8 @@ fn native_artifact(root: &Path, name: &str) -> Option<ConversationArtifact> {
     let updated_at = metadata.updated_at.map_or(modified, |sidecar| sidecar.max(modified));
     let title = Path::new(name).file_stem()?.to_str()?.replace('_', " ");
     Some(ConversationArtifact {
+        canonical_id: None,
+        registered_at: None,
         session_id: None,
         agent_name: None,
         session_title: None,
