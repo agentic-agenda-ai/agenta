@@ -112,7 +112,7 @@ function installFixture() {
   const evidenceUrl = "https://github.com/example/repo/pull/42#discussion_r123";
   const submission = {
     id: "submission", todoId: reviewTodo.id, sessionId: origin.id, title: "Review the result",
-    detail: "## Delivered the test evidence\n\n- Passed `cargo test`.\n- [验收报告](reports/acceptance.md)",
+    detail: "## Delivered the test evidence\n\n- Passed `cargo test`.\n- [验收报告](reports/acceptance.md)\n- [同名交付](business-main.md)\n- [旧版报告](legacy-review.md)",
     completionSnapshot: {
       doneWhen: reviewTodo.doneWhen, doneWhenRevision: "review-v1",
       branch: "agenta/fixture", pullRequests: [evidenceUrl, "file:///fixture/hidden-evidence"],
@@ -157,6 +157,11 @@ function installFixture() {
     source: "workspace", format: "markdown", path: dir + "/" + title,
     title: dir === "eta" ? "交付报告（修正版）" : title,
     role: "produced", exists: true, pinned: false, updatedAt: at,
+  }));
+  const businessReports = ["pa3", "pa4", "pa5", "pa6"].map((dir) => ({
+    sessionId: origin.id, agentName: `Agent ${dir}`, sessionTitle: `Member ${dir}`,
+    source: "workspace", format: "markdown", path: `${dir}/business-main.md`,
+    title: `Business main ${dir}`, role: "deliverable", exists: true, pinned: false, updatedAt: at,
   }));
   const snapshot = {
     assetToken: "fixture-only",
@@ -304,7 +309,7 @@ function installFixture() {
         emit({ type: "bootstrap", bootstrap: { ...snapshot, agents: snapshot.agents.map((a) => ({ ...a })) } });
       };
       const reply = (result) => emit({ jsonrpc: "2.0", id, result });
-      const fail = (message) => emit({ jsonrpc: "2.0", id, error: { message } });
+      const fail = (message, code) => emit({ jsonrpc: "2.0", id, error: { message, ...(code == null ? {} : { code }) } });
       fixture.calls.push({ method, params });
       switch (method) {
         case "app.bootstrap": return reply(snapshot);
@@ -718,9 +723,25 @@ function installFixture() {
             source: "workspace", format: "markdown", path: "reports/member-15.md",
             title: "Member 15 report", updatedAt: "2026-12-04T09:00:00Z",
           }] : []);
+        case "session.resolveLink":
+          if (params.sessionId !== origin.id) return reply({ status: "not_found", requested: params.path });
+          if (params.path === "reports/acceptance.md") {
+            return reply({ status: "resolved", artifact: {
+              source: "workspace", format: "markdown", path: params.path, title: "acceptance.md", updatedAt: at,
+            } });
+          }
+          if (params.path === "business-main.md") {
+            return reply({ status: "ambiguous", candidates: businessReports });
+          }
+          if (params.path === "legacy-review.md") {
+            return fail("Method not found: session.resolveLink", -32601);
+          }
+          return reply({ status: "not_found", requested: params.path });
         case "session.resolveFile":
-          if (params.sessionId !== origin.id || params.path !== "reports/acceptance.md") return fail("文件不可用");
-          return reply({ source: "workspace", format: "markdown", path: params.path, title: "acceptance.md", updatedAt: at });
+          if (params.sessionId === origin.id && params.path === "legacy-review.md") {
+            return reply({ source: "workspace", format: "markdown", path: params.path, title: "Legacy review", updatedAt: at });
+          }
+          return fail("文件不可用");
         case "session.artifactLocation":
           return reply("/fixture/" + params.sessionId + "/" + params.path);
         case "session.artifactPreview":
@@ -733,6 +754,12 @@ function installFixture() {
           if (params.sessionId === "many-member-15" && params.source === "workspace" &&
               params.path === "reports/member-15.md") {
             return reply({ content: "# Member 15 report\n\nOpened from the middle assignment.", truncated: false });
+          }
+          if (params.sessionId === origin.id && /^(?:pa3|pa4|pa5|pa6)\/business-main\.md$/.test(params.path)) {
+            return reply({ content: `# Business report ${params.path}\n\nSelected candidate preview.`, truncated: false });
+          }
+          if (params.sessionId === origin.id && params.path === "legacy-review.md") {
+            return reply({ content: "# Legacy review\n\nLoaded through the legacy resolveFile fallback.", truncated: false });
           }
           if (params.sessionId !== origin.id || params.source !== "workspace" || params.path !== "reports/acceptance.md") {
             return fail("无法预览产物");
@@ -904,6 +931,39 @@ async function run() {
     await shows('[role="dialog"] .conversation-artifact-preview h1', "Test evidence file");
     await click('[role="dialog"] .modal-head button', "×");
     await until((action) => document.activeElement.matches(`${action} .todo-review-markdown .conversation-file-link`), action);
+    assert.equal(await page(() => window.todoDetailFixture.calls.some((call) =>
+      call.method === "session.resolveLink" && call.params?.sessionId === "origin" &&
+      call.params?.path === "reports/acceptance.md")), true);
+    assert.equal(await page(() => window.todoDetailFixture.calls.some((call) =>
+      call.method === "session.resolveFile")), false);
+
+    const reviewMarkdown = `${action} .todo-review-markdown`;
+    await click(`${reviewMarkdown} .conversation-file-link`, "同名交付");
+    await until(() => Boolean(document.querySelector('.artifact-link-choices button[title="pa4/business-main.md"]')));
+    assert.equal(await page(() => document.querySelector('.artifact-link-choices button[title="pa4/business-main.md"]')?.title),
+      "pa4/business-main.md");
+    assert.equal(await page(() => document.querySelector('.artifact-link-choices button[title="pa4/business-main.md"]')
+      ?.textContent.includes("pa4")), true);
+    await click('.artifact-link-choices button[title="pa4/business-main.md"]');
+    await shows('[role="dialog"] .conversation-artifact-preview', "Business report pa4/business-main.md");
+    assert.equal(await page(() => window.todoDetailFixture.calls.some((call) =>
+      call.method === "session.artifactPreview" && call.params?.sessionId === "origin" &&
+      call.params?.path === "pa4/business-main.md")), true);
+    assert.equal(await page(() => Boolean(document.querySelector(".artifact-link-choices")
+      ?.checkVisibility({ visibilityProperty: true }))), false);
+    await click('[role="dialog"] .modal-head button', "×");
+    await until(() => !document.querySelector('[role="dialog"]'));
+
+    await click(`${reviewMarkdown} .conversation-file-link`, "旧版报告");
+    await shows('[role="dialog"] .conversation-artifact-preview', "Loaded through the legacy resolveFile fallback.");
+    assert.equal(await page(() => window.todoDetailFixture.calls.some((call) =>
+      call.method === "session.resolveLink" && call.params?.path === "legacy-review.md")), true);
+    assert.deepEqual(await page(() => window.todoDetailFixture.calls
+      .filter((call) => call.method === "session.resolveFile")
+      .map(({ params }) => ({ sessionId: params.sessionId, path: params.path }))),
+      [{ sessionId: "origin", path: "legacy-review.md" }]);
+    await click('[role="dialog"] .modal-head button', "×");
+    await until(() => !document.querySelector('[role="dialog"]'));
     // TASK-009, TASK-010: retry history in place and distinguish a closed question from an answer.
     await shows(".todo-approvals [role=alert]", "History read unavailable");
     await click(".todo-approvals button", "重试");

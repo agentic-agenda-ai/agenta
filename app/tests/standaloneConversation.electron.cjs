@@ -58,8 +58,14 @@ function installFixture() {
   ].join("\n");
   const htmlArtifact = { source: "workspace", path: "interactive.html", title: "Interactive HTML report", format: "text", updatedAt: at, sizeBytes: htmlContent.length };
   const htmArtifact = { source: "workspace", path: "legacy.htm", title: "Legacy HTM report", format: "text", updatedAt: at, sizeBytes: htmlContent.length };
+  const businessArtifacts = ["pa3", "pa4", "pa5", "pa6"].map((dir) => ({
+    sessionId: "standalone", agentName: `Agent ${dir}`, sessionTitle: "Independent fixture chat",
+    source: "workspace", path: `${dir}/business-main.md`, title: `Business main ${dir}`,
+    format: "markdown", role: "deliverable", pinned: false, exists: true, updatedAt: at, sizeBytes: 22,
+  }));
+  const legacyDaemonArtifact = { ...artifact, path: "legacy-daemon.md", title: "Legacy daemon report" };
   const fixture = window.fixture = {
-    calls: [], unexpected: [], fileReplies: [],
+    calls: [], unexpected: [], linkReplies: [], listCalls: [],
     overflowArtifactNames: overflowArtifacts.map((entry) => entry.path.split("/").at(-1)),
   };
   fixture.clipboardWrites = [];
@@ -81,6 +87,10 @@ function installFixture() {
     },
     async openSessionArtifact(sessionId, source, path, action) {
       fixture.calls.push({ method: "openSessionArtifact", params: { sessionId, source, path, action } });
+    },
+    async listSessionFiles(sessionId, directory) {
+      fixture.listCalls.push({ sessionId, directory });
+      return [{ name: "business-main.md", directory: false }];
     },
   };
   const search = fixture.search = {
@@ -178,20 +188,40 @@ function installFixture() {
           return reply(params.source === "antigravity"
             ? "/fixture/antigravity/" + params.path
             : "/fixture/worktree/" + params.path);
-        case "session.resolveFile":
-          if (params.path === "interactive.html") return reply(htmlArtifact);
-          if (params.path === "legacy.htm") return reply(htmArtifact);
+        case "session.resolveLink": {
+          if (params.path === "interactive.html") return reply({ status: "resolved", artifact: htmlArtifact });
+          if (params.path === "legacy.htm") return reply({ status: "resolved", artifact: htmArtifact });
+          if (params.path === "ambiguous.md") return reply({ status: "ambiguous", candidates: businessArtifacts });
+          if (params.path === "results/business-pa8/" || params.path === "results/business-pa8") {
+            return reply({ status: "directory", source: "workspace", path: "results/business-pa8", sessionId: "standalone" });
+          }
+          if (params.path === "legacy-daemon.md") {
+            return emit({ error: { code: -32601, message: "Method not found: session.resolveLink" } });
+          }
+          if (params.path === "broken.md") {
+            return emit({ error: { code: -32000, message: "Link resolution failed" } });
+          }
           if (params.path === "/tmp/fixture-report.md" || params.path === "missing.md" ||
-              params.path === "ambiguous.md" ||
               params.path === "/tmp/fixture-very-long-directory-name/nested/missing-report.md") {
-            fixture.fileReplies.push((message) => message
-              ? emit({ error: { message } })
-              : reply({ ...artifact, path: "missing.md", title: "Recovered report" }));
+            fixture.linkReplies.push((outcome) => outcome
+              ? reply(outcome)
+              : reply({ status: "resolved", artifact: { ...artifact, path: "missing.md", title: "Recovered report" } }));
             return;
           }
-          return reply(params.path === "report.md:2:3" ? { ...artifact, line: 2, column: 3 } : artifact);
+          if (params.path === "report.md" || params.path === "report.md:2:3") {
+            return reply({ status: "resolved",
+              artifact: params.path === "report.md:2:3" ? { ...artifact, line: 2, column: 3 } : artifact });
+          }
+          return emit({ error: { code: -32000, message: `Unexpected link path: ${params.path}` } });
+        }
+        case "session.resolveFile":
+          if (params.path === "legacy-daemon.md") return reply(legacyDaemonArtifact);
+          fixture.unexpected.push(`session.resolveFile:${params.path}`);
+          return emit({ error: { code: -32601, message: "Unexpected legacy resolveFile fallback" } });
         case "session.artifactPreview": return reply({
-          content: /\.html?$/i.test(params.path) ? htmlContent : "Fixture report preview\nSecond line of fixture report",
+          content: /^(?:pa3|pa4|pa5|pa6)\/business-main\.md$/.test(params.path)
+            ? `Business report preview for ${params.path}`
+            : /\.html?$/i.test(params.path) ? htmlContent : "Fixture report preview\nSecond line of fixture report",
           truncated: params.path === "legacy.htm" && fixture.partialHtml === true,
         });
         case "session.changeSources": return reply({ git: true, baseBranch: "main", branches: ["main"], commits: [], turns: [] });
@@ -661,7 +691,8 @@ async function run() {
       window.fixture.pushActivity({ kind: "assistant_message", createdAt: window.fixture.turnTime(52),
         text: "The fixture finished. [Generated report](report.md) · [Report line](report.md#L2C3) · " +
           "[Temporary report](/tmp/fixture-report.md) · [Missing report](missing.md) · " +
-          "[Ambiguous report](ambiguous.md) · " +
+          "[Ambiguous report](ambiguous.md) · [Business directory](results/business-pa8/) · " +
+          "[Legacy daemon report](legacy-daemon.md) · [Broken report](broken.md) · " +
           "[Long missing report](/tmp/fixture-very-long-directory-name/nested/missing-report.md) · " +
           "[Interactive report](interactive.html) · [Legacy report](legacy.htm)" });
       window.fixture.pushActivity({ kind: "turn_completed", status: "completed", createdAt: window.fixture.turnTime(55),
@@ -777,9 +808,10 @@ async function run() {
     await click(tabs, "会话");
     await click(`${pane} .transcript-message .conversation-file-link`, "Report line");
     await shows(`${pane} .conversation-artifact-content mark`, "Second line of fixture report");
-    assert.deepEqual(await calls("session.resolveFile"), [
+    assert.deepEqual((await calls("session.resolveLink")).map(({ sessionId, path }) => ({ sessionId, path })), [
       { sessionId: "standalone", path: "report.md" }, { sessionId: "standalone", path: "report.md:2:3" },
     ]);
+    assert.deepEqual(await calls("session.resolveFile"), []);
     const navigatorIconName = (name) => until((pane, name) =>
       document.querySelector(`${pane} .conversation-navigator-trigger`)?.getAttribute("data-icon-name") === name,
       pane, name);
@@ -927,35 +959,39 @@ async function run() {
 
     const fileLink = `${pane} .transcript-message .conversation-file-link`;
     const fileToast = ".toast.error";
-    const outsideScope = "链接指向会话目录外的文件。请让 Agent 把文件保存到当前会话目录，再发送链接。";
-    const ambiguous = "匹配到多个产物，请在当前会话的产物列表中按目录选择。";
+    const outsideScopeFragment = "链接指向会话目录外的文件";
     const unavailable = "未找到文件：missing.md。请确认文件在当前会话目录中。";
     const longMissing = "未找到文件：…/nested/missing-report.md。请确认文件在当前会话目录中。";
     const fileToasts = () => page((selector) => [...document.querySelectorAll(selector)].map((toast) => toast.textContent), fileToast);
-    const replyFile = (index, message) => page((index, message) => window.fixture.fileReplies[index](message), index, message);
+    const replyLink = (index, outcome) => page((index, outcome) => window.fixture.linkReplies[index](outcome), index, outcome);
+    const linkPaths = async () => (await calls("session.resolveLink")).map(({ path }) => path);
     await click(fileLink, "Temporary report");
     await click(fileLink, "Missing report");
     await click(fileLink, "Temporary report");
-    assert.deepEqual((await calls("session.resolveFile")).slice(2).map(({ path }) => path), ["/tmp/fixture-report.md", "missing.md"]);
-    await replyFile(1, "文件不可用");
-    await replyFile(0, outsideScope);
-    await shows(fileToast, outsideScope);
-    assert.deepEqual(await fileToasts(), [outsideScope]);
+    assert.deepEqual((await linkPaths()).slice(2), ["/tmp/fixture-report.md", "missing.md"]);
+    assert.deepEqual(await calls("session.resolveFile"), []);
+    await replyLink(1, { status: "not_found", requested: "missing.md" });
+    await replyLink(0, { status: "outside_scope", requested: "/tmp/fixture-report.md" });
+    await until((selector, fragment) => [...document.querySelectorAll(selector)]
+      .some((toast) => toast.textContent.includes(fragment)), fileToast, outsideScopeFragment);
+    const outsideToast = (await fileToasts()).find((text) => text.includes(outsideScopeFragment));
+    assert.ok(outsideToast, "outside_scope links should explain the conversation directory scope");
+    assert.deepEqual(await fileToasts(), [outsideToast]);
 
     await click(fileLink, "Temporary report");
-    await replyFile(2, outsideScope);
+    await replyLink(2, { status: "outside_scope", requested: "/tmp/fixture-report.md" });
     await click(fileLink, "Missing report");
-    await replyFile(3, "文件不可用");
+    await replyLink(3, { status: "not_found", requested: "missing.md" });
     await shows(fileToast, unavailable);
-    assert.deepEqual(await fileToasts(), [outsideScope, unavailable]);
+    assert.deepEqual(await fileToasts(), [outsideToast, unavailable]);
 
     await click(fileLink, "Missing report");
     await click(tabs, "report.md");
-    await replyFile(4);
+    await replyLink(4);
     await click(tabs, "会话");
     await absent(`${tabs}[title="missing.md"]`);
     await click(fileLink, "Missing report");
-    await replyFile(5);
+    await replyLink(5);
     await shows(`${tabs}[role="tab"][aria-selected="true"]`, "missing.md");
     await shows(`${pane} .conversation-artifact-content`, "Fixture report preview");
     await click(`${tabs}[aria-label="关闭标签 missing.md"]`);
@@ -963,12 +999,65 @@ async function run() {
     await click(`${tabs}[aria-label="关闭标签 report.md"]`);
     await click(`${tabs}[aria-label="关闭标签 产物"]`);
     await absent(`${pane} .conversation-navigator-tabs`);
+
     await click(fileLink, "Ambiguous report");
-    await replyFile(6, ambiguous);
-    await shows(fileToast, ambiguous);
-    assert.ok((await fileToasts()).includes(ambiguous));
+    await until(() => {
+      const choices = document.querySelector(".artifact-link-choices");
+      if (!choices?.checkVisibility({ visibilityProperty: true })) return false;
+      const titles = [...choices.querySelectorAll('button[title$="/business-main.md"]')].map((button) => button.title);
+      return titles.length === 4 && ["pa3", "pa4", "pa5", "pa6"]
+        .every((dir) => titles.includes(`${dir}/business-main.md`));
+    });
+    assert.equal(await page(() => document.querySelector('.artifact-link-choices button[title="pa4/business-main.md"]')?.title),
+      "pa4/business-main.md");
+    assert.equal(await page(() => document.querySelector('.artifact-link-choices button[title="pa4/business-main.md"]')
+      ?.textContent.includes("pa4")), true, "Ambiguous choices should show their distinguishing folder hint");
+    await click('.artifact-link-choices button[title="pa4/business-main.md"]');
+    await shows(`${pane} .conversation-artifact-content`, "Business report preview for pa4/business-main.md");
+    assert.equal(await page(() => window.fixture.calls.some((call) => call.method === "session.artifactPreview" &&
+      call.params?.sessionId === "standalone" && call.params?.source === "workspace" &&
+      call.params?.path === "pa4/business-main.md")), true,
+      "Choosing a same-named candidate should open its own preview");
+    assert.equal(await page(() => Boolean(document.querySelector(".artifact-link-choices")
+      ?.checkVisibility({ visibilityProperty: true }))), false,
+      "Choosing a candidate should dismiss the inline choices");
+    await click(`${pane} .conversation-navigator-tabs .conversation-reader-tab[data-active] button[aria-label^="关闭标签"]`);
+    await absent(`${pane} .conversation-navigator-tabs`);
+
+    await click(fileLink, "Business directory");
+    await shows(".conversation-files-location", "results/business-pa8");
+    await until(() => window.fixture.listCalls.some((call) =>
+      call.sessionId === "standalone" && call.directory === "results/business-pa8"));
+    assert.deepEqual(await page(() => window.fixture.listCalls.at(-1)),
+      { sessionId: "standalone", directory: "results/business-pa8" });
+    await click(`${dialog} .modal-head button`);
+    await absent(".conversation-files-location");
+
+    await click(fileLink, "Legacy daemon report");
+    await shows(`${pane} .conversation-artifact-content`, "Fixture report preview");
+    assert.equal(await page(() => window.fixture.calls.some((call) => call.method === "session.resolveLink" &&
+      call.params?.path === "legacy-daemon.md")), true);
+    assert.deepEqual((await calls("session.resolveFile")).map(({ sessionId, path }) => ({ sessionId, path })),
+      [{ sessionId: "standalone", path: "legacy-daemon.md" }]);
+    await click(`${pane} .conversation-navigator-tabs .conversation-reader-tab[data-active] button[aria-label^="关闭标签"]`);
+    await absent(`${pane} .conversation-navigator-tabs`);
+
+    const resolveFileCalls = (await calls("session.resolveFile")).length;
+    const toastsBeforeBroken = await fileToasts();
+    await click(fileLink, "Broken report");
+    await until((before) => {
+      const current = [...document.querySelectorAll(".toast.error")].map((toast) => toast.textContent);
+      return current.some((text) => !before.includes(text));
+    }, toastsBeforeBroken);
+    assert.equal((await calls("session.resolveFile")).length, resolveFileCalls,
+      "Non-32601 resolveLink errors must not fall back to session.resolveFile");
+    assert.equal(await page(() => window.fixture.calls.some((call) => call.method === "session.resolveFile" &&
+      call.params?.path === "broken.md")), false);
+    assert.equal(await page(() => window.fixture.calls.some((call) => call.method === "session.artifactPreview" &&
+      call.params?.path === "broken.md")), false);
+
     await click(fileLink, "Long missing report");
-    await replyFile(7, "文件不可用");
+    await replyLink(6, { status: "not_found", requested: "/tmp/fixture-very-long-directory-name/nested/missing-report.md" });
     await shows(fileToast, longMissing);
     assert.ok((await fileToasts()).includes(longMissing));
     console.log("Repeated Markdown file clicks share a lookup, suppress duplicate errors, and can retry successfully");
