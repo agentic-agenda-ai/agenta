@@ -34,6 +34,9 @@ test("parseShellEnvOutput ignores shell banner noise and non-allowlisted variabl
     "Welcome banner",
     "__AGENTA_ENV_START__",
     "SECRET_TOKEN=should-not-pass",
+    "ANTHROPIC_API_KEY=should-not-pass",
+    "AGENTA_CLAUDE_BIN=/opt/bin/claude-agent-acp",
+    "AGENTA_CLAUDE_HTTPS_PROXY=http://127.0.0.1:8888",
     "PATH=/opt/homebrew/bin:/usr/bin",
     "HTTPS_PROXY=http://127.0.0.1:7890",
     "AGENTA_ANTIGRAVITY_HTTPS_PROXY=http://127.0.0.1:17890",
@@ -47,6 +50,8 @@ test("parseShellEnvOutput ignores shell banner noise and non-allowlisted variabl
     PATH: "/opt/homebrew/bin:/usr/bin",
     HTTPS_PROXY: "http://127.0.0.1:7890",
     AGENTA_ANTIGRAVITY_HTTPS_PROXY: "http://127.0.0.1:17890",
+    AGENTA_CLAUDE_BIN: "/opt/bin/claude-agent-acp",
+    AGENTA_CLAUDE_HTTPS_PROXY: "http://127.0.0.1:8888",
     AGENTA_LARK_CLI: "/opt/homebrew/bin/lark-cli",
   });
   assert.equal(parsed.SECRET_TOKEN, undefined);

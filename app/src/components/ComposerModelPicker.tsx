@@ -9,7 +9,6 @@ import {
   normalizeEffort,
   pickEffortForModel,
   resolveModelChoice,
-  RUNTIME_ORDER,
   runtimeIsUsable,
   saveFavoriteModels,
   searchModelChoices,
@@ -19,6 +18,7 @@ import {
 } from "../lib/model-favorites";
 import type { Agent, CodexAccount, RuntimeInfo, RuntimeKind } from "../protocol";
 import { runtimeCapabilities, supportsAccountIsolation, usesNativeTurnOptions } from "../lib/runtimeCapabilities";
+import { RUNTIME_ORDER } from "../lib/runtimeRegistry";
 import { cn } from "../lib/cn";
 import { reasoningName } from "./useCodexComposer";
 import { RuntimeIcon } from "./RuntimeIcon";

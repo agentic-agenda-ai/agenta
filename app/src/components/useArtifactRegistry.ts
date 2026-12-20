@@ -3,7 +3,7 @@ import type { ConversationArtifact, PinArtifactParams, Session } from "../protoc
 import { createKnownArtifactMatcher } from "../lib/conversation-links";
 import { artifactCanonicalKey } from "../lib/conversation-artifacts";
 import { t } from "../lib/i18n";
-import { runtimeCapabilities, usesReconnectPermissionSwitch } from "../lib/runtimeCapabilities";
+import { hasNativeArtifacts } from "../lib/runtimeRegistry";
 import { useApp } from "../state";
 
 type Index = { id: string; items?: ConversationArtifact[]; failed?: boolean };
@@ -22,9 +22,7 @@ export function useArtifactRegistry(session: Session | undefined, todoId?: strin
 
   const hasNativeFiles = useEffectEvent((target: string) => {
     const owner = target === id ? session : bootstrap?.sessions.find(entry => entry.id === target);
-    return !!owner?.nativeSessionId && usesReconnectPermissionSwitch(
-      runtimeCapabilities(owner.runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, owner.codexAccountId),
-    );
+    return !!owner?.nativeSessionId && hasNativeArtifacts(owner.runtime);
   });
 
   useEffect(() => {

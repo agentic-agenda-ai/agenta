@@ -9,7 +9,8 @@ import { ChoiceSelect } from "./ChoiceControls";
 import { AgentaWordmark } from "./Brand";
 
 import { ModelSelect } from "./ModelControls";
-import { pickEffortForModel, RUNTIME_ORDER } from "../lib/model-favorites";
+import { pickEffortForModel } from "../lib/model-favorites";
+import { RUNTIME_ORDER, runtimeRegistration } from "../lib/runtimeRegistry";
 import { RuntimeAccess, useRuntimeAuth } from "./RuntimeAccess";
 import { SettingsDisclosure } from "./SettingsPage";
 
@@ -191,18 +192,13 @@ export function Onboarding() {
   }
 
   function installTip(runtime: RuntimeKind) {
-    const tips: Partial<Record<RuntimeKind, { command?: string; message?: string }>> = {
-      codex: { command: "npm i -g @openai/codex" },
-      antigravity: { message: "未安装 Antigravity CLI。请先安装本机 Antigravity CLI / ACP 入口，或在下方手动指定可执行文件路径。" },
-      dsh: { message: "未安装 DSH CLI。请先安装并配置本机 dsh CLI，或在下方手动指定可执行文件路径。" },
-    };
-    const tip = tips[runtime];
+    const tip = runtimeRegistration(runtime)?.installTip;
     if (!tip) return null;
     const { command, message } = tip;
     if (command) {
       return (
         <div className="onboarding-install-tip">
-          <span>{t("未安装 Codex CLI。可在终端执行：")}</span>
+          <span>{t(message)}</span>
           <div className="onboarding-install-command">
             <code>{command}</code>
             <button
@@ -217,7 +213,7 @@ export function Onboarding() {
         </div>
       );
     }
-    return <div className="onboarding-install-tip">{t(message ?? "")}</div>;
+    return <div className="onboarding-install-tip">{t(message)}</div>;
   }
 
   return (
@@ -259,7 +255,7 @@ export function Onboarding() {
             />
             {ready.length === 0 ? (
               <p className="onboarding-runtime-empty">
-                {t("未检测到可用的本机运行时。请先安装并登录 Codex、Antigravity 或 DSH，然后点击重新检测。")}
+                {t("未检测到可用的本机运行时。请先安装并配置运行时，然后点击重新检测。")}
               </p>
             ) : null}
             {selected && selectedReady ? (

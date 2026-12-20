@@ -1,6 +1,10 @@
 import type { CodexAccount, ModelInfo, RuntimeInfo, RuntimeKind } from "../protocol";
 // @ts-expect-error This module is loaded directly by Node tests, which require the .ts extension.
+import { RUNTIME_ORDER } from "./runtimeRegistry.ts";
+// @ts-expect-error This module is loaded directly by Node tests, which require the .ts extension.
 import { runtimeCapabilities, supportsAccountIsolation } from "./runtimeCapabilities.ts";
+
+export { RUNTIME_ORDER };
 
 export type FavoriteModelRef = {
   runtime: RuntimeKind;
@@ -32,8 +36,6 @@ const aicolateModelLabels = new Map([
   ["deepseek-ai/deepseek-v41-flash-1017-online", "DeepSeek-V4.1-Flash"],
   ["private/kimi-k3.1-pro", "Kimi K3.1 Pro"],
 ]);
-
-export const RUNTIME_ORDER: RuntimeKind[] = ["codex", "antigravity", "dsh", "fake"];
 
 export function decodeModelIdentity(
   _runtime: RuntimeKind | undefined,

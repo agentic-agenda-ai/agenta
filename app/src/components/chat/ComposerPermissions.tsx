@@ -30,11 +30,15 @@ const KNOWN_ICON_BY_VALUE: Record<string, ComponentType<SVGProps<SVGSVGElement>>
   default: LockIcon,
   "accept-edits": PenLineIcon,
   "auto-accept-edits": PenLineIcon,
+  acceptEdits: PenLineIcon,
   "workspace-write": PenLineIcon,
   "approve-for-me": ShieldCheckIcon,
   auto: ShieldCheckIcon,
   "full-access": ShieldOffIcon,
   "danger-full-access": ShieldOffIcon,
+  bypassPermissions: ShieldOffIcon,
+  "bypass-permissions": ShieldOffIcon,
+  "dangerously-skip-permissions": ShieldOffIcon,
   never: ShieldOffIcon,
 };
 

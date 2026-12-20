@@ -1,5 +1,6 @@
 import { t } from "./i18n";
 import { interfaceLanguage } from "./preferences";
+import { runtimeLabel } from "./runtimeRegistry";
 import type {
   Agent,
   ApprovalReviewer,
@@ -9,11 +10,12 @@ import type {
   Priority,
   Quadrant,
   RuntimeInfo,
-  RuntimeKind,
   SessionStatus,
   SourceRef,
   TodoStatus,
 } from "../protocol";
+
+export { runtimeLabel };
 
 export const todoStatusLabel: Record<TodoStatus, string> = {
   unscheduled: "未安排",
@@ -39,13 +41,6 @@ export const sessionStatusLabel: Record<SessionStatus, string> = {
 export const approvalReviewerLabel: Record<ApprovalReviewer, string> = {
   user: "我来审批",
   auto_review: "Codex 自动放行命令",
-};
-
-export const runtimeLabel: Record<RuntimeKind, string> = {
-  codex: "Codex",
-  dsh: "DSH",
-  antigravity: "Antigravity",
-  fake: "Fake",
 };
 
 export function runtimeStatusLabel(runtime: RuntimeInfo): string {

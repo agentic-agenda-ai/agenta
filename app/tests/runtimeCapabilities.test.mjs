@@ -25,10 +25,12 @@ test("legacy runtime capabilities mirror the provider contract", () => {
   assert.equal(codex.supportsAsyncMidturnMessages, true);
   assert.equal(codex.accountIsolation, "home_dir_override");
   assert.equal(codex.modelCatalogSource, "runtime_rpc");
+  assert.equal(codex.permissionPreset, "none");
 
   const antigravity = legacyRuntimeCapabilities("antigravity");
   assert.equal(antigravity.contextInjection, "prompt_envelope");
   assert.equal(antigravity.permissionSwitch, "reconnect_same_session");
+  assert.equal(antigravity.permissionPreset, "antigravity");
   assert.equal(antigravity.questionProtocol, "tool_call_intercept");
   assert.equal(antigravity.modelCatalogSource, "acp_config_options");
   assert.equal(antigravity.resumeFromFailed, true);
@@ -37,13 +39,21 @@ test("legacy runtime capabilities mirror the provider contract", () => {
 
   const dsh = legacyRuntimeCapabilities("dsh");
   assert.equal(dsh.permissionSwitch, "launch_only");
+  assert.equal(dsh.permissionPreset, "dsh");
   assert.equal(dsh.questionProtocol, "none");
   assert.equal(dsh.modelCatalogSource, "acp_config_options");
+
+  const claude = legacyRuntimeCapabilities("claude");
+  assert.equal(claude.permissionSwitch, "hot_reload");
+  assert.equal(claude.permissionPreset, "none");
+  assert.equal(claude.questionProtocol, "none");
+  assert.equal(claude.modelCatalogSource, "acp_config_options");
 
   const fake = legacyRuntimeCapabilities("fake");
   assert.equal(fake.mcp, false);
   assert.equal(fake.resumeFromFailed, true);
   assert.equal(fake.modelCatalogSource, "static");
+  assert.equal(fake.permissionPreset, "none");
 });
 
 test("legacy bootstrap capabilities fill missing fields without overriding daemon reports", () => {

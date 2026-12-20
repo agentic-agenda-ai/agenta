@@ -1,6 +1,8 @@
 import type { AgentPermissions, GroupPermissions, Session } from "../protocol";
 import { t } from "./i18n";
 
+export { acpModeAllowedByPermissions, isElevatedMode } from "./permissionModes";
+
 // Launch-time Antigravity flag reported by the catalog. It is never a per-session
 // hot switch and never an Agent default; idle sessions toggle it by reconnecting
 // the original native conversation.
@@ -37,10 +39,14 @@ const KNOWN_MODE_LABELS: Record<string, string> = {
   "ask-for-approval": "需审批",
   "accept-edits": "自动接受编辑",
   "auto-accept-edits": "自动接受编辑",
+  acceptEdits: "自动接受编辑",
   auto: "自动",
   "approve-for-me": "自动",
   "full-access": "完全访问",
   [NATIVE_FULL_ACCESS]: "完全访问",
+  bypassPermissions: "完全访问",
+  "bypass-permissions": "完全访问",
+  "dangerously-skip-permissions": "完全访问",
   "workspace-write": "工作区访问",
   "danger-full-access": "完全访问",
   plan: "计划模式",
@@ -72,12 +78,16 @@ export function nativeModeDescription(
       return t("执行命令和修改文件前询问。");
     case "accept-edits":
     case "auto-accept-edits":
+    case "acceptEdits":
       return t("自动批准编辑，其他操作前询问。");
     case "auto":
     case "approve-for-me":
       return t("支持此模式的提供方会自动批准常规操作，其他提供方仍会询问。");
     case "full-access":
     case "danger-full-access":
+    case "bypassPermissions":
+    case "bypass-permissions":
+    case "dangerously-skip-permissions":
       return t("允许执行命令和编辑，无需确认。");
     case "workspace-write":
       return t("可在工作区内读写文件，超出范围时询问。");
@@ -88,10 +98,6 @@ export function nativeModeDescription(
     default:
       return "";
   }
-}
-
-export function isElevatedMode(value: string | undefined): boolean {
-  return value === "full-access" || value === "danger-full-access" || value === NATIVE_FULL_ACCESS;
 }
 
 // Both the footer and the slash menu use the same gate for launch-time changes.
@@ -137,32 +143,4 @@ export function permissionRestrictionSummary(permissions: AgentPermissions | und
   return restrictions.length
     ? t("受 Agent 或小组权限限制：{0}", restrictions.join("、"))
     : undefined;
-}
-
-// Mirrors the runtime's permission intersection for ACP modes that auto-approve.
-export function acpModeAllowedByPermissions(
-  value: string,
-  permissions: AgentPermissions | undefined,
-): boolean {
-  const normalized = value.replace(/[^a-z0-9]/gi, "").toLowerCase();
-  if (!permissions) return true;
-  const all = permissions.canWrite === true
-    && permissions.canRunCommands === true
-    && permissions.canNetwork === true;
-  switch (normalized) {
-    case "acceptedits":
-    case "autoacceptedits":
-    case "workspacewrite":
-      return permissions.canWrite === true;
-    case "auto":
-    case "approveforme":
-    case "fullaccess":
-    case "dangerfullaccess":
-    case "nativefullaccess":
-    case "dangerouslyskippermissions":
-    case "bypasspermissions":
-      return all;
-    default:
-      return true;
-  }
 }

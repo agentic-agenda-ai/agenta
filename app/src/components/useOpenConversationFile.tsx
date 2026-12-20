@@ -1,7 +1,7 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { artifactFileName, artifactKey, disambiguateArtifactLabels } from "../lib/conversation-artifacts";
 import { t } from "../lib/i18n";
-import { runtimeCapabilities, usesReconnectPermissionSwitch } from "../lib/runtimeCapabilities";
+import { hasNativeArtifacts } from "../lib/runtimeRegistry";
 import type { ConversationArtifact, FileResolutionOutcome, ResolveSessionLinkParams, Session } from "../protocol";
 import { useApp } from "../state";
 import { ConversationFilesDialog } from "./ConversationFiles";
@@ -134,8 +134,6 @@ export function useOpenConversationFile(
       ? <ConversationFilesDialog key={JSON.stringify(result)} session={directoryOwner} initialPath={result.path}
           close={close} onOpenFile={file => void openFile("./" + file, undefined, result.sessionId)} />
       : null;
-  const native = usesReconnectPermissionSwitch(
-    runtimeCapabilities(session?.runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, session?.codexAccountId),
-  );
+  const native = hasNativeArtifacts(session?.runtime);
   return { openFile: session?.worktreePath || (native && session?.nativeSessionId) ? openFile : undefined, linkPanel };
 }

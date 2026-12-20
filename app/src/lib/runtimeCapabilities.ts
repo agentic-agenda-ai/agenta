@@ -4,76 +4,22 @@ import type {
   CodexAccount,
   ContextInjectionMode,
   ModelCatalogMode,
+  PermissionPreset,
   PermissionSwitchMode,
   QuestionProtocol,
   RuntimeCapabilities,
   RuntimeInfo,
   RuntimeKind,
 } from "../protocol";
+// @ts-expect-error This module is loaded directly by Node tests, which require the .ts extension.
+import { legacyRuntimeCapabilitiesFor } from "./runtimeRegistry.ts";
 
-// Mirrors RuntimeKind::capabilities in agenta-protocol. Older daemons and
-// saved bootstrap payloads may omit the newer fields; normalize them once here
-// so every component can read capabilities directly.
-const DEFAULT_CAPABILITIES: RuntimeCapabilities = {
-  streaming: true,
-  approvals: true,
-  interrupt: true,
-  resume: false,
-  plan: true,
-  mcp: true,
-  images: false,
-  contextInjection: "prompt_envelope",
-  midTurnSteer: false,
-  permissionSwitch: "hot_reload",
-  questionProtocol: "none",
-  resumeFromFailed: false,
-  requiresNativeSessionId: false,
-  supportsAsyncMidturnMessages: false,
-  accountIsolation: "none",
-  modelCatalogSource: "static",
-};
-
-const ACP_CAPABILITIES: RuntimeCapabilities = {
-  ...DEFAULT_CAPABILITIES,
-  resume: true,
-  plan: false,
-  resumeFromFailed: true,
-  requiresNativeSessionId: true,
-  modelCatalogSource: "acp_config_options",
-};
-
-const LEGACY_CAPABILITIES: Record<RuntimeKind, RuntimeCapabilities> = {
-  fake: {
-    ...DEFAULT_CAPABILITIES,
-    mcp: false,
-    resumeFromFailed: true,
-  },
-  codex: {
-    ...DEFAULT_CAPABILITIES,
-    resume: true,
-    images: true,
-    contextInjection: "native_additional_context",
-    midTurnSteer: true,
-    questionProtocol: "native_blocking_rpc",
-    resumeFromFailed: true,
-    requiresNativeSessionId: true,
-    supportsAsyncMidturnMessages: true,
-    accountIsolation: "home_dir_override",
-    modelCatalogSource: "runtime_rpc",
-  },
-  antigravity: {
-    ...ACP_CAPABILITIES,
-    questionProtocol: "tool_call_intercept",
-    permissionSwitch: "reconnect_same_session",
-  },
-  dsh: {
-    ...ACP_CAPABILITIES,
-    permissionSwitch: "launch_only",
-  },
-};
-
+// Older daemons and saved bootstrap payloads may omit newer fields; normalize
+// them once here so every component can read capabilities directly. The
+// fallback values live in the runtime registry next to labels and ordering.
 const CONTEXT_INJECTION_MODES: readonly ContextInjectionMode[] = ["prompt_envelope", "native_additional_context"];
 const PERMISSION_SWITCH_MODES: readonly PermissionSwitchMode[] = ["hot_reload", "reconnect_same_session", "launch_only"];
+const PERMISSION_PRESETS: readonly PermissionPreset[] = ["none", "dsh", "antigravity"];
 const QUESTION_PROTOCOLS: readonly QuestionProtocol[] = ["none", "native_blocking_rpc", "tool_call_intercept"];
 const ACCOUNT_ISOLATION_MODES: readonly AccountIsolationMode[] = ["none", "home_dir_override"];
 const MODEL_CATALOG_MODES: readonly ModelCatalogMode[] = ["static", "runtime_rpc", "acp_config_options"];
@@ -87,9 +33,7 @@ function pickEnum<T extends string>(value: unknown, allowed: readonly T[], fallb
 }
 
 export function legacyRuntimeCapabilities(runtime: RuntimeKind | undefined): RuntimeCapabilities {
-  const legacy = runtime && Object.hasOwn(LEGACY_CAPABILITIES, runtime)
-    ? LEGACY_CAPABILITIES[runtime] : DEFAULT_CAPABILITIES;
-  return { ...legacy };
+  return legacyRuntimeCapabilitiesFor(runtime);
 }
 
 export function normalizeRuntimeCapabilities(runtime: RuntimeKind | undefined, raw: unknown): RuntimeCapabilities {
@@ -107,6 +51,7 @@ export function normalizeRuntimeCapabilities(runtime: RuntimeKind | undefined, r
     contextInjection: pickEnum(value.contextInjection, CONTEXT_INJECTION_MODES, fallback.contextInjection),
     midTurnSteer: pickBoolean(value.midTurnSteer, fallback.midTurnSteer),
     permissionSwitch: pickEnum(value.permissionSwitch, PERMISSION_SWITCH_MODES, fallback.permissionSwitch),
+    permissionPreset: pickEnum(value.permissionPreset, PERMISSION_PRESETS, fallback.permissionPreset),
     questionProtocol: pickEnum(value.questionProtocol, QUESTION_PROTOCOLS, fallback.questionProtocol),
     resumeFromFailed: pickBoolean(value.resumeFromFailed, fallback.resumeFromFailed),
     requiresNativeSessionId: pickBoolean(value.requiresNativeSessionId, fallback.requiresNativeSessionId),
@@ -180,6 +125,19 @@ export function usesReconnectPermissionSwitch(capabilities: RuntimeCapabilities)
 
 export function usesLaunchOnlyPermissionSwitch(capabilities: RuntimeCapabilities): boolean {
   return capabilities.permissionSwitch === "launch_only";
+}
+
+// Provider-specific persisted presets are independent of when modes can change.
+export function usesDshPermissionPreset(capabilities: RuntimeCapabilities): boolean {
+  return capabilities.permissionPreset === "dsh";
+}
+
+export function usesAntigravityPermissionPreset(capabilities: RuntimeCapabilities): boolean {
+  return capabilities.permissionPreset === "antigravity";
+}
+
+export function supportsAgentDefaultPermissionMode(capabilities: RuntimeCapabilities): boolean {
+  return usesDshPermissionPreset(capabilities) || usesAntigravityPermissionPreset(capabilities);
 }
 
 export function usesNativeBlockingQuestions(capabilities: RuntimeCapabilities): boolean {

@@ -168,6 +168,43 @@ test("model search accepts punctuation variants, multi-field queries and full-wi
   assert.equal(matchesModel("codex 6.2", "gpt-6.3-astra", "Codex"), false);
 });
 
+test("Claude runtime models join the unified catalog, search, and seeded favorites", () => {
+  const claude = {
+    kind: "claude",
+    name: "Claude Code",
+    available: true,
+    loggedIn: true,
+    adapterReady: true,
+    path: "/opt/homebrew/bin/claude-agent-acp",
+    version: "1.0",
+    detail: "",
+    capabilities: { streaming: true, approvals: true, interrupt: true, resume: true, plan: false, mcp: true, images: false },
+    models: [
+      { id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", description: "", isDefault: true, efforts: ["low", "medium", "high"], defaultEffort: "medium", codexFast: false },
+    ],
+  };
+  const models = resolveRuntimeModels([claude], "claude");
+  assert.equal(models.length, 1);
+  assert.equal(models[0].runtime, "claude");
+  assert.equal(models[0].runtimeName, "Claude Code");
+  assert.deepEqual(searchModelChoices(models, "Claude Code sonnet"), models);
+
+  const store = new Map();
+  const storage = {
+    getItem: (key) => store.get(key) ?? null,
+    setItem: (key, value) => store.set(key, value),
+  };
+  assert.deepEqual(loadFavoriteModels(models, storage), [
+    { runtime: "claude", modelId: "claude-sonnet-4-5" },
+  ]);
+
+  const work = { ...sampleRuntimes[0], models: [{ ...sampleRuntimes[0].models[0], id: "internal" }] };
+  const accounts = [{ id: "work", runtime: work }];
+  const scoped = runtimesForAccount([sampleRuntimes[0], claude, sampleRuntimes[1]], accounts, "work");
+  assert.ok(scoped.some((entry) => entry.kind === "claude"));
+  assert.equal(scoped.some((entry) => entry.kind === "antigravity"), true);
+});
+
 test("an account uses only its own Codex models and keeps other runtimes available", () => {
   const work = { ...sampleRuntimes[0], models: [{ ...sampleRuntimes[0].models[0], id: "internal" }] };
   const accounts = [{ id: "work", runtime: work }];

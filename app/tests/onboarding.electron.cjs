@@ -12,6 +12,7 @@ app.on("window-all-closed", () => {});
 const runtimeMeta = {
   codex: { name: "Codex", model: "gpt-5-codex" },
   antigravity: { name: "Antigravity", model: "gemini-pro" },
+  claude: { name: "Claude Code", model: "sonnet" },
   dsh: { name: "DSH", model: "deepseek-v4.1-flash" },
 };
 
@@ -149,8 +150,8 @@ function baseSnapshot(onboarded, runtimes) {
 
 function installFixture(scenario) {
   const snapshot = scenario === "main"
-    ? baseSnapshot(true, ["codex", "antigravity", "dsh"].map((kind) => runtimeInfo(kind, true)))
-    : baseSnapshot(false, ["codex", "antigravity", "dsh"].map((kind) => runtimeInfo(kind, false)));
+    ? baseSnapshot(true, ["codex", "antigravity", "dsh", "claude"].map((kind) => runtimeInfo(kind, true)))
+    : baseSnapshot(false, ["codex", "antigravity", "dsh", "claude"].map((kind) => runtimeInfo(kind, false)));
   if (scenario !== "main") {
     snapshot.settings.runtimeEnv = { codex: { NO_PROXY: "localhost" } };
   }
@@ -335,7 +336,7 @@ async function run() {
     const initialText = await page(onboarding, () => document.body.innerText);
     assert.equal(initialText.includes("Fake"), false, initialText);
     const initialOptions = await runtimeOptions(onboarding);
-    assert.deepEqual(initialOptions.map((option) => option.value), ["codex", "antigravity", "dsh"]);
+    assert.deepEqual(initialOptions.map((option) => option.value), ["codex", "antigravity", "dsh", "claude"]);
     assert.equal(initialOptions.every((option) => !option.disabled), true, JSON.stringify(initialOptions));
     assert.equal(initialOptions.every((option) => option.text.includes("未安装")), true, JSON.stringify(initialOptions));
     await find(onboarding, ".onboarding-runtime-header .ghost-button", "重新检测");
@@ -359,6 +360,10 @@ async function run() {
     await selectRuntime(onboarding, "antigravity");
     await find(onboarding, ".onboarding-setup-card", "Antigravity CLI");
     assert.equal((await page(onboarding, () => document.body.innerText)).includes("npm i -g @openai/codex"), false);
+    await selectRuntime(onboarding, "claude");
+    await find(onboarding, ".onboarding-setup-card", "@agentclientprotocol/claude-agent-acp");
+    await find(onboarding, ".onboarding-setup-card", "Claude Code API");
+    assert.equal(await page(onboarding, () => document.querySelector(".onboarding-foot .primary-button").disabled), true);
     await selectRuntime(onboarding, "dsh");
     await find(onboarding, ".onboarding-setup-card", "dsh CLI");
     await selectRuntime(onboarding, "codex");
@@ -518,7 +523,7 @@ async function run() {
     await find(main, ".settings-heading h1", "运行时与账号");
     const runtimeList = await page(main, () => document.querySelector(".settings-entity-list")?.innerText ?? "");
     assert.equal(runtimeList.includes("Fake"), false, runtimeList);
-    for (const label of ["Codex", "Antigravity", "DSH"]) {
+    for (const label of ["Codex", "Antigravity", "DSH", "Claude Code"]) {
       assert.ok(runtimeList.includes(label), runtimeList);
     }
 
@@ -535,7 +540,7 @@ async function run() {
       })) : null;
     });
     assert.ok(agentRuntimes, "missing Agent runtime select");
-    assert.deepEqual(agentRuntimes.map((option) => option.value), ["codex", "antigravity", "dsh"]);
+    assert.deepEqual(agentRuntimes.map((option) => option.value), ["codex", "antigravity", "dsh", "claude"]);
     assert.equal(agentRuntimes.some((option) => option.value === "fake" || option.text.includes("Fake")), false);
     main.destroy();
 

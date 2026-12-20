@@ -5,6 +5,7 @@ import { formatEffortLabel, runtimeLabel, runtimeStatusLabel } from "../lib/form
 import { t } from "../lib/i18n";
 import type { Bootstrap, RuntimeInfo, RuntimeKind, UpdateSettingsParams } from "../protocol";
 import { runtimeCapabilities, supportsAccountIsolation, usesNativeTurnOptions } from "../lib/runtimeCapabilities";
+import { RUNTIME_ORDER } from "../lib/runtimeRegistry";
 import { useApp } from "../state";
 import { RuntimeIcon } from "./RuntimeIcon";
 import { matchesModel } from "../lib/model-favorites";
@@ -12,8 +13,6 @@ import { CodexAccountSelect } from "./CodexAccounts";
 import { RefreshCodexButton } from "./ModelControls";
 import { SearchField } from "./SearchField";
 import { SettingsDisclosure, SettingsEntityPanel, SettingsPage, SettingsStatus } from "./SettingsPage";
-
-const RUNTIME_ORDER: readonly RuntimeKind[] = ["codex", "antigravity", "dsh", "fake"];
 
 const RESERVED_ENV_KEYS = new Set([
   "AGENTA_RUNTIME_BINARY",
@@ -309,7 +308,7 @@ export function RuntimesView() {
   const offline = connection !== "online";
 
   const auth = useRuntimeAuth();
-  const signingIn = authBusy(auth.codex) || authBusy(auth.antigravity);
+  const signingIn = Object.values(auth).some(authBusy);
 
   async function removeAccount() {
     if (!account || linked || removing || !window.confirm(t("移除「{0}」？原目录和登录状态会保留。", account.name))) return;

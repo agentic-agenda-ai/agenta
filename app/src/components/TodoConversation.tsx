@@ -50,7 +50,10 @@ import { useApp } from "../state";
 import {
   runtimeCapabilities,
   usesAcpConfigOptions,
+  usesAntigravityPermissionPreset,
+  usesDshPermissionPreset,
   usesNativeTurnOptions,
+  usesReconnectPermissionSwitch,
 } from "../lib/runtimeCapabilities";
 import { readUndeliveredQuestionAnswers } from "../lib/undeliveredAnswers";
 import { isInteractionResolved } from "../lib/interactions";
@@ -64,7 +67,8 @@ import { ComposerAgentPicker, ComposerModelPicker } from "./ComposerModelPicker"
 import { RuntimeIcon } from "./RuntimeIcon";
 import { activeTurnPermissionPreset, codexPermissionLabels, isCodexPermissionPreset, reasoningName, useCodexComposer } from "./useCodexComposer";
 import { readChoicePreferences, removeChoicePreferences, useAcpConversation, writeChoicePreferences } from "./useAcpConversation";
-import { configuredEffort, decodeModelIdentity, formatModelTitle, normalizeEffort, pickEffortForModel, resolveRuntimeModels, RUNTIME_ORDER, runtimesForAccount } from "../lib/model-favorites";
+import { configuredEffort, decodeModelIdentity, formatModelTitle, normalizeEffort, pickEffortForModel, resolveRuntimeModels, runtimesForAccount } from "../lib/model-favorites";
+import { RUNTIME_ORDER } from "../lib/runtimeRegistry";
 import { ConversationPrompt, type ComposerKeyDownEvent, type ConversationPromptHandle } from "./ConversationPrompt";
 import { inlineComposerTrigger, insertSkill } from "../lib/skillMentions";
 import { useConversationSkills } from "./useConversationSkills";
@@ -741,6 +745,9 @@ function SessionComposer(props: ConversationComposerProps) {
   );
   const nativeTurnOptions = usesNativeTurnOptions(capabilities);
   const acp = usesAcpConfigOptions(capabilities);
+  const antigravityPreset = usesAntigravityPermissionPreset(capabilities);
+  const dshPreset = usesDshPermissionPreset(capabilities);
+  const reconnectSwitch = usesReconnectPermissionSwitch(capabilities);
   const sendFailure = useSendFailure(draftKey);
   const { latestFailure, deliveredSeq } = useMemo(() => latestSendOutcome(events), [events]);
   const localFailure = sendFailure.localFailure && sendFailure.localFailure.afterSeq >= deliveredSeq
@@ -1222,9 +1229,9 @@ function SessionComposer(props: ConversationComposerProps) {
       ? nativeModeDescription(choice, { existingSession: Boolean(session) })
       : choice.description ? t(choice.description) : undefined;
   const hasAcpModePermission = Boolean(!nativeTurnOptions && acpMode && (
-    acpMode.id === DSH_LAUNCH_PERMISSION ||
+    (dshPreset && acpMode.id === DSH_LAUNCH_PERMISSION) ||
     acpMode.choices.length > 1 ||
-    acpMode.choices.some((choice) => choice.value === NATIVE_FULL_ACCESS)
+    (antigravityPreset && acpMode.choices.some((choice) => choice.value === NATIVE_FULL_ACCESS))
   ));
   const acpPermissionMode = hasAcpModePermission ? acpMode : undefined;
   const rawBasePermissionValue = hasCodexNativePermissions
@@ -1245,7 +1252,7 @@ function SessionComposer(props: ConversationComposerProps) {
     ? activeTurnPermission.kind === "preset" ? activeTurnPermission.preset : "default"
     : basePermissionValue;
   const acpReconnectBlockedReason = acpSetup.reconnectBlockedReason;
-  const acpReconnectBlocked = (choiceValue: string) => Boolean(acpReconnectBlockedReason)
+  const acpReconnectBlocked = (choiceValue: string) => reconnectSwitch && Boolean(acpReconnectBlockedReason)
     && (choiceValue === NATIVE_FULL_ACCESS) !== (activePermissionValue === NATIVE_FULL_ACCESS);
   const acpNativeChoiceDisabledReason = (
     option: { id: string; category: string; currentValue?: string; locked?: boolean; lockedReason?: string },
@@ -1253,9 +1260,12 @@ function SessionComposer(props: ConversationComposerProps) {
   ) => {
     if (option.category !== "mode") return undefined;
     const active = selectOptionValue(option.id, option.currentValue);
-    if (option.locked) return option.lockedReason ?? dshLaunchPermissionLockedReason(Boolean(active));
-    const restricted = !acpModeAllowedByPermissions(choice.value, effectivePermissionLimits);
-    const strictRestriction = option.id === DSH_LAUNCH_PERMISSION;
+    if (option.locked) {
+      return option.lockedReason
+        ?? (dshPreset ? dshLaunchPermissionLockedReason(Boolean(active)) : t("如需更改权限，请新建会话。"));
+    }
+    const restricted = !acpModeAllowedByPermissions(choice.value, effectivePermissionLimits, effectiveRuntime);
+    const strictRestriction = dshPreset && option.id === DSH_LAUNCH_PERMISSION;
     return [
       acpReconnectBlocked(choice.value) ? acpReconnectBlockedReason : "",
       restricted && (active !== choice.value || strictRestriction) ? t("受 Agent 或小组权限限制。") : "",
@@ -1282,10 +1292,11 @@ function SessionComposer(props: ConversationComposerProps) {
       : acpPermissionMode
         ? acpPermissionMode.choices.map((choice) => {
             const locked = Boolean(acpPermissionMode.locked);
-            const restricted = !acpModeAllowedByPermissions(choice.value, effectivePermissionLimits);
+            const restricted = !acpModeAllowedByPermissions(choice.value, effectivePermissionLimits, effectiveRuntime);
             const reconnectBlocked = !locked && acpReconnectBlocked(choice.value);
+            const strictRestriction = dshPreset && acpPermissionMode.id === DSH_LAUNCH_PERMISSION;
             const restrictedBlocked = restricted
-              && (choice.value !== activePermissionValue || acpPermissionMode.id === DSH_LAUNCH_PERMISSION);
+              && (choice.value !== activePermissionValue || strictRestriction);
             const disabled = locked || Boolean(choice.disabled)
               || reconnectBlocked
               || restrictedBlocked;
@@ -1328,8 +1339,9 @@ function SessionComposer(props: ConversationComposerProps) {
     ? (() => {
         if (acpPermissionMode.locked) {
           return acpPermissionMode.lockedReason
-            ?? dshLaunchPermissionLockedReason(Boolean(rawBasePermissionValue));
+            ?? (dshPreset ? dshLaunchPermissionLockedReason(Boolean(rawBasePermissionValue)) : t("如需更改权限，请新建会话。"));
         }
+        if (!antigravityPreset || !reconnectSwitch) return undefined;
         const choices = acpPermissionMode.choices;
         if (!choices.some((choice) => choice.value === NATIVE_FULL_ACCESS)) return undefined;
         if (!session) return t("进入会话后可在空闲时切换。");
@@ -1571,13 +1583,14 @@ function SessionComposer(props: ConversationComposerProps) {
       const active = chosenOption ? selectOptionValue(chosenOption.id, chosenOption.currentValue) : undefined;
       const locked = Boolean(chosenOption?.locked);
       const restricted = Boolean(chosenOption?.category === "mode"
-        && (active !== choice.value || chosenOption.id === DSH_LAUNCH_PERMISSION)
-        && !acpModeAllowedByPermissions(choice.value, effectivePermissionLimits));
+        && (active !== choice.value || (dshPreset && chosenOption.id === DSH_LAUNCH_PERMISSION))
+        && !acpModeAllowedByPermissions(choice.value, effectivePermissionLimits, effectiveRuntime));
       const reconnectBlocked = Boolean(!locked && chosenOption?.category === "mode" && acpReconnectBlocked(choice.value));
       const disabled = locked || Boolean(choice.disabled) || restricted || reconnectBlocked;
       const description = chosenOption ? nativeChoiceDescription(chosenOption, choice) : undefined;
       const disabledReason = locked
-        ? chosenOption?.lockedReason ?? dshLaunchPermissionLockedReason(Boolean(active))
+        ? chosenOption?.lockedReason
+          ?? (dshPreset ? dshLaunchPermissionLockedReason(Boolean(active)) : t("如需更改权限，请新建会话。"))
         : chosenOption ? acpNativeChoiceDisabledReason(chosenOption, choice) : undefined;
       return {
         id: choice.value, title: chosenOption ? nativeChoiceLabel(chosenOption, choice) : t(choice.name),
