@@ -3554,7 +3554,7 @@ pub struct ListTodoArtifactsParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct ConversationArtifact {
-    /// Opaque identity of a verified file, shared across sessions with the same root.
+    // Opaque identity of a verified file, shared across sessions with the same root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub canonical_id: Option<String>,
