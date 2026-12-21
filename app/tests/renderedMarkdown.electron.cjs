@@ -87,6 +87,27 @@ async function run() {
       assert.deepEqual(requests, []);
     });
 
+    await check("TeX fractions render during streaming and on replay, including CJK labels", async () => {
+      const formulas = [
+        "TPOT \\approx \\frac{T_{step}}{平均接受长度}",
+        "2.052 \\approx \\frac{7.64}{3.723}",
+      ];
+      const source = lines("目前 C1 大致满足：", "", "\\[", formulas[0], "\\]", "",
+        "以最新业务结果折算：", "", "\\[", formulas[1], "\\]", "", "行内 \\(a_b + c_d\\)");
+      await render(source.slice(0, source.lastIndexOf("\\]")), { streaming: true });
+      assert.equal(await page(() => document.querySelectorAll(".katex-display").length), 1);
+      for (const streaming of [true, false]) {
+        await render(source, { streaming });
+        assert.deepEqual(await page(() => [...document.querySelectorAll(".katex-display annotation")]
+          .map(el => el.textContent)), formulas);
+        assert.equal(await page(() => document.querySelectorAll(".katex").length), 3);
+        assert.equal(await page(() => document.querySelectorAll(".katex-error").length), 0);
+        assert.equal(await page(() => [...document.querySelectorAll(".katex-display .mfrac")]
+          .filter(el => el.getBoundingClientRect().height > 0).length), 2);
+        assert.match(await text(".katex-display .katex-html"), /平均接受长度/);
+      }
+    });
+
     await check("fragments target the right Unicode or duplicate heading in the current message", async () => {
       const source = lines("# 概要", "", "# 概要", "", "[Jump](#%E6%A6%82%E8%A6%81-1) · [Missing](#missing)");
       await render(source, { second: source });

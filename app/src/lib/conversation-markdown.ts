@@ -17,6 +17,8 @@ import remarkParse from "remark-parse";
 
 declare module "micromark-util-types" {
   interface TokenTypeMap {
+    texMath: "texMath";
+    texMathChunk: "texMathChunk";
     literalAutolink: "literalAutolink";
     literalAutolinkHttp: "literalAutolinkHttp";
     literalAutolinkWww: "literalAutolinkWww";
@@ -209,6 +211,83 @@ function stripGfmAutolinkTransforms(
   }
 }
 
+// Recognize TeX delimiters before CommonMark consumes the backslash as an
+// escape. Tokenizing in text context keeps code, link targets and offsets intact.
+const texMath: Construct = {
+  name: "texMath",
+  tokenize(effects, ok, nok) {
+    const slash = 92, backtick = 96;
+    const leftParen = 40, rightParen = 41, leftBracket = 91, rightBracket = 93;
+    let closer: number;
+    let content = false;
+    return start;
+
+    function start(code: Code) {
+      effects.enter("texMath");
+      effects.enter("texMathChunk");
+      effects.consume(code);
+      return open;
+    }
+
+    function open(code: Code) {
+      if (code !== leftParen && code !== leftBracket) return nok(code); // \( or \[
+      closer = code === leftParen ? rightParen : rightBracket;
+      effects.consume(code);
+      return body;
+    }
+
+    function body(code: Code): State | undefined {
+      if (code === null || code === backtick) return nok(code);
+      // Micromark joins paragraph chunks using one leaf token per line break
+      // (CR, LF or CRLF). The TeX value comes from the original slice.
+      if (code >= -5 && code <= -3) {
+        effects.consume(code);
+        effects.exit("texMathChunk");
+        effects.enter("texMathChunk");
+        return body;
+      }
+      effects.consume(code);
+      if (code === slash) return escaped;
+      if (code > 32) content = true;
+      return body;
+    }
+
+    function escaped(code: Code): State | undefined {
+      // An unmatched opener must not swallow the next expression.
+      if (code === null || code === leftParen || code === leftBracket) return nok(code);
+      if (code < 0) return body(code);
+      if (code === closer && !content) return nok(code);
+      effects.consume(code);
+      if (code === closer) {
+        effects.exit("texMathChunk");
+        effects.exit("texMath");
+        return ok;
+      }
+      content = true;
+      return body;
+    }
+  },
+};
+
+const texMathNodes: FromMarkdownExtension = {
+  enter: {
+    texMath(token) {
+      const raw = this.sliceSerialize(token);
+      const value = raw.slice(2, -2).trim();
+      const style = raw[1] === "[" ? "math-display" : "math-inline";
+      this.enter({
+        type: "inlineMath", value,
+        data: {
+          hName: "code",
+          hProperties: { className: ["language-math", style] },
+          hChildren: [{ type: "text", value }],
+        },
+      }, token);
+    },
+  },
+  exit: { texMath(token) { this.exit(token); } },
+};
+
 function remarkAgenta(this: Processor): void {
   const data = this.data();
   const micromarkExtensions = data.micromarkExtensions || (data.micromarkExtensions = []);
@@ -237,10 +316,12 @@ function remarkAgenta(this: Processor): void {
       102: protocolAutolink,
       104: protocolAutolink,
       87: wwwAutolink,
+      92: texMath,
       119: wwwAutolink,
     },
   };
   micromarkExtensions.push(extension);
+  fromMarkdownExtensions.push(texMathNodes);
 }
 
 function buildLineStarts(source: string): number[] {
