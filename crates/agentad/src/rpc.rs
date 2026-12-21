@@ -4358,25 +4358,13 @@ async fn runtime_recovery_context_with_memories(
     } else {
         None
     };
-    let permission_mode = if session.runtime.capabilities().native_turn_options() {
-        if let Some(mode) = session
-            .codex_options
-            .as_ref()
-            .and_then(|options| options.permission_mode.clone().or_else(|| {
-                options.permission_preset.map(|preset| preset.approval_policy().into())
-            }))
-        {
-            Some(mode)
-        } else {
-            state
-                .store
-                .latest_codex_permission_mode(&session.id)
-                .await
-                .map_err(internal)?
-        }
-    } else {
-        None
-    };
+    // Only saved selections are instructions. A reported policy can belong to
+    // the provider's config or even to a different runtime before a handoff.
+    let permission_mode = session.codex_options.as_ref()
+        .filter(|_| session.runtime.capabilities().native_turn_options())
+        .and_then(|options| options.permission_mode.clone().or_else(|| {
+            options.permission_preset.map(|preset| preset.approval_policy().into())
+        }));
     let cwd = session.worktree_path.clone().unwrap_or_else(|| {
         state
             .home

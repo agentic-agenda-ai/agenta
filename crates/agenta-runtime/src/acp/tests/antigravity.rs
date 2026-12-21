@@ -980,8 +980,13 @@ async fn resumed_session_keeps_mcp_reports_effective_mode_and_forwards_approvals
 
 #[tokio::test]
 async fn waking_with_an_unconfirmed_downgrade_never_becomes_ready() -> Result<()> {
-    for modes in [json!(["full-access", "plan"]), json!(["full-access"])] {
-        let ctx = reconnect_context("plan");
+    for (id, modes) in [
+        ("mode", json!(["full-access", "plan"])),
+        ("mode", json!(["full-access"])),
+        ("tool-mode", json!(["full-access", "plan"])),
+    ] {
+        let mut ctx = reconnect_context("plan");
+        ctx.acp_options[0].config_id = id.into();
         let launch = startup_provider(json!({
             "mode": "full-access", "modes": modes, "reject_modes": ["plan"],
             "require_resume": true,

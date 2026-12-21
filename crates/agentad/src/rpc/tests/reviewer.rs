@@ -540,6 +540,13 @@ async fn saved_legacy_permission_survives_composer_updates_and_a_failed_cold_sen
     state.runtime_manager.stop(&previous.id).await.unwrap();
     previous.status = SessionStatus::Interrupted;
     previous.native_session_id = Some("original-thread".into());
+    previous.codex_options = None;
+    state.store.save_session(&previous).await.unwrap();
+    for reported in ["untrusted", "never"] {
+        append_composer(&state, &previous.id, json!({"permissionMode": reported})).await;
+        let recovery = runtime_recovery_context(&state, &previous).await.unwrap();
+        assert_eq!(recovery.permission_mode, None, "provider default {reported}");
+    }
     let mut starting = previous.clone();
     starting.status = SessionStatus::Starting;
     state.store.save_session(&starting).await.unwrap();

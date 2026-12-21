@@ -3126,6 +3126,14 @@ async fn configure_session(
     }
     for selection in &ctx.acp_options {
         let mode = is_mode_selection(client, selection);
+        // Persisted ACP selections predate category metadata. If a selector
+        // disappeared, we cannot assume it was harmless (e.g. tool-mode).
+        if ctx.resume_session_id.is_some() && !mode
+            && client.composer.selector(&selection.config_id).is_none()
+            && !matches!(selection.config_id.as_str(), "model" | "effort" | "thought_level" | "reasoning_effort")
+        {
+            anyhow::bail!("运行时未提供已保存的配置 {}，无法确认权限模式，消息尚未发送", selection.config_id);
+        }
         let result = if mode {
             let dialect = client.dialect.clone();
             dialect

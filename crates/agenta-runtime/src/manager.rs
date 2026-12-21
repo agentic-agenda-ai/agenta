@@ -2874,7 +2874,7 @@ done
                 "mode-mismatch",
                 Some("accept-edits"),
                 "accept-edits",
-                &["权限回退", "目标权限模式"],
+                &["运行时未确认所选权限模式"],
             ),
             (
                 "success",
@@ -2886,7 +2886,7 @@ done
                 "fallback",
                 Some("full-access"),
                 "default",
-                &["权限回退"],
+                &["权限回退", "运行时未确认所选权限模式"],
             ),
             (
                 "pending-approval",
