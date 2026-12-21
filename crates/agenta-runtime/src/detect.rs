@@ -324,14 +324,15 @@ pub async fn detect_codex(
         command.kill_on_drop(true);
         command
     };
+    let mut initialized = false;
     let (version, logged_in, result) = tokio::join!(
         probe_version(command()),
         check_codex_login(command()),
-        query_codex_models(command()),
+        query_codex_models(command(), &mut initialized),
     );
     // A cached catalog cannot prove a broken launcher is usable. Preserve
     // compatibility with wrappers implementing app-server but not --version.
-    let available = version.is_ok() || result.is_ok();
+    let available = version.is_ok() || initialized;
     let mut detail = if logged_in {
         "已登录，支持流式输出、审批和打断。".to_string()
     } else {
@@ -367,15 +368,20 @@ pub async fn detect_codex(
             }
         }
     };
-    if let Err(error) = &version {
-        if !available {
+    if !initialized {
+        if let Err(error) = &version {
             detail = crate::runtime_env::redact_diagnostic(
                 &format!("Codex CLI 检测失败：{error}"),
                 configured,
                 &RuntimeSettings::default(),
             );
-            diagnostic_error = Some(detail.clone());
+        } else {
+            detail = format!(
+                "Codex app-server 初始化失败：{}",
+                diagnostic_error.as_deref().unwrap_or_default()
+            );
         }
+        diagnostic_error = Some(detail.clone());
     }
     RuntimeInfo {
         enabled: true,
@@ -391,7 +397,7 @@ pub async fn detect_codex(
         available,
         logged_in,
         auth_status: None,
-        adapter_ready: available,
+        adapter_ready: initialized,
         path: Some(path.to_string_lossy().to_string()),
         version: version.ok(),
         detail: append_proxy_detail(detail, &resolved),
@@ -421,7 +427,10 @@ async fn check_codex_login(mut command: Command) -> bool {
     matches!(output, Ok(Ok(output)) if output.status.success())
 }
 
-async fn query_codex_models(mut command: Command) -> Result<(Vec<ModelInfo>, Option<String>)> {
+async fn query_codex_models(
+    mut command: Command,
+    initialized: &mut bool,
+) -> Result<(Vec<ModelInfo>, Option<String>)> {
     tokio::time::timeout(Duration::from_secs(15), async {
         let mut child = command
             .arg("app-server")
@@ -432,7 +441,7 @@ async fn query_codex_models(mut command: Command) -> Result<(Vec<ModelInfo>, Opt
             .spawn()?;
         let stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
-        let result = read_catalog(stdin, stdout).await;
+        let result = read_catalog(stdin, stdout, initialized).await;
         let _ = child.kill().await;
         result
     })
@@ -443,6 +452,7 @@ async fn query_codex_models(mut command: Command) -> Result<(Vec<ModelInfo>, Opt
 async fn read_catalog(
     mut input: impl tokio::io::AsyncWrite + Unpin,
     output: impl tokio::io::AsyncRead + Unpin,
+    initialized: &mut bool,
 ) -> Result<(Vec<ModelInfo>, Option<String>)> {
     let mut lines = BufReader::new(output).lines();
     let mut models = Vec::new();
@@ -480,6 +490,8 @@ async fn read_catalog(
         }
         let mut params = json!({"limit": 50, "includeHidden": false});
         if id == 1 {
+            // Login and model/list failures do not invalidate a successful handshake.
+            *initialized = true;
             input
                 .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n")
                 .await?;
@@ -833,7 +845,9 @@ mod tests {
         ]
         .map(|v| v.to_string())
         .join("\n");
-        let (models, label) = read_catalog(Vec::new(), replies.as_bytes()).await.unwrap();
+        let (models, label) = read_catalog(Vec::new(), replies.as_bytes(), &mut false)
+            .await
+            .unwrap();
         assert_eq!(models[0].id, "latest");
         assert_eq!(label.as_deref(), Some("user@example.test"));
     }
@@ -847,7 +861,9 @@ mod tests {
             json!({"id":3,"result":{"data":[{"model":"first"},{"id":"latest","supportedReasoningEfforts":[{"reasoningEffort":"ultra"}],"serviceTiers":[{"id":"priority"}]}]}}),
         ].map(|v| v.to_string()).join("\n");
         let mut sent = vec![];
-        let (models, _) = read_catalog(&mut sent, replies.as_bytes()).await.unwrap();
+        let (models, _) = read_catalog(&mut sent, replies.as_bytes(), &mut false)
+            .await
+            .unwrap();
         assert_eq!(models.len(), 2);
         assert!(models[0].is_default);
         assert_eq!(models[1].id, "latest");
@@ -873,12 +889,17 @@ mod tests {
             vec![init.clone(), page(2)],
             vec![init, json!({"id":2,"result":{"data":[]}})],
         ] {
+            let expected_handshake = messages[0].get("result").is_some();
+            let mut ready = false;
             let replies = messages
                 .into_iter()
                 .map(|v| v.to_string())
                 .collect::<Vec<_>>()
                 .join("\n");
-            assert!(read_catalog(Vec::new(), replies.as_bytes()).await.is_err());
+            assert!(read_catalog(Vec::new(), replies.as_bytes(), &mut ready)
+                .await
+                .is_err());
+            assert_eq!(ready, expected_handshake);
         }
     }
 

@@ -289,6 +289,13 @@ if [ ! -d "${0%/bin/codex.js}/node_modules/@openai/codex-darwin-arm64" ] && [ "$
   echo 'Error: Missing optional dependency @openai/codex-darwin-arm64. Reinstall Codex' >&2
   exit 1
 fi
+if [ "$1" = app-server ]; then
+  [ MODE != handshake ] || exit 1
+  read -r init
+  echo '{"id":1,"result":{}}'
+  # A failed model list after a successful handshake is not a bad install.
+  exit 0
+fi
 echo codex-cli 0.179.0
 CLI
 /bin/chmod +x "$pkg/bin/codex.js"
@@ -347,6 +354,7 @@ async fn runtime_update_keeps_previous_cli_on_path_download_version_and_activati
         ("offline", "补装"),
         ("wrong", "0.178.0"),
         ("rollback", "已恢复"),
+        ("handshake", "app-server 初始化失败"),
     ] {
         let app = codex_install_fixture(mode, false).await;
         let mut rx = app.broadcast_tx.subscribe();
