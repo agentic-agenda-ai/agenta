@@ -603,8 +603,8 @@ pub(crate) async fn recall(state: &AppState, params: RecallParams) -> Result<Vec
 }
 
 /// Read one memory by id only when it belongs to a scope this session can see.
-/// The lookup uses `memory::list` so external edits to the Markdown source are
-/// observed without restarting the daemon.
+/// `memory::get` reads the Markdown source through the disk cache, so external
+/// edits are observed without restarting the daemon.
 pub(crate) async fn read_memory(
     state: &AppState,
     params: ReadMemoryParams,
@@ -614,17 +614,19 @@ pub(crate) async fn read_memory(
     if id.is_empty() {
         return Err(invalid_params("记忆 ID 不能为空"));
     }
+    let Some(memory) = memory::get(&state.store, id).await.map_err(internal)? else {
+        return Err(not_found("记忆不存在"));
+    };
     let inherit_global = inherit_global_memory(state, &scope).await?;
-    for (memory_scope, scope_id) in allowed_memory_scopes(state, &scope, inherit_global).await? {
-        let memories = memory::list(&state.store, memory_scope, &scope_id)
-            .await
-            .map_err(internal)?;
-        if let Some(memory) = memories.into_iter().find(|memory| memory.id == id) {
-            return Ok(memory);
-        }
+    let allowed = allowed_memory_scopes(state, &scope, inherit_global).await?;
+    if allowed.iter().any(|(candidate_scope, scope_id)| {
+        *candidate_scope == memory.scope && scope_id == &memory.scope_id
+    }) {
+        Ok(memory)
+    } else {
+        // Do not reveal whether an id exists outside this session's scopes.
+        Err(not_found("记忆不存在"))
     }
-    // Do not reveal whether an id exists outside this session's scopes.
-    Err(not_found("记忆不存在"))
 }
 
 pub(crate) async fn update_memory(
