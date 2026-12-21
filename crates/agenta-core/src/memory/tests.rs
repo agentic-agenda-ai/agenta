@@ -1449,9 +1449,9 @@ async fn case_alias_update_is_in_place_without_data_loss() {
     std::fs::write(&probe, "x").unwrap();
     let case_insensitive = std::fs::metadata(dir.join("caseprobe.tmp")).is_ok();
     let _ = std::fs::remove_file(&probe);
+    let name = path.file_name().unwrap().to_string_lossy();
+    let upper = dir.join(format!("F{}", &name[1..]));
     if case_insensitive {
-        let name = path.file_name().unwrap().to_string_lossy().to_string();
-        let upper = dir.join(format!("F{}", &name[1..]));
         std::fs::rename(&path, &upper).unwrap();
         let updated = update(
             &store,
@@ -1475,62 +1475,28 @@ async fn case_alias_update_is_in_place_without_data_loss() {
             .contains("新内容"));
         let found = get(&store, &memory.id).await.unwrap().expect("memory");
         assert_eq!(found.content, "新内容");
-        let hidden = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with('.'))
-            .count();
-        assert_eq!(hidden, 0);
     } else {
-        // Simulate a case-insensitive alias on a case-sensitive filesystem:
-        // two directory entries for one inode must still be an in-place update.
-        let alias_dir = home.join("alias");
-        std::fs::create_dir_all(&alias_dir).unwrap();
-        let old_path = alias_dir.join("Foo--abcd1234.md");
-        let target_path = alias_dir.join("foo--abcd1234.md");
-        let old_text = "---\nid: alias-id\ntitle: Foo\nmode: on_demand\ncreatedAt: \"2026-01-01T00:00:00Z\"\nupdatedAt: \"2026-01-01T00:00:00Z\"\n---\n\n旧内容\n";
-        std::fs::write(&old_path, old_text).unwrap();
-        std::fs::hard_link(&old_path, &target_path).unwrap();
-        assert!(super::disk::same_file_identity(&old_path, &target_path).await);
-        let alias_memory = Memory {
-            id: "alias-id".into(),
-            scope: MemoryScope::Global,
-            scope_id: GLOBAL_SCOPE_ID.into(),
-            title: "Foo".into(),
-            mode: MemoryMode::OnDemand,
-            file_path: String::new(),
+        // Exercise the same inode check using the real file name and frontmatter.
+        // On Linux these are distinct directory entries even after atomic replacement.
+        std::fs::hard_link(&path, &upper).unwrap();
+        assert!(super::disk::same_file_identity(&upper, &path).await);
+        let next = Memory {
             content: "新内容".into(),
-            source_session_id: None,
-            created_at: t0,
             updated_at: t0 + Duration::minutes(1),
+            ..memory
         };
-        let (saved, pending) =
-            super::disk::relocate_memory_unlocked(&store, alias_memory, &old_path, &alias_dir)
-                .await
-                .unwrap();
+        let (saved, pending) = super::disk::relocate_memory_unlocked(&store, next, &upper, &dir)
+            .await
+            .unwrap();
         assert!(pending.is_none(), "same inode must update in place");
         assert_eq!(saved.content, "新内容");
-        assert_eq!(
-            saved.file_path,
-            target_path
-                .canonicalize()
-                .unwrap()
-                .to_string_lossy()
-                .to_string()
-        );
-        assert!(std::fs::read_to_string(&target_path)
-            .unwrap()
-            .contains("新内容"));
-        assert!(old_path.is_file());
-        assert!(std::fs::read_to_string(&old_path)
-            .unwrap()
-            .contains("旧内容"));
-        let hidden = std::fs::read_dir(&alias_dir)
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with('.'))
-            .count();
-        assert_eq!(hidden, 0);
+        assert_eq!(PathBuf::from(saved.file_path), path);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("新内容"));
+        assert!(std::fs::read_to_string(&upper).unwrap().contains("旧内容"));
     }
+    assert!(!std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .any(|entry| entry.file_name().to_string_lossy().starts_with('.')));
     cleanup(&store, home).await;
 }
