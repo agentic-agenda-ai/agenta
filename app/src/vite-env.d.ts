@@ -60,7 +60,7 @@ interface AgentaBridge {
   listSessionFiles(sessionId: string, directory: string): Promise<Array<{ name: string; directory: boolean }>>;
   openSessionFile(sessionId: string, target: string): Promise<void>;
   openWorkspaceFile?(workspaceId: string, target: string): Promise<void>;
-  openSkill?(params: import("./protocol").ConversationSkillParams, action: "open" | "reveal"): Promise<void>;
+  openLocalFile?(requestedPath: string, action: "reveal" | "app" | "default" | "choose", appPath?: string): Promise<void>;
   listOpenApps?(): Promise<Array<{ id: string; name: string; path: string }>>;
   openSessionArtifact?(
     sessionId: string,

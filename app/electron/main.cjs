@@ -24,6 +24,14 @@ const english = require("../src/lib/messages.en.json");
 const captureShortcuts = require("./capture-shortcuts.json");
 const { authenticatedHealth, createEnvironment, sshTarget } = require("./ssh-environment.cjs");
 const { resolveShellEnv } = require("./shell-env.cjs");
+const {
+  actionAllowed,
+  decideLocalOpenAction,
+  resolveAllowedApp,
+  resolveChosenApp,
+  resolveLocalFileTarget,
+  requiresReveal,
+} = require("./local-file.cjs");
 
 const appRoot = path.join(__dirname, "..");
 const isDev = Boolean(process.env.AGENTA_DEV_URL);
@@ -811,11 +819,6 @@ async function resolveWorkspaceFile(workspace, requestedPath) {
   return target;
 }
 
-function requiresReveal(target, stat) {
-  return (stat.isFile() && (stat.mode & 0o111) !== 0) ||
-    /\.(app|command|workflow|pkg|dmg|webloc|inetloc|url|terminal)$/i.test(target);
-}
-
 ipcMain.handle("agenta:list-session-files", async (event, sessionId, directory) => {
   if (!fromAppWindow(event) || environment.remote) throw new Error(text("文件不可用"));
   const target = await resolveSessionFile(sessionId, directory);
@@ -825,24 +828,55 @@ ipcMain.handle("agenta:list-session-files", async (event, sessionId, directory) 
     .map((entry) => ({ name: entry.name, directory: entry.isDirectory() }));
 });
 
-ipcMain.handle("agenta:open-skill", async (event, params, action) => {
-  if (!currentEnvironmentWindow(event) || environment.remote || !["open", "reveal"].includes(action)) {
-    throw new Error(text("文件不可用"));
+ipcMain.handle("agenta:open-local-file", async (event, requestedPath, action, appPath) => {
+  const isLocalWindow = () => currentEnvironmentWindow(event) && !environment.remote;
+  if (!isLocalWindow() || !actionAllowed(action)) throw new Error(text("文件不可用"));
+  const resolved = await resolveLocalFileTarget(requestedPath, action);
+  if (!resolved || !isLocalWindow()) throw new Error(text("文件不可用"));
+  const { target, stat } = resolved;
+  let application = null;
+  if (action === "app") {
+    application = await resolveAllowedApp(appPath, openAppSearchRoots());
+    if (!isLocalWindow() || !application) throw new Error(text("文件不可用"));
   }
-  // Skill files can live outside the worktree. Resolve the name in the agent's
-  // current catalog again instead of opening a path supplied by chat content.
-  const detail = await localFileRpc("runtime.conversationSkill", params);
-  const target = await fs.promises.realpath(detail.path);
-  const stat = await fs.promises.stat(target);
-  if (!currentEnvironmentWindow(event) || environment.remote || !stat.isFile() ||
-      path.basename(target) !== "SKILL.md" || target !== detail.path) {
-    throw new Error(text("文件不可用"));
-  }
-  if (action === "reveal" || requiresReveal(target, stat)) {
+  if (decideLocalOpenAction(target, stat, action) === "reveal") {
     shell.showItemInFolder(target);
     return;
   }
-  if (await shell.openPath(target)) throw new Error(text("文件不可用"));
+  if (action === "default") {
+    if (await shell.openPath(target)) throw new Error(text("文件不可用"));
+    return;
+  }
+  if (process.platform !== "darwin") throw new Error(text("文件不可用"));
+  if (action === "choose") {
+    const window = BrowserWindow.fromWebContents(event.sender);
+    const { canceled, filePaths: [picked] } = await dialog.showOpenDialog(window, {
+      title: text("选择打开文件的应用"),
+      defaultPath: "/Applications",
+      filters: [{ name: "macOS", extensions: ["app"] }],
+      properties: ["openFile"],
+    });
+    if (canceled || !picked) return;
+    if (!isLocalWindow()) throw new Error(text("文件不可用"));
+    application = await resolveChosenApp(picked);
+    if (!application) throw new Error(text("文件不可用"));
+  }
+  // The file or window may have changed while the native chooser was open.
+  const verified = await resolveLocalFileTarget(requestedPath, action);
+  if (!isLocalWindow() || !verified || verified.target !== target ||
+      verified.stat.dev !== stat.dev || verified.stat.ino !== stat.ino) {
+    throw new Error(text("文件不可用"));
+  }
+  if (decideLocalOpenAction(verified.target, verified.stat, action) === "reveal") {
+    shell.showItemInFolder(verified.target);
+    return;
+  }
+  await new Promise((resolve, reject) => {
+    execFile("/usr/bin/open", ["-a", application, verified.target], (error) => {
+      if (error) reject(new Error(text("文件不可用")));
+      else resolve();
+    });
+  });
 });
 
 ipcMain.handle("agenta:open-workspace-file", async (event, workspaceId, requestedPath) => {

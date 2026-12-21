@@ -22,11 +22,22 @@ Object.assign(process.env, {
 delete process.env.AGENTA_DEV_URL;
 app.setPath("userData", process.env.AGENTA_USER_DATA);
 const children = [];
+const opens = [];
 const spawn = cp.spawn;
 cp.spawn = (file, args, options) => {
   const child = spawn(file, args, options);
   if (file === binary && options.env.AGENTA_HOME === home) children.push(child);
   return child;
+};
+const execFile = cp.execFile;
+cp.execFile = (file, args, options, callback) => {
+  if (file === "/usr/bin/open") {
+    opens.push(["app", args[args.indexOf("-a") + 1], args.at(-1)]);
+    const done = typeof options === "function" ? options : callback;
+    done?.(null);
+    return;
+  }
+  return execFile(file, args, options, callback);
 };
 dialog.showErrorBox = (title, message) => {
   console.error(title, message);
@@ -65,9 +76,29 @@ async function scenario() {
   const workspace = join(root, "workspace");
   const skillDir = join(workspace, ".agents", "skills", "restart-skill");
   fs.mkdirSync(skillDir, { recursive: true });
-  fs.writeFileSync(join(skillDir, "SKILL.md"), "# Fixture skill");
-  fs.writeFileSync(join(workspace, "notes.md"), "Test");
-  fs.writeFileSync(join(root, "outside.md"), "Outside workspace");
+  const skillFile = join(skillDir, "SKILL.md");
+  fs.writeFileSync(skillFile, "# Fixture skill");
+  const skillPath = fs.realpathSync(skillFile);
+  const skillDirReal = fs.realpathSync(skillDir);
+  const notesFile = join(workspace, "notes.md");
+  fs.writeFileSync(notesFile, "Test");
+  const notesPath = fs.realpathSync(notesFile);
+  const outsideFile = join(root, "outside.md");
+  fs.writeFileSync(outsideFile, "Outside workspace");
+  const outsidePath = fs.realpathSync(outsideFile);
+  const scriptFile = join(workspace, "verify_dataset.py");
+  fs.writeFileSync(scriptFile, "print('hi')\n");
+  fs.chmodSync(scriptFile, 0o755);
+  const scriptPath = fs.realpathSync(scriptFile);
+  const htmlFile = join(workspace, "interactive.html");
+  fs.writeFileSync(htmlFile, "<script>alert(1)</script>");
+  const htmlPath = fs.realpathSync(htmlFile);
+  const fixtureAppDir = join(root, "Applications", "Fixture.app");
+  fs.mkdirSync(join(fixtureAppDir, "Contents"), { recursive: true });
+  const fixtureApp = fs.realpathSync(fixtureAppDir);
+  const outsideAppDir = join(root, "Outside.app");
+  fs.mkdirSync(join(outsideAppDir, "Contents"), { recursive: true });
+  const outsideApp = fs.realpathSync(outsideAppDir);
   const { agents, workspaces } = await rpc("app.completeOnboarding", {
     runtime: "fake", model: "fake-smart", effort: "medium", agentName: "Restart fixture", workingDir: workspace,
   });
@@ -77,17 +108,39 @@ async function scenario() {
   await until("initial connection", online);
   const scope = { workspaceId: workspaces[0].id, agentId: agents[0].id };
   const skill = { ...scope, name: "restart-skill" };
-  const opens = [];
   shell.openPath = async (file) => { opens.push(["open", file]); return ""; };
   shell.showItemInFolder = (file) => { opens.push(["reveal", file]); };
-  const inspect = (params, action) => page(`window.agenta.openSkill(${JSON.stringify(params)}, ${JSON.stringify(action)})`);
+  let chooserCalls = 0;
+  dialog.showOpenDialog = async () => {
+    chooserCalls += 1;
+    return { canceled: false, filePaths: [fixtureApp] };
+  };
+  const openLocal = (target, action, appPath) => page(
+    `window.agenta.openLocalFile(${JSON.stringify(target)}, ${JSON.stringify(action)}` +
+    `${appPath === undefined ? "" : `, ${JSON.stringify(appPath)}`})`,
+  );
   const workspaceFile = (path) => page(`window.agenta.openWorkspaceFile(${JSON.stringify(scope.workspaceId)}, ${JSON.stringify(path)})`);
+  assert.equal(await page("typeof window.agenta.openSkill"), "undefined");
+  assert.equal(await page("typeof window.agenta.openLocalFile"), "function");
   assert.equal((await rpc("runtime.conversationSkill", skill)).content, "# Fixture skill");
-  await inspect(skill, "open");
+
+  await openLocal(skillPath, "default");
   await workspaceFile("notes.md");
   await assert.rejects(workspaceFile("../outside.md"));
-  await assert.rejects(inspect({ ...skill, path: "/tmp/untrusted/SKILL.md" }, "open"));
-  await assert.rejects(inspect({ ...scope, name: "../untrusted" }, "reveal"));
+  await openLocal(outsidePath, "default");
+  await assert.rejects(openLocal("notes.md", "default"));
+  await assert.rejects(openLocal(notesPath, "browser"));
+  await assert.rejects(openLocal(workspace, "default"));
+  await openLocal(skillDirReal, "reveal");
+  await openLocal(scriptPath, "default");
+  await openLocal(htmlPath, "default");
+  await openLocal(scriptPath, "app", fixtureApp);
+  await assert.rejects(openLocal(notesPath, "app", outsideApp));
+  await openLocal(notesPath, "app", fixtureApp);
+  await openLocal(notesPath, "choose");
+  await openLocal(htmlPath, "choose");
+  assert.equal(chooserCalls, 1);
+
   await page('window.fixtureDraft = "keep this text"');
   const exited = once(children[0], "exit");
   children[0].kill("SIGTERM");
@@ -98,14 +151,23 @@ async function scenario() {
   const snapshot = await rpc("app.bootstrap");
   assert.ok(snapshot.agents.some((agent) => agent.id === agents[0].id));
   assert.equal(children.length, 2);
-  await inspect(skill, "reveal");
-  const skillPath = fs.realpathSync(join(skillDir, "SKILL.md"));
+  await openLocal(skillPath, "reveal");
   fs.renameSync(skillPath, join(skillDir, "removed.md"));
-  await assert.rejects(inspect(skill, "open"));
+  await assert.rejects(openLocal(skillPath, "default"));
   assert.deepEqual(opens, [
-    ["open", skillPath], ["open", fs.realpathSync(join(workspace, "notes.md"))], ["reveal", skillPath],
+    ["open", skillPath],
+    ["open", notesPath],
+    ["open", outsidePath],
+    ["reveal", skillDirReal],
+    ["reveal", scriptPath],
+    ["reveal", htmlPath],
+    ["reveal", scriptPath],
+    ["app", fixtureApp, notesPath],
+    ["app", fixtureApp, notesPath],
+    ["reveal", htmlPath],
+    ["reveal", skillPath],
   ]);
-  console.log("CONVERSATION-FILE-AND-SKILL-IPC passed");
+  console.log("CONVERSATION-FILE-AND-LOCAL-IPC passed");
   console.log("DAEMON-RESTART-REAUTH passed");
 }
 

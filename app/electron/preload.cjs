@@ -61,13 +61,16 @@ contextBridge.exposeInMainWorld("agenta", {
   listSessionFiles: (sessionId, directory) => ipcRenderer.invoke("agenta:list-session-files", sessionId, directory),
   openSessionFile: (sessionId, target) => ipcRenderer.invoke("agenta:open-session-file", sessionId, target),
   openWorkspaceFile: (workspaceId, target) => ipcRenderer.invoke("agenta:open-workspace-file", workspaceId, target),
-  openSkill: (params, action) => ipcRenderer.invoke("agenta:open-skill", params, action),
   ...(!remoteId && {
     listOpenApps: () => ipcRenderer.invoke("agenta:list-open-apps"),
     openSessionArtifact: (sessionId, source, path, action, appPath) =>
       appPath !== undefined
         ? ipcRenderer.invoke("agenta:open-session-artifact", sessionId, source, path, action, appPath)
         : ipcRenderer.invoke("agenta:open-session-artifact", sessionId, source, path, action),
+    openLocalFile: (requestedPath, action, appPath) =>
+      appPath !== undefined
+        ? ipcRenderer.invoke("agenta:open-local-file", requestedPath, action, appPath)
+        : ipcRenderer.invoke("agenta:open-local-file", requestedPath, action),
     openPath: (target, reveal = false) => ipcRenderer.invoke("agenta:open-path", target, reveal),
     getPathForFile: (file) => (typeof webUtils?.getPathForFile === "function" ? webUtils.getPathForFile(file) : ""),
     inspectLocalPath: (target) => ipcRenderer.invoke("agenta:inspect-local-path", target),
