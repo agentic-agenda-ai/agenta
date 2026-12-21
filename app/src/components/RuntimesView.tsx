@@ -109,9 +109,9 @@ export function RuntimesView() {
     void copyTextWithFeedback(text, toast, confirmation);
   }, [toast]);
 
-  async function openLocalPath(target: string) {
+  async function openLocalPath(target: string, reveal = false) {
     try {
-      await window.agenta?.openPath?.(target);
+      await window.agenta?.openPath?.(target, reveal);
     } catch {
       toast(t("无法打开路径"), "error");
     }
@@ -179,10 +179,11 @@ export function RuntimesView() {
           toast(redactSensitiveText(found.error), "warning");
         } else if (found?.updateAvailable && found.latestVersion) {
           toast(t("发现新版本 {0}", formatVersion(found.latestVersion) ?? found.latestVersion), "info");
-        } else if (found && updatable && found.latestVersion) {
+        } else if (found && updatable && found.latestVersion &&
+            formatVersion(found.currentVersion) === formatVersion(found.latestVersion)) {
           toast(t("已是最新版本"), "success");
         } else if (found?.hint) {
-          toast(redactSensitiveText(found.hint), "info");
+          toast(t(redactSensitiveText(found.hint)), "info");
         }
       }
     } catch {
@@ -359,12 +360,12 @@ export function RuntimesView() {
               runtime.models,
               bootstrap?.settings.runtimeConfig?.[runtime.kind]?.customModels,
             );
-            const hasUpdate = Boolean(checks[runtime.kind]?.updateAvailable);
+            const hasUpdate = enabled && Boolean(checks[runtime.kind]?.updateAvailable);
             return {
               id: runtime.kind,
               name: runtimeLabel[runtime.kind],
-              subtitle: version ?? (runtime.authStatus === "authentication_required"
-                ? "" : t("{0} 个模型", mergedModels.length)),
+              subtitle: [version, mergedModels.length || !version ? t("{0} 个模型", mergedModels.length) : null]
+                .filter(Boolean).join(" · "),
               icon: (
                 <span className="runtime-row-icon" data-runtime-disabled={enabled ? undefined : ""}>
                   <RuntimeIcon runtime={runtime.kind} size={20} />
@@ -426,7 +427,7 @@ export function RuntimesView() {
             onInstall={() => void runUpdate(selected.kind, "install")}
             onUpdate={() => void runUpdate(selected.kind, "update")}
             onCancel={() => void cancelUpdate(selected.kind)}
-            onOpenPath={(target) => void openLocalPath(target)}
+            onOpenPath={openLocalPath}
             onFocusPath={() => {
               pathInputRef.current?.focus();
               pathInputRef.current?.scrollIntoView({ block: "center", behavior: "smooth" });

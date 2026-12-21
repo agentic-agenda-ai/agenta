@@ -68,7 +68,7 @@ contextBridge.exposeInMainWorld("agenta", {
       appPath !== undefined
         ? ipcRenderer.invoke("agenta:open-session-artifact", sessionId, source, path, action, appPath)
         : ipcRenderer.invoke("agenta:open-session-artifact", sessionId, source, path, action),
-    openPath: (target) => ipcRenderer.invoke("agenta:open-path", target),
+    openPath: (target, reveal = false) => ipcRenderer.invoke("agenta:open-path", target, reveal),
     getPathForFile: (file) => (typeof webUtils?.getPathForFile === "function" ? webUtils.getPathForFile(file) : ""),
     inspectLocalPath: (target) => ipcRenderer.invoke("agenta:inspect-local-path", target),
     pickDirectory: () => ipcRenderer.invoke("agenta:pick-directory"),

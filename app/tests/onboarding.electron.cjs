@@ -288,7 +288,8 @@ async function run(check) {
       assert.fail("Timed out waiting for " + label);
     };
     const find = async (win, selector, label, click = false) => {
-      if (process.env.AGENTA_TEST_TRACE) console.log(selector, label);      for (let attempt = 0; attempt < 250; attempt += 1) {
+      if (process.env.AGENTA_TEST_TRACE) console.log(selector, label);
+      for (let attempt = 0; attempt < 250; attempt += 1) {
         if (await page(win, (selector, label, click) => {
           const element = [...document.querySelectorAll(selector)].find((node) =>
             node.getClientRects().length && (!label || node.textContent.trim().includes(label)));

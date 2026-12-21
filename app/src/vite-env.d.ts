@@ -56,7 +56,7 @@ interface AgentaBridge {
   onTabShortcut(callback: (command: "close" | "next" | "previous") => void): () => void;
   onOpenView(callback: (target: AgentaOpenTarget) => void): () => void;
   openExternal(url: string): Promise<void>;
-  openPath?(target: string): Promise<void>;
+  openPath?(target: string, reveal?: boolean): Promise<void>;
   listSessionFiles(sessionId: string, directory: string): Promise<Array<{ name: string; directory: boolean }>>;
   openSessionFile(sessionId: string, target: string): Promise<void>;
   openWorkspaceFile?(workspaceId: string, target: string): Promise<void>;

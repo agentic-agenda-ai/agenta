@@ -52,7 +52,7 @@ export function RuntimeUpdateCard({
   onInstall: () => void;
   onUpdate: () => void;
   onCancel: () => void;
-  onOpenPath: (target: string) => void;
+  onOpenPath: (target: string, reveal?: boolean) => void;
   onFocusPath: () => void;
   onCopy: (text: string, confirmation: string) => void;
 }) {
@@ -65,7 +65,8 @@ export function RuntimeUpdateCard({
   const currentLabel = formatVersion(runtime.version ?? check?.currentVersion) ?? undefined;
   const updateAvailable = Boolean(check?.updateAvailable && latestLabel);
   const updatableCapability = capability === "auto_managed" || capability === "package_manager";
-  const upToDate = check?.updateAvailable === false && updatableCapability && Boolean(check?.latestVersion);
+  const upToDate = updatableCapability && check?.updateAvailable === false &&
+    Boolean(currentLabel && latestLabel && currentLabel === latestLabel);
   const phase = updateState?.phase;
   const updating = phase === "checking" || phase === "updating" || phase === "verifying";
   const busy = updating || starting;
@@ -121,10 +122,7 @@ export function RuntimeUpdateCard({
           className="ghost-button runtime-icon-button"
           aria-label={t("在 Finder 中显示")}
           data-tooltip={t("在 Finder 中显示")}
-          onClick={() => {
-            const directory = directoryOf(runtime.path ?? "");
-            if (directory) onOpenPath(directory);
-          }}
+          onClick={() => { if (runtime.path) onOpenPath(runtime.path, true); }}
         >
           <FolderOpenIcon size={14} aria-hidden="true" />
         </button>
@@ -200,51 +198,47 @@ export function RuntimeUpdateCard({
         </>
       );
     }
-  } else if (updateAvailable) {
-    if (capability === "auto_managed" || capability === "package_manager") {
-      actions = (
-        <>
-          {activeSessions > 0 ? (
-            <p className="settings-row-meta runtime-update-guard">
-              {t("当前有 {0} 个会话正在运行，更新不会中断当前会话，仅对新会话生效", activeSessions)}
-            </p>
-          ) : null}
-          <div className="runtime-update-actions">
-            <button
-              type="button"
-              className="primary-button"
-              disabled={disabled || busy}
-              onClick={onUpdate}
-            >
-              <DownloadIcon size={14} aria-hidden="true" />
-              {t("更新到 {0}", latestLabel ?? "")}
-            </button>
-          </div>
-          {capability === "package_manager" ? commandLine : null}
-        </>
-      );
-    } else {
-      actions = (
-        <>
-          <p className="settings-row-meta">
-            {check?.hint ? redactSensitiveText(check.hint) : t("该运行时由外部应用管理，请在对应应用中更新后重新检测。")}
+  } else if (updateAvailable && updatableCapability) {
+    actions = (
+      <>
+        {activeSessions > 0 ? (
+          <p className="settings-row-meta runtime-update-guard">
+            {t("当前有 {0} 个会话正在运行，更新不会中断当前会话，仅对新会话生效", activeSessions)}
           </p>
-          <div className="runtime-update-actions">
-            {openTarget && !disabled && !remote && window.agenta?.openPath ? (
-              <button type="button" className="ghost-button" onClick={() => onOpenPath(openTarget)}>
-                <ExternalLinkIcon size={14} aria-hidden="true" />
-                {appPath ? t("打开所在应用") : t("打开所在目录")}
-              </button>
-            ) : null}
-          </div>
-          {commandLine}
-        </>
-      );
-    }
+        ) : null}
+        <div className="runtime-update-actions">
+          <button
+            type="button"
+            className="primary-button"
+            disabled={disabled || busy}
+            onClick={onUpdate}
+          >
+            <DownloadIcon size={14} aria-hidden="true" />
+            {t("更新到 {0}", latestLabel ?? "")}
+          </button>
+        </div>
+        {capability === "package_manager" ? commandLine : null}
+      </>
+    );
+  } else if (capability === "app_external" || capability === "manual") {
+    actions = (
+      <>
+        <p className="settings-row-meta">
+          {check?.hint ? t(redactSensitiveText(check.hint)) : t("该运行时由外部应用管理，请在对应应用中更新后重新检测。")}
+        </p>
+        <div className="runtime-update-actions">
+          {openTarget && !disabled && !remote && window.agenta?.openPath ? (
+            <button type="button" className="ghost-button" onClick={() => onOpenPath(openTarget)}>
+              <ExternalLinkIcon size={14} aria-hidden="true" />
+              {appPath ? t("打开所在应用") : t("打开所在目录")}
+            </button>
+          ) : null}
+        </div>
+        {check?.command ? commandLine : null}
+      </>
+    );
   } else if (upToDate) {
     actions = <p className="settings-row-meta runtime-up-to-date">{t("已是最新版本")}</p>;
-  } else if ((capability === "app_external" || capability === "manual") && check?.hint) {
-    actions = <p className="settings-row-meta">{redactSensitiveText(check.hint)}</p>;
   } else if (check && !check.latestVersion && updatableCapability) {
     actions = <p className="settings-row-meta runtime-up-to-date">{t("未获取到最新版本")}</p>;
   }

@@ -8,6 +8,7 @@ run(async ({ win, page, click, fill, find, calls, waitFor }) => {
   const read = (fn, ...args) => page(win, fn, ...args);
   await read(() => {
     const f = window.onboardingFixture;
+    window.agenta = { ...window.agenta, openPath: (...args) => { f.opened = args; } };
     f.snapshot.settings.runtimeEnv.claude = { API_TOKEN: "demo", MY_VAR: "private" };
     f.snapshot.settings.runtimeConfig.claude = { sensitiveEnvKeys: ["MY_VAR"] };
     f.setRuntime("claude", { enabled: true, installSource: "managed", updateCapability: "auto_managed" });
@@ -46,6 +47,8 @@ run(async ({ win, page, click, fill, find, calls, waitFor }) => {
   await press(".settings-nav-item", "运行时与账号");
   await press(".settings-entity-row", "Claude Code");
   await see(".runtime-source-tag", "Agenta 托管");
+  await press('.runtime-path-line [aria-label="在 Finder 中显示"]');
+  assert.deepEqual(await read(() => window.onboardingFixture.opened), ["/fixture/claude", true]);
   await press(".runtime-heading-actions button", "重新检测");
   await waitFor(async () => (await calls(win, "runtime.detectOne")).length === 1, "targeted probe");
   assert.equal(await read(() => document.querySelectorAll(".runtime-env-value input[type=password]").length), 2);

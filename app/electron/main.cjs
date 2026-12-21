@@ -763,8 +763,9 @@ ipcMain.handle("agenta:open-external", async (_event, url) => {
     await shell.openExternal(url);
   }
 });
-ipcMain.handle("agenta:open-path", async (event, target) => {
+ipcMain.handle("agenta:open-path", async (event, target, reveal) => {
   if (fromAppWindow(event) && !environment.remote && typeof target === "string" && target) {
+    if (reveal === true) return shell.showItemInFolder(target);
     await shell.openPath(target);
   }
 });
