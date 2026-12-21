@@ -854,6 +854,32 @@ mod tests {
     }
 
     #[test]
+    fn answer_receipt_requires_the_matching_message_or_a_terminal_error() {
+        let (events, mut receiver) = test_channel();
+        let mut receipt = events.expect_delivery("current".into());
+        let mut unrelated = plain(SessionEventKind::UserMessage);
+        unrelated.data = Some(serde_json::json!({"questionReceipt": "older"}));
+        send(&events, &mut receiver, unrelated);
+        let mut retry = plain(SessionEventKind::Error);
+        retry.data = Some(serde_json::json!({"willRetry": true}));
+        send(&events, &mut receiver, retry);
+        assert!(matches!(
+            receipt.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        let mut rejected = plain(SessionEventKind::Error);
+        rejected.text = Some("send failed".into());
+        send(&events, &mut receiver, rejected);
+        assert_eq!(receipt.try_recv().unwrap(), Err("send failed".into()));
+
+        let mut receipt = events.expect_delivery("next".into());
+        let mut accepted = plain(SessionEventKind::UserMessage);
+        accepted.data = Some(serde_json::json!({"questionReceipt": "next"}));
+        send(&events, &mut receiver, accepted);
+        assert_eq!(receipt.try_recv().unwrap(), Ok(()));
+    }
+
+    #[test]
     fn idle_requires_applied_events_and_no_interaction_or_admitted_send() {
         let (events, mut receiver) = test_channel();
         events.send(status(SessionStatus::WaitingInput));
