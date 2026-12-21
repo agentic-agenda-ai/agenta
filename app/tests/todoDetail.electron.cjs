@@ -765,7 +765,17 @@ function installFixture() {
           }
           if (params.sessionId === "many-member-15" && params.source === "workspace" &&
               params.path === "reports/member-15.md") {
-            return reply({ content: "# Member 15 report\n\nOpened from the middle assignment.", truncated: false });
+            return reply({
+              content: [
+                "# Member 15 report",
+                "",
+                "Opened from the middle assignment.",
+                ...Array.from({ length: 60 }, (_, index) =>
+                  `\n## Section ${index + 1}\n\nParagraph ${index + 1} of the long Markdown artifact. ` +
+                  "Reading position must survive Todo and tab switches.\n"),
+              ].join("\n"),
+              truncated: false,
+            });
           }
           if (params.sessionId === origin.id && /^(?:pa3|pa4|pa5|pa6)\/business-main\.md$/.test(params.path)) {
             return reply({ content: `# Business report ${params.path}\n\nSelected candidate preview.`, truncated: false });
@@ -3575,11 +3585,64 @@ async function run(check) {
     }, artifactTabSelector);
     await activeMemberArtifact();
 
+    // Reading position of a long Markdown artifact must survive Todo detail tabs,
+    // Todo switches and reader tab switches, not just the open artifact tab itself.
+    const memberPreviewReady = () => until(() => {
+      const preview = [...document.querySelectorAll(
+        ".conversation-reader-page:not([hidden]) .conversation-artifact-preview",
+      )].find((entry) => entry.getClientRects().length && entry.innerText.includes("Member 15 report"));
+      const content = preview?.querySelector(".conversation-artifact-content");
+      return Boolean(content && content.clientHeight > 0 && content.scrollHeight > content.clientHeight + 100);
+    });
+    const memberContentMetrics = () => page(() => {
+      const preview = [...document.querySelectorAll(
+        ".conversation-reader-page:not([hidden]) .conversation-artifact-preview",
+      )].find((entry) => entry.getClientRects().length && entry.innerText.includes("Member 15 report"));
+      const content = preview?.querySelector(".conversation-artifact-content");
+      if (!content) return null;
+      return {
+        top: content.scrollTop,
+        max: Math.max(0, content.scrollHeight - content.clientHeight),
+        clientHeight: content.clientHeight,
+        scrollHeight: content.scrollHeight,
+      };
+    });
+    const settleFrames = () => page(() => new Promise((done) =>
+      requestAnimationFrame(() => requestAnimationFrame(done))));
+    const scrollMemberPreview = async (top) => {
+      await memberPreviewReady();
+      await page((top) => {
+        const preview = [...document.querySelectorAll(
+          ".conversation-reader-page:not([hidden]) .conversation-artifact-preview",
+        )].find((entry) => entry.getClientRects().length && entry.innerText.includes("Member 15 report"));
+        preview.querySelector(".conversation-artifact-content").scrollTop = top;
+      }, top);
+      await settleFrames();
+      await delay(20);
+      const metrics = await memberContentMetrics();
+      assert.ok(metrics && metrics.top > 0, `Long Markdown artifact must scroll: ${JSON.stringify(metrics)}`);
+      return metrics;
+    };
+    const settledMemberMetrics = async () => {
+      await memberPreviewReady();
+      await settleFrames();
+      await delay(40);
+      return memberContentMetrics();
+    };
+    await memberPreviewReady();
+    const initialContent = await memberContentMetrics();
+    assert.ok(initialContent && initialContent.max > 300,
+      `Long Markdown artifact must overflow the preview: ${JSON.stringify(initialContent)}`);
+    const readingTarget = Math.round(initialContent.max * 0.55);
+    const beforeTabSwitch = await scrollMemberPreview(readingTarget);
+
     await tab("概览");
     await until(() => Boolean(document.querySelector(".todo-overview-content")?.getClientRects().length));
     await page(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "w", metaKey: true, bubbles: true, cancelable: true })));
     await tab("对话");
     await activeMemberArtifact();
+    const afterTabSwitch = await settledMemberMetrics();
+    const beforeTodoSwitch = await scrollMemberPreview(readingTarget);
 
     // A plain Todo round-trip must keep the open artifact tab and its active preview,
     // even though the Todo also has a normal running session that would otherwise win focus.
@@ -3595,8 +3658,7 @@ async function run(check) {
 
     await openTodoFromList("Many assignments fixture");
     await activeMemberArtifact();
-    await until(() => [...document.querySelectorAll(".conversation-artifact-preview")]
-      .some((preview) => preview.getClientRects().length && preview.innerText.includes("Member 15 report")));
+    const afterTodoSwitch = await settledMemberMetrics();
     assert.equal(await page(() => window.todoDetailFixture.calls
       .filter((call) => call.method === "session.artifactPreview" &&
         call.params?.path === "reports/member-15.md")
@@ -3607,6 +3669,7 @@ async function run(check) {
     )].some((tab) => tab.getClientRects().length)), true,
       "A normal running session keeps its tab while the artifact stays active");
 
+    const beforeReaderTabSwitch = await scrollMemberPreview(readingTarget);
     await until(() => Boolean(document.querySelector(".conversation-return-to-chat")?.getClientRects().length));
     await click(".conversation-return-to-chat");
     await until(() => {
@@ -3620,6 +3683,24 @@ async function run(check) {
     // then round-trip Todos again to prove the closed tab stays closed.
     await click(`${artifactTabSelector} button[role="tab"]`);
     await activeMemberArtifact();
+    const afterReaderTabSwitch = await settledMemberMetrics();
+    const readingPositions = {
+      target: readingTarget,
+      geometry: {
+        clientHeight: initialContent.clientHeight,
+        scrollHeight: initialContent.scrollHeight,
+        max: initialContent.max,
+      },
+      detailTabSwitch: { before: beforeTabSwitch.top, after: afterTabSwitch?.top },
+      todoSwitch: { before: beforeTodoSwitch.top, after: afterTodoSwitch?.top },
+      readerTabSwitch: { before: beforeReaderTabSwitch.top, after: afterReaderTabSwitch?.top },
+    };
+    assert.ok(afterTabSwitch && Math.abs(afterTabSwitch.top - beforeTabSwitch.top) <= 2,
+      `Artifact reading position must survive Todo detail tab switches: ${JSON.stringify(readingPositions)}`);
+    assert.ok(afterTodoSwitch && Math.abs(afterTodoSwitch.top - beforeTodoSwitch.top) <= 2,
+      `Artifact reading position must survive Todo switches: ${JSON.stringify(readingPositions)}`);
+    assert.ok(afterReaderTabSwitch && Math.abs(afterReaderTabSwitch.top - beforeReaderTabSwitch.top) <= 2,
+      `Artifact reading position must survive reader tab switches: ${JSON.stringify(readingPositions)}`);
     await closeShortcut();
     await until((selector) => ![...document.querySelectorAll(selector)]
       .some((tab) => tab.getClientRects().length), artifactTabSelector);
