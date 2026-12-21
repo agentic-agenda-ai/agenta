@@ -958,6 +958,49 @@ async fn path_isolation_rejects_traversal_and_symlinks() {
 }
 
 #[tokio::test]
+async fn slow_lookup_reads_frontmatter_with_long_multibyte_body() {
+    let (store, home) = fixture().await;
+    let global_dir = home.join("memory/global");
+    std::fs::create_dir_all(&global_dir).unwrap();
+    // Guarantee every 1024-byte read boundary falls inside a 4-byte emoji so
+    // a whole-prefix UTF-8 check can never recognize the frontmatter.
+    let mut pad = 0usize;
+    let (prefix, title) = loop {
+        let title = format!("手动{}", "x".repeat(pad));
+        let prefix = format!(
+            "---\nid: long-frontmatter\ntitle: {title}\nmode: on_demand\ncreatedAt: \"2026-01-01T00:00:00Z\"\nupdatedAt: \"2026-01-01T00:00:00Z\"\nsourceSessionId: sess-long\n---\n\n"
+        );
+        if prefix.len() % 4 != 0 {
+            break (prefix, title);
+        }
+        pad += 1;
+    };
+    let body = "😀".repeat(20_000);
+    std::fs::write(
+        global_dir.join("manual-name.md"),
+        format!("{prefix}{body}\n"),
+    )
+    .unwrap();
+
+    let found = get(&store, "long-frontmatter")
+        .await
+        .unwrap()
+        .expect("long multibyte body must not hide valid frontmatter");
+    assert_eq!(found.id, "long-frontmatter");
+    assert_eq!(found.title, title);
+    assert_eq!(found.content, body);
+    assert_eq!(found.scope, MemoryScope::Global);
+    assert!(referenced_by_session(&store, "sess-long").await.unwrap());
+    let listed = list(&store, MemoryScope::Global, "global").await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, "long-frontmatter");
+    assert_eq!(listed[0].content, body);
+    assert!(delete(&store, "long-frontmatter").await.unwrap());
+    assert!(!referenced_by_session(&store, "sess-long").await.unwrap());
+    cleanup(&store, home).await;
+}
+
+#[tokio::test]
 async fn session_reference_and_store_cleanup_remove_markdown_state() {
     let (store, home) = fixture().await;
     let t0 = timestamp(1_767_000_000_000);

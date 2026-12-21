@@ -150,26 +150,53 @@ struct RawFrontmatter {
     scope_id: Option<String>,
 }
 
-fn split_frontmatter(raw: &str) -> Option<(&str, &str)> {
-    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let mut offset = 0usize;
+fn trim_ascii_line(line: &[u8]) -> &[u8] {
+    let mut start = 0;
+    let mut end = line.len();
+    while start < end && line[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && line[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    &line[start..end]
+}
+
+/// Locate `(frontmatter_start, frontmatter_end, body_start)` by scanning line
+/// delimiters as bytes. This works even when a read buffer ends in the middle
+/// of a multibyte body character.
+fn frontmatter_bounds(bytes: &[u8]) -> Option<(usize, usize, usize)> {
+    let base = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        3
+    } else {
+        0
+    };
+    let text = &bytes[base..];
+    let mut index = 0usize;
     let mut frontmatter_start = None;
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_end_matches(['\r', '\n']).trim();
+    while index < text.len() {
+        let end = text[index..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(text.len(), |relative| index + relative + 1);
+        let trimmed = trim_ascii_line(&text[index..end]);
         if let Some(start) = frontmatter_start {
-            if trimmed == "---" || trimmed == "..." {
-                let frontmatter = &text[start..offset];
-                let body = &text[offset + line.len()..];
-                return Some((frontmatter, body));
+            if trimmed == b"---" || trimmed == b"..." {
+                return Some((base + start, base + index, base + end));
             }
-        } else if trimmed == "---" {
-            frontmatter_start = Some(offset + line.len());
+        } else if trimmed == b"---" {
+            frontmatter_start = Some(end);
         } else if !trimmed.is_empty() {
             return None;
         }
-        offset += line.len();
+        index = end;
     }
     None
+}
+
+fn split_frontmatter(raw: &str) -> Option<(&str, &str)> {
+    let (start, end, body_start) = frontmatter_bounds(raw.as_bytes())?;
+    Some((&raw[start..end], &raw[body_start..]))
 }
 
 fn compose_markdown(frontmatter: &str, content: &str) -> String {
@@ -708,9 +735,23 @@ async fn find_in_scope_dir_by_frontmatter(
         {
             continue;
         }
-        if read_file_id(&entry.path()).await.as_deref() == Some(id) {
-            if let Some(memory) = load_memory_at(store, root, &entry.path(), scope, scope_id).await
-            {
+        let path = entry.path();
+        let meta = match tokio::fs::symlink_metadata(&path).await {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let canonical = match tokio::fs::canonicalize(&path).await {
+            Ok(path) => path,
+            Err(_) => continue,
+        };
+        if !canonical.starts_with(root) {
+            continue;
+        }
+        if read_file_id(&canonical).await.as_deref() == Some(id) {
+            if let Some(memory) = load_memory_at(store, root, &canonical, scope, scope_id).await {
                 return Ok(Some(memory));
             }
         }
@@ -812,8 +853,13 @@ async fn find_unlocked(store: &Store, id: &str) -> Result<Option<Located>> {
 }
 
 /// Read only the frontmatter prefix so id/scope lookups do not pull large
-/// on-demand handbooks into memory.
+/// on-demand handbooks into memory. Never follows symlinks and never requires
+/// the whole buffered prefix (including partial body bytes) to be UTF-8.
 async fn read_frontmatter_meta(path: &Path) -> Option<RawFrontmatter> {
+    let meta = tokio::fs::symlink_metadata(path).await.ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
     let mut file = tokio::fs::File::open(path).await.ok()?;
     let mut data = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
@@ -822,14 +868,15 @@ async fn read_frontmatter_meta(path: &Path) -> Option<RawFrontmatter> {
             return None;
         }
         let read = file.read(&mut chunk).await.ok()?;
+        if read > 0 {
+            data.extend_from_slice(&chunk[..read]);
+        }
+        if let Some((start, end, _)) = frontmatter_bounds(&data) {
+            let frontmatter = std::str::from_utf8(&data[start..end]).ok()?;
+            return serde_yaml::from_str(frontmatter).ok();
+        }
         if read == 0 {
             return None;
-        }
-        data.extend_from_slice(&chunk[..read]);
-        if let Ok(text) = std::str::from_utf8(&data) {
-            if let Some((frontmatter, _)) = split_frontmatter(text) {
-                return serde_yaml::from_str(frontmatter).ok();
-            }
         }
     }
 }
@@ -1338,7 +1385,14 @@ pub(super) async fn referenced_by_session_unlocked(
             if meta.file_type().is_symlink() || !meta.is_file() {
                 continue;
             }
-            if let Some(raw) = read_frontmatter_meta(&path).await {
+            let canonical = match tokio::fs::canonicalize(&path).await {
+                Ok(path) => path,
+                Err(_) => continue,
+            };
+            if !canonical.starts_with(&canonical_root) {
+                continue;
+            }
+            if let Some(raw) = read_frontmatter_meta(&canonical).await {
                 if raw
                     .source_session_id
                     .as_deref()
