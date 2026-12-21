@@ -1438,3 +1438,210 @@ async fn restored_checkout_replays_registration_and_old_absolute_path() {
     assert_eq!(results[1]["path"], "a.md");
     assert_eq!(results[1]["role"], "produced");
 }
+
+#[tokio::test]
+async fn external_viewer_requires_rpc_auth_and_never_indexes_or_streams_files() {
+    use crate::rpc::{dispatch, tests::fixture_with_events};
+    use agenta_protocol::Effort;
+    use axum::{
+        body::{to_bytes, Body},
+        http::{Request, StatusCode},
+    };
+    use serde_json::json;
+    use tower::ServiceExt;
+
+    let (state, _events) = fixture_with_events().await;
+    let fixture = Fixture(state.home.canonicalize().unwrap());
+    let agent =
+        agenta_core::service::default_agent(RuntimeKind::Fake, "fake", Effort::Medium, "Fixture");
+    state.store.save_agent(&agent).await.unwrap();
+    let mut session: Session = serde_json::from_value(
+        dispatch(
+            &state,
+            "session.create",
+            Some(json!({"agentId": agent.id, "temporaryWorkspace": true})),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let root = workspace_root(&session).unwrap();
+    let doc = fixture.write("my skills/SKILL.md", "[script](scripts/check.py)");
+    let script = fixture.write("my skills/scripts/check.py", "print(42)");
+    let image = fixture.write_bytes("my skills/img.png", &pixel_png());
+    let link = |path: &str, base: Option<&Path>| {
+        dispatch(
+            &state,
+            "session.resolveLink",
+            Some(json!({"sessionId":session.id,"path":path,"baseExternalPath":base})),
+        )
+    };
+    let url = url::Url::from_file_path(&script).unwrap();
+    let result = link(&format!("{url}:12:4"), None).await.unwrap();
+    assert_eq!(result["status"], "external_file");
+    assert_eq!(result["file"]["title"], "check.py");
+    assert_eq!(result["file"]["path"], json!(script));
+    assert_eq!(result["file"]["displayPath"], json!(script)); // AGENTA_HOME is not HOME.
+    assert_eq!(result["file"]["line"], 12);
+    assert_eq!(result["file"]["column"], 4);
+    assert_eq!(
+        link("scripts/check.py:12:4", Some(&doc)).await.unwrap(),
+        result
+    );
+    assert_eq!(
+        link("scripts/", Some(&doc)).await.unwrap()["status"],
+        "external_directory"
+    );
+    assert_eq!(
+        link("missing.md", Some(&doc)).await.unwrap()["status"],
+        "not_found"
+    );
+    assert_eq!(
+        link(fixture.0.join("missing.md").to_str().unwrap(), None)
+            .await
+            .unwrap()["status"],
+        "not_found"
+    );
+    assert_eq!(
+        link("../../../etc/passwd", None).await.unwrap()["status"],
+        "outside_scope"
+    );
+    fs::create_dir_all(root.join("scripts")).unwrap();
+    let local_skill = root.join("SKILL.md");
+    fs::write(&local_skill, "[scripts](scripts/)").unwrap();
+    assert_eq!(
+        link("scripts/", Some(&local_skill)).await.unwrap()["status"],
+        "directory"
+    );
+    let inside = root.join("code.py");
+    fs::write(&inside, "x=1").unwrap();
+    assert_eq!(
+        link(inside.to_str().unwrap(), Some(&doc)).await.unwrap()["status"],
+        "resolved"
+    );
+    assert_eq!(
+        link("../../../etc/passwd", Some(&inside)).await.unwrap()["status"],
+        "outside_scope"
+    );
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::write(root.join(".git/internals"), "private").unwrap();
+    assert_eq!(
+        link(root.join(".git/internals").to_str().unwrap(), None)
+            .await
+            .unwrap()["status"],
+        "not_found"
+    );
+    let app = crate::ws::router(state.clone());
+    let rpc = |token: &str| {
+        app.clone().oneshot(Request::post("/rpc")
+        .header("Content-Type","application/json")
+        .header("Authorization",format!("Bearer {token}"))
+        .body(Body::from(json!({"jsonrpc":"2.0","id":1,"method":"file.preview","params":{"path":script}}).to_string())).unwrap())
+    };
+    for token in ["", &state.asset_token] {
+        assert_eq!(rpc(token).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+    let response = rpc(&state.auth_token).await.unwrap();
+    let json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(
+        json["result"],
+        json!({"content":"print(42)","truncated":false})
+    );
+    let encoded = percent_encoding::utf8_percent_encode(
+        image.to_str().unwrap(),
+        percent_encoding::NON_ALPHANUMERIC,
+    );
+    for source in ["workspace", "antigravity", "external"] {
+        let req = Request::get(format!(
+            "/artifacts/{}/{source}/{encoded}?token={}",
+            session.id, state.asset_token
+        ))
+        .body(Body::empty())
+        .unwrap();
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    session.worktree_path = None;
+    state.store.save_session(&session).await.unwrap();
+    assert_eq!(
+        link(script.to_str().unwrap(), None).await.unwrap()["status"],
+        "external_file"
+    );
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM session_artifacts WHERE session_id=?")
+            .bind(&session.id)
+            .fetch_one(state.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(count, 0);
+    state.runtime_manager.stop_all().await;
+    state.store.pool().close().await;
+}
+
+#[tokio::test]
+async fn external_viewer_bounds_and_special_files() {
+    use crate::external_files::{describe, preview};
+    use agenta_protocol::{FileResolutionOutcome, ReadExternalFileParams};
+    let fixture = Fixture::new();
+    let read = |path: &Path| {
+        preview(ReadExternalFileParams {
+            path: path.to_str().unwrap().into(),
+        })
+    };
+    let big = fixture.write_bytes("big.txt", &vec![b'a'; MAX_PREVIEW_BYTES as usize + 1]);
+    let result = read(&big).await.unwrap();
+    assert!(result.truncated);
+    assert_eq!(result.content.len(), MAX_PREVIEW_BYTES as usize);
+    let png = fixture.write_bytes("small.png", &pixel_png());
+    assert_eq!(
+        read(&png).await.unwrap().content,
+        format!("data:image/png;base64,{PIXEL_PNG}")
+    );
+    File::options()
+        .write(true)
+        .open(&png)
+        .unwrap()
+        .set_len(MAX_IMAGE_BYTES + 1)
+        .unwrap();
+    for path in [
+        png,
+        fixture.write("a.svg", "<svg/>"),
+        fixture.write("a.avif", "small"),
+    ] {
+        let Some(FileResolutionOutcome::ExternalFile { file }) = describe(&path, false, None, None)
+        else {
+            panic!()
+        };
+        assert_eq!(file.format, ArtifactFormat::File);
+        assert!(read(&path).await.is_err());
+    }
+    for path in [
+        Path::new("Cargo.toml"),
+        Path::new("../Cargo.toml"),
+        &fixture.0,
+        Path::new("/dev/zero"),
+    ] {
+        assert!(read(path).await.is_err());
+    }
+    #[cfg(unix)]
+    {
+        // Darwin sun_path is 104 bytes, shorter than some canonical TMPDIRs.
+        let dir = Path::new("/tmp").join(format!("agenta-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let socket_dir = Fixture(dir);
+        let socket = socket_dir.0.join("socket");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let fifo = fixture.0.join("fifo");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        for path in [&socket, &fifo] {
+            assert!(read(path).await.is_err());
+        }
+    }
+}

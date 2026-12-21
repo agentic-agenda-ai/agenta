@@ -3,6 +3,7 @@ mod agent_tools;
 mod attachments;
 mod chief_review;
 mod conversation_artifacts;
+mod external_files;
 mod conversation_changes;
 mod conversation_checkpoints;
 mod conversation_history;

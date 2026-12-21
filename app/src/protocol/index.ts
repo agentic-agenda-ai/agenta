@@ -1,4 +1,6 @@
 export type { FileResolutionOutcome } from "./FileResolutionOutcome";
+export type { ExternalFileView } from "./ExternalFileView";
+export type { ReadExternalFileParams } from "./ReadExternalFileParams";
 export type { ResolveSessionLinkParams } from "./ResolveSessionLinkParams";
 export type { AcceptDelegationParams } from "./AcceptDelegationParams";
 export type { ArchiveSessionParams } from "./ArchiveSessionParams";

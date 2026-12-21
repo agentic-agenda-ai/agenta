@@ -15,15 +15,18 @@ pub(crate) async fn resolve_file(
         session_id: p.session_id,
         path: p.path,
         base_path: p.base_path,
+        base_external_path: None,
         base_source: p.base_source,
         allow_todo_fallback: None,
     };
-    match resolve_link(state, params).await? {
+    match resolve_scoped(state, params).await? {
         Outcome::Resolved { artifact } => Ok(artifact),
         Outcome::Ambiguous { .. } => Err(crate::rpc::conflict(
             "匹配到多个产物，请在当前会话的产物列表中按目录选择。",
         )),
-        Outcome::OutsideScope { .. } => Err(not_found(OUTSIDE_WORKSPACE_MESSAGE)),
+        Outcome::ExternalFile { .. } | Outcome::ExternalDirectory { .. } | Outcome::OutsideScope { .. } => {
+            Err(not_found(OUTSIDE_WORKSPACE_MESSAGE))
+        }
         Outcome::NotFound { .. } | Outcome::Directory { .. } => Err(not_found("文件不可用")),
     }
 }
@@ -206,7 +209,108 @@ impl Matches {
     }
 }
 
+// Only the typed, user-initiated link RPC can cross the artifact boundary.
+// The legacy file RPC goes directly to resolve_scoped, as do ordinary chat links.
 pub(crate) async fn resolve_link(
+    state: &AppState,
+    params: ResolveSessionLinkParams,
+) -> Result<Outcome, RpcError> {
+    let explicit = params.path.starts_with('/')
+        || params.path.starts_with("~/")
+        || params.path.starts_with("file://");
+    if !explicit
+        && params
+            .base_external_path
+            .as_deref()
+            .unwrap_or_default()
+            .is_empty()
+    {
+        return resolve_scoped(state, params).await;
+    }
+    let session = load_session(state, &params.session_id).await?;
+    let home = state.home.clone();
+    tokio::task::spawn_blocking(move || {
+        resolve_clicked_path(&home, &session, &params)
+            .unwrap_or_else(|error| miss(params.path, error))
+    })
+    .await
+    .map_err(internal)
+}
+
+fn resolve_clicked_path(
+    home: &Path,
+    session: &Session,
+    params: &ResolveSessionLinkParams,
+) -> Result<Outcome, AssetError> {
+    use crate::external_files::{absolute_path, describe};
+    let workspace = workspace_root(session);
+    let native = native_artifact_roots(home, session);
+    let scoped = |path: &Path| {
+        workspace
+            .iter()
+            .chain(native.iter().flatten())
+            .any(|root| path.starts_with(root))
+    };
+    let path = if params.path.starts_with("file://") {
+        link_path(&params.path)
+            .filter(|path| path.is_absolute())
+            .ok_or(AssetError::NotFound)?
+    } else if let Some(path) = absolute_path(&params.path) {
+        path
+    } else {
+        let base = params
+            .base_external_path
+            .as_deref()
+            .and_then(absolute_path)
+            .and_then(|p| p.canonicalize().ok())
+            .filter(|p| p.is_file())
+            .ok_or(AssetError::NotFound)?;
+        if scoped(&base) {
+            // A skill may itself live in the workspace. Its relative links must
+            // follow the same traversal rules as any other scoped document.
+            let mut local = params.clone();
+            local.path = base.to_string_lossy().into_owned();
+            let Outcome::Resolved { artifact } = exact(home, session, &local, &base)? else {
+                return Err(AssetError::OutsideScope);
+            };
+            local.path.clone_from(&params.path);
+            local.base_path = Some(artifact.path);
+            local.base_source = Some(artifact.source);
+            return exact(home, session, &local, Path::new(&params.path));
+        }
+        base.parent()
+            .ok_or(AssetError::NotFound)?
+            .join(&params.path)
+    };
+
+    // Prefer literal names (including colons) before interpreting a locator.
+    let (file, line, column) = match path.canonicalize() {
+        Ok(file) => (file, None, None),
+        Err(_) => {
+            let (name, line, column) = path
+                .to_str()
+                .and_then(link_locator)
+                .ok_or(AssetError::NotFound)?;
+            let file = Path::new(name)
+                .canonicalize()
+                .map_err(|_| AssetError::NotFound)?;
+            (file, Some(line), column)
+        }
+    };
+    if scoped(&file) {
+        // A rejected scoped file (e.g. .git or private native metadata) cannot
+        // fall through to the external viewer.
+        let mut result = exact(home, session, params, &file)?;
+        if let Outcome::Resolved { artifact } = &mut result {
+            artifact.line = line;
+            artifact.column = column;
+        }
+        return Ok(result);
+    }
+    describe(&file, params.path.ends_with('/'), line, column).ok_or(AssetError::NotFound)
+}
+
+async fn resolve_scoped(
     state: &AppState,
     params: ResolveSessionLinkParams,
 ) -> Result<Outcome, RpcError> {

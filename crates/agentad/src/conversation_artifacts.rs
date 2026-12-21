@@ -22,7 +22,7 @@ use std::{
 const MAX_PREVIEW_BYTES: u64 = 512 * 1024;
 /// Legacy `data:` previews stay for small raster images. SVG, AVIF, and
 /// larger images are streamed through the read-only `/artifacts/...` route.
-const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 const TEXT_SAMPLE_BYTES: u64 = 8 * 1024;
 const MAX_METADATA_BYTES: u64 = 64 * 1024;
 const OUTSIDE_WORKSPACE_MESSAGE: &str =
@@ -834,7 +834,7 @@ fn native_artifact(root: &Path, name: &str) -> Option<ConversationArtifact> {
     })
 }
 
-fn preview_format(file: &Path) -> ArtifactFormat {
+pub(crate) fn preview_format(file: &Path) -> ArtifactFormat {
     if image_mime_type(file).is_some() {
         return ArtifactFormat::Image;
     }
@@ -884,7 +884,7 @@ fn image_mime_type(file: &Path) -> Option<&'static str> {
     }
 }
 
-fn read_image_preview(file: &Path) -> Option<ConversationArtifactPreview> {
+pub(crate) fn raster_preview_mime(file: &Path) -> Option<&'static str> {
     let mime_type = image_mime_type(file)?;
     // Keep the legacy `data:` preview only for small raster formats the old
     // renderer understood. SVG/AVIF and large images stream over HTTP.
@@ -894,6 +894,11 @@ fn read_image_preview(file: &Path) -> Option<ConversationArtifactPreview> {
     ) {
         return None;
     }
+    Some(mime_type)
+}
+
+pub(crate) fn read_image_preview(file: &Path) -> Option<ConversationArtifactPreview> {
+    let mime_type = raster_preview_mime(file)?;
     let bytes = read_bytes(file, MAX_IMAGE_BYTES + 1)?;
     if bytes.len() as u64 > MAX_IMAGE_BYTES {
         return None;
@@ -914,10 +919,19 @@ fn read_bytes(file: &Path, limit: u64) -> Option<Vec<u8>> {
 }
 
 fn open_canonical_file(path: &Path) -> Option<File> {
-    if !path.symlink_metadata().ok()?.is_file() || path.canonicalize().ok()? != path {
+    let before = path.symlink_metadata().ok()?;
+    if !before.is_file() || path.canonicalize().ok()? != path {
         return None;
     }
-    let file = File::open(path).ok()?;
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // A FIFO swapped in after lstat must not block a worker at open().
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_NOCTTY);
+    }
+    let file = options.open(path).ok()?;
     let opened = file.metadata().ok()?;
     if !opened.is_file() || path.canonicalize().ok()? != path {
         return None;
@@ -927,14 +941,15 @@ fn open_canonical_file(path: &Path) -> Option<File> {
         use std::os::unix::fs::MetadataExt as _;
         // Check the opened handle against the validated path before reading.
         let current = path.symlink_metadata().ok()?;
-        if (opened.dev(), opened.ino()) != (current.dev(), current.ino()) {
+        let identity = (opened.dev(), opened.ino());
+        if identity != (before.dev(), before.ino()) || identity != (current.dev(), current.ino()) {
             return None;
         }
     }
     Some(file)
 }
 
-fn read_preview(file: &Path) -> Option<ConversationArtifactPreview> {
+pub(crate) fn read_preview(file: &Path) -> Option<ConversationArtifactPreview> {
     let mut bytes = read_bytes(file, MAX_PREVIEW_BYTES + 1)?;
     let truncated = bytes.len() as u64 > MAX_PREVIEW_BYTES;
     bytes.truncate(MAX_PREVIEW_BYTES as usize);

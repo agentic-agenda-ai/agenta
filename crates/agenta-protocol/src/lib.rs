@@ -3948,6 +3948,9 @@ pub struct ResolveSessionLinkParams {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
+    pub base_external_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
     pub base_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
@@ -3972,6 +3975,38 @@ pub enum FileResolutionOutcome {
     },
     NotFound { requested: String },
     OutsideScope { requested: String },
+    ExternalFile { file: ExternalFileView },
+    ExternalDirectory {
+        path: String,
+        #[serde(rename = "displayPath")]
+        #[ts(rename = "displayPath")]
+        display_path: String,
+    },
+}
+
+/// A user-opened file on the daemon host. Never an artifact or an asset URL.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ExternalFileView {
+    pub path: String,
+    pub display_path: String,
+    pub title: String,
+    pub format: ArtifactFormat,
+    pub updated_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub column: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ReadExternalFileParams {
+    pub path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

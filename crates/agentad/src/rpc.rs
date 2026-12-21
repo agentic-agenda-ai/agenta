@@ -999,6 +999,7 @@ async fn dispatch_inner(
         "session.resolveFile" => {
             to_value(crate::conversation_artifacts::resolve_file(state, parse(params)?).await?)
         }
+        "file.preview" => to_value(crate::external_files::preview(parse(params)?).await?),
         "session.artifactPreview" => {
             to_value(crate::conversation_artifacts::preview(state, parse(params)?).await?)
         }
