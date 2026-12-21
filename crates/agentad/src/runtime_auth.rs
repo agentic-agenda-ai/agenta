@@ -5,21 +5,14 @@ use crate::{
 use agenta_protocol::*;
 use agenta_runtime::{
     auth::{
-        apply_claude_api_key, apply_claude_config, login_runtime, logout_runtime,
-        RuntimeAuthProgress,
+        auth_descriptor, auth_descriptor_for_id, auth_descriptors, login_runtime, logout_runtime,
+        Env, KeychainMutation, KeychainRequirement, LogoutSettingsReset, RuntimeAuthProgress,
     },
-    runtime_env::{
-        is_valid_auth_method, normalize_runtime_config_patch, redact_diagnostic, BINARY_OVERRIDE,
-    },
+    runtime_env::{redact_diagnostic, BINARY_OVERRIDE},
 };
 use chrono::Utc;
 use std::{collections::BTreeMap, path::Path};
 use tokio::sync::{mpsc, watch, Mutex};
-
-type Env = BTreeMap<String, String>;
-
-const GEMINI_KEYCHAIN_SERVICE: &str = "ai.agenticagenda.agenta.gemini";
-const CLAUDE_KEYCHAIN_SERVICE: &str = "ai.agenticagenda.agenta.claude";
 
 #[derive(Default)]
 pub struct RuntimeAuthManager {
@@ -107,63 +100,37 @@ async fn keychain_key(
     }
 }
 
-async fn gemini_key(home: &Path, change: Option<Option<String>>) -> anyhow::Result<Option<String>> {
-    keychain_key(GEMINI_KEYCHAIN_SERVICE, home, change, "Gemini").await
+async fn keychain_access(
+    requirement: &KeychainRequirement,
+    home: &Path,
+    change: Option<Option<String>>,
+) -> anyhow::Result<Option<String>> {
+    keychain_key(requirement.service, home, change, requirement.label).await
 }
 
-async fn claude_key(home: &Path, change: Option<Option<String>>) -> anyhow::Result<Option<String>> {
-    keychain_key(CLAUDE_KEYCHAIN_SERVICE, home, change, "Claude").await
-}
-
-// SQLite snapshots and Keychain writes cannot commit atomically. Keep the
-// destination with the secret so even an in-flight old snapshot fails closed.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct ClaudeCredential {
-    gateway: Option<String>,
-    config_dir: Option<String>,
-    key: String,
-}
-
-fn bound_credential(cfg: &RuntimeSettings, key: String) -> anyhow::Result<String> {
-    Ok(serde_json::to_string(&ClaudeCredential {
-        gateway: cfg.anthropic_base_url.clone(),
-        config_dir: cfg.config_dir.clone(),
-        key,
-    })?)
-}
-
-async fn verified_claude_key(home: &Path, cfg: &RuntimeSettings) -> anyhow::Result<Option<String>> {
-    let Some(raw) = claude_key(home, None).await? else {
+async fn read_bound_keychain_secret(
+    home: &Path,
+    requirement: &KeychainRequirement,
+    cfg: &RuntimeSettings,
+) -> anyhow::Result<Option<String>> {
+    let Some(raw) = keychain_access(requirement, home, None).await? else {
         return Ok(None);
     };
-    let saved: ClaudeCredential = serde_json::from_str(&raw)?;
-    anyhow::ensure!(
-        saved.gateway == cfg.anthropic_base_url && saved.config_dir == cfg.config_dir,
-        "Claude 密钥与当前网关或配置目录不匹配，请重新验证"
-    );
-    Ok(Some(saved.key))
+    Ok(Some(requirement.decode(cfg, &raw)?))
 }
 
-fn apply_config(runtime: RuntimeKind, env: &mut Env, cfg: &RuntimeSettings) {
-    if let Some(path) = &cfg.binary_path {
-        env.insert(BINARY_OVERRIDE.into(), path.clone());
-    }
-    match runtime {
-        RuntimeKind::Antigravity => {
-            if cfg.auth_method.as_deref() == Some("agent-platform") {
-                for (name, value) in [
-                    ("GOOGLE_CLOUD_PROJECT", &cfg.gcp_project),
-                    ("GOOGLE_CLOUD_LOCATION", &cfg.gcp_location),
-                ] {
-                    if let Some(v) = value {
-                        env.insert(name.into(), v.clone());
-                    }
-                }
-            }
-        }
-        RuntimeKind::Claude => apply_claude_config(env, cfg),
-        _ => (),
-    }
+async fn apply_keychain_mutation(
+    home: &Path,
+    requirement: &KeychainRequirement,
+    mutation: KeychainMutation,
+) -> anyhow::Result<()> {
+    let change = match mutation {
+        KeychainMutation::None => return Ok(()),
+        KeychainMutation::Set(value) => Some(Some(value)),
+        KeychainMutation::Delete => Some(None),
+    };
+    keychain_access(requirement, home, change).await?;
+    Ok(())
 }
 
 // Only called when preparing processes. Never copy the resolved environment back to settings.
@@ -174,7 +141,8 @@ pub async fn environments(
 ) -> BTreeMap<String, Env> {
     let mut envs = settings.runtime_env.clone();
     // Apply the same selection even when this runtime has no settings entry.
-    for kind in RuntimeKind::ALL {
+    for descriptor in auth_descriptors() {
+        let kind = descriptor.kind();
         if only.is_some_and(|k| k != kind) {
             continue;
         }
@@ -189,31 +157,27 @@ pub async fn environments(
             continue;
         }
         let env = envs.entry(runtime.clone()).or_default();
-        if let Ok(kind) = runtime.parse::<RuntimeKind>() {
-            apply_config(kind, env, cfg);
-        }
+        let Some(descriptor) = auth_descriptor_for_id(runtime) else {
+            continue;
+        };
+        descriptor.apply_settings_env(env, cfg);
         // Full detection skips disabled runtimes, so do not touch the Keychain
         // for them. A targeted lookup still resolves credentials for existing
         // sessions bound to a disabled runtime.
         let read_keychain = !(only.is_none() && cfg.enabled == Some(false));
-        if read_keychain
-            && runtime == "antigravity"
-            && cfg.auth_method.as_deref() == Some("gemini-api-key")
-        {
-            match gemini_key(home, None).await {
-                Ok(Some(key)) => {
-                    env.insert("GEMINI_API_KEY".into(), key);
-                }
-                Ok(None) => (),
-                Err(_) => tracing::warn!("could not read Gemini credentials from Keychain"),
-            }
+        if !read_keychain {
+            continue;
         }
-        if read_keychain && runtime == "claude" && cfg.auth_method.as_deref() == Some("api-key") {
-            match verified_claude_key(home, cfg).await {
-                Ok(Some(key)) => apply_claude_api_key(env, &key),
-                Ok(None) => (),
-                Err(_) => tracing::warn!("could not read Claude credentials from Keychain"),
-            }
+        let Some(requirement) = descriptor.keychain_binding(cfg) else {
+            continue;
+        };
+        match read_bound_keychain_secret(home, &requirement, cfg).await {
+            Ok(Some(secret)) => requirement.apply_secret(env, &secret),
+            Ok(None) => (),
+            Err(_) => tracing::warn!(
+                "could not read {} credentials from Keychain",
+                requirement.label
+            ),
         }
     }
     envs
@@ -224,6 +188,12 @@ async fn target(
     runtime: RuntimeKind,
     id: Option<&str>,
 ) -> Result<(Env, RuntimeSettings), RpcError> {
+    let descriptor = auth_descriptor(runtime);
+    if !descriptor.supports_interactive_auth()
+        || (id.is_some() && !descriptor.supports_account_isolation())
+    {
+        return Err(invalid_params("该运行时或账号不支持登录操作"));
+    }
     let settings = state
         .store
         .settings(&state.home.to_string_lossy())
@@ -242,13 +212,12 @@ async fn target(
     if let Some(binary) = agenta_runtime::runtime_install::managed_override(&state.home, runtime) {
         env.insert(BINARY_OVERRIDE.into(), binary);
     }
-    match (runtime, id) {
-        (RuntimeKind::Codex, Some(id)) => {
-            let home = codex_accounts::profile_home(state, id).await?;
-            env.insert("CODEX_HOME".into(), home.to_string_lossy().into_owned());
-        }
-        (RuntimeKind::Codex | RuntimeKind::Antigravity | RuntimeKind::Claude, None) => (),
-        _ => return Err(invalid_params("该运行时或账号不支持登录操作")),
+    if let Some(id) = id {
+        let home = codex_accounts::profile_home(state, id).await?;
+        let env_var = descriptor
+            .account_home_env()
+            .ok_or_else(|| invalid_params("该运行时或账号不支持登录操作"))?;
+        env.insert(env_var.to_owned(), home.to_string_lossy().into_owned());
     }
     Ok((env, cfg))
 }
@@ -259,64 +228,35 @@ async fn verify(state: &AppState, auth: &RuntimeAuthState) -> Result<RuntimeInfo
         .await
 }
 
-fn verification_failure(runtime: RuntimeKind, has_key: bool, info: &RuntimeInfo) -> String {
-    if runtime == RuntimeKind::Claude && !info.available {
-        let detail = info.detail.trim();
-        return if detail.is_empty() {
-            "未找到 claude-agent-acp，请先安装适配器".into()
-        } else {
-            detail.to_string()
-        };
-    }
-    if has_key {
-        return "密钥验证失败，请检查密钥及代理设置".into();
-    }
-    if runtime == RuntimeKind::Claude {
-        return "未能验证本机 Claude 登录态，请先登录 Claude Code 或改用 API 密钥".into();
-    }
-    "未能验证登录，请重新检测运行时".into()
-}
-
 async fn save_method(
     state: &AppState,
     runtime: RuntimeKind,
     cfg: &RuntimeSettings,
     key: Option<String>,
 ) -> anyhow::Result<()> {
+    let descriptor = auth_descriptor(runtime);
+    if !descriptor.persists_auth_settings() {
+        return Ok(());
+    }
     let _lock = state.session_updates.lock().await;
     let mut settings = state.store.settings(&state.home.to_string_lossy()).await?;
-    match runtime {
-        RuntimeKind::Antigravity => {
-            let current = settings
-                .runtime_config
-                .entry("antigravity".into())
-                .or_default();
-            if key.is_some() || current.auth_method.as_deref() == Some("gemini-api-key") {
-                gemini_key(&state.home, Some(key)).await?;
-            }
-            current.auth_method.clone_from(&cfg.auth_method);
-            current.gcp_project.clone_from(&cfg.gcp_project);
-            current.gcp_location.clone_from(&cfg.gcp_location);
-        }
-        RuntimeKind::Claude => {
-            match (cfg.auth_method.as_deref(), key) {
-                (Some("api-key"), Some(key)) => {
-                    claude_key(&state.home, Some(Some(bound_credential(cfg, key)?))).await?;
-                }
-                (Some("api-key"), None) => (),
-                _ => {
-                    claude_key(&state.home, Some(None)).await?;
-                }
-            }
-            let current = settings.runtime_config.entry("claude".into()).or_default();
-            current.auth_method.clone_from(&cfg.auth_method);
-            current
-                .anthropic_base_url
-                .clone_from(&cfg.anthropic_base_url);
-            current.config_dir.clone_from(&cfg.config_dir);
-        }
-        _ => return Ok(()),
+    let current_auth_method = settings
+        .runtime_config
+        .get(runtime.as_str())
+        .and_then(|current| current.auth_method.clone());
+    if let Some(requirement) = descriptor.keychain() {
+        let mutation = descriptor.keychain_save_mutation(
+            current_auth_method.as_deref(),
+            cfg,
+            key.as_deref(),
+        )?;
+        apply_keychain_mutation(&state.home, &requirement, mutation).await?;
     }
+    let current = settings
+        .runtime_config
+        .entry(runtime.as_str().to_owned())
+        .or_default();
+    descriptor.copy_auth_settings(current, cfg);
     state.store.save_settings(&settings).await?;
     state.broadcast(ServerEvent::SettingsUpdated { settings });
     Ok(())
@@ -328,38 +268,30 @@ async fn restore_method(
     previous: &RuntimeSettings,
     previous_key: Option<Option<String>>,
 ) -> anyhow::Result<()> {
+    let descriptor = auth_descriptor(runtime);
+    if !descriptor.persists_auth_settings() {
+        return Ok(());
+    }
     let _lock = state.session_updates.lock().await;
     let mut settings = state.store.settings(&state.home.to_string_lossy()).await?;
     let mut keychain_error = None;
-    match runtime {
-        RuntimeKind::Antigravity => {
-            let current = settings
-                .runtime_config
-                .entry("antigravity".into())
-                .or_default();
-            current.auth_method.clone_from(&previous.auth_method);
-            current.gcp_project.clone_from(&previous.gcp_project);
-            current.gcp_location.clone_from(&previous.gcp_location);
-            if let Some(key) = previous_key {
-                if let Err(error) = gemini_key(&state.home, Some(key)).await {
-                    keychain_error = Some(error);
-                }
+    {
+        let current = settings
+            .runtime_config
+            .entry(runtime.as_str().to_owned())
+            .or_default();
+        descriptor.copy_auth_settings(current, previous);
+    }
+    if let Some(requirement) = descriptor.keychain() {
+        if let Some(change) = previous_key {
+            let mutation = match change {
+                Some(raw) => KeychainMutation::Set(raw),
+                None => KeychainMutation::Delete,
+            };
+            if let Err(error) = apply_keychain_mutation(&state.home, &requirement, mutation).await {
+                keychain_error = Some(error);
             }
         }
-        RuntimeKind::Claude => {
-            let current = settings.runtime_config.entry("claude".into()).or_default();
-            current.auth_method.clone_from(&previous.auth_method);
-            current
-                .anthropic_base_url
-                .clone_from(&previous.anthropic_base_url);
-            current.config_dir.clone_from(&previous.config_dir);
-            if let Some(key) = previous_key {
-                if let Err(error) = claude_key(&state.home, Some(key)).await {
-                    keychain_error = Some(error);
-                }
-            }
-        }
-        _ => return Ok(()),
     }
     state.store.save_settings(&settings).await?;
     state.broadcast(ServerEvent::SettingsUpdated { settings });
@@ -411,14 +343,18 @@ impl RuntimeAuthManager {
         params: RuntimeAuthLoginParams,
     ) -> Result<RuntimeAuthState, RpcError> {
         let runtime = params.runtime;
-        let requested_base_url = params.anthropic_base_url.clone();
-        let requested_config_dir = params.config_dir.clone();
-        let method = params.method_id.unwrap_or_else(|| match runtime {
-            RuntimeKind::Codex => "chatgpt".into(),
-            RuntimeKind::Claude => "local".into(),
-            _ => "oauth-personal".into(),
-        });
-        if !is_valid_auth_method(runtime.as_str(), &method) {
+        let descriptor = auth_descriptor(runtime);
+        let method = match params.method_id.as_deref() {
+            Some(method) => method.to_owned(),
+            None => descriptor
+                .default_auth_method()
+                .ok_or_else(|| invalid_params("不支持的登录方式"))?
+                .to_owned(),
+        };
+        if !descriptor
+            .supported_auth_methods()
+            .contains(&method.as_str())
+        {
             return Err(invalid_params("不支持的登录方式"));
         }
         let key = params
@@ -429,50 +365,18 @@ impl RuntimeAuthManager {
         if key
             .as_ref()
             .is_some_and(|v| v.chars().any(char::is_control))
-            || matches!(method.as_str(), "apiKey" | "gemini-api-key" | "api-key") != has_key
+            || descriptor.method_requires_api_key(&method) != has_key
         {
             return Err(invalid_params("请检查登录方式与 API 密钥"));
         }
         let (mut env, previous_cfg) = target(state, runtime, params.account_id.as_deref()).await?;
         let mut cfg = previous_cfg.clone();
         cfg.auth_method = Some(method.clone());
-        if runtime == RuntimeKind::Claude {
-            let mut patch = RuntimeSettings::default();
-            patch.anthropic_base_url = requested_base_url.clone();
-            patch.config_dir = requested_config_dir.clone();
-            let normalized = normalize_runtime_config_patch(BTreeMap::from([(
-                runtime.as_str().to_string(),
-                patch,
-            )]))
+        descriptor
+            .prepare_login_settings(&mut cfg, &params)
             .map_err(invalid_params)?;
-            if let Some(normalized) = normalized.get(runtime.as_str()) {
-                if requested_base_url.is_some() {
-                    cfg.anthropic_base_url = normalized.anthropic_base_url.clone();
-                }
-                if requested_config_dir.is_some() {
-                    cfg.config_dir = normalized.config_dir.clone();
-                }
-            }
-        }
-        if method == "agent-platform" {
-            let field = |value: Option<String>| {
-                value
-                    .map(|v| v.trim().to_owned())
-                    .filter(|v| !v.is_empty() && !v.chars().any(char::is_control))
-                    .ok_or_else(|| invalid_params("请填写 Google Cloud 项目和区域"))
-            };
-            cfg.gcp_project = Some(field(params.gcp_project)?);
-            cfg.gcp_location = Some(field(params.gcp_location)?);
-        }
-        apply_config(runtime, &mut env, &cfg);
-        if method == "gemini-api-key" {
-            env.insert("GEMINI_API_KEY".into(), key.clone().unwrap());
-        }
-        if runtime == RuntimeKind::Claude && method == "api-key" {
-            if let Some(key) = key.as_deref() {
-                apply_claude_api_key(&mut env, key);
-            }
-        }
+        descriptor.apply_settings_env(&mut env, &cfg);
+        descriptor.apply_login_api_key(&mut env, &method, key.as_deref());
         let mut auth = RuntimeAuthState {
             runtime,
             account_id: params.account_id,
@@ -527,18 +431,14 @@ impl RuntimeAuthManager {
                 let _ = verify(&state, &auth).await;
             } else if let Err(e) = result {
                 auth.phase = RuntimeAuthPhase::Failed;
-                auth.error = Some(if has_key {
-                    "密钥验证失败，请检查密钥及代理设置".into()
-                } else {
-                    e.to_string()
-                });
+                auth.error = Some(descriptor.login_failure_message(has_key, e.to_string()));
                 if params.switch_account == Some(true) {
                     let _ = verify(&state, &auth).await;
                 }
             } else {
                 auth.phase = RuntimeAuthPhase::Verifying;
                 manager.publish(&state, &mut auth, false).await;
-                let failure = if runtime == RuntimeKind::Claude {
+                let failure = if descriptor.verifies_before_save() {
                     // Validate the new key + gateway/config dir before persisting
                     // anything, so a failed attempt never leaves the old key paired
                     // with a new gateway.
@@ -546,7 +446,12 @@ impl RuntimeAuthManager {
                         agenta_runtime::detect::detect_one(&state.home, runtime, &env, &cfg, None)
                             .await;
                     if info.logged_in {
-                        let previous_key = claude_key(&state.home, None).await.ok();
+                        let previous_key = match descriptor.keychain() {
+                            Some(requirement) => {
+                                keychain_access(&requirement, &state.home, None).await.ok()
+                            }
+                            None => None,
+                        };
                         match save_method(&state, runtime, &cfg, key).await {
                             Ok(()) => {
                                 publish_runtime_info(&state, info).await;
@@ -566,38 +471,29 @@ impl RuntimeAuthManager {
                             }
                         }
                     } else {
-                        Some(verification_failure(runtime, has_key, &info))
+                        Some(descriptor.verification_failure(has_key, &info))
                     }
                 } else {
-                    let previous_key = match runtime {
-                        RuntimeKind::Antigravity
-                            if cfg.auth_method.as_deref() == Some("gemini-api-key")
-                                || previous_cfg.auth_method.as_deref()
-                                    == Some("gemini-api-key") =>
+                    let previous_key = match descriptor.keychain() {
+                        Some(requirement)
+                            if descriptor.keychain_binding(&cfg).is_some()
+                                || descriptor.keychain_binding(&previous_cfg).is_some() =>
                         {
-                            gemini_key(&state.home, None).await.ok()
+                            keychain_access(&requirement, &state.home, None).await.ok()
                         }
                         _ => None,
                     };
-                    let saved = if runtime == RuntimeKind::Antigravity {
-                        save_method(&state, runtime, &cfg, key).await
-                    } else {
-                        Ok(())
-                    };
+                    let saved = save_method(&state, runtime, &cfg, key).await;
                     let failure = match saved {
                         Err(e) => Some(e.to_string()),
                         Ok(()) => match verify(&state, &auth).await {
                             Ok(info) if info.logged_in => None,
-                            Ok(info) => Some(verification_failure(runtime, has_key, &info)),
-                            Err(e) => Some(if has_key {
-                                "密钥验证失败，请检查密钥及代理设置".into()
-                            } else {
-                                e.message
-                            }),
+                            Ok(info) => Some(descriptor.verification_failure(has_key, &info)),
+                            Err(e) => Some(descriptor.login_failure_message(has_key, e.message)),
                         },
                     };
                     if let Some(message) = failure {
-                        if runtime == RuntimeKind::Antigravity {
+                        if descriptor.persists_auth_settings() {
                             if let Err(error) =
                                 restore_method(&state, runtime, &previous_cfg, previous_key).await
                             {
@@ -643,10 +539,10 @@ impl RuntimeAuthManager {
         params: RuntimeAuthLogoutParams,
     ) -> Result<(), RpcError> {
         let runtime = params.runtime;
+        let descriptor = auth_descriptor(runtime);
         let (mut env, mut cfg) = target(state, runtime, params.account_id.as_deref()).await?;
-        let strict_logout =
-            !(runtime == RuntimeKind::Claude && cfg.auth_method.as_deref() == Some("api-key"));
-        apply_config(runtime, &mut env, &cfg);
+        let strict_logout = descriptor.requires_signed_out_after_logout(&cfg);
+        descriptor.apply_settings_env(&mut env, &cfg);
         let mut auth = RuntimeAuthState {
             runtime,
             account_id: params.account_id,
@@ -669,12 +565,21 @@ impl RuntimeAuthManager {
             logout_runtime(&state.home, runtime, &env, &cfg)
                 .await
                 .map_err(internal)?;
-            if matches!(runtime, RuntimeKind::Antigravity | RuntimeKind::Claude) {
-                // Do not fall back to legacy runtimeEnv tokens after explicit logout.
-                cfg.auth_method = (runtime == RuntimeKind::Claude).then(|| "local".to_owned());
-                save_method(state, runtime, &cfg, None)
-                    .await
-                    .map_err(internal)?;
+            match descriptor.logout_settings_reset() {
+                LogoutSettingsReset::None => (),
+                LogoutSettingsReset::ClearAuthMethod => {
+                    // Do not fall back to legacy runtimeEnv tokens after explicit logout.
+                    cfg.auth_method = None;
+                    save_method(state, runtime, &cfg, None)
+                        .await
+                        .map_err(internal)?;
+                }
+                LogoutSettingsReset::SetAuthMethod(method) => {
+                    cfg.auth_method = Some(method.to_owned());
+                    save_method(state, runtime, &cfg, None)
+                        .await
+                        .map_err(internal)?;
+                }
             }
             state.catalogs.forget(&state.home, runtime).await;
             let info = verify(state, &auth).await?;
@@ -700,6 +605,55 @@ mod tests {
     use super::*;
     use agenta_runtime::auth::CLAUDE_API_KEY_ENV;
     use std::os::unix::fs::PermissionsExt;
+
+    fn keychain_requirement(id: &str) -> KeychainRequirement {
+        auth_descriptor_for_id(id)
+            .and_then(|descriptor| descriptor.keychain())
+            .expect("runtime keychain requirement")
+    }
+
+    async fn claude_key(
+        home: &Path,
+        change: Option<Option<String>>,
+    ) -> anyhow::Result<Option<String>> {
+        keychain_access(&keychain_requirement("claude"), home, change).await
+    }
+
+    async fn gemini_key(
+        home: &Path,
+        change: Option<Option<String>>,
+    ) -> anyhow::Result<Option<String>> {
+        keychain_access(&keychain_requirement("antigravity"), home, change).await
+    }
+
+    fn bound_credential(cfg: &RuntimeSettings, key: String) -> anyhow::Result<String> {
+        keychain_requirement("claude").encode(cfg, &key)
+    }
+
+    async fn verified_claude_key(
+        home: &Path,
+        cfg: &RuntimeSettings,
+    ) -> anyhow::Result<Option<String>> {
+        let requirement = keychain_requirement("claude");
+        let Some(raw) = keychain_access(&requirement, home, None).await? else {
+            return Ok(None);
+        };
+        Ok(Some(requirement.decode(cfg, &raw)?))
+    }
+
+    fn login_params(runtime: RuntimeKind) -> RuntimeAuthLoginParams {
+        RuntimeAuthLoginParams {
+            anthropic_base_url: None,
+            config_dir: None,
+            account_id: None,
+            runtime,
+            method_id: None,
+            switch_account: None,
+            api_key: None,
+            gcp_project: None,
+            gcp_location: None,
+        }
+    }
 
     async fn wait_for_terminal(state: &AppState, runtime: RuntimeKind) -> RuntimeAuthState {
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
@@ -776,6 +730,7 @@ done
     fn claude_runtime_info() -> RuntimeInfo {
         RuntimeInfo {
             enabled: true,
+            protocol_diagnostics: Vec::new(),
             install_source: None,
             update_capability: None,
             permission_mode_option: None,
@@ -800,23 +755,22 @@ done
 
     #[test]
     fn verification_failure_explains_claude_failures() {
+        let claude = auth_descriptor(RuntimeKind::Claude);
+        let codex = auth_descriptor(RuntimeKind::Codex);
         let mut info = claude_runtime_info();
         info.detail = "missing adapter".into();
-        assert_eq!(
-            verification_failure(RuntimeKind::Claude, true, &info),
-            "missing adapter"
-        );
+        assert_eq!(claude.verification_failure(true, &info), "missing adapter");
         info.available = true;
         assert_eq!(
-            verification_failure(RuntimeKind::Claude, true, &info),
+            claude.verification_failure(true, &info),
             "密钥验证失败，请检查密钥及代理设置"
         );
         assert_eq!(
-            verification_failure(RuntimeKind::Claude, false, &info),
+            claude.verification_failure(false, &info),
             "未能验证本机 Claude 登录态，请先登录 Claude Code 或改用 API 密钥"
         );
         assert_eq!(
-            verification_failure(RuntimeKind::Codex, false, &info),
+            codex.verification_failure(false, &info),
             "未能验证登录，请重新检测运行时"
         );
     }
@@ -838,7 +792,7 @@ done
             config_dir: Some("/tmp/claude-profile".into()),
             ..Default::default()
         };
-        apply_config(RuntimeKind::Claude, &mut env, &cfg);
+        auth_descriptor(RuntimeKind::Claude).apply_settings_env(&mut env, &cfg);
         assert!(!env.contains_key(CLAUDE_API_KEY_ENV));
         assert!(!env.contains_key("ANTHROPIC_AUTH_TOKEN"));
         assert!(!env.contains_key("CLAUDE_CODE_OAUTH_TOKEN"));
@@ -1646,6 +1600,69 @@ done
             Some(old_dir.to_string_lossy().as_ref())
         );
         assert_eq!(claude_key(&root, None).await.unwrap(), None);
+        cleanup(state).await;
+    }
+
+    #[tokio::test]
+    async fn auth_descriptor_gates_methods_keys_and_account_isolation() {
+        let (state, _events) = crate::rpc::tests::fixture_with_events().await;
+
+        let mut params = login_params(RuntimeKind::Claude);
+        params.method_id = Some("bogus".into());
+        let error = state.runtime_auth.start(&state, params).await.unwrap_err();
+        assert_eq!(error.code, -32602);
+        assert!(error.message.contains("不支持的登录方式"));
+
+        let mut params = login_params(RuntimeKind::Claude);
+        params.method_id = Some("api-key".into());
+        let error = state.runtime_auth.start(&state, params).await.unwrap_err();
+        assert!(error.message.contains("请检查登录方式与 API 密钥"));
+
+        let mut params = login_params(RuntimeKind::Claude);
+        params.method_id = Some("local".into());
+        params.api_key = Some("sk-ant-unexpected".into());
+        let error = state.runtime_auth.start(&state, params).await.unwrap_err();
+        assert!(error.message.contains("请检查登录方式与 API 密钥"));
+
+        let mut params = login_params(RuntimeKind::Claude);
+        params.method_id = Some("api-key".into());
+        params.api_key = Some("sk-ant-bad\nkey".into());
+        let error = state.runtime_auth.start(&state, params).await.unwrap_err();
+        assert!(error.message.contains("请检查登录方式与 API 密钥"));
+
+        let error = state
+            .runtime_auth
+            .start(&state, login_params(RuntimeKind::Dsh))
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("不支持的登录方式"));
+
+        let error = state
+            .runtime_auth
+            .logout(
+                &state,
+                RuntimeAuthLogoutParams {
+                    account_id: None,
+                    runtime: RuntimeKind::Dsh,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("该运行时或账号不支持登录操作"));
+
+        let error = state
+            .runtime_auth
+            .logout(
+                &state,
+                RuntimeAuthLogoutParams {
+                    account_id: Some("acct-1".into()),
+                    runtime: RuntimeKind::Antigravity,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("该运行时或账号不支持登录操作"));
+
         cleanup(state).await;
     }
 }
