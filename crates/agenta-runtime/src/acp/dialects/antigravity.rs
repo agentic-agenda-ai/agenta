@@ -9,10 +9,10 @@ use agenta_protocol::{AcpOptionSelection, AgentPermissions, RuntimeKind};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -610,7 +610,134 @@ pub async fn antigravity_launch_access_supported(ctx: &RuntimeContext) -> bool {
     antigravity_native_full_access_supported(&launch, true, ctx).await
 }
 
+// Cache `acp --help` by binary fingerprint (canonical path, size, mtime) plus
+// launch env, so replacing the binary or changing its environment never reuses
+// an unrelated result. The slot mutex also single-flights concurrent probes.
+type AntigravityHelpCacheKey = (PathBuf, u64, u128, u64);
+type AntigravityHelpCacheSlot = Arc<tokio::sync::Mutex<Option<bool>>>;
+
+fn antigravity_help_cache(
+) -> &'static Mutex<HashMap<AntigravityHelpCacheKey, AntigravityHelpCacheSlot>> {
+    static CACHE: OnceLock<Mutex<HashMap<AntigravityHelpCacheKey, AntigravityHelpCacheSlot>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn effective_launch_env(launch: &AcpLaunch, key: &str) -> Option<String> {
+    if let Some((_, value)) = launch.env.iter().rev().find(|(name, _)| name == key) {
+        return Some(value.clone());
+    }
+    if launch.unset_env.iter().any(|name| *name == key) {
+        return None;
+    }
+    std::env::var(key).ok()
+}
+
+fn launch_env_fingerprint(launch: &AcpLaunch) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut effective = BTreeMap::new();
+    for (key, value) in &launch.env {
+        effective.insert(key.as_str(), value.as_str());
+    }
+    let mut unset: Vec<&str> = launch
+        .unset_env
+        .iter()
+        .copied()
+        .filter(|key| !effective.contains_key(key))
+        .collect();
+    unset.sort_unstable();
+    unset.dedup();
+    let mut hasher = DefaultHasher::new();
+    unset.hash(&mut hasher);
+    effective.len().hash(&mut hasher);
+    for (key, value) in effective {
+        key.hash(&mut hasher);
+        value.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn resolve_program_path(launch: &AcpLaunch) -> Option<PathBuf> {
+    if launch.program.contains('/') {
+        return Some(PathBuf::from(&launch.program));
+    }
+    let paths = effective_launch_env(launch, "PATH")?;
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join(&launch.program))
+        .find(|candidate| candidate.is_file())
+}
+
+fn antigravity_help_cache_key(launch: &AcpLaunch) -> Option<AntigravityHelpCacheKey> {
+    let canonical = std::fs::canonicalize(resolve_program_path(launch)?).ok()?;
+    let metadata = std::fs::metadata(&canonical).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let mtime_ns = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((
+        canonical,
+        metadata.len(),
+        mtime_ns,
+        launch_env_fingerprint(launch),
+    ))
+}
+
+fn remove_help_cache_slot(key: &AntigravityHelpCacheKey, slot: &AntigravityHelpCacheSlot) {
+    let mut entries = antigravity_help_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if entries
+        .get(key)
+        .is_some_and(|existing| Arc::ptr_eq(existing, slot))
+        && Arc::strong_count(slot) == 2
+    {
+        entries.remove(key);
+    }
+}
+
+async fn cached_antigravity_help(launch: &AcpLaunch, key: AntigravityHelpCacheKey) -> bool {
+    let slot = {
+        let mut entries = antigravity_help_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        entries
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
+            .clone()
+    };
+    let mut state = slot.lock().await;
+    if let Some(value) = *state {
+        return value;
+    }
+    // Only a completed `acp --help` result is cached. Spawn failures, timeouts,
+    // and non-zero exits stay uncached so transient errors cannot stick forever.
+    match probe_antigravity_help(launch).await {
+        Some(value) => {
+            *state = Some(value);
+            value
+        }
+        None => {
+            drop(state);
+            remove_help_cache_slot(&key, &slot);
+            false
+        }
+    }
+}
+
 async fn antigravity_help_advertises_native_full_access(launch: &AcpLaunch) -> bool {
+    match antigravity_help_cache_key(launch) {
+        Some(key) => cached_antigravity_help(launch, key).await,
+        None => probe_antigravity_help(launch).await.unwrap_or(false),
+    }
+}
+
+async fn probe_antigravity_help(launch: &AcpLaunch) -> Option<bool> {
     let mut command = Command::new(&launch.program);
     command
         .args(["acp", "--help"])
@@ -626,13 +753,15 @@ async fn antigravity_help_advertises_native_full_access(launch: &AcpLaunch) -> b
         .kill_on_drop(true);
     let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(10), command.output()).await
     else {
-        return false;
+        return None;
     };
     if !output.status.success() {
-        return false;
+        return None;
     }
-    help_advertises_native_full_access(&String::from_utf8_lossy(&output.stdout))
-        || help_advertises_native_full_access(&String::from_utf8_lossy(&output.stderr))
+    Some(
+        help_advertises_native_full_access(&String::from_utf8_lossy(&output.stdout))
+            || help_advertises_native_full_access(&String::from_utf8_lossy(&output.stderr)),
+    )
 }
 
 pub(crate) async fn apply_antigravity_native_full_access(
@@ -869,5 +998,183 @@ impl AcpDialect for AntigravityDialect {
     ) -> Option<String> {
         (!prepared.native && ctx.agent.skill_isolation)
             .then(|| "技能和指令的可见范围由 Antigravity ACP bridge 管理。".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempRoot(PathBuf);
+
+    impl TempRoot {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("agenta-{name}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).expect("create temp root");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_executable(path: &Path, body: &str) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, body)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(())
+    }
+
+    fn test_launch(program: &Path, env: &[(&str, String)]) -> AcpLaunch {
+        AcpLaunch {
+            unset_env: &[],
+            program: program.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            env: env
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), value.clone()))
+                .collect(),
+            label: "Antigravity test".into(),
+        }
+    }
+
+    fn invocation_lines(path: &Path) -> usize {
+        std::fs::read_to_string(path)
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn help_probe_caches_by_binary_fingerprint() -> Result<()> {
+        let root = TempRoot::new("antigravity-help-cache");
+        let script = root.path().join("antigravity");
+        let counter = root.path().join("calls");
+        let body = |flag: bool| {
+            format!(
+                "#!/bin/sh\nprintf 'call\\n' >> '{}'\necho '{}'\n",
+                counter.display(),
+                if flag {
+                    "  --dangerously-skip-permissions  Auto"
+                } else {
+                    "  --other  No"
+                }
+            )
+        };
+        write_executable(&script, &body(true))?;
+        let launch = test_launch(&script, &[]);
+        assert!(antigravity_help_advertises_native_full_access(&launch).await);
+        assert!(antigravity_help_advertises_native_full_access(&launch).await);
+        assert_eq!(invocation_lines(&counter), 1);
+
+        // A new mtime alone invalidates the fingerprint.
+        let file = std::fs::File::options().write(true).open(&script)?;
+        file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))?;
+        assert!(antigravity_help_advertises_native_full_access(&launch).await);
+        assert_eq!(invocation_lines(&counter), 2);
+
+        // Rewrite the same path with changed contents and a later mtime.
+        write_executable(&script, &body(false))?;
+        let file = std::fs::File::options().write(true).open(&script)?;
+        file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10))?;
+        assert!(!antigravity_help_advertises_native_full_access(&launch).await);
+        assert_eq!(invocation_lines(&counter), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn help_probe_single_flights_concurrent_requests() -> Result<()> {
+        let root = TempRoot::new("antigravity-help-single-flight");
+        let script = root.path().join("antigravity");
+        let counter = root.path().join("calls");
+        write_executable(
+            &script,
+            &format!(
+                "#!/bin/sh\nprintf 'call\\n' >> '{}'\nsleep 0.2\necho '  --dangerously-skip-permissions  Auto'\n",
+                counter.display()
+            ),
+        )?;
+        let launch = test_launch(&script, &[]);
+        let (first, second) = tokio::join!(
+            antigravity_help_advertises_native_full_access(&launch),
+            antigravity_help_advertises_native_full_access(&launch),
+        );
+        assert!(first);
+        assert!(second);
+        assert_eq!(invocation_lines(&counter), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn help_probe_does_not_mix_launch_environments() -> Result<()> {
+        let root = TempRoot::new("antigravity-help-env");
+        let script = root.path().join("antigravity");
+        let counter = root.path().join("calls");
+        write_executable(
+            &script,
+            &format!(
+                "#!/bin/sh\nprintf 'call\\n' >> '{}'\nif [ \"${{AGENTA_TEST_ANTIGRAVITY_HELP_PHASE:-}}\" = \"full\" ]; then\n  echo '  --dangerously-skip-permissions  Auto'\nelse\n  echo '  --other  No'\nfi\n",
+                counter.display()
+            ),
+        )?;
+        let base = test_launch(&script, &[]);
+        let enabled = test_launch(
+            &script,
+            &[("AGENTA_TEST_ANTIGRAVITY_HELP_PHASE", "full".to_string())],
+        );
+        assert!(!antigravity_help_advertises_native_full_access(&base).await);
+        assert!(antigravity_help_advertises_native_full_access(&enabled).await);
+        assert!(!antigravity_help_advertises_native_full_access(&base).await);
+        assert_eq!(invocation_lines(&counter), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn help_probe_failures_are_not_cached() -> Result<()> {
+        let root = TempRoot::new("antigravity-help-failure");
+        let script = root.path().join("antigravity");
+        let counter = root.path().join("calls");
+        let failed_once = root.path().join("failed-once");
+        write_executable(
+            &script,
+            &format!(
+                "#!/bin/sh\nprintf 'call\\n' >> '{}'\nif [ ! -f '{}' ]; then\n  : > '{}'\n  exit 1\nfi\necho '  --dangerously-skip-permissions  Auto'\n",
+                counter.display(),
+                failed_once.display(),
+                failed_once.display()
+            ),
+        )?;
+        let launch = test_launch(&script, &[]);
+        assert!(!antigravity_help_advertises_native_full_access(&launch).await);
+        assert!(antigravity_help_advertises_native_full_access(&launch).await);
+        assert!(antigravity_help_advertises_native_full_access(&launch).await);
+        assert_eq!(invocation_lines(&counter), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn help_probe_spawn_failure_is_not_cached() -> Result<()> {
+        let root = TempRoot::new("antigravity-help-missing");
+        let script = root.path().join("antigravity");
+        let launch = test_launch(&script, &[]);
+        assert!(!antigravity_help_advertises_native_full_access(&launch).await);
+        write_executable(
+            &script,
+            "#!/bin/sh\necho '  --dangerously-skip-permissions  Auto'\n",
+        )?;
+        assert!(antigravity_help_advertises_native_full_access(&launch).await);
+        Ok(())
     }
 }

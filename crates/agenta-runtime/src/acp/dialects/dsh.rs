@@ -10,9 +10,10 @@ use agenta_protocol::RuntimeKind;
 use anyhow::{anyhow, ensure, Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use super::super::dialect::{AcpDialect, CatalogLaunch, DialectSession};
@@ -138,6 +139,15 @@ async fn copy_if_exists(source: &Path, target: &Path) -> Result<()> {
     if !source.exists() {
         return Ok(());
     }
+    // Preserve target metadata when content is unchanged so the metadata-keyed
+    // profile cache stays warm across repeated runtime home preparations.
+    if let (Ok(source_bytes), Ok(target_bytes)) =
+        (tokio::fs::read(source).await, tokio::fs::read(target).await)
+    {
+        if source_bytes == target_bytes {
+            return Ok(());
+        }
+    }
     if let Some(parent) = target.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -258,7 +268,233 @@ fn profile_presets(config: &str) -> Option<Value> {
     (!valid.is_empty()).then_some(Value::Object(valid))
 }
 
-pub(super) async fn profile(launch: &AcpLaunch) -> Option<Value> {
+// Cache `--dump-config` by binary fingerprint, effective DSH_HOME, cordis
+// patch mtime, launch config (args/patch contents), and launch env. This keeps
+// binaries and profiled homes from sharing each other's results while allowing
+// repeated probes of the same setup to reuse one subprocess.
+type DshProfileCacheSlot = Arc<tokio::sync::Mutex<Option<Value>>>;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct DshProfileCacheKey {
+    binary_path: PathBuf,
+    binary_size: u64,
+    binary_mtime_ns: u128,
+    dsh_home: Option<PathBuf>,
+    cordis_patch_mtime_ns: Option<u128>,
+    config_fingerprint: u64,
+}
+
+fn dsh_profile_cache() -> &'static Mutex<HashMap<DshProfileCacheKey, DshProfileCacheSlot>> {
+    static CACHE: OnceLock<Mutex<HashMap<DshProfileCacheKey, DshProfileCacheSlot>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn effective_dsh_env(launch: &AcpLaunch, key: &str) -> Option<String> {
+    if let Some(value) = launch_env(launch, key) {
+        return Some(value.to_owned());
+    }
+    if launch.unset_env.iter().any(|name| *name == key) {
+        return None;
+    }
+    std::env::var(key).ok()
+}
+
+fn effective_dsh_home(launch: &AcpLaunch) -> Option<PathBuf> {
+    if let Some(value) = launch_env(launch, "DSH_HOME") {
+        return Some(PathBuf::from(value));
+    }
+    if launch.unset_env.iter().any(|name| *name == "DSH_HOME") {
+        return None;
+    }
+    std::env::var_os("DSH_HOME")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".dsh")))
+}
+
+fn resolve_dsh_program(launch: &AcpLaunch) -> Option<PathBuf> {
+    if launch.program.contains('/') {
+        return Some(PathBuf::from(&launch.program));
+    }
+    let paths = effective_dsh_env(launch, "PATH")?;
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join(&launch.program))
+        .find(|candidate| candidate.is_file())
+}
+
+fn dsh_file_mtime_ns(path: &Path) -> Option<u128> {
+    std::fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_nanos())
+}
+
+fn dsh_launch_env_fingerprint(launch: &AcpLaunch) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut effective = BTreeMap::new();
+    for (key, value) in &launch.env {
+        effective.insert(key.as_str(), value.as_str());
+    }
+    let mut unset: Vec<&str> = launch
+        .unset_env
+        .iter()
+        .copied()
+        .filter(|key| !effective.contains_key(key))
+        .collect();
+    unset.sort_unstable();
+    unset.dedup();
+    let mut hasher = DefaultHasher::new();
+    unset.hash(&mut hasher);
+    effective.len().hash(&mut hasher);
+    for (key, value) in effective {
+        key.hash(&mut hasher);
+        value.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+async fn dsh_patch_fingerprint(path: &Path) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    match tokio::fs::read(path).await {
+        Ok(bytes) => {
+            // Normalize the ephemeral directory so per-session skill patches
+            // with different temp paths still reuse the same profile entry.
+            let parent = path
+                .parent()
+                .map(|parent| parent.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            match std::str::from_utf8(&bytes) {
+                Ok(text) if !parent.is_empty() => {
+                    text.replace(&parent, "<patch-dir>").hash(&mut hasher);
+                }
+                Ok(text) => text.hash(&mut hasher),
+                Err(_) => bytes.hash(&mut hasher),
+            }
+            1u8.hash(&mut hasher);
+        }
+        Err(_) => {
+            0u8.hash(&mut hasher);
+            dsh_file_mtime_ns(path).hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+async fn dsh_profile_config_fingerprint(launch: &AcpLaunch) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    let mut index = 0;
+    while index < launch.args.len() {
+        let arg = &launch.args[index];
+        if arg == "--patch" {
+            "--patch".hash(&mut hasher);
+            if let Some(path) = launch.args.get(index + 1) {
+                dsh_patch_fingerprint(Path::new(path))
+                    .await
+                    .hash(&mut hasher);
+                index += 2;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        if let Some(path) = arg.strip_prefix("--patch=") {
+            "--patch=".hash(&mut hasher);
+            dsh_patch_fingerprint(Path::new(path))
+                .await
+                .hash(&mut hasher);
+        } else {
+            arg.hash(&mut hasher);
+        }
+        index += 1;
+    }
+    launch.args.len().hash(&mut hasher);
+    dsh_launch_env_fingerprint(launch).hash(&mut hasher);
+    hasher.finish()
+}
+
+async fn dsh_profile_cache_key(launch: &AcpLaunch) -> Option<DshProfileCacheKey> {
+    let canonical = std::fs::canonicalize(resolve_dsh_program(launch)?).ok()?;
+    let metadata = std::fs::metadata(&canonical).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let binary_mtime_ns = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    let dsh_home =
+        effective_dsh_home(launch).map(|home| std::fs::canonicalize(&home).unwrap_or(home));
+    let cordis_patch_mtime_ns = dsh_home
+        .as_ref()
+        .and_then(|home| dsh_file_mtime_ns(&home.join("profiles/acp/cordis.patch.yml")));
+    let config_fingerprint = dsh_profile_config_fingerprint(launch).await;
+    Some(DshProfileCacheKey {
+        binary_path: canonical,
+        binary_size: metadata.len(),
+        binary_mtime_ns,
+        dsh_home,
+        cordis_patch_mtime_ns,
+        config_fingerprint,
+    })
+}
+
+fn remove_dsh_profile_slot(key: &DshProfileCacheKey, slot: &DshProfileCacheSlot) {
+    let mut entries = dsh_profile_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if entries
+        .get(key)
+        .is_some_and(|existing| Arc::ptr_eq(existing, slot))
+        && Arc::strong_count(slot) == 2
+    {
+        entries.remove(key);
+    }
+}
+
+pub(crate) async fn profile(launch: &AcpLaunch) -> Option<Value> {
+    let Some(key) = dsh_profile_cache_key(launch).await else {
+        return probe_profile(launch).await;
+    };
+    let slot = {
+        let mut entries = dsh_profile_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        entries
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
+            .clone()
+    };
+    let mut state = slot.lock().await;
+    if let Some(value) = state.as_ref() {
+        return Some(value.clone());
+    }
+    // Only a successful, parseable presets table is cached. Spawn failures,
+    // timeouts, non-zero exits, and unparsable output stay uncached so transient
+    // errors never become permanent.
+    match probe_profile(launch).await {
+        Some(value) => {
+            *state = Some(value.clone());
+            Some(value)
+        }
+        None => {
+            drop(state);
+            remove_dsh_profile_slot(&key, &slot);
+            None
+        }
+    }
+}
+
+async fn probe_profile(launch: &AcpLaunch) -> Option<Value> {
     let mut cmd = launch.command();
     cmd.arg("--dump-config")
         .stdin(Stdio::null())
@@ -601,5 +837,379 @@ impl AcpDialect for DshDialect {
             launch,
             native: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PROFILE_FIXTURE: &str = r#"#!/bin/sh
+if [ -n "${DSH_TEST_COUNT:-}" ]; then
+  printf 'call\n' >> "$DSH_TEST_COUNT"
+fi
+case " $* " in
+  *" --dump-config "*) ;;
+  *) exit 1 ;;
+esac
+if [ -n "${DSH_TEST_SLEEP:-}" ]; then
+  sleep "$DSH_TEST_SLEEP"
+fi
+if [ -n "${DSH_TEST_FAIL_ONCE:-}" ] && [ ! -f "$DSH_TEST_FAIL_ONCE" ]; then
+  : > "$DSH_TEST_FAIL_ONCE"
+  exit 1
+fi
+preset="${DSH_TEST_FALLBACK_PRESET:-__FALLBACK__}"
+if [ -n "${DSH_TEST_BAD_OUTPUT:-}" ] && [ ! -f "$DSH_TEST_BAD_OUTPUT" ]; then
+  : > "$DSH_TEST_BAD_OUTPUT"
+  printf '%s\n' '- id: other' '  name: "unrelated"'
+  exit 0
+fi
+if [ -n "${DSH_HOME:-}" ] && [ -f "$DSH_HOME/profiles/acp/cordis.patch.yml" ]; then
+  preset=$(cat "$DSH_HOME/profiles/acp/cordis.patch.yml")
+fi
+if [ -n "${DSH_TEST_ENV_PRESET:-}" ]; then
+  preset="$DSH_TEST_ENV_PRESET"
+fi
+previous=""
+for argument in "$@"; do
+  if [ "$previous" = "--preset-name" ]; then
+    preset="$argument"
+  fi
+  previous="$argument"
+done
+printf '%s\n' '- id: permission' '  name: "@deepseek-ai/dsh-permission-presets"' '  config:' '    presets:'
+printf '      %s: {sandbox: read-only, approval: ask}\n' "$preset"
+"#;
+
+    struct TempRoot(PathBuf);
+
+    impl TempRoot {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("agenta-{name}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).expect("create temp root");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn profile_fixture(fallback: &str) -> String {
+        PROFILE_FIXTURE.replace("__FALLBACK__", fallback)
+    }
+
+    fn write_executable(path: &Path, body: &str) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, body)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(())
+    }
+
+    fn profile_launch(
+        program: &Path,
+        home: &Path,
+        args: &[&str],
+        env: &[(&str, String)],
+    ) -> AcpLaunch {
+        let mut vars = vec![("DSH_HOME".to_string(), home.to_string_lossy().into_owned())];
+        vars.extend(
+            env.iter()
+                .map(|(key, value)| ((*key).to_string(), value.clone())),
+        );
+        AcpLaunch {
+            unset_env: &[],
+            program: program.to_string_lossy().into_owned(),
+            args: args.iter().map(|arg| (*arg).to_string()).collect(),
+            env: vars,
+            label: "DSH profile test".into(),
+        }
+    }
+
+    fn invocation_lines(path: &Path) -> usize {
+        std::fs::read_to_string(path)
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
+    }
+
+    fn expect_preset(profile: Option<Value>, name: &str) {
+        let profile = profile.expect("profile presets");
+        assert!(
+            profile.get(name).is_some(),
+            "missing preset {name}: {profile}"
+        );
+        assert_eq!(
+            profile.as_object().map(Map::len),
+            Some(1),
+            "unexpected presets: {profile}"
+        );
+    }
+
+    fn force_new_mtime(path: &Path) -> Result<()> {
+        let file = std::fs::File::options().write(true).open(path)?;
+        file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn profile_caches_successes_and_single_flights_concurrent_requests() -> Result<()> {
+        let root = TempRoot::new("dsh-profile-cache");
+        let script = root.path().join("dsh");
+        let home = root.path().join("home");
+        tokio::fs::create_dir_all(&home).await?;
+        let count = root.path().join("calls");
+        let count_env = count.to_string_lossy().into_owned();
+        write_executable(&script, &profile_fixture("workspace-write"))?;
+
+        let launch = profile_launch(
+            &script,
+            &home,
+            &["--profile", "acp"],
+            &[("DSH_TEST_COUNT", count_env.clone())],
+        );
+        expect_preset(profile(&launch).await, "workspace-write");
+        expect_preset(profile(&launch).await, "workspace-write");
+        assert_eq!(invocation_lines(&count), 1);
+
+        let slow = profile_launch(
+            &script,
+            &home,
+            &["--profile", "acp"],
+            &[
+                ("DSH_TEST_COUNT", count_env),
+                ("DSH_TEST_SLEEP", "0.2".into()),
+            ],
+        );
+        let (first, second) = tokio::join!(profile(&slow), profile(&slow));
+        expect_preset(first, "workspace-write");
+        expect_preset(second, "workspace-write");
+        assert_eq!(invocation_lines(&count), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn profile_reprobes_when_binary_fingerprint_changes() -> Result<()> {
+        let root = TempRoot::new("dsh-profile-binary");
+        let script = root.path().join("dsh");
+        let home = root.path().join("home");
+        tokio::fs::create_dir_all(&home).await?;
+        let count = root.path().join("calls");
+        let env = [("DSH_TEST_COUNT", count.to_string_lossy().into_owned())];
+        write_executable(&script, &profile_fixture("preset-one"))?;
+        let launch = profile_launch(&script, &home, &["--profile", "acp"], &env);
+        expect_preset(profile(&launch).await, "preset-one");
+        expect_preset(profile(&launch).await, "preset-one");
+        assert_eq!(invocation_lines(&count), 1);
+
+        write_executable(&script, &profile_fixture("preset-two"))?;
+        force_new_mtime(&script)?;
+        expect_preset(profile(&launch).await, "preset-two");
+        assert_eq!(invocation_lines(&count), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn profile_separates_homes_and_invalidates_cordis_patch_changes() -> Result<()> {
+        let root = TempRoot::new("dsh-profile-config");
+        let script = root.path().join("dsh");
+        let home_a = root.path().join("home-a");
+        let home_b = root.path().join("home-b");
+        tokio::fs::create_dir_all(home_a.join("profiles/acp")).await?;
+        tokio::fs::create_dir_all(home_b.join("profiles/acp")).await?;
+        let count = root.path().join("calls");
+        let env = [("DSH_TEST_COUNT", count.to_string_lossy().into_owned())];
+        write_executable(&script, &profile_fixture("workspace-write"))?;
+        let patch_a = home_a.join("profiles/acp/cordis.patch.yml");
+        let patch_b = home_b.join("profiles/acp/cordis.patch.yml");
+        tokio::fs::write(&patch_a, "preset-home-a\n").await?;
+        tokio::fs::write(&patch_b, "preset-home-b\n").await?;
+
+        let launch_a = profile_launch(&script, &home_a, &["--profile", "acp"], &env);
+        let launch_b = profile_launch(&script, &home_b, &["--profile", "acp"], &env);
+        expect_preset(profile(&launch_a).await, "preset-home-a");
+        expect_preset(profile(&launch_b).await, "preset-home-b");
+        assert_eq!(invocation_lines(&count), 2);
+
+        tokio::fs::write(&patch_a, "preset-home-a2\n").await?;
+        force_new_mtime(&patch_a)?;
+        expect_preset(profile(&launch_a).await, "preset-home-a2");
+        assert_eq!(invocation_lines(&count), 3);
+        expect_preset(profile(&launch_b).await, "preset-home-b");
+        assert_eq!(invocation_lines(&count), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn profile_does_not_mix_launch_environments() -> Result<()> {
+        let root = TempRoot::new("dsh-profile-env");
+        let script = root.path().join("dsh");
+        let home = root.path().join("home");
+        tokio::fs::create_dir_all(&home).await?;
+        let count = root.path().join("calls");
+        let base_env = [("DSH_TEST_COUNT", count.to_string_lossy().into_owned())];
+        write_executable(&script, &profile_fixture("workspace-write"))?;
+        let launch_a = profile_launch(&script, &home, &["--profile", "acp"], &base_env);
+        let mut env_b = base_env.to_vec();
+        env_b.push(("DSH_TEST_ENV_PRESET", "preset-env".into()));
+        let launch_b = profile_launch(&script, &home, &["--profile", "acp"], &env_b);
+        expect_preset(profile(&launch_a).await, "workspace-write");
+        expect_preset(profile(&launch_b).await, "preset-env");
+        expect_preset(profile(&launch_a).await, "workspace-write");
+        assert_eq!(invocation_lines(&count), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn profile_separates_args_and_reuses_normalized_patch_content() -> Result<()> {
+        let root = TempRoot::new("dsh-profile-args");
+        let script = root.path().join("dsh");
+        let home = root.path().join("home");
+        tokio::fs::create_dir_all(&home).await?;
+        let count = root.path().join("calls");
+        let env = [("DSH_TEST_COUNT", count.to_string_lossy().into_owned())];
+        write_executable(&script, &profile_fixture("workspace-write"))?;
+        let first = profile_launch(
+            &script,
+            &home,
+            &["--profile", "acp", "--preset-name", "arg-one"],
+            &env,
+        );
+        let second = profile_launch(
+            &script,
+            &home,
+            &["--profile", "acp", "--preset-name", "arg-two"],
+            &env,
+        );
+        expect_preset(profile(&first).await, "arg-one");
+        expect_preset(profile(&second).await, "arg-two");
+        expect_preset(profile(&first).await, "arg-one");
+        assert_eq!(invocation_lines(&count), 2);
+
+        let session_a = root.path().join("session-a");
+        let session_b = root.path().join("session-b");
+        tokio::fs::create_dir_all(&session_a).await?;
+        tokio::fs::create_dir_all(&session_b).await?;
+        let patch_a = session_a.join("agenta-skills.yml");
+        let patch_b = session_b.join("agenta-skills.yml");
+        let patch_body = |dir: &Path| {
+            format!(
+                "[{{\"id\":\"skill-filesystem\",\"config\":{{\"dshHome\":\"{}\",\"agentsHome\":\"{}/empty\",\"customSkillDirs\":[]}}}}]",
+                dir.display(),
+                dir.display()
+            )
+        };
+        tokio::fs::write(&patch_a, patch_body(&session_a)).await?;
+        tokio::fs::write(&patch_b, patch_body(&session_b)).await?;
+        let launch_a = profile_launch(
+            &script,
+            &home,
+            &[
+                "--profile",
+                "acp",
+                "--patch",
+                patch_a.to_str().expect("patch path"),
+            ],
+            &env,
+        );
+        let launch_b = profile_launch(
+            &script,
+            &home,
+            &[
+                "--profile",
+                "acp",
+                "--patch",
+                patch_b.to_str().expect("patch path"),
+            ],
+            &env,
+        );
+        expect_preset(profile(&launch_a).await, "workspace-write");
+        expect_preset(profile(&launch_b).await, "workspace-write");
+        assert_eq!(invocation_lines(&count), 3);
+
+        tokio::fs::write(
+            &patch_b,
+            patch_body(&session_b).replace("skill-filesystem", "skill-filesystem-2"),
+        )
+        .await?;
+        expect_preset(profile(&launch_b).await, "workspace-write");
+        assert_eq!(invocation_lines(&count), 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn profile_does_not_cache_failures_or_unparsable_output() -> Result<()> {
+        let root = TempRoot::new("dsh-profile-failure");
+        let script = root.path().join("dsh");
+        let home = root.path().join("home");
+        tokio::fs::create_dir_all(&home).await?;
+        let count = root.path().join("calls");
+        let count_env = count.to_string_lossy().into_owned();
+        let fail_once = root.path().join("fail-once");
+        write_executable(&script, &profile_fixture("workspace-write"))?;
+        let launch = profile_launch(
+            &script,
+            &home,
+            &["--profile", "acp"],
+            &[
+                ("DSH_TEST_COUNT", count_env.clone()),
+                (
+                    "DSH_TEST_FAIL_ONCE",
+                    fail_once.to_string_lossy().into_owned(),
+                ),
+            ],
+        );
+        assert!(profile(&launch).await.is_none());
+        expect_preset(profile(&launch).await, "workspace-write");
+        expect_preset(profile(&launch).await, "workspace-write");
+        assert_eq!(invocation_lines(&count), 2);
+
+        let bad_once = root.path().join("bad-once");
+        let launch_bad = profile_launch(
+            &script,
+            &home,
+            &["--profile", "acp"],
+            &[
+                ("DSH_TEST_COUNT", count_env),
+                (
+                    "DSH_TEST_BAD_OUTPUT",
+                    bad_once.to_string_lossy().into_owned(),
+                ),
+            ],
+        );
+        assert!(profile(&launch_bad).await.is_none());
+        expect_preset(profile(&launch_bad).await, "workspace-write");
+        expect_preset(profile(&launch_bad).await, "workspace-write");
+        assert_eq!(invocation_lines(&count), 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dsh_home_copy_keeps_mtime_when_content_is_unchanged() -> Result<()> {
+        let root = TempRoot::new("dsh-copy-idempotent");
+        let source = root.path().join("source.yml");
+        let target = root.path().join("nested/target.yml");
+        tokio::fs::write(&source, "same\n").await?;
+        copy_if_exists(&source, &target).await?;
+        force_new_mtime(&target)?;
+        let before = dsh_file_mtime_ns(&target);
+        copy_if_exists(&source, &target).await?;
+        assert_eq!(dsh_file_mtime_ns(&target), before);
+        tokio::fs::write(&source, "changed\n").await?;
+        copy_if_exists(&source, &target).await?;
+        assert_eq!(tokio::fs::read_to_string(&target).await?, "changed\n");
+        Ok(())
     }
 }
