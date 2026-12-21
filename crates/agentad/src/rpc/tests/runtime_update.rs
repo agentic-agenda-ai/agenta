@@ -261,31 +261,31 @@ async fn codex_install_fixture(mode: &str, broken: bool) -> AppState {
     );
     executable(bin.join("npm"), &r#"set -eu
 prefix=${0%/bin/npm}
-if [ "$1" = prefix ]; then
-  if [ MODE = mismatch ]; then echo "$prefix/bin"; else echo "$prefix"; fi
-  exit 0
-fi
 case "$*" in *--ignore-scripts*) ;; *) exit 3;; esac
-while [ "$1" != --prefix ]; do shift; done
-stage=$2
+case "$*" in *" -g "*) exit 4;; esac
+stage=$5
 [ "$stage" != "$prefix" ] || exit 4
-case "$stage" in
-*/repair)
+case "$*" in
+  *"@openai/codex-darwin-arm64@npm:@openai/codex@0.179.0-darwin-arm64"*)
   [ MODE != offline ] || exit 5
-  [ "$7" = '@openai/codex-darwin-arm64@npm:@openai/codex@0.179.0-darwin-arm64' ] || exit 6
   /bin/mkdir -p "$stage/node_modules/@openai/codex-darwin-arm64"
   exit 0;;
 esac
-pkg="$stage/lib/node_modules/@openai/codex"
-/bin/mkdir -p "$pkg/bin"
+pkg="$stage/node_modules/@openai/codex"
+/bin/mkdir -p "$pkg/bin" "$stage/node_modules/.bin"
+if [ MODE = mismatch ]; then
+  /bin/ln -s "$prefix/bin/codex" "$stage/node_modules/.bin/codex"
+else
+  /bin/ln -s ../@openai/codex/bin/codex.js "$stage/node_modules/.bin/codex"
+fi
 echo '{"name":"@openai/codex","version":"0.179.0","optionalDependencies":{"@openai/codex-darwin-arm64":"npm:@openai/codex@0.179.0-darwin-arm64"}}' > "$pkg/package.json"
 /bin/cat > "$pkg/bin/codex.js" <<'CLI'
 #!/bin/sh
 case "$0" in
-  */.agenta-*) [ MODE != wrong ] || { echo codex-cli 0.178.0; exit 0; };;
+  */staging-*) [ MODE != wrong ] || { echo codex-cli 0.178.0; exit 0; };;
   *) [ MODE != rollback ] || { echo codex-cli 0.177.3; exit 0; };;
 esac
-if [ ! -d "${0%/bin/codex.js}/node_modules/@openai/codex-darwin-arm64" ] && [ "${0##*/}" = codex.js ]; then
+if [ ! -d "${0%/.bin/codex}/@openai/codex-darwin-arm64" ]; then
   echo 'Error: Missing optional dependency @openai/codex-darwin-arm64. Reinstall Codex' >&2
   exit 1
 fi
@@ -326,7 +326,16 @@ async fn runtime_update_repairs_missing_platform_package_in_private_prefix() {
     for broken in [false, true] {
         let app = codex_install_fixture("success", broken).await;
         let mut rx = app.broadcast_tx.subscribe();
-        let action = if broken { "install" } else { "update" };
+        let action = "manage";
+        let old_path = app.home.join("npm global/bin/codex");
+        let old = std::fs::read(&old_path).unwrap();
+        assert!(dispatch(
+            &app,
+            "runtime.update",
+            Some(json!({"runtime":"codex","action":"update","targetVersion":"0.179.0"}))
+        )
+        .await
+        .is_err());
         call(
             &app,
             "runtime.update",
@@ -339,12 +348,40 @@ async fn runtime_update_repairs_missing_platform_package_in_private_prefix() {
             app.runtimes.read().await[0].version.as_deref(),
             Some("codex-cli 0.179.0")
         );
-        assert!(app
-            .home
-            .join(
-                "npm global/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64"
-            )
+        use agenta_runtime::runtime_install::managed_binary;
+        let first = managed_binary(&app.home, RuntimeKind::Codex).unwrap();
+        assert!(first
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("@openai/codex-darwin-arm64")
             .is_dir());
+        let info = call(&app, "runtime.detectOne", json!({"runtime":"codex"})).await;
+        assert_eq!(info["path"], json!(first));
+        assert_eq!(info["installSource"], "managed");
+        call(
+            &app,
+            "runtime.update",
+            json!({"runtime":"codex","action":"update","targetVersion":"0.179.0"}),
+        )
+        .await;
+        phase(&mut rx, RuntimeUpdatePhase::Succeeded).await;
+        assert_ne!(
+            managed_binary(&app.home, RuntimeKind::Codex).unwrap(),
+            first
+        );
+        assert!(first.is_file());
+        assert_eq!(std::fs::read(&old_path).unwrap(), old);
+        call(
+            &app,
+            "settings.update",
+            json!({"runtimeConfig":{"codex":{"binaryPath":old_path}}}),
+        )
+        .await;
+        let info = call(&app, "runtime.detectOne", json!({"runtime":"codex"})).await;
+        assert_eq!(info["installSource"], "custom");
+        assert_eq!(info["path"], json!(old_path));
         cleanup(app).await;
     }
 }
@@ -352,10 +389,10 @@ async fn runtime_update_repairs_missing_platform_package_in_private_prefix() {
 #[tokio::test]
 async fn runtime_update_keeps_previous_cli_on_path_download_version_and_activation_failures() {
     for (mode, reason) in [
-        ("mismatch", "PATH"),
+        ("mismatch", "安装目录外"),
         ("offline", "补装"),
         ("wrong", "0.178.0"),
-        ("rollback", "已恢复"),
+        ("rollback", "0.177.3"),
         ("handshake", "app-server 初始化失败"),
         ("pipe", "app-server 初始化失败"),
     ] {
@@ -366,7 +403,7 @@ async fn runtime_update_keeps_previous_cli_on_path_download_version_and_activati
         call(
             &app,
             "runtime.update",
-            json!({"runtime":"codex","action":"update","targetVersion":"0.179.0"}),
+            json!({"runtime":"codex","action":"manage","targetVersion":"0.179.0"}),
         )
         .await;
         let result = phase(&mut rx, RuntimeUpdatePhase::Failed).await;

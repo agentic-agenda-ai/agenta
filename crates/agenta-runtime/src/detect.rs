@@ -633,7 +633,14 @@ async fn cached_models(home: &Path) -> Vec<ModelInfo> {
 pub(crate) async fn detect_dsh(home: &Path, configured: &BTreeMap<String, String>) -> RuntimeInfo {
     let path = crate::runtime_env::configured_binary(configured).or_else(acp::dsh_binary);
     let version = match &path {
-        Some(path) => probe_version(Command::new(path)).await.ok(),
+        Some(path) => {
+            let mut cmd = Command::new(path);
+            apply_env(
+                &mut cmd,
+                &resolve_runtime_env(RuntimeKind::Dsh, configured).vars,
+            );
+            probe_version(cmd).await.ok()
+        }
         None => None,
     };
     let credentials = dirs::home_dir()
@@ -830,6 +837,14 @@ pub(crate) async fn detect_antigravity(
             }
         }
     };
+    if let Some(path) = path.filter(|p| {
+        p.file_name().is_some_and(|name| name == "antigravity")
+            && p.starts_with(home.join("tools/antigravity"))
+    }) {
+        let mut command = Command::new(path);
+        apply_env(&mut command, &resolved.vars);
+        info.version = probe_version(command).await.ok();
+    }
     info.detail = append_proxy_detail(detail, &resolved);
     info
 }

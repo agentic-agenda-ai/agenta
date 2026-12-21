@@ -75,7 +75,12 @@ impl SubscriptionQuotas {
                 .await
             }
             RuntimeKind::Antigravity => {
-                let bin = crate::acp::antigravity_usage_binary();
+                let bin = crate::runtime_env::configured_binary(env)
+                    .filter(|path| {
+                        path.file_name()
+                            .is_some_and(|s| s == "antigravity" || s == "agy")
+                    })
+                    .or_else(crate::acp::antigravity_usage_binary);
                 read_cached(
                     &self.antigravity,
                     runtime,
@@ -91,7 +96,10 @@ impl SubscriptionQuotas {
     }
 }
 
-fn missing_quota(runtime: RuntimeKind, status: SubscriptionQuotaStatus) -> RuntimeSubscriptionQuota {
+fn missing_quota(
+    runtime: RuntimeKind,
+    status: SubscriptionQuotaStatus,
+) -> RuntimeSubscriptionQuota {
     RuntimeSubscriptionQuota {
         runtime,
         status,

@@ -13,7 +13,6 @@ async-trait.workspace = true
 base64 = "0.22"
 chrono.workspace = true
 dirs.workspace = true
-libc = "0.2"
 regex = "1"
 serde.workspace = true
 serde_json.workspace = true

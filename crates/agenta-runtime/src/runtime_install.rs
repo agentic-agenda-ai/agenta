@@ -4,41 +4,27 @@
 //! often point into `node_modules`, so matching the raw path prefix would
 //! misclassify npm-global installs as Homebrew.
 //!
-//! Managed Claude installs live in versioned directories so an update never
-//! overwrites files a running session may still load:
-//!
-//! ```text
-//! <AGENTA_HOME>/tools/claude-acp/
-//!   active.json
-//!   versions/<version>/node_modules/.bin/claude-agent-acp
-//!   staging-<uuid>/                    (created and cleaned by this module)
-//! ```
+//! Each provider has its own immutable versions and an atomic active.json.
+//! External binaries are discovery fallbacks, never installation targets.
 
 mod npm;
-pub use npm::NpmUpdate;
+pub use npm::platform_repair;
 
 use agenta_protocol::{
     RuntimeInstallSource, RuntimeKind, RuntimeSettings, RuntimeUpdateCapability,
 };
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use std::cmp::Ordering;
 use std::path::{Component, Path, PathBuf};
 
 const CLAUDE_PACKAGE: &str = "@agentclientprotocol/claude-agent-acp";
-const CLAUDE_BINARY: &str = "claude-agent-acp";
 const CODEX_PACKAGE: &str = "@openai/codex";
-const CLAUDE_TOOLS_DIR: &str = "tools/claude-acp";
 const VERSIONS_DIR: &str = "versions";
 const ACTIVE_FILE: &str = "active.json";
 const STAGING_PREFIX: &str = "staging-";
 
-/// Classify where a detected runtime binary came from and how it can be updated.
-///
-/// Priority follows the UX spec: an explicit `binaryPath` override is always
-/// `Custom` (even when the detected path is missing or invalid), then
-/// Agenta-managed, T3-managed, `.app` bundle, npm global, Homebrew, and finally
-/// a plain PATH lookup. Only whitelisted kinds get `AutoManaged`/`PackageManager`
-/// capabilities. Uninstalled runtimes use the install defaults for their kind.
+/// The source describes the *current* executable. The capability describes
+/// where the next install goes. Only an explicit manage action can change source.
 pub fn classify(
     home: &Path,
     kind: RuntimeKind,
@@ -56,43 +42,28 @@ fn classify_with_user_home(
     cfg: &RuntimeSettings,
 ) -> (RuntimeInstallSource, RuntimeUpdateCapability) {
     let raw = path.map(str::trim).filter(|value| !value.is_empty());
-    let configured = cfg
+    if cfg
         .binary_path
         .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-
-    // 1. A user-chosen binaryPath must never be silently auto-overwritten,
-    //    including when the effective path is missing or no longer valid.
-    if let Some(configured) = configured {
-        let configured_path = Path::new(configured);
-        let is_custom = match raw {
-            None => true,
-            Some(raw) => {
-                let raw_path = Path::new(raw);
-                configured == raw || same_file(configured_path, raw_path) || !raw_path.is_file()
-            }
-        };
-        if is_custom {
-            return (
-                RuntimeInstallSource::Custom,
-                RuntimeUpdateCapability::Manual,
-            );
-        }
-    }
-
-    let Some(raw) = raw else {
-        return uninstalled_default(kind);
-    };
-    let raw_path = Path::new(raw);
-    let resolved = canonical_or_original(raw_path);
-
-    // 2. Agenta-managed tools directory (auto-update is Claude-only).
-    if kind == RuntimeKind::Claude && resolved.starts_with(&canonical_dir_or_join(home, "tools")) {
+        .is_some_and(|s| !s.trim().is_empty())
+        || explicit_override(kind)
+    {
         return (
-            RuntimeInstallSource::Managed,
-            RuntimeUpdateCapability::AutoManaged,
+            RuntimeInstallSource::Custom,
+            RuntimeUpdateCapability::Manual,
         );
+    }
+    let Some(layout) = layout(kind) else {
+        return (RuntimeInstallSource::Path, RuntimeUpdateCapability::Manual);
+    };
+    let managed = (
+        RuntimeInstallSource::Managed,
+        RuntimeUpdateCapability::AutoManaged,
+    );
+    let Some(raw) = raw else { return managed };
+    let resolved = canonical_or_original(Path::new(raw));
+    if resolved.starts_with(canonical_dir_or_join(home, layout.root)) {
+        return managed;
     }
 
     // 3. T3 Code managed tools directory.
@@ -101,7 +72,7 @@ fn classify_with_user_home(
         if resolved.starts_with(&t3_tools) {
             return (
                 RuntimeInstallSource::T3Managed,
-                RuntimeUpdateCapability::AppExternal,
+                RuntimeUpdateCapability::AutoManaged,
             );
         }
     }
@@ -110,7 +81,7 @@ fn classify_with_user_home(
     if is_app_bundle(&resolved) {
         return (
             RuntimeInstallSource::AppBundle,
-            RuntimeUpdateCapability::AppExternal,
+            RuntimeUpdateCapability::AutoManaged,
         );
     }
 
@@ -122,7 +93,7 @@ fn classify_with_user_home(
         if has_component_sequence(&resolved, sequence) {
             return (
                 RuntimeInstallSource::NpmGlobal,
-                RuntimeUpdateCapability::PackageManager,
+                RuntimeUpdateCapability::AutoManaged,
             );
         }
         if has_component_sequence(&resolved, &["Cellar"])
@@ -130,7 +101,7 @@ fn classify_with_user_home(
         {
             return (
                 RuntimeInstallSource::Homebrew,
-                RuntimeUpdateCapability::PackageManager,
+                RuntimeUpdateCapability::AutoManaged,
             );
         }
     }
@@ -141,6 +112,7 @@ fn classify_with_user_home(
 
 fn npm_package_sequence(kind: RuntimeKind) -> Option<&'static [&'static str]> {
     match kind {
+        RuntimeKind::Dsh => Some(&["node_modules", "@deepseek-ai", "dsh"]),
         RuntimeKind::Codex => Some(&["node_modules", "@openai", "codex"]),
         RuntimeKind::Claude => Some(&["node_modules", "@agentclientprotocol", "claude-agent-acp"]),
         _ => None,
@@ -166,23 +138,6 @@ fn has_component_sequence(path: &Path, sequence: &[&str]) -> bool {
     })
 }
 
-fn uninstalled_default(kind: RuntimeKind) -> (RuntimeInstallSource, RuntimeUpdateCapability) {
-    match kind {
-        RuntimeKind::Claude => (
-            RuntimeInstallSource::Managed,
-            RuntimeUpdateCapability::AutoManaged,
-        ),
-        RuntimeKind::Codex => (
-            RuntimeInstallSource::NpmGlobal,
-            RuntimeUpdateCapability::PackageManager,
-        ),
-        _ => (
-            RuntimeInstallSource::Path,
-            RuntimeUpdateCapability::AppExternal,
-        ),
-    }
-}
-
 fn canonical_or_original(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
@@ -191,13 +146,6 @@ fn canonical_dir_or_join(base: &Path, sub: &str) -> PathBuf {
     let canonical_base = canonical_or_original(base);
     let joined = canonical_base.join(sub);
     std::fs::canonicalize(&joined).unwrap_or(joined)
-}
-
-fn same_file(left: &Path, right: &Path) -> bool {
-    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => false,
-    }
 }
 
 fn is_app_bundle(path: &Path) -> bool {
@@ -212,24 +160,69 @@ fn is_app_bundle(path: &Path) -> bool {
         })
 }
 
-/// Resolve the currently active managed Claude adapter binary.
-///
-/// Only `active.json` is consulted; callers that want to keep the legacy flat
-/// `tools/claude-acp/node_modules/.bin/claude-agent-acp` fallback chain it
-/// themselves.
+struct Layout {
+    root: &'static str,
+    entry: &'static str,
+    package: Option<&'static str>,
+}
+
+fn layout(kind: RuntimeKind) -> Option<Layout> {
+    let (root, entry, package) = match kind {
+        RuntimeKind::Codex => (
+            "tools/codex",
+            "node_modules/.bin/codex",
+            Some(CODEX_PACKAGE),
+        ),
+        RuntimeKind::Claude => (
+            "tools/claude-acp",
+            "node_modules/.bin/claude-agent-acp",
+            Some(CLAUDE_PACKAGE),
+        ),
+        RuntimeKind::Dsh => ("tools/dsh", "dsh", Some("@deepseek-ai/dsh")),
+        RuntimeKind::Antigravity => ("tools/antigravity", "antigravity", None),
+        RuntimeKind::Fake => return None,
+    };
+    Some(Layout {
+        root,
+        entry,
+        package,
+    })
+}
+
+fn explicit_override(kind: RuntimeKind) -> bool {
+    let name = format!("AGENTA_{}_BIN", kind.as_str().to_ascii_uppercase());
+    std::env::var_os(name).is_some_and(|v| !v.is_empty())
+        || (kind == RuntimeKind::Antigravity
+            && std::env::var_os("AGENTA_ANTIGRAVITY_ACP_CMD").is_some_and(|v| !v.is_empty()))
+}
+
 pub fn managed_claude(home: &Path) -> Option<PathBuf> {
-    let root = managed_root(home);
-    let canonical_root = real_dir_canonical(&root)?;
-    let canonical_versions = real_dir_canonical(&root.join(VERSIONS_DIR))?;
-    if !canonical_versions.starts_with(&canonical_root) {
+    managed_binary(home, RuntimeKind::Claude)
+}
+
+pub fn managed_binary(home: &Path, kind: RuntimeKind) -> Option<PathBuf> {
+    let layout = layout(kind)?;
+    let root = home.join(layout.root);
+    let base = real_dir_canonical(&root)?;
+    if !base.starts_with(home.canonicalize().ok()?) {
         return None;
     }
-    let version = read_active_version(&root)?;
-    let binary = version_binary(&root, &version);
-    let canonical_binary = std::fs::canonicalize(&binary).ok()?;
-    canonical_binary
-        .starts_with(&canonical_versions)
-        .then_some(binary)
+    let versions = real_dir_canonical(&root.join(VERSIONS_DIR))?;
+    let dir = root.join(VERSIONS_DIR).join(read_active_directory(&root)?);
+    let real = real_dir_canonical(&dir)?;
+    let bin = dir.join(layout.entry);
+    (real.starts_with(versions) && bin.is_file() && bin.canonicalize().ok()?.starts_with(real))
+        .then_some(bin)
+}
+
+pub fn managed_override(home: &Path, kind: RuntimeKind) -> Option<String> {
+    if explicit_override(kind) {
+        return None;
+    }
+    managed_binary(home, kind)?
+        .into_os_string()
+        .into_string()
+        .ok()
 }
 
 fn real_dir_canonical(path: &Path) -> Option<PathBuf> {
@@ -240,21 +233,24 @@ fn real_dir_canonical(path: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(path).ok()
 }
 
-/// npm package name for runtimes that Agenta can install/update via npm.
 pub fn package(kind: RuntimeKind) -> Option<&'static str> {
-    match kind {
-        RuntimeKind::Codex => Some(CODEX_PACKAGE),
-        RuntimeKind::Claude => Some(CLAUDE_PACKAGE),
-        _ => None,
-    }
+    layout(kind)?.package
 }
 
-fn brew_formula(kind: RuntimeKind) -> Option<&'static str> {
-    match kind {
-        RuntimeKind::Codex => Some("codex"),
-        RuntimeKind::Claude => Some("claude-agent-acp"),
-        _ => None,
+pub fn adapter_manifest_version(kind: RuntimeKind) -> bool {
+    kind == RuntimeKind::Claude
+}
+
+pub fn native_download(kind: RuntimeKind) -> bool {
+    kind == RuntimeKind::Antigravity
+}
+
+pub fn platform_check(kind: RuntimeKind, stage: &Path, version: &str) -> Result<Option<PathBuf>> {
+    if kind != RuntimeKind::Codex {
+        return Ok(None);
     }
+    validate_install(stage, kind, version)?;
+    Ok(Some(stage.join(layout(kind).unwrap().entry)))
 }
 
 /// Validate a registry version before it is used in a command or directory name.
@@ -311,158 +307,117 @@ fn valid_identifiers(value: &str, allow_numeric_leading_zero: bool) -> bool {
     })
 }
 
-/// Build the fixed, whitelisted command template for an install or update.
-///
-/// Commands are always returned as `(program, args)` so callers can spawn them
-/// without shell interpolation. `staging` is required for managed Claude
-/// installs and is passed to npm via `--prefix`.
-pub fn install_command(
+/// npm never receives -g or a user-provided package name. DSH needs a newer
+/// Node than many desktop installations. Keep its Node private to this version.
+pub fn npm_args(kind: RuntimeKind, version: &str, staging: &Path) -> Result<Vec<String>> {
+    let pkg = package(kind).context("此运行时不通过 npm 安装")?;
+    anyhow::ensure!(
+        valid_version(version) && staging.is_absolute(),
+        "无效的版本或安装目录"
+    );
+    let mut args = vec![
+        "install".into(),
+        "--no-audit".into(),
+        "--no-fund".into(),
+        "--prefix".into(),
+        staging.to_str().context("安装路径无效")?.into(),
+        "--ignore-scripts".into(),
+        "--include=optional".into(),
+        "--no-save".into(),
+        format!("{pkg}@{version}"),
+    ];
+    if kind == RuntimeKind::Dsh {
+        let node = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("macos", "aarch64") => "node-bin-darwin-arm64",
+            ("macos", "x86_64") => "node-darwin-x64",
+            ("linux", "aarch64") => "node-linux-arm64",
+            ("linux", "x86_64") => "node-linux-x64",
+            _ => anyhow::bail!("当前平台不支持独立安装 DeepSeek Harness"),
+        };
+        args.push(format!("{node}@24"));
+    }
+    Ok(args)
+}
+
+pub fn create_staging(home: &Path, kind: RuntimeKind) -> Result<PathBuf> {
+    let (root, _) = ensure_safe_managed_layout(home, kind)?;
+    let stage = root.join(format!("{STAGING_PREFIX}{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&stage)?;
+    Ok(stage)
+}
+
+// Probe from the final path before switching the pointer. Even a same-version
+// repair gets a fresh directory so an in-use adapter is never overwritten.
+pub struct Candidate {
+    root: PathBuf,
+    dir: PathBuf,
+    key: String,
     kind: RuntimeKind,
-    source: RuntimeInstallSource,
-    action: &str,
-    version: &str,
-    staging: Option<&Path>,
-) -> Result<(String, Vec<String>)> {
-    anyhow::ensure!(
-        matches!(action, "install" | "update"),
-        "不支持的运行时操作：{action}"
-    );
-    match source {
-        RuntimeInstallSource::Managed => {
-            anyhow::ensure!(
-                kind == RuntimeKind::Claude,
-                "仅 Claude 适配器支持 Agenta 托管安装"
-            );
-            anyhow::ensure!(valid_version(version), "无效的版本号：{version}");
-            let staging = staging.ok_or_else(|| anyhow!("托管安装需要 staging 目录"))?;
-            anyhow::ensure!(staging.is_absolute(), "staging 目录必须是绝对路径");
-            let staging = staging
-                .to_str()
-                .ok_or_else(|| anyhow!("staging 目录不是有效的 UTF-8 路径"))?;
-            Ok((
-                "npm".to_string(),
-                vec![
-                    "install".to_string(),
-                    "--no-audit".to_string(),
-                    "--no-fund".to_string(),
-                    "--prefix".to_string(),
-                    staging.to_string(),
-                    format!("{CLAUDE_PACKAGE}@{version}"),
-                ],
-            ))
+    version: String,
+    committed: bool,
+}
+
+impl Candidate {
+    pub fn prepare(home: &Path, kind: RuntimeKind, stage: &Path, version: &str) -> Result<Self> {
+        anyhow::ensure!(valid_version(version), "无效的目标版本");
+        let (root, versions) = ensure_safe_managed_layout(home, kind)?;
+        ensure_staging_location(&root, stage)?;
+        if kind == RuntimeKind::Dsh {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut launcher = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o755)
+                .open(stage.join("dsh"))?;
+            launcher.write_all(b"#!/bin/sh\nbase=${0%/*}/node_modules/.bin\nexec \"$base/node\" \"$base/dsh\" \"$@\"\n")?;
+            launcher.set_permissions(std::fs::Permissions::from_mode(0o755))?;
         }
-        RuntimeInstallSource::NpmGlobal => {
-            let pkg = package(kind)
-                .ok_or_else(|| anyhow!("运行时 {} 不支持 npm 安装", kind.display_name()))?;
-            anyhow::ensure!(valid_version(version), "无效的版本号：{version}");
-            let mut args = vec![
-                "install".into(),
-                "-g".into(),
-                "--no-audit".into(),
-                "--no-fund".into(),
-                "--include=optional".into(),
-            ];
-            if let Some(dir) = staging {
-                anyhow::ensure!(dir.is_absolute(), "staging 目录必须是绝对路径");
-                args.extend([
-                    "--ignore-scripts".into(),
-                    "--prefix".into(),
-                    dir.to_str().context("无效的安装路径")?.to_owned(),
-                ]);
-            }
-            args.push(format!("{pkg}@{version}"));
-            Ok(("npm".to_string(), args))
+        validate_install(stage, kind, version)?;
+        let key = if versions.join(version).symlink_metadata().is_ok() {
+            let core = version.split(['+', '-']).next().unwrap();
+            let key = format!("{core}+agenta.{}", uuid::Uuid::new_v4().simple());
+            anyhow::ensure!(valid_version(&key), "版本号过长");
+            key
+        } else {
+            version.to_string()
+        };
+        let dir = versions.join(&key);
+        std::fs::rename(stage, &dir).context("提交候选版本目录失败")?;
+        let candidate = Self {
+            root,
+            dir,
+            key,
+            kind,
+            version: version.into(),
+            committed: false,
+        };
+        validate_install(&candidate.dir, kind, version)?;
+        Ok(candidate)
+    }
+
+    pub fn binary(&self) -> PathBuf {
+        self.dir.join(layout(self.kind).unwrap().entry)
+    }
+
+    pub fn commit(mut self, preserve: bool) -> Result<()> {
+        validate_install(&self.dir, self.kind, &self.version)?;
+        let old = read_active_directory(&self.root);
+        write_active_version(&self.root, &self.version, &self.key)?;
+        self.committed = true;
+        if !preserve {
+            cleanup_old_versions(&self.root, &self.key, old.as_deref());
         }
-        RuntimeInstallSource::Homebrew => {
-            let formula = brew_formula(kind)
-                .ok_or_else(|| anyhow!("运行时 {} 不支持 Homebrew 更新", kind.display_name()))?;
-            let verb = if action == "install" {
-                "install"
-            } else {
-                "upgrade"
-            };
-            Ok((
-                "brew".to_string(),
-                vec![verb.to_string(), formula.to_string()],
-            ))
-        }
-        _ => anyhow::bail!("当前安装来源不支持自动安装或更新"),
+        Ok(())
     }
 }
 
-/// Atomically activate a validated Claude adapter staging directory.
-///
-/// Callers validate the staged binary by running it before calling this
-/// function. Here we verify the staged executable layout, check that
-/// `package.json` matches `version`, atomically rename the staging directory
-/// into `versions/<version>`, atomically replace `active.json`, and only then
-/// clean up old versions. Any failure removes only the staging directory and
-/// leaves the previous `active.json` and installed versions untouched.
-pub fn activate_claude(home: &Path, staging: &Path, version: &str) -> Result<()> {
-    activate_claude_preserving(home, staging, version, false)
-}
-
-/// Like [`activate_claude`], but `preserve_old = true` skips pruning old
-/// versions so sessions still running an older version keep their files.
-pub fn activate_claude_preserving(
-    home: &Path,
-    staging: &Path,
-    version: &str,
-    preserve_old: bool,
-) -> Result<()> {
-    match activate_claude_inner(home, staging, version, preserve_old) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            cleanup_staging(&managed_root(home), staging);
-            Err(error)
+impl Drop for Candidate {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
-}
-
-fn activate_claude_inner(
-    home: &Path,
-    staging: &Path,
-    version: &str,
-    preserve_old: bool,
-) -> Result<()> {
-    anyhow::ensure!(
-        valid_version(version),
-        "无效的 Claude 适配器版本号：{version}"
-    );
-    let (root, versions_dir) = ensure_safe_managed_layout(home)?;
-    ensure_staging_location(&root, staging)?;
-    validate_claude_install(staging, version)?;
-
-    let previous_active = read_active_version(&root);
-    let target = versions_dir.join(version);
-    let target_exists = std::fs::symlink_metadata(&target).is_ok();
-    if target_exists {
-        // Never replace an existing version directory: a session may still be
-        // running from it. Reuse it only when it is complete and matches.
-        validate_claude_install(&target, version)
-            .with_context(|| format!("已有 Claude 版本目录不可用：{}", target.display()))?;
-        cleanup_staging(&root, staging);
-    } else {
-        std::fs::rename(staging, &target)
-            .with_context(|| format!("提交 Claude 版本目录失败：{}", target.display()))?;
-    }
-
-    // npm links may be absolute and only work before the staging directory moves.
-    if let Err(error) = validate_claude_install(&target, version)
-        .and_then(|()| write_active_version(&root, version))
-    {
-        if !target_exists {
-            // Roll back the newly committed directory so `active.json` and the
-            // on-disk versions stay consistent.
-            let _ = std::fs::remove_dir_all(&target);
-        }
-        return Err(error);
-    }
-
-    if !preserve_old {
-        cleanup_old_versions(&root, version, previous_active.as_deref());
-    }
-    Ok(())
 }
 
 fn ensure_real_dir(path: &Path, label: &str) -> Result<()> {
@@ -481,55 +436,48 @@ fn ensure_real_dir(path: &Path, label: &str) -> Result<()> {
     }
 }
 
-pub fn ensure_safe_managed_layout(home: &Path) -> Result<(PathBuf, PathBuf)> {
+fn ensure_safe_managed_layout(home: &Path, kind: RuntimeKind) -> Result<(PathBuf, PathBuf)> {
     std::fs::create_dir_all(home)
         .with_context(|| format!("创建 Agenta 根目录失败：{}", home.display()))?;
     let canonical_home = std::fs::canonicalize(home)
         .with_context(|| format!("无法解析 Agenta 根目录：{}", home.display()))?;
     let tools = home.join("tools");
     ensure_real_dir(&tools, "Agenta 工具目录")?;
-    let root = managed_root(home);
-    ensure_real_dir(&root, "托管 Claude 根目录")?;
+    let root = home.join(layout(kind).context("不支持托管的运行时")?.root);
+    ensure_real_dir(&root, "托管运行时根目录")?;
     let versions = root.join(VERSIONS_DIR);
-    ensure_real_dir(&versions, "托管 Claude 版本目录")?;
+    ensure_real_dir(&versions, "托管运行时版本目录")?;
     let canonical_tools = std::fs::canonicalize(&tools)
         .with_context(|| format!("无法解析 Agenta 工具目录：{}", tools.display()))?;
     let canonical_root = std::fs::canonicalize(&root)
-        .with_context(|| format!("无法解析托管 Claude 根目录：{}", root.display()))?;
+        .with_context(|| format!("无法解析托管运行时根目录：{}", root.display()))?;
     let canonical_versions = std::fs::canonicalize(&versions)
-        .with_context(|| format!("无法解析托管 Claude 版本目录：{}", versions.display()))?;
+        .with_context(|| format!("无法解析托管运行时版本目录：{}", versions.display()))?;
     anyhow::ensure!(
         canonical_tools.starts_with(&canonical_home)
             && canonical_root.starts_with(&canonical_tools)
             && canonical_versions.starts_with(&canonical_root),
-        "托管 Claude 目录越界：{}",
+        "托管运行时目录越界：{}",
         root.display()
     );
     Ok((canonical_root, canonical_versions))
 }
 
-fn managed_root(home: &Path) -> PathBuf {
-    home.join(CLAUDE_TOOLS_DIR)
-}
-
-fn version_binary(root: &Path, version: &str) -> PathBuf {
-    root.join(VERSIONS_DIR)
-        .join(version)
-        .join("node_modules/.bin")
-        .join(CLAUDE_BINARY)
-}
-
-fn read_active_version(root: &Path) -> Option<String> {
+fn read_active_directory(root: &Path) -> Option<String> {
     let raw = std::fs::read(root.join(ACTIVE_FILE)).ok()?;
     let value: serde_json::Value = serde_json::from_slice(&raw).ok()?;
     let version = value.get("version")?.as_str()?.trim();
-    valid_version(version).then(|| version.to_string())
+    let key = value
+        .get("directory")
+        .and_then(|v| v.as_str())
+        .unwrap_or(version);
+    (valid_version(version) && valid_version(key)).then(|| key.to_string())
 }
 
-fn write_active_version(root: &Path, version: &str) -> Result<()> {
+fn write_active_version(root: &Path, version: &str, key: &str) -> Result<()> {
     use std::io::Write;
 
-    let payload = serde_json::to_vec(&serde_json::json!({ "version": version }))?;
+    let payload = serde_json::to_vec(&serde_json::json!({ "version": version, "directory": key }))?;
     let temp = root.join(format!(".active-{}.tmp", uuid::Uuid::new_v4()));
     let write_result = (|| -> Result<()> {
         let mut file = std::fs::File::create(&temp)
@@ -564,12 +512,12 @@ fn ensure_staging_location(root: &Path, staging: &Path) -> Result<()> {
         staging.display()
     );
     let canonical_root = std::fs::canonicalize(root)
-        .with_context(|| format!("无法解析托管 Claude 根目录：{}", root.display()))?;
+        .with_context(|| format!("无法解析托管运行时根目录：{}", root.display()))?;
     let canonical_staging = std::fs::canonicalize(staging)
         .with_context(|| format!("无法解析 staging 目录：{}", staging.display()))?;
     anyhow::ensure!(
         canonical_staging.parent() == Some(canonical_root.as_path()),
-        "staging 目录必须直接位于托管 Claude 根目录下"
+        "staging 目录必须直接位于托管运行时根目录下"
     );
     let name = canonical_staging
         .file_name()
@@ -582,111 +530,39 @@ fn ensure_staging_location(root: &Path, staging: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Validate a staged or installed Claude adapter directory.
-///
-/// Both the executable and `package.json` are canonicalized and must resolve
-/// inside `dir`, so a malicious symlink cannot point validation at files
-/// outside the staging directory.
-pub fn validate_claude_install(dir: &Path, version: &str) -> Result<()> {
-    let metadata = std::fs::symlink_metadata(dir)
-        .with_context(|| format!("Claude 安装目录不存在：{}", dir.display()))?;
-    anyhow::ensure!(
-        !metadata.file_type().is_symlink() && metadata.is_dir(),
-        "Claude 安装目录无效：{}",
-        dir.display()
-    );
-    let canonical_dir = std::fs::canonicalize(dir)
-        .with_context(|| format!("无法解析 Claude 安装目录：{}", dir.display()))?;
-
-    let binary = dir.join("node_modules/.bin").join(CLAUDE_BINARY);
-    let canonical_binary = std::fs::canonicalize(&binary)
-        .with_context(|| format!("缺少 Claude 适配器可执行文件：{}", binary.display()))?;
-    anyhow::ensure!(
-        canonical_binary.starts_with(&canonical_dir),
-        "Claude 适配器可执行文件指向安装目录之外"
-    );
-    let binary_metadata = std::fs::metadata(&canonical_binary)
-        .with_context(|| format!("无法读取 Claude 适配器可执行文件：{}", binary.display()))?;
-    anyhow::ensure!(
-        binary_metadata.is_file(),
-        "Claude 适配器可执行文件不是普通文件"
-    );
-    #[cfg(unix)]
-    {
+fn validate_install(dir: &Path, kind: RuntimeKind, version: &str) -> Result<()> {
+    let root = real_dir_canonical(dir).context("托管目录无效")?;
+    let layout = layout(kind).context("未知运行时")?;
+    let check = |path: PathBuf| -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         anyhow::ensure!(
-            binary_metadata.permissions().mode() & 0o111 != 0,
-            "Claude 适配器可执行文件缺少执行权限"
+            path.is_file()
+                && path.canonicalize()?.starts_with(&root)
+                && path.metadata()?.permissions().mode() & 0o111 != 0,
+            "运行时入口无效或指向安装目录外：{}",
+            path.display()
+        );
+        Ok(())
+    };
+    check(dir.join(layout.entry))?;
+    if kind == RuntimeKind::Dsh {
+        check(dir.join("node_modules/.bin/node"))?;
+        check(dir.join("node_modules/.bin/dsh"))?;
+    }
+    if let Some(pkg) = layout.package {
+        let manifest = dir
+            .join("node_modules")
+            .join(pkg)
+            .join("package.json")
+            .canonicalize()?;
+        anyhow::ensure!(manifest.starts_with(&root), "npm 清单越界");
+        let data: serde_json::Value = serde_json::from_slice(&std::fs::read(manifest)?)?;
+        anyhow::ensure!(
+            data["name"] == pkg && data["version"] == version,
+            "npm 包名或版本不匹配：{pkg}@{version}"
         );
     }
-
-    let package_json = dir
-        .join("node_modules")
-        .join(CLAUDE_PACKAGE)
-        .join("package.json");
-    let canonical_package = std::fs::canonicalize(&package_json).with_context(|| {
-        format!(
-            "缺少 Claude 适配器 package.json：{}",
-            package_json.display()
-        )
-    })?;
-    anyhow::ensure!(
-        canonical_package.starts_with(&canonical_dir),
-        "Claude 适配器 package.json 指向安装目录之外"
-    );
-    let raw = std::fs::read(&canonical_package).with_context(|| {
-        format!(
-            "读取 Claude 适配器 package.json 失败：{}",
-            package_json.display()
-        )
-    })?;
-    let parsed: serde_json::Value = serde_json::from_slice(&raw).with_context(|| {
-        format!(
-            "解析 Claude 适配器 package.json 失败：{}",
-            package_json.display()
-        )
-    })?;
-    let actual = parsed
-        .get("version")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| anyhow!("Claude 适配器 package.json 缺少 version 字段"))?;
-    anyhow::ensure!(
-        actual == version,
-        "Claude 适配器版本不匹配：期望 {version}，实际 {actual}"
-    );
     Ok(())
-}
-
-fn cleanup_staging(root: &Path, staging: &Path) {
-    let Ok(canonical_root) = std::fs::canonicalize(root) else {
-        return;
-    };
-    let Ok(metadata) = std::fs::symlink_metadata(staging) else {
-        return;
-    };
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return;
-    }
-    let Ok(canonical_staging) = std::fs::canonicalize(staging) else {
-        return;
-    };
-    if canonical_staging.parent() != Some(canonical_root.as_path()) {
-        return;
-    }
-    let name = canonical_staging
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
-    if !name.starts_with(STAGING_PREFIX) {
-        return;
-    }
-    if let Err(error) = std::fs::remove_dir_all(&canonical_staging) {
-        tracing::warn!(
-            path = %canonical_staging.display(),
-            %error,
-            "清理 Claude staging 目录失败"
-        );
-    }
 }
 
 fn cleanup_old_versions(root: &Path, current: &str, previous_active: Option<&str>) {
@@ -734,7 +610,7 @@ fn cleanup_old_versions(root: &Path, current: &str, previous_active: Option<&str
             continue;
         }
         if let Err(error) = std::fs::remove_dir_all(path) {
-            tracing::warn!(path = %path.display(), %error, "清理旧版 Claude 适配器失败");
+            tracing::warn!(path = %path.display(), %error, "清理旧版运行时失败");
         }
     }
 }
@@ -789,13 +665,12 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     const MANAGED: (Source, Capability) = (Source::Managed, Capability::AutoManaged);
-    const NPM_GLOBAL: (Source, Capability) = (Source::NpmGlobal, Capability::PackageManager);
-    const HOMEBREW: (Source, Capability) = (Source::Homebrew, Capability::PackageManager);
-    const APP_BUNDLE: (Source, Capability) = (Source::AppBundle, Capability::AppExternal);
-    const T3_MANAGED: (Source, Capability) = (Source::T3Managed, Capability::AppExternal);
+    const NPM_GLOBAL: (Source, Capability) = (Source::NpmGlobal, Capability::AutoManaged);
+    const HOMEBREW: (Source, Capability) = (Source::Homebrew, Capability::AutoManaged);
+    const APP_BUNDLE: (Source, Capability) = (Source::AppBundle, Capability::AutoManaged);
+    const T3_MANAGED: (Source, Capability) = (Source::T3Managed, Capability::AutoManaged);
     const PATH_MANUAL: (Source, Capability) = (Source::Path, Capability::Manual);
     const CUSTOM_MANUAL: (Source, Capability) = (Source::Custom, Capability::Manual);
-    const EXTERNAL: (Source, Capability) = (Source::Path, Capability::AppExternal);
 
     struct TempDir(PathBuf);
 
@@ -847,7 +722,7 @@ mod tests {
         write_file(&bin, "stub");
         write_file(
             &staging.join("node_modules/@agentclientprotocol/claude-agent-acp/package.json"),
-            &format!(r#"{{"version":"{version}"}}"#),
+            &format!(r#"{{"name":"@agentclientprotocol/claude-agent-acp","version":"{version}"}}"#),
         );
     }
 
@@ -906,7 +781,8 @@ mod tests {
             package(Kind::Claude),
             Some("@agentclientprotocol/claude-agent-acp")
         );
-        for kind in [Kind::Dsh, Kind::Antigravity, Kind::Fake] {
+        assert_eq!(package(Kind::Dsh), Some("@deepseek-ai/dsh"));
+        for kind in [Kind::Antigravity, Kind::Fake] {
             assert_eq!(package(kind), None);
         }
         assert_eq!(compare_versions("1.0.0", "1.0.0"), Ordering::Equal);
@@ -917,14 +793,58 @@ mod tests {
     }
 
     #[test]
+    fn standalone_candidates_need_no_global_install_and_are_invisible_until_commit() {
+        let home = TempDir::new("standalone");
+        for kind in [Kind::Antigravity, Kind::Dsh] {
+            let stage = create_staging(home.path(), kind).unwrap();
+            if kind == Kind::Antigravity {
+                write_exe(&stage.join("antigravity"), "#!/bin/sh\nexit 0");
+            } else {
+                write_exe(
+                    &stage.join("node_modules/.bin/node"),
+                    "#!/bin/sh\nexec \"$@\"",
+                );
+                write_exe(
+                    &stage.join("node_modules/.bin/dsh"),
+                    "#!/bin/sh\necho \"$@\"",
+                );
+                write_file(
+                    &stage.join("node_modules/@deepseek-ai/dsh/package.json"),
+                    r#"{"name":"@deepseek-ai/dsh","version":"1.0.0"}"#,
+                );
+            }
+            let candidate = Candidate::prepare(home.path(), kind, &stage, "1.0.0").unwrap();
+            assert!(managed_binary(home.path(), kind).is_none());
+            let path = candidate.binary();
+            if kind == Kind::Dsh {
+                let output = std::process::Command::new(&path)
+                    .env_clear()
+                    .args(["--profile", "acp"])
+                    .output()
+                    .unwrap();
+                assert_eq!(output.stdout, b"--profile acp\n");
+            }
+            candidate.commit(false).unwrap();
+            assert_eq!(
+                managed_binary(home.path(), kind)
+                    .unwrap()
+                    .canonicalize()
+                    .unwrap(),
+                path
+            );
+            assert_eq!(classify_path(home.path(), kind, &path), MANAGED);
+        }
+    }
+
+    #[test]
     fn classify_uninstalled_defaults() {
         let temp = TempDir::new("uninstalled");
         let home = temp.path().join("agenta-home");
         for (kind, path, expected) in [
             (Kind::Claude, None, MANAGED),
-            (Kind::Codex, Some("  "), NPM_GLOBAL),
-            (Kind::Antigravity, None, EXTERNAL),
-            (Kind::Dsh, None, EXTERNAL),
+            (Kind::Codex, Some("  "), MANAGED),
+            (Kind::Antigravity, None, MANAGED),
+            (Kind::Dsh, None, MANAGED),
         ] {
             assert_eq!(classify(&home, kind, path, &settings(None)), expected);
         }
@@ -1078,7 +998,9 @@ mod tests {
         for version in ["../0.118.1", "0.118.2"] {
             write_file(
                 &root.join("active.json"),
-                &format!(r#"{{"version":"{version}"}}"#),
+                &format!(
+                    r#"{{"name":"@agentclientprotocol/claude-agent-acp","version":"{version}"}}"#
+                ),
             );
             assert_eq!(managed_claude(&home), None, "version: {version}");
         }
@@ -1086,104 +1008,38 @@ mod tests {
 
     #[test]
     fn install_command_templates_and_validation() {
-        let staging = Path::new("/tmp/stage");
-        let managed_args = [
-            "install",
-            "--no-audit",
-            "--no-fund",
-            "--prefix",
-            "/tmp/stage",
-            "@agentclientprotocol/claude-agent-acp@0.118.1",
-        ];
-        let npm_args = [
-            "install",
-            "-g",
-            "--no-audit",
-            "--no-fund",
-            "--include=optional",
-            "@openai/codex@0.50.0",
-        ];
-        let cases: [(Kind, Source, &str, &str, Option<&Path>, &str, &[&str]); 4] = [
-            (
-                Kind::Claude,
-                Source::Managed,
-                "install",
-                "0.118.1",
-                Some(staging),
-                "npm",
-                &managed_args[..],
-            ),
-            (
-                Kind::Codex,
-                Source::NpmGlobal,
-                "update",
-                "0.50.0",
-                None,
-                "npm",
-                &npm_args[..],
-            ),
-            (
-                Kind::Codex,
-                Source::Homebrew,
-                "install",
-                "0.50.0",
-                None,
-                "brew",
-                &["install", "codex"],
-            ),
-            (
-                Kind::Codex,
-                Source::Homebrew,
-                "update",
-                "0.50.0",
-                None,
-                "brew",
-                &["upgrade", "codex"],
-            ),
-        ];
-        for (kind, source, action, version, staging, program, expected_args) in cases {
-            let (actual_program, actual_args) =
-                install_command(kind, source, action, version, staging).unwrap();
-            assert_eq!(actual_program, program);
-            assert_eq!(
-                actual_args.iter().map(String::as_str).collect::<Vec<_>>(),
-                expected_args
-            );
+        for kind in [Kind::Dsh, Kind::Codex, Kind::Claude] {
+            let stage = Path::new("/tmp/a b");
+            let args = npm_args(kind, "1.0.0", stage).unwrap();
+            assert_eq!(args[4], "/tmp/a b");
+            assert!(!args.iter().any(|arg| arg == "-g"));
+            assert!(args.contains(&"--ignore-scripts".to_string()));
+            assert!(npm_args(kind, "../foo", stage).is_err());
+            assert!(npm_args(kind, "1.0.0", Path::new("relative")).is_err());
         }
+        assert!(npm_args(Kind::Antigravity, "1.0.0", Path::new("/tmp")).is_err());
+    }
 
-        let invalid = [
-            (Kind::Claude, Source::Managed, "install", "1.2.3", None),
-            (
-                Kind::Claude,
-                Source::Managed,
-                "remove",
-                "1.2.3",
-                Some(staging),
-            ),
-            (
-                Kind::Claude,
-                Source::Managed,
-                "install",
-                "1.2.3;rm",
-                Some(staging),
-            ),
-            (Kind::Codex, Source::NpmGlobal, "install", "latest", None),
-            (Kind::Dsh, Source::NpmGlobal, "install", "1.2.3", None),
-            (Kind::Codex, Source::Custom, "update", "1.2.3", None),
-            (
-                Kind::Codex,
-                Source::Managed,
-                "install",
-                "1.2.3",
-                Some(staging),
-            ),
-        ];
-        for (kind, source, action, version, staging) in invalid {
-            assert!(
-                install_command(kind, source, action, version, staging).is_err(),
-                "{kind:?} {source:?} {action} {version}"
-            );
+    fn validate_claude_install(dir: &Path, version: &str) -> Result<()> {
+        validate_install(dir, Kind::Claude, version)
+    }
+
+    fn activate_claude(home: &Path, stage: &Path, version: &str) -> Result<()> {
+        activate_claude_preserving(home, stage, version, false)
+    }
+
+    fn activate_claude_preserving(
+        home: &Path,
+        stage: &Path,
+        version: &str,
+        preserve: bool,
+    ) -> Result<()> {
+        let result =
+            Candidate::prepare(home, Kind::Claude, stage, version).and_then(|c| c.commit(preserve));
+        if stage.parent() == Some(home.join("tools/claude-acp").as_path()) {
+            let _ = fs::remove_dir_all(stage);
         }
+        result
     }
 
     #[cfg(unix)]
@@ -1386,7 +1242,7 @@ mod tests {
     }
 
     #[test]
-    fn activate_claude_reuses_same_version_and_preserves_unknown_entries() {
+    fn repair_same_version_preserves_running_copy_and_unknown_entries() {
         let temp = TempDir::new("reuse");
         let home = temp.path().join("agenta-home");
         let root = home.join("tools/claude-acp");
@@ -1399,6 +1255,8 @@ mod tests {
         activate_claude(&home, &second, "1.0.0").unwrap();
         assert!(!second.exists());
         assert!(marker.is_file());
+        let repaired = managed_claude(&home).unwrap();
+        assert!(!repaired.starts_with(marker.parent().unwrap()));
 
         let versions = root.join("versions");
         write_file(&versions.join("notes/keep.txt"), "keep");
@@ -1409,7 +1267,7 @@ mod tests {
         let next = make_staging(&root, "2.0.0");
         activate_claude(&home, &next, "2.0.0").unwrap();
         assert_eq!(active_version(&home).as_deref(), Some("2.0.0"));
-        assert!(versions.join("1.0.0").is_dir());
+        assert!(repaired.is_file());
         assert!(versions.join("notes/keep.txt").is_file());
         assert!(external.join("keep.txt").is_file());
     }

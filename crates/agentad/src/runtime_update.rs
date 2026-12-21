@@ -1,4 +1,5 @@
 //! Package managers receive only the runtime's transport environment, never its model credentials.
+mod native;
 use crate::{
     rpc::{conflict, internal, invalid_params},
     state::AppState,
@@ -141,6 +142,9 @@ impl Target {
     }
 
     async fn latest(&self) -> Result<String> {
+        if install::native_download(self.info.kind) {
+            return Ok(native::latest(self).await?.version);
+        }
         let package = install::package(self.info.kind).context("请通过来源应用更新")?;
         let output = timeout(
             Duration::from_secs(10),
@@ -190,7 +194,7 @@ impl Target {
                 _ => None,
             },
         };
-        if install::package(kind).is_some() && self.capability != Capability::AppExternal {
+        if self.capability == Capability::AutoManaged {
             match self.latest().await {
                 Ok(version) => {
                     result.update_available =
@@ -198,27 +202,6 @@ impl Target {
                     result.latest_version = Some(version);
                 }
                 Err(error) => result.error = Some(self.scrub(&format!("{error:#}"))),
-            }
-        }
-        if self.capability == Capability::PackageManager {
-            let action = if self.info.available {
-                "update"
-            } else {
-                "install"
-            };
-            if let Ok((cmd, args)) = install::install_command(
-                kind,
-                self.source,
-                action,
-                result.latest_version.as_deref().unwrap_or("0.0.0"),
-                None,
-            ) {
-                let hint = format!("{} {}", cmd, args.join(" "));
-                result.command = Some(if result.latest_version.is_some() {
-                    hint
-                } else {
-                    hint.replace("@0.0.0", "@latest")
-                });
             }
         }
         if result.error.is_none() {
@@ -279,15 +262,13 @@ pub async fn start(
         .cloned()
         .ok_or_else(|| invalid_params("未知运行时"))?;
     let target = Target::load(app, info).await?;
-    if !matches!(
-        target.capability,
-        Capability::AutoManaged | Capability::PackageManager
-    ) || install::package(kind).is_none()
-    {
+    if target.capability != Capability::AutoManaged {
         return Err(invalid_params("此来源不支持自动更新"));
     }
     if params.action
-        != if target.info.available {
+        != if target.source != Source::Managed {
+            "manage"
+        } else if target.info.available {
             "update"
         } else {
             "install"
@@ -388,151 +369,96 @@ async fn run_package_manager(
     Ok(())
 }
 
-async fn prepare_npm(target: &Target) -> Result<install::NpmUpdate> {
-    let out = timeout(
-        Duration::from_secs(10),
-        target.command("npm").args(["prefix", "-g"]).output(),
-    )
-    .await
-    .context("读取 npm 全局目录超时")??;
-    ensure!(
-        out.status.success(),
-        "无法读取 npm 全局目录：{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    install::NpmUpdate::prepare(
-        Path::new(std::str::from_utf8(&out.stdout)?.trim()),
-        target.info.path.as_deref(),
-        &target.env,
-    )
-}
-
-async fn verify_npm_candidate(
-    app: &AppState,
-    target: &Target,
-    update: &install::NpmUpdate,
-    version: &str,
-) -> Result<()> {
-    let entry = update.candidate(version)?;
-    let path = entry.to_str().context("无效的安装路径")?;
-    let actual = match detect::probe_version(target.command(path)).await {
-        Ok(actual) => actual,
-        Err(err) => {
-            let Some((name, args)) = update.repair(version, &err)? else {
-                return Err(err);
-            };
-            publish(app, target.info.kind, |state| {
-                if state.logs.len() >= 200 {
-                    state.logs.remove(0);
-                }
-                state.logs.push(format!("缺少平台依赖 {name}，正在补装"));
-            })
-            .await;
-            run_package_manager(app, target, "npm", args)
-                .await
-                .with_context(|| format!("补装 {name} 失败"))?;
-            update.attach_dependency(&name)?;
-            detect::probe_version(target.command(path)).await?
-        }
-    };
-    ensure!(
-        matches_version(&actual, version),
-        "候选版本不匹配：预期 {version}，实际 {actual}"
-    );
-    Ok(())
-}
-
 async fn execute(
     app: &AppState,
     target: &Target,
     params: &RuntimeUpdateParams,
-    staging: Option<&Path>,
-) -> Result<(String, Option<RuntimeInfo>, Option<install::NpmUpdate>)> {
+    staging: &Path,
+) -> Result<(install::Candidate, RuntimeInfo)> {
     let kind = params.runtime;
-    let version = match &params.target_version {
-        Some(v) => v.clone(),
-        None => target.latest().await?,
-    };
-    let npm = if target.source == Source::NpmGlobal && install::NpmUpdate::supported(kind) {
-        Some(prepare_npm(target).await?)
+    let release = if install::native_download(kind) {
+        Some(native::latest(target).await?)
     } else {
         None
     };
-    let prefix = npm.as_ref().map(install::NpmUpdate::stage).or(staging);
-    let (program, args) =
-        install::install_command(kind, target.source, &params.action, &version, prefix)?;
-    if let Some(dir) = staging {
-        install::ensure_safe_managed_layout(&app.home)?;
-        tokio::fs::create_dir(dir).await?;
-    }
+    let version = match (&release, &params.target_version) {
+        (Some(release), requested) => {
+            ensure!(
+                requested.as_ref().is_none_or(|v| *v == release.version),
+                "发布版本已变更，请重新检查更新"
+            );
+            release.version.clone()
+        }
+        (_, Some(v)) => v.clone(),
+        _ => target.latest().await?,
+    };
     publish(app, kind, |state| {
         state.phase = Phase::Updating;
         state.target_version = Some(version.clone());
     })
     .await;
-    run_package_manager(app, target, &program, args).await?;
-    if let Some(update) = &npm {
-        verify_npm_candidate(app, target, update, &version)
-            .await
-            .context("新版本验证失败，未替换原安装")?;
+    if let Some(release) = release {
+        native::download(target, &release, staging).await?;
+    } else {
+        run_package_manager(
+            app,
+            target,
+            "npm",
+            install::npm_args(kind, &version, staging)?,
+        )
+        .await?;
+        if let Some(entry) = install::platform_check(kind, staging, &version)? {
+            let path = entry.to_str().context("无效的安装路径")?;
+            match detect::probe_version(target.command(path)).await {
+                Ok(actual) => ensure!(
+                    matches_version(&actual, &version),
+                    "候选版本不匹配：预期 {version}，实际 {actual}"
+                ),
+                Err(err) => {
+                    let Some((name, args)) = install::platform_repair(staging, &version, &err)?
+                    else {
+                        return Err(err);
+                    };
+                    publish(app, kind, |state| {
+                        if state.logs.len() >= 200 {
+                            state.logs.remove(0);
+                        }
+                        state.logs.push(format!("缺少平台依赖 {name}，正在补装"));
+                    })
+                    .await;
+                    run_package_manager(app, target, "npm", args)
+                        .await
+                        .with_context(|| format!("补装 {name} 失败"))?;
+                }
+            }
+        }
     }
     publish(app, kind, |state| state.phase = Phase::Verifying).await;
-    if let Some(dir) = staging {
-        install::validate_claude_install(dir, &version)?;
-        // Probe the actual candidate (including session/new) before the only
-        // commit point. A fail here cannot strand an unusable active.json.
-        let existing = dir.parent().unwrap().join("versions").join(&version);
-        let candidate = if existing.exists() {
-            install::validate_claude_install(&existing, &version)?;
-            existing.as_path()
-        } else {
-            dir
-        };
-        let mut env = app.runtime_env_for(kind).await;
-        env.insert(
-            runtime_env::BINARY_OVERRIDE.into(),
-            candidate
-                .join("node_modules/.bin/claude-agent-acp")
-                .to_string_lossy()
-                .into_owned(),
-        );
-        let mut probe = detect::detect_one(&app.home, kind, &env, &target.cfg, None).await;
-        ensure!(
-            probe.available && probe.adapter_ready,
-            "{}",
-            probe.diagnostic_error.as_ref().unwrap_or(&probe.detail)
-        );
-        // An adapter awaiting authentication may not advertise an agent version.
-        ensure!(
-            probe
-                .version
-                .as_deref()
-                .is_none_or(|v| matches_version(v, &version)),
-            "适配器版本与安装包不匹配"
-        );
-        probe.version = Some(version.clone());
-        return Ok((version, Some(probe), None));
-    }
-    Ok((version, None, npm))
-}
-
-async fn verify_installed(app: &AppState, kind: RuntimeKind, version: &str) -> Result<()> {
-    let info = app
-        .detect_one(kind, None)
-        .await
-        .map_err(|e| anyhow::anyhow!(e.message))?;
-    let path = info.path.as_deref().unwrap_or("未找到可执行文件");
+    let candidate = install::Candidate::prepare(&app.home, kind, staging, &version)?;
+    let entry = candidate.binary();
+    let path = entry.to_str().context("无效的安装路径")?;
+    let mut env = app.runtime_env_for(kind).await;
+    env.insert(runtime_env::BINARY_OVERRIDE.into(), path.into());
+    let mut info = detect::detect_one(&app.home, kind, &env, &target.cfg, None).await;
+    ensure!(
+        info.path.as_deref() == Some(path) && info.install_source == Some(Source::Managed),
+        "检测到的入口与候选版本不符"
+    );
     ensure!(
         info.available && info.adapter_ready,
-        "更新后运行时不可用（{path}）：{}",
+        "新版本验证失败：{}",
         info.diagnostic_error.as_ref().unwrap_or(&info.detail)
     );
-    let actual = info.version.context("更新后未检测到版本号")?;
+    // Some ACP adapters require authentication before reporting their version.
+    if info.version.is_none() && install::adapter_manifest_version(kind) {
+        info.version = Some(version.clone());
+    }
+    let actual = info.version.as_deref().context("未检测到候选版本号")?;
     ensure!(
-        matches_version(&actual, version),
-        "更新后版本不匹配：预期 {version}，实际 {actual}（{path}）"
+        matches_version(actual, &version),
+        "版本不匹配：预期 {version}，实际 {actual}"
     );
-    Ok(())
+    Ok((candidate, info))
 }
 
 async fn run(
@@ -542,15 +468,21 @@ async fn run(
     mut cancel: watch::Receiver<bool>,
 ) {
     let kind = params.runtime;
-    let staging = (target.source == Source::Managed).then(|| {
-        app.home
-            .join("tools/claude-acp")
-            .join(format!("staging-{}", uuid::Uuid::new_v4()))
-    });
+    let staging = match install::create_staging(&app.home, kind) {
+        Ok(dir) => dir,
+        Err(err) => {
+            publish(app, kind, |state| {
+                state.phase = Phase::Failed;
+                state.error = Some(target.scrub(&format!("{err:#}")));
+            })
+            .await;
+            return;
+        }
+    };
     let outcome = tokio::select! {
         biased;
         _ = cancel.changed() => None,
-        result = timeout(Duration::from_secs(600),execute(app,target,&params,staging.as_deref())) => Some(result.context("更新超时").and_then(|r|r)),
+        result = timeout(Duration::from_secs(600),execute(app,target,&params,&staging)) => Some(result.context("更新超时").and_then(|r|r)),
     };
     // Serialize the last cancellation check with closing the cancellation window.
     let cancelled = {
@@ -561,79 +493,52 @@ async fn run(
     let result = match outcome {
         Some(result) if !cancelled => Some(
             async {
-                let (version, probe, npm) = result?;
-                app.runtime_updates.checks.lock().await.remove(&kind);
-                if let (Some(dir), Some(mut info)) = (&staging, probe) {
-                    let settings = app.store.settings(&app.home.to_string_lossy()).await?;
-                    ensure!(
-                        settings
-                            .runtime_config
-                            .get(kind.as_str())
-                            .cloned()
-                            .unwrap_or_default()
-                            == target.cfg,
-                        "更新期间运行时配置已变更"
-                    );
-                    let mut preserve = false;
-                    for session in app
-                        .store
-                        .list_sessions()
-                        .await?
-                        .iter()
-                        .filter(|s| s.runtime == kind)
-                    {
-                        if app.runtime_manager.is_running(&session.id).await {
-                            preserve = true;
-                            break;
-                        }
+                let (candidate, info) = result?;
+                let mut preserve = false;
+                for session in app
+                    .store
+                    .list_sessions()
+                    .await?
+                    .iter()
+                    .filter(|s| s.runtime == kind)
+                {
+                    if app.runtime_manager.is_running(&session.id).await {
+                        preserve = true;
+                        break;
                     }
-                    let mut runtimes = app.runtimes.write().await;
-                    let current = runtimes
-                        .iter_mut()
-                        .find(|i| i.kind == kind)
-                        .context("运行时已移除")?;
-                    install::activate_claude_preserving(&app.home, dir, &version, preserve)?;
-                    info.path = Some(
-                        install::managed_claude(&app.home)
-                            .context("激活后无法找到适配器")?
-                            .to_string_lossy()
-                            .into_owned(),
-                    );
-                    *current = info;
-                    app.broadcast(ServerEvent::Runtimes {
-                        runtimes: runtimes.clone(),
-                    });
-                } else if let Some(mut update) = npm {
-                    let fresh = Target::load(app, target.info.clone())
-                        .await
-                        .map_err(|e| anyhow::anyhow!(e.message))?;
-                    ensure!(
-                        fresh.cfg == target.cfg
-                            && fresh.env == target.env
-                            && fresh.source == target.source,
-                        "更新期间运行时配置已变更"
-                    );
-                    update.activate()?;
-                    let check = verify_installed(app, kind, &version).await;
-                    update.finish(check.is_ok()).with_context(|| {
-                        format!("安装回滚失败，保留目录 {}", update.stage().display())
-                    })?;
-                    if let Err(err) = check {
-                        let _ = app.detect_one(kind, None).await;
-                        return Err(err.context("更新验证失败，已恢复更新前状态"));
-                    }
-                } else {
-                    verify_installed(app, kind, &version).await?;
                 }
+                let fresh = Target::load(app, target.info.clone())
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e.message))?;
+                ensure!(
+                    fresh.cfg == target.cfg
+                        && fresh.env == target.env
+                        && fresh.source == target.source,
+                    "更新期间运行时配置已变更"
+                );
+                let mut runtimes = app.runtimes.write().await;
+                let current = runtimes
+                    .iter_mut()
+                    .find(|i| i.kind == kind)
+                    .context("运行时已移除")?;
+                ensure!(
+                    current.enabled && current.path == target.info.path,
+                    "更新期间运行时入口已变更"
+                );
+                candidate.commit(preserve)?;
+                *current = info;
+                app.broadcast(ServerEvent::Runtimes {
+                    runtimes: runtimes.clone(),
+                });
+                drop(runtimes);
+                app.runtime_updates.checks.lock().await.remove(&kind);
                 Ok::<_, anyhow::Error>(())
             }
             .await,
         ),
         _ => None,
     };
-    if let Some(dir) = staging {
-        let _ = tokio::fs::remove_dir_all(dir).await;
-    }
+    let _ = tokio::fs::remove_dir_all(staging).await;
     publish(app, kind, |state| match result {
         None => state.phase = Phase::Cancelled,
         Some(Ok(())) => state.phase = Phase::Succeeded,

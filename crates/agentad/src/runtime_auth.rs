@@ -173,6 +173,22 @@ pub async fn environments(
     only: Option<RuntimeKind>,
 ) -> BTreeMap<String, Env> {
     let mut envs = settings.runtime_env.clone();
+    // Apply the same selection even when this runtime has no settings entry.
+    for kind in [
+        RuntimeKind::Codex,
+        RuntimeKind::Claude,
+        RuntimeKind::Dsh,
+        RuntimeKind::Antigravity,
+    ] {
+        if only.is_some_and(|k| k != kind) {
+            continue;
+        }
+        if let Some(binary) = agenta_runtime::runtime_install::managed_override(home, kind) {
+            envs.entry(kind.as_str().to_owned())
+                .or_default()
+                .insert(BINARY_OVERRIDE.into(), binary);
+        }
+    }
     for (runtime, cfg) in &settings.runtime_config {
         if only.is_some_and(|kind| kind.as_str() != runtime) {
             continue;
@@ -228,6 +244,9 @@ async fn target(
         .get(runtime.as_str())
         .cloned()
         .unwrap_or_default();
+    if let Some(binary) = agenta_runtime::runtime_install::managed_override(&state.home, runtime) {
+        env.insert(BINARY_OVERRIDE.into(), binary);
+    }
     match (runtime, id) {
         (RuntimeKind::Codex, Some(id)) => {
             let home = codex_accounts::profile_home(state, id).await?;
