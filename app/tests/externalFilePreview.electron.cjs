@@ -234,6 +234,9 @@ async function run() {
           viewSwitch: preview.querySelectorAll(".artifact-view-switch").length,
           scriptRan: Boolean(window.__externalHtmlExecuted),
           copyLabel: preview.querySelector(".conversation-artifact-copy")?.getAttribute("aria-label"),
+          browserButton: Boolean(preview.querySelector('[aria-label="在浏览器中打开"]')),
+          browserOption: [...preview.querySelectorAll(".conversation-artifact-open-options button")]
+            .some((button) => `${button.textContent || ""} ${button.getAttribute("aria-label") || ""}`.includes("浏览器")),
           text: preview.innerText,
         };
       }, VISIBLE_PREVIEW);
@@ -242,6 +245,8 @@ async function run() {
       assert.equal(info.viewSwitch, 0);
       assert.equal(info.scriptRan, false);
       assert.equal(info.copyLabel, "复制源码");
+      assert.equal(info.browserButton, false);
+      assert.equal(info.browserOption, false);
       assert.ok(info.text.includes("External HTML source"));
       await click(`${VISIBLE_PREVIEW} .conversation-artifact-copy`);
       assert.equal((await page(() => window.externalFileFixture.clipboardWrites)).at(-1), HTML_CONTENT);

@@ -154,6 +154,9 @@ type OpenConversationFile = (
   baseExternalPath?: string,
 ) => void;
 
+type LocalFileOpenAction = "default" | "choose" | "reveal" | "app";
+type ArtifactFileOpenAction = LocalFileOpenAction | "browser";
+
 type ConversationWorkspace = {
   pin: ReturnType<typeof useArtifactRegistry>["pin"];
   artifacts: ConversationArtifact[];
@@ -1953,7 +1956,6 @@ function PreviewBody({
   onRetry,
   frame,
   streamedImage,
-  externalFile,
 }: {
   active: boolean;
   connection: ReturnType<typeof useApp>["connection"];
@@ -1969,7 +1971,6 @@ function PreviewBody({
   onRetry: () => void;
   frame?: ReactNode;
   streamedImage?: ReactNode;
-  externalFile?: ExternalFileView;
 }) {
   if (format === "file") {
     return <p className="conversation-artifact-unavailable">{t("此文件格式暂无应用内预览。")}</p>;
@@ -1998,11 +1999,7 @@ function PreviewBody({
               <p role="status">{t("无法预览产物")}</p>
             )
           ) : format === "markdown" && !line ? (
-            <Markdown
-              text={preview.content}
-              documentContext={documentContext}
-              externalFile={externalFile}
-            />
+            <Markdown text={preview.content} documentContext={documentContext} />
           ) : (
             <ArtifactSource
               content={preview.content}
@@ -2066,6 +2063,18 @@ export function ArtifactPreview({
     () => copyArtifactPath(artifact, sessionId),
     [artifact, copyArtifactPath, sessionId],
   );
+  const openFile = useCallback(async (
+    action: ArtifactFileOpenAction,
+    appPath?: string,
+  ) => {
+    const open = window.agenta?.openSessionArtifact;
+    if (!open) return;
+    if (action === "app" && appPath) {
+      await open(sessionId, artifact.source, artifact.path, "app", appPath);
+    } else {
+      await open(sessionId, artifact.source, artifact.path, action);
+    }
+  }, [artifact.path, artifact.source, sessionId]);
 
   useEffect(() => {
     if (streamedImage || format === "file" || connection !== "online" || preview) return;
@@ -2111,7 +2120,14 @@ export function ArtifactPreview({
         copyContent={format !== "image" && preview?.content ? preview.content : undefined}
         copyLabel={html ? t("复制源码") : t("复制文件内容")}
         copyButtonText={!html}
-        trailingActions={<ArtifactOpenOptions artifact={artifact} sessionId={sessionId} />}
+        trailingActions={
+          <FileOpenOptions
+            kind="artifact"
+            browser={html}
+            copyPath={copyPath}
+            open={openFile}
+          />
+        }
       />
       <PreviewBody
         active={active}
@@ -2181,6 +2197,18 @@ export function ExternalFilePreview({
       return false;
     }
   }, [file.path, toast]);
+  const openFile = useCallback(async (
+    action: LocalFileOpenAction,
+    appPath?: string,
+  ) => {
+    const open = window.agenta?.openLocalFile;
+    if (!open) return;
+    if (action === "app" && appPath) {
+      await open(file.path, "app", appPath);
+    } else {
+      await open(file.path, action);
+    }
+  }, [file.path]);
 
   useEffect(() => {
     if (format === "file" || connection !== "online" || preview) return;
@@ -2216,7 +2244,13 @@ export function ExternalFilePreview({
         copyContent={format !== "image" && preview?.content ? preview.content : undefined}
         copyLabel={html ? t("复制源码") : t("复制文件内容")}
         copyButtonText={!html}
-        trailingActions={<ExternalFileOpenOptions file={file} />}
+        trailingActions={
+          <FileOpenOptions
+            kind="external"
+            copyPath={copyPath}
+            open={openFile}
+          />
+        }
       />
       <PreviewBody
         active={active}
@@ -2231,7 +2265,6 @@ export function ExternalFilePreview({
         documentContext={documentContext}
         codeLanguage={codeLanguage}
         onRetry={() => setRetry((value) => value + 1)}
-        externalFile={file}
       />
     </article>
   );
@@ -2336,15 +2369,22 @@ function savePreferredAppPath(appPath: string) {
   }
 }
 
-function ArtifactOpenOptions({
-  artifact,
-  sessionId,
-}: {
-  artifact: ConversationArtifact;
-  sessionId: string;
-}) {
+type FileOpenOptionsProps = {
+  copyPath: () => Promise<boolean>;
+} & (
+  | {
+      kind: "artifact";
+      browser: boolean;
+      open: (action: ArtifactFileOpenAction, appPath?: string) => Promise<void>;
+    }
+  | {
+      kind: "external";
+      open: (action: LocalFileOpenAction, appPath?: string) => Promise<void>;
+    }
+);
+
+function FileOpenOptions(props: FileOpenOptionsProps) {
   const { toast } = useApp();
-  const copyArtifactPath = useCopyArtifactPath();
   const id = useId();
   const popover = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
@@ -2352,6 +2392,9 @@ function ArtifactOpenOptions({
   const [apps, setApps] = useState<OpenAppEntry[]>([]);
   const [preferredPath, setPreferredPath] = useState<string | undefined>(readPreferredAppPath);
   const bridge = window.agenta;
+  const available = !bridge?.remoteId && (props.kind === "artifact"
+    ? Boolean(bridge?.openSessionArtifact)
+    : Boolean(bridge?.openLocalFile));
 
   useEffect(() => {
     if (!bridge?.listOpenApps || bridge.remoteId) return;
@@ -2364,22 +2407,35 @@ function ArtifactOpenOptions({
     };
   }, [bridge]);
 
-  if (!bridge?.openSessionArtifact || bridge.remoteId) return null;
+  if (!available) return null;
 
   const preferredApp = apps.find((app) => app.path === preferredPath) ?? apps[0];
-  const browser = isHtmlArtifact(artifact);
+  const browser = props.kind === "artifact" && props.browser;
 
-  async function runOpen(action: "default" | "choose" | "reveal" | "app" | "browser", appPath?: string) {
+  async function runOpen(action: LocalFileOpenAction, appPath?: string) {
     popover.current?.hidePopover();
     setLaunching(true);
     try {
       if (action === "app" && appPath) {
         savePreferredAppPath(appPath);
         setPreferredPath(appPath);
-        await bridge?.openSessionArtifact?.(sessionId, artifact.source, artifact.path, "app", appPath);
+        await props.open("app", appPath);
       } else {
-        await bridge?.openSessionArtifact?.(sessionId, artifact.source, artifact.path, action);
+        await props.open(action);
       }
+    } catch {
+      toast(t("文件不可用"), "error");
+    } finally {
+      setLaunching(false);
+    }
+  }
+
+  async function runBrowser() {
+    if (props.kind !== "artifact" || !props.browser) return;
+    popover.current?.hidePopover();
+    setLaunching(true);
+    try {
+      await props.open("browser");
     } catch {
       toast(t("文件不可用"), "error");
     } finally {
@@ -2397,7 +2453,10 @@ function ArtifactOpenOptions({
             disabled={launching}
             aria-label={browser ? t("在浏览器中打开") : undefined}
             data-tooltip={browser ? t("在浏览器中打开") : t("使用 {0} 打开", preferredApp.name)}
-            onClick={() => void (browser ? runOpen("browser") : runOpen("app", preferredApp.path))}
+            onClick={() => {
+              if (browser) void runBrowser();
+              else if (preferredApp) void runOpen("app", preferredApp.path);
+            }}
           >
             {browser ? <ExternalLinkIcon className="size-3.5 shrink-0" aria-hidden="true" />
               : <Code2Icon className="size-3.5 shrink-0" aria-hidden="true" />}
@@ -2470,163 +2529,7 @@ function ArtifactOpenOptions({
                 key={action}
                 onClick={() => {
                   popover.current?.hidePopover();
-                  void copyArtifactPath(artifact, sessionId);
-                }}
-              >
-                <CopyIcon className="size-3.5 shrink-0" aria-hidden="true" />
-                <span>{t(label)}</span>
-              </button>
-            );
-          }
-          const Icon =
-            action === "reveal"
-              ? FolderOpenIcon
-              : action === "choose"
-                ? AppWindowIcon
-                : ExternalLinkIcon;
-          return (
-            <button
-              type="button"
-              key={action}
-              onClick={() => void runOpen(action)}
-            >
-              <Icon className="size-3.5 shrink-0" aria-hidden="true" />
-              <span>{t(label)}</span>
-            </button>
-          );
-        })}
-      </div>
-    </>
-  );
-}
-
-function ExternalFileOpenOptions({ file }: { file: ExternalFileView }) {
-  const { toast } = useApp();
-  const id = useId();
-  const popover = useRef<HTMLDivElement>(null);
-  const [open, setOpen] = useState(false);
-  const [launching, setLaunching] = useState(false);
-  const [apps, setApps] = useState<OpenAppEntry[]>([]);
-  const [preferredPath, setPreferredPath] = useState<string | undefined>(readPreferredAppPath);
-  const bridge = window.agenta;
-  const openLocal = bridge?.openLocalFile;
-
-  useEffect(() => {
-    if (!bridge?.listOpenApps || bridge.remoteId) return;
-    let active = true;
-    void bridge.listOpenApps().then((list) => {
-      if (active && Array.isArray(list)) setApps(list);
-    }).catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [bridge]);
-
-  if (!openLocal || bridge?.remoteId) return null;
-  const launchLocal = openLocal;
-
-  const preferredApp = apps.find((app) => app.path === preferredPath) ?? apps[0];
-
-  async function runOpen(action: "default" | "choose" | "reveal" | "app", appPath?: string) {
-    popover.current?.hidePopover();
-    setLaunching(true);
-    try {
-      if (action === "app" && appPath) {
-        savePreferredAppPath(appPath);
-        setPreferredPath(appPath);
-        await launchLocal(file.path, "app", appPath);
-      } else {
-        await launchLocal(file.path, action);
-      }
-    } catch {
-      toast(t("文件不可用"), "error");
-    } finally {
-      setLaunching(false);
-    }
-  }
-
-  return (
-    <>
-      {preferredApp ? (
-        <div className="conversation-artifact-open-group">
-          <button
-            type="button"
-            className="conversation-artifact-open-primary"
-            disabled={launching}
-            data-tooltip={t("使用 {0} 打开", preferredApp.name)}
-            onClick={() => void runOpen("app", preferredApp.path)}
-          >
-            <Code2Icon className="size-3.5 shrink-0" aria-hidden="true" />
-            <span>{preferredApp.name}</span>
-          </button>
-          <button
-            type="button"
-            className="conversation-artifact-open is-split"
-            popoverTarget={id}
-            aria-haspopup="dialog"
-            aria-expanded={open}
-            aria-controls={id}
-            aria-label={t("打开方式")}
-            data-tooltip={t("打开方式")}
-            disabled={launching}
-          >
-            <ChevronDownIcon className="size-3.5" aria-hidden="true" />
-          </button>
-        </div>
-      ) : (
-        <button
-          type="button"
-          className="ghost-button conversation-artifact-open"
-          popoverTarget={id}
-          aria-haspopup="dialog"
-          aria-expanded={open}
-          aria-controls={id}
-          disabled={launching}
-        >
-          <ExternalLinkIcon className="size-3.5 shrink-0" aria-hidden="true" />
-          <span>{t("打开方式")}</span>
-          <ChevronDownIcon className="size-3.5 shrink-0" aria-hidden="true" />
-        </button>
-      )}
-      <div
-        id={id}
-        ref={popover}
-        className="conversation-artifact-open-options"
-        popover="auto"
-        role="dialog"
-        aria-label={t("打开方式")}
-        onToggle={(event) => setOpen(event.newState === "open")}
-      >
-        {apps.length > 0 ? (
-          <>
-            <div className="conversation-artifact-open-section">{t("本机编辑器")}</div>
-            {apps.map((app) => {
-              const chosen = preferredApp?.path === app.path;
-              return (
-                <button
-                  type="button"
-                  key={app.path}
-                  data-preferred={chosen ? "" : undefined}
-                  onClick={() => void runOpen("app", app.path)}
-                >
-                  <Code2Icon className="size-3.5 shrink-0" aria-hidden="true" />
-                  <span className="flex-1 truncate">{app.name}</span>
-                  {chosen ? <CheckIcon className="size-3.5 shrink-0 text-primary" aria-hidden="true" /> : null}
-                </button>
-              );
-            })}
-            <div className="conversation-artifact-open-divider" role="separator" />
-          </>
-        ) : null}
-        {openArtifactOptions.map(({ action, label }) => {
-          if (action === "copy-path") {
-            return (
-              <button
-                type="button"
-                key={action}
-                onClick={() => {
-                  popover.current?.hidePopover();
-                  void copyTextWithFeedback(file.path, toast, "已复制路径");
+                  void props.copyPath();
                 }}
               >
                 <CopyIcon className="size-3.5 shrink-0" aria-hidden="true" />
