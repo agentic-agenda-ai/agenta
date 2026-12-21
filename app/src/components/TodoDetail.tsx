@@ -2005,6 +2005,7 @@ export function TodoDetail({
         {tab === "memory" ? (
           <TodoMemory
             todo={todo}
+            session={displayedSession?.status === "archived" ? undefined : displayedSession}
             onOpenSession={(session, focusId) => openEvidence(session, "memory", focusId)}
             onManageMemories={onManageMemories}
           />

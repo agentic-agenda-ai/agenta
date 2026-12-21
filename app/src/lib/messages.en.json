@@ -2945,7 +2945,7 @@
   "当前 Agent（{0}）已关闭继承全局公共记忆，本 Todo 会话不会自动加载或检索全局条目。": "Global memory inheritance is off for {0}; sessions for this Todo will not load or recall global entries.",
   "当前会话有 {0} 条记忆超出预算未注入。": "This session has {0} memories not injected because they exceed the budget.",
   "当前层级下没有匹配的条目。": "No entries match in this level.",
-  "当前生效 {0} 条": "{0} currently active",
+  "可用 {0} 条": "{0} available",
   "当前记忆有未保存修改，确定放弃并切换？": "This memory has unsaved changes. Discard them and switch?",
   "所见即所得 · ⌘S 保存": "WYSIWYG · ⌘S to save",
   "打开 Todo": "Open Todo",

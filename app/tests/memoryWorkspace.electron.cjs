@@ -291,6 +291,12 @@ function installFixture() {
     snapshot.sessions[0] = session;
     fixture.emitEvent({ type: "sessionUpserted", session });
   };
+  fixture.addSibling = () => {
+    const session = { ...snapshot.sessions[0], id: "session-sibling", title: "Newer session",
+      createdAt: "2031-01-01T00:00:00Z" };
+    snapshot.sessions.push(session);
+    fixture.emitEvent({type: "sessionUpserted", session});
+  };
   fixture.emitStreamingEvent = () => {
     fixture.emitEvent({
       type: "sessionEvent",
@@ -679,6 +685,7 @@ async function run() {
     await page(() => {
       const fixture = window.memoryFixture;
       fixture.syncStatus = { synced: true, omittedIds: [] };
+      fixture.addSibling();
       fixture.touchSession();
       fixture.emitStreamingEvent();
     });
@@ -698,6 +705,8 @@ async function run() {
     await until(() => !document.querySelector(".memory-inherited-section .memory-omitted-badge"));
     const statusAfterNotice = (await calls("memory.status")).length;
     assert.equal(statusAfterNotice, statusBeforeStreaming + 1);
+    assert.equal((await calls("memory.status")).at(-1).params.sessionId, "session-alpha",
+      "a newer sibling must not take over the selected session's memory badge");
 
     // Agent/inherit and snapshot changes also refresh exactly once.
     await page(() => window.memoryFixture.emitAgentUpserted());

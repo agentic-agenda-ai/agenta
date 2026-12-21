@@ -478,7 +478,7 @@ export function MemoriesView({ onOpenTodo }: { onOpenTodo?: (todo: Todo) => void
           scopeId: createTarget.scopeId,
           title: resolvedTitle,
           mode: editorMode,
-          content: trimmed,
+          content: editorText,
         });
         const createdKey = memoryScopeKey(created.scope, created.scopeId);
         const createdTitle = memoryTitleOf(created);

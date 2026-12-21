@@ -4,7 +4,7 @@ import type { Memory, MemoryMode, Session, Todo } from "../protocol";
 import { useApp } from "../state";
 import { useConversationDraft } from "../lib/conversation-drafts";
 import { t } from "../lib/i18n";
-import { agentNameForId, agentOptionLabel, latestSessionGroupSnapshot, sessionAgentState } from "../lib/entityLifecycle";
+import { agentNameForId, agentOptionLabel, sessionAgentState } from "../lib/entityLifecycle";
 import { projectName } from "../lib/personalProjects";
 import {
   computeMemoryBudget,
@@ -31,8 +31,9 @@ function sortLatest(list: readonly Memory[]): Memory[] {
  * Durable conclusions across Todo, Project, and Global scopes.
  * Maintained by the user here; Agents read rules and index entries from disk.
  */
-export function TodoMemory({ todo, onOpenSession, onManageMemories }: {
+export function TodoMemory({ todo, session, onOpenSession, onManageMemories }: {
   todo: Todo;
+  session?: Session;
   onOpenSession: (session: Session, focusId: string) => void;
   onManageMemories?: () => void;
 }) {
@@ -77,14 +78,11 @@ export function TodoMemory({ todo, onOpenSession, onManageMemories }: {
   const allAgents = bootstrap?.agents ?? [];
   const allGroups = bootstrap?.groups ?? [];
   const group = allGroups.find((entry) => entry.id === todo.groupId);
-  const latestSession = (bootstrap?.sessions ?? [])
-    .filter((session) => session.todoId === todo.id && session.status !== "archived")
-    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
   const projectDefaultAgentId = todo.projectId
     ? projects.find((entry) => entry.id === todo.projectId)?.defaultAgentId
     : undefined;
   const effectiveAgentId =
-    latestSession?.agentId ??
+    session?.agentId ??
     todo.assigneeAgentId ??
     group?.leadAgentId ??
     projectDefaultAgentId ??
@@ -95,8 +93,8 @@ export function TodoMemory({ todo, onOpenSession, onManageMemories }: {
   const agentLabel = agent
     ? agentOptionLabel(agent)
     : effectiveAgentId
-      ? (latestSession?.agentId === effectiveAgentId
-        ? sessionAgentState(latestSession, allAgents).label
+      ? (session?.agentId === effectiveAgentId
+        ? sessionAgentState(session, allAgents).label
         : agentNameForId(effectiveAgentId, allAgents))
       : undefined;
 
@@ -123,7 +121,7 @@ export function TodoMemory({ todo, onOpenSession, onManageMemories }: {
   const inheritsGlobal = agent ? agent.inheritGlobalMemory !== false : true;
   const hasDraft = Boolean(draft.text.trim());
   const showComposer = !closed && (composerOpen || hasDraft);
-  const syncStatus = useMemorySyncStatus(latestSession?.id);
+  const syncStatus = useMemorySyncStatus(session?.id);
   const omittedIds = useMemo(
     () => new Set(syncStatus?.omittedIds ?? []),
     [syncStatus],
@@ -216,8 +214,8 @@ export function TodoMemory({ todo, onOpenSession, onManageMemories }: {
   }
 
   async function add() {
-    const content = draft.text.trim();
-    if (!content || !ready || changing.current || closed || offline) return;
+    const content = draft.text;
+    if (!content.trim() || !ready || changing.current || closed || offline) return;
     changing.current = true;
     setBusy(true);
     setFailure(undefined);
@@ -371,12 +369,12 @@ export function TodoMemory({ todo, onOpenSession, onManageMemories }: {
       <div className="memory-section-header">
         <div className="memory-section-header-main">
           <h2 className="settings-section-title">{t("记忆")}</h2>
-          <span className="chip dim">{t("当前生效 {0} 条", String(effectiveCount))}</span>
+          <span className="chip dim">{t("可用 {0} 条", String(effectiveCount))}</span>
           {breakdownParts.length > 1 ? (
             <span className="memory-injection-summary">{breakdownParts.join(" · ")}</span>
           ) : null}
-          {latestSession ? (
-            <MemorySyncBadge sessionId={latestSession.id} status={syncStatus ?? null} />
+          {session ? (
+            <MemorySyncBadge sessionId={session.id} status={syncStatus ?? null} />
           ) : null}
         </div>
         <div className="memory-edit-buttons">
