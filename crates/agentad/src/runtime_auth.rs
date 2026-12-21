@@ -115,6 +115,35 @@ async fn claude_key(home: &Path, change: Option<Option<String>>) -> anyhow::Resu
     keychain_key(CLAUDE_KEYCHAIN_SERVICE, home, change, "Claude").await
 }
 
+// SQLite snapshots and Keychain writes cannot commit atomically. Keep the
+// destination with the secret so even an in-flight old snapshot fails closed.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ClaudeCredential {
+    gateway: Option<String>,
+    config_dir: Option<String>,
+    key: String,
+}
+
+fn bound_credential(cfg: &RuntimeSettings, key: String) -> anyhow::Result<String> {
+    Ok(serde_json::to_string(&ClaudeCredential {
+        gateway: cfg.anthropic_base_url.clone(),
+        config_dir: cfg.config_dir.clone(),
+        key,
+    })?)
+}
+
+async fn verified_claude_key(home: &Path, cfg: &RuntimeSettings) -> anyhow::Result<Option<String>> {
+    let Some(raw) = claude_key(home, None).await? else {
+        return Ok(None);
+    };
+    let saved: ClaudeCredential = serde_json::from_str(&raw)?;
+    anyhow::ensure!(
+        saved.gateway == cfg.anthropic_base_url && saved.config_dir == cfg.config_dir,
+        "Claude 密钥与当前网关或配置目录不匹配，请重新验证"
+    );
+    Ok(Some(saved.key))
+}
+
 fn apply_config(runtime: RuntimeKind, env: &mut Env, cfg: &RuntimeSettings) {
     if let Some(path) = &cfg.binary_path {
         env.insert(BINARY_OVERRIDE.into(), path.clone());
@@ -169,7 +198,7 @@ pub async fn environments(
             }
         }
         if read_keychain && runtime == "claude" && cfg.auth_method.as_deref() == Some("api-key") {
-            match claude_key(home, None).await {
+            match verified_claude_key(home, cfg).await {
                 Ok(Some(key)) => apply_claude_api_key(env, &key),
                 Ok(None) => (),
                 Err(_) => tracing::warn!("could not read Claude credentials from Keychain"),
@@ -258,7 +287,7 @@ async fn save_method(
         RuntimeKind::Claude => {
             match (cfg.auth_method.as_deref(), key) {
                 (Some("api-key"), Some(key)) => {
-                    claude_key(&state.home, Some(Some(key))).await?;
+                    claude_key(&state.home, Some(Some(bound_credential(cfg, key)?))).await?;
                 }
                 (Some("api-key"), None) => (),
                 _ => {
@@ -626,7 +655,8 @@ impl RuntimeAuthManager {
                 .await
                 .map_err(internal)?;
             if matches!(runtime, RuntimeKind::Antigravity | RuntimeKind::Claude) {
-                cfg.auth_method = None;
+                // Do not fall back to legacy runtimeEnv tokens after explicit logout.
+                cfg.auth_method = (runtime == RuntimeKind::Claude).then(|| "local".to_owned());
                 save_method(state, runtime, &cfg, None)
                     .await
                     .map_err(internal)?;
@@ -848,9 +878,6 @@ done
             Some("/tmp/claude-profile")
         );
 
-        claude_key(&home, Some(Some("sk-ant-keychain-key".into())))
-            .await
-            .unwrap();
         let mut api_settings = AppSettings::default();
         api_settings
             .runtime_env
@@ -858,6 +885,14 @@ done
         let mut api_cfg = RuntimeSettings::default();
         api_cfg.auth_method = Some("api-key".into());
         api_cfg.anthropic_base_url = Some("https://gateway.example.test".into());
+        claude_key(
+            &home,
+            Some(Some(
+                bound_credential(&api_cfg, "sk-ant-keychain-key".into()).unwrap(),
+            )),
+        )
+        .await
+        .unwrap();
         api_settings.runtime_config.insert("claude".into(), api_cfg);
         let envs = environments(&home, &api_settings, Some(RuntimeKind::Claude)).await;
         let env = envs.get("claude").expect("claude api-key environment");
@@ -902,9 +937,7 @@ done
     async fn environments_skip_keychain_reads_for_disabled_runtimes_in_full_scan() {
         let home =
             std::env::temp_dir().join(format!("agenta-disabled-env-{}", uuid::Uuid::new_v4()));
-        claude_key(&home, Some(Some("sk-ant-disabled-secret".into())))
-            .await
-            .unwrap();
+
         gemini_key(&home, Some(Some("gemini-disabled-secret".into())))
             .await
             .unwrap();
@@ -912,6 +945,14 @@ done
         let mut claude = RuntimeSettings::default();
         claude.enabled = Some(false);
         claude.auth_method = Some("api-key".into());
+        claude_key(
+            &home,
+            Some(Some(
+                bound_credential(&claude, "sk-ant-disabled-secret".into()).unwrap(),
+            )),
+        )
+        .await
+        .unwrap();
         settings.runtime_config.insert("claude".into(), claude);
         let mut antigravity = RuntimeSettings::default();
         antigravity.enabled = Some(false);
@@ -944,6 +985,40 @@ done
         );
         claude_key(&home, Some(None)).await.unwrap();
         gemini_key(&home, Some(None)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_or_interrupted_gateway_switch_never_crosses_credentials() {
+        let home = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let snapshot = |url: &str, dir: &str| {
+            let mut s = AppSettings::default();
+            s.runtime_config.insert(
+                "claude".into(),
+                RuntimeSettings {
+                    auth_method: Some("api-key".into()),
+                    anthropic_base_url: Some(url.into()),
+                    config_dir: Some(dir.into()),
+                    ..Default::default()
+                },
+            );
+            s
+        };
+        let old = snapshot("https://a.invalid", "/tmp/a");
+        let new = snapshot("https://b.invalid", "/tmp/a");
+        let other = snapshot("https://b.invalid", "/tmp/b");
+        // Keychain write succeeded, but the process stopped before saving SQLite.
+        let encoded =
+            bound_credential(&new.runtime_config["claude"], "fixture-key".into()).unwrap();
+        claude_key(&home, Some(Some(encoded))).await.unwrap();
+        let (stale, current, wrong_dir) = tokio::join!(
+            environments(&home, &old, None),
+            environments(&home, &new, None),
+            environments(&home, &other, Some(RuntimeKind::Claude))
+        );
+        assert!(!stale["claude"].contains_key(CLAUDE_API_KEY_ENV));
+        assert!(!wrong_dir["claude"].contains_key(CLAUDE_API_KEY_ENV));
+        assert_eq!(current["claude"][CLAUDE_API_KEY_ENV], "fixture-key");
+        claude_key(&home, Some(None)).await.unwrap();
     }
 
     #[tokio::test]
@@ -1159,7 +1234,10 @@ done
             Some("api-key")
         );
         assert_eq!(
-            claude_key(&root, None).await.unwrap().as_deref(),
+            verified_claude_key(&root, &saved.runtime_config["claude"])
+                .await
+                .unwrap()
+                .as_deref(),
             Some("sk-ant-good-key")
         );
         tokio::fs::write(&marker, "local-login-fixture")
@@ -1223,7 +1301,10 @@ done
         assert!(log.contains(r#""method":"logout""#));
         assert!(!marker.exists());
         let saved = state.store.settings(&root.to_string_lossy()).await.unwrap();
-        assert!(saved.runtime_config["claude"].auth_method.is_none());
+        assert_eq!(
+            saved.runtime_config["claude"].auth_method.as_deref(),
+            Some("local")
+        );
         let info = state.detect_one(RuntimeKind::Claude, None).await.unwrap();
         assert!(!info.logged_in);
 
@@ -1300,7 +1381,10 @@ done
             Some(new_dir.to_string_lossy().as_ref())
         );
         assert_eq!(
-            claude_key(&root, None).await.unwrap().as_deref(),
+            verified_claude_key(&root, &saved.runtime_config["claude"])
+                .await
+                .unwrap()
+                .as_deref(),
             Some("sk-ant-good-key")
         );
         let log = tokio::fs::read_to_string(&log_file).await.unwrap();
@@ -1342,9 +1426,6 @@ done
         let log_file = root.join("claude-gateway-fail.log");
         let condition = r#"[ "${ANTHROPIC_API_KEY:-}" = "sk-ant-old-key" ] && [ "${ANTHROPIC_BASE_URL:-}" = "https://old.example.test" ]"#;
         let bin = write_mock_adapter(&root, &adapter_script(&log_file, condition));
-        claude_key(&root, Some(Some("sk-ant-old-key".into())))
-            .await
-            .unwrap();
 
         let mut old_info = claude_runtime_info();
         old_info.available = true;
@@ -1357,6 +1438,14 @@ done
         cfg.auth_method = Some("api-key".into());
         cfg.anthropic_base_url = Some("https://old.example.test".into());
         cfg.config_dir = Some(old_dir.to_string_lossy().into_owned());
+        claude_key(
+            &root,
+            Some(Some(
+                bound_credential(&cfg, "sk-ant-old-key".into()).unwrap(),
+            )),
+        )
+        .await
+        .unwrap();
         settings.runtime_config.insert("claude".into(), cfg);
         state.store.save_settings(&settings).await.unwrap();
 
@@ -1405,7 +1494,10 @@ done
         assert!(!saved_json.contains("https://new.example.test"));
         assert!(!saved_json.contains(new_dir.to_string_lossy().as_ref()));
         assert_eq!(
-            claude_key(&root, None).await.unwrap().as_deref(),
+            verified_claude_key(&root, &saved.runtime_config["claude"])
+                .await
+                .unwrap()
+                .as_deref(),
             Some("sk-ant-old-key")
         );
         let log = tokio::fs::read_to_string(&log_file).await.unwrap();

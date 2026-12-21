@@ -498,8 +498,12 @@ async fn run(
                         .find(|i| i.kind == kind)
                         .context("运行时已移除")?;
                     install::activate_claude_preserving(&app.home, dir, &version, preserve)?;
-                    info.path = install::managed_claude(&app.home)
-                        .map(|path| path.to_string_lossy().into_owned());
+                    info.path = Some(
+                        install::managed_claude(&app.home)
+                            .context("激活后无法找到适配器")?
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
                     *current = info;
                     app.broadcast(ServerEvent::Runtimes {
                         runtimes: runtimes.clone(),

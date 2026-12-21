@@ -45,6 +45,7 @@ pub fn apply_claude_config(env: &mut BTreeMap<String, String>, settings: &Runtim
             CLAUDE_AUTH_TOKEN_ENV,
             CLAUDE_OAUTH_TOKEN_ENV,
             CLAUDE_BASE_URL_ENV,
+            CLAUDE_CONFIG_DIR_ENV,
         ] {
             env.remove(key);
         }

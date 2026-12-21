@@ -437,7 +437,10 @@ fn activate_claude_inner(
             .with_context(|| format!("提交 Claude 版本目录失败：{}", target.display()))?;
     }
 
-    if let Err(error) = write_active_version(&root, version) {
+    // npm links may be absolute and only work before the staging directory moves.
+    if let Err(error) = validate_claude_install(&target, version)
+        .and_then(|()| write_active_version(&root, version))
+    {
         if !target_exists {
             // Roll back the newly committed directory so `active.json` and the
             // on-disk versions stay consistent.
@@ -1350,6 +1353,25 @@ mod tests {
         assert!(!outside_tools.join("claude-acp/versions").exists());
         assert!(!outside_tools.join("claude-acp/active.json").exists());
         assert!(!staging.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn activation_rechecks_links_after_moving_staging() {
+        let temp = TempDir::new("relocated");
+        let home = temp.path();
+        let root = home.join("tools/claude-acp");
+        activate_claude(home, &make_staging(&root, "1.0.0"), "1.0.0").unwrap();
+        let staging = make_staging(&root, "2.0.0");
+        let bin = staging.join("node_modules/.bin/claude-agent-acp");
+        let real = staging.join("node_modules/adapter");
+        fs::rename(&bin, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &bin).unwrap();
+        validate_claude_install(&staging, "2.0.0").unwrap();
+        assert!(activate_claude(home, &staging, "2.0.0").is_err());
+        assert_eq!(active_version(home).as_deref(), Some("1.0.0"));
+        assert!(managed_claude(home).unwrap().is_file());
+        assert!(!root.join("versions/2.0.0").exists());
     }
 
     #[test]

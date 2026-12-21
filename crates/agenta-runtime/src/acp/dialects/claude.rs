@@ -43,6 +43,7 @@ fn command(path: &Path, configured: &Env) -> AcpLaunch {
             "ANTHROPIC_AUTH_TOKEN",
             "ANTHROPIC_BASE_URL",
             "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CONFIG_DIR",
         ],
         program: path.to_string_lossy().into_owned(),
         args: vec!["--hide-claude-auth".into()],
