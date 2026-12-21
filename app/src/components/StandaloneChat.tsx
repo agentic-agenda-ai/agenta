@@ -85,7 +85,10 @@ export default function StandaloneChat({
   const [savingTodo, setSavingTodo] = useState(false);
   const [projectDialog, setProjectDialog] = useState(false);
   const [changesOpen, setChangesOpen] = useState(false);
-  const tabs = useConversationTabs(currentId);
+  const tabs = useConversationTabs(currentId, independent && currentId && !archived ? {
+    memoryKey: JSON.stringify(["standalone", window.agenta?.remoteId, currentId]),
+    restoreDocuments: targetSeq === undefined ? "active" : "background",
+  } : undefined);
   const openChanges = session?.worktreePath
     ? () => independent ? tabs.open({ kind: "changes", sessionId: session.id }) : setChangesOpen(true)
     : undefined;
@@ -402,7 +405,7 @@ export default function StandaloneChat({
           draftKey={session ? conversationDraftKey("session", session.id) : conversationDraftKey("standalone", workspaceId ?? groupId)}
           draftPatch={actions.draftPatch}
           onDraftPatchApplied={actions.consumePatch}
-          focusOnMount={targetSeq === undefined}
+          focusOnMount={targetSeq === undefined && (!tabs.active || tabs.active.kind === "session")}
           onSend={send} onStop={(target) => void stop(target)}
           canSubmit={Boolean(session || (agentId && eligibleDirectory && !addingDirectory)) && !agentNeedsReplacement}
           submitBlock={!session && workspaceChoice && !currentWorkspace && independent

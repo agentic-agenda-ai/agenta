@@ -429,6 +429,35 @@ async function run() {
       assert.deepEqual(await position("reflow"), manual, "a delayed resize must not undo manual scrolling");
     });
 
+    await check("leaving during a short initial layout preserves the intended position", async () => {
+      const file = externalFile("/docs/loading.md", "~/loading.md", "markdown");
+      const open = async () => {
+        await page((file) => {
+          window.externalFileFixture.setPreview(file.path, { content: "Loading chart", truncated: false });
+          window.externalFileFixture.openFileTab(file);
+        }, file);
+        await until((selector) => document.querySelector(selector + " .md p")?.textContent === "Loading chart", VISIBLE_PREVIEW);
+      };
+      const leave = async () => {
+        await page(() => window.externalFileFixture.remount());
+        await until(() => !document.querySelector("[data-external-file]"));
+      };
+      const layout = (initial) => page(async (selector, initial) => {
+        const view = document.querySelector(selector + " .conversation-artifact-content");
+        view.querySelector(".md p").style.height = "2400px";
+        if (initial) view.scrollTop = 1350;
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        return view.scrollTop;
+      }, VISIBLE_PREVIEW, initial);
+      await open();
+      assert.equal(await layout(true), 1350);
+      await leave();
+      await open();
+      await leave();
+      await open();
+      assert.equal(await layout(false), 1350);
+    });
+
     await check("legacy workspace opens ExternalFileView tabs and returns to chat", async () => {
       await page(() => {
         window.externalFileFixture.setLegacy(true);

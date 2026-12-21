@@ -3618,7 +3618,6 @@ async function run(check) {
         preview.querySelector(".conversation-artifact-content").scrollTop = top;
       }, top);
       await settleFrames();
-      await delay(20);
       const metrics = await memberContentMetrics();
       assert.ok(metrics && metrics.top > 0, `Long Markdown artifact must scroll: ${JSON.stringify(metrics)}`);
       return metrics;
@@ -3626,7 +3625,6 @@ async function run(check) {
     const settledMemberMetrics = async () => {
       await memberPreviewReady();
       await settleFrames();
-      await delay(40);
       return memberContentMetrics();
     };
     await memberPreviewReady();
@@ -3695,6 +3693,7 @@ async function run(check) {
       todoSwitch: { before: beforeTodoSwitch.top, after: afterTodoSwitch?.top },
       readerTabSwitch: { before: beforeReaderTabSwitch.top, after: afterReaderTabSwitch?.top },
     };
+    console.log("READER", JSON.stringify(readingPositions));
     assert.ok(afterTabSwitch && Math.abs(afterTabSwitch.top - beforeTabSwitch.top) <= 2,
       `Artifact reading position must survive Todo detail tab switches: ${JSON.stringify(readingPositions)}`);
     assert.ok(afterTodoSwitch && Math.abs(afterTodoSwitch.top - beforeTodoSwitch.top) <= 2,

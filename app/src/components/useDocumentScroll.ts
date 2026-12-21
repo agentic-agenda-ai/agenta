@@ -5,7 +5,7 @@ type ReadingPosition = {
   top: number;
   left: number;
   anchor?: { index: number; tag: string; row?: number; offset: number };
-  horizontal: Map<number, number>;
+  horizontal: Map<number, number[]>;
 };
 
 // Window-local, like conversation-scroll. Never keep file contents or detached nodes.
@@ -45,26 +45,39 @@ export function useDocumentScroll(doc: MarkdownDocumentContext, enabled: boolean
 
   useLayoutEffect(() => {
     const view = ref.current;
-    if (!enabled || !view) return;
+    // Approval dialogs scroll the outer modal, not the inner document.
+    if (!enabled || !view || view.closest(".modal-body")) return;
     const saved = positions.get(key);
     const horizontal = new Map(saved?.horizontal);
     const body = () => view.querySelector(":scope > :is(.md, .artifact-code)");
-    // Index the actual scrollers, since a list or quote can contain several code blocks.
-    let inner: NodeListOf<HTMLElement> | undefined;
-    const scrollers = () => inner ??= view.querySelectorAll<HTMLElement>(innerSelector);
+    const resize = new ResizeObserver(restore);
+    let applied: { top: number; left: number } | undefined;
+    function stop() {
+      applied = undefined;
+      resize.disconnect();
+    }
     const save = (event?: Event) => {
       // Hidden tabs and loading placeholders must not overwrite the last visible position.
       if (!view.clientHeight) return;
       const content = body();
       if (markdown && !content?.matches(".md")) return;
       const target = event?.target;
-      if (markdown && target instanceof Element && target !== view && target.matches(innerSelector)) {
-        const index = Array.prototype.indexOf.call(scrollers(), target);
-        if (index >= 0) {
-          if (target.scrollLeft) horizontal.set(index, target.scrollLeft);
-          else horizontal.delete(index);
-        }
+      if (markdown && content && target instanceof Element && target !== view && target.matches(innerSelector)) {
+        // Scope offsets by block. Mermaid can replace an earlier temporary code
+        // block, changing the number of horizontal scrollers in the document.
+        const block = target.closest(".md > *");
+        if (!block) return;
+        const index = Array.prototype.indexOf.call(content.children, block);
+        const offsets = Array.from(block.querySelectorAll(innerSelector), el => el.scrollLeft);
+        if (applied && offsets.every((left, i) => left === horizontal.get(index)?.[i])) return;
+        if (offsets.some(Boolean)) horizontal.set(index, offsets);
+        else horizontal.delete(index);
+      } else if (applied && view.scrollTop === applied.top && view.scrollLeft === applied.left) {
+        // A short, partially rendered document may clamp a restore to zero.
+        // Keep the intended position even if we leave before it finishes loading.
+        return;
       }
+      stop();
       positions.delete(key);
       positions.set(key, {
         top: view.scrollTop, left: view.scrollLeft, horizontal,
@@ -75,8 +88,8 @@ export function useDocumentScroll(doc: MarkdownDocumentContext, enabled: boolean
 
     // Images, diagrams and lazy syntax highlighting can change layout after the first paint.
     // Keep the original row at its viewport offset only until the reader takes control.
-    const restore = () => {
-      if (!saved || !view.clientHeight) return;
+    function restore() {
+      if (!saved || !view?.clientHeight) return;
       const content = body();
       const anchor = saved.anchor;
       const block = anchor && content?.children[anchor.index];
@@ -87,13 +100,13 @@ export function useDocumentScroll(doc: MarkdownDocumentContext, enabled: boolean
         view.scrollTop = saved.top;
       }
       view.scrollLeft = saved.left;
-      for (const [index, left] of horizontal) {
-        const scroller = scrollers()[index];
-        if (scroller) scroller.scrollLeft = left;
+      applied = { top: view.scrollTop, left: view.scrollLeft };
+      for (const [index, offsets] of horizontal) {
+        content?.children[index]?.querySelectorAll(innerSelector).forEach((element, i) => {
+          if (offsets[i]) element.scrollLeft = offsets[i];
+        });
       }
-    };
-    const resize = new ResizeObserver(restore);
-    const stop = () => resize.disconnect();
+    }
     const inputs = ["wheel", "pointerdown", "touchstart", "keydown"];
     if (saved) {
       restore();
@@ -104,7 +117,7 @@ export function useDocumentScroll(doc: MarkdownDocumentContext, enabled: boolean
     }
     view.addEventListener("scroll", save, true);
     return () => {
-      stop();
+      resize.disconnect();
       for (const name of inputs) view.removeEventListener(name, stop);
       view.removeEventListener("scroll", save, true);
       save();

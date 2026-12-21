@@ -134,7 +134,9 @@ export function writeWindowConversationUtilityTabs(
     windowUtilityTabs.delete(todoId);
     return;
   }
+  windowUtilityTabs.delete(todoId);
   windowUtilityTabs.set(todoId, { tabs: tabs.slice(), activeKey });
+  if (windowUtilityTabs.size > 100) windowUtilityTabs.delete(windowUtilityTabs.keys().next().value!);
 }
 
 export function mergeUtilityTabs(

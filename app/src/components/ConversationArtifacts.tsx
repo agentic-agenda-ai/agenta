@@ -200,7 +200,10 @@ type WorkspaceProps = {
   children: ReactNode;
 };
 
-export function useConversationTabs(initialSessionId?: string, options?: { memoryKey?: string }) {
+export function useConversationTabs(initialSessionId?: string, options?: {
+  memoryKey?: string;
+  restoreDocuments?: "active" | "background";
+}) {
   const memoryKey = options?.memoryKey;
   const rememberedUtilityTabs = useMemo(
     () => (memoryKey ? readWindowConversationUtilityTabs(memoryKey) : undefined),
@@ -213,7 +216,14 @@ export function useConversationTabs(initialSessionId?: string, options?: { memor
         : { tabs: [] },
     [initialSessionId],
   );
-  const [saved, setSaved] = useState<ConversationTabsState>();
+  // Standalone chats are keyed by session. Restore before first paint so the
+  // transcript does not steal focus or mark messages read under the document.
+  const documentsOnly = !!options?.restoreDocuments;
+  const [saved, setSaved] = useState<ConversationTabsState | undefined>(() =>
+    documentsOnly && rememberedUtilityTabs
+      ? mergeUtilityTabs(initial, rememberedUtilityTabs, options?.restoreDocuments === "active")
+      : undefined,
+  );
   const knownDraftIds = useRef(new Set<string>());
   const state = saved ?? initial;
   const latestTabs = useRef(state.tabs);
@@ -221,14 +231,17 @@ export function useConversationTabs(initialSessionId?: string, options?: { memor
   const utilityCacheHydrated = useRef(false);
   useLayoutEffect(() => {
     if (!memoryKey) return;
-    const utilityTabs = state.tabs.filter(isConversationUtilityTab);
+    const utilityTabs = state.tabs.filter(isConversationUtilityTab).filter((tab) =>
+      !documentsOnly || (tab.kind === "artifact" && tab.sessionId === initialSessionId &&
+        (tab.artifact.format === "markdown" || tab.artifact.format === "text") && !isHtmlArtifact(tab.artifact)),
+    );
     if (utilityTabs.length) utilityCacheHydrated.current = true;
     if (!utilityCacheHydrated.current && rememberedUtilityTabs?.tabs.length) return;
     const activeKey = state.activeKey && utilityTabs.some((tab) => conversationTabKey(tab) === state.activeKey)
       ? state.activeKey
       : undefined;
     writeWindowConversationUtilityTabs(memoryKey, utilityTabs, activeKey);
-  }, [memoryKey, rememberedUtilityTabs, state]);
+  }, [memoryKey, rememberedUtilityTabs, state, documentsOnly, initialSessionId]);
   const open = useCallback(
     (tab: ConversationTab) => {
       if (tab.kind === "draft") knownDraftIds.current.add(tab.draftId);

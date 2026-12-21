@@ -245,7 +245,8 @@ function installFixture() {
         case "session.artifactPreview": return reply({
           content: /^(?:pa3|pa4|pa5|pa6)\/business-main\.md$/.test(params.path)
             ? `Business report preview for ${params.path}`
-            : /\.html?$/i.test(params.path) ? htmlContent : "Fixture report preview\nSecond line of fixture report",
+            : /\.html?$/i.test(params.path) ? htmlContent : "Fixture report preview\nSecond line of fixture report" +
+              (params.path === "report.md" ? "\n\nLong report paragraph.".repeat(90) : ""),
           truncated: params.path === "legacy.htm" && fixture.partialHtml === true,
         });
         case "session.changeSources": return reply({ git: true, baseBranch: "main", branches: ["main"], commits: [], turns: [] });
@@ -1191,6 +1192,29 @@ async function run() {
     await click(`${tabs}[aria-label="关闭标签 legacy.htm"]`);
     await absent(`${pane} .conversation-navigator-tabs`);
     console.log("Standalone HTML artifacts preview in a sandboxed iframe, toggle source/preview, and open in browser");
+
+    await click(`${pane} .transcript-message .conversation-file-link`, "Generated report");
+    const reader = `${pane} .conversation-reader-page:not([hidden]) .conversation-artifact-content`;
+    await shows(reader, "Long report paragraph");
+    const readTop = await page(async (selector) => {
+      const view = document.querySelector(selector);
+      view.scrollTop = 920;
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return view.scrollTop;
+    }, reader);
+    assert.equal(readTop, 920);
+    await click(".list-create-action", "新对话");
+    await absent(reader);
+    await click(chatRow);
+    await shows(reader, "Long report paragraph");
+    await until((selector, top) => Math.abs(document.querySelector(selector)?.scrollTop - top) <= 2, reader, readTop);
+    await click(`${tabs}[aria-label="关闭标签 report.md"]`);
+    await click(".list-create-action", "新对话");
+    await absent(`${pane} .transcript-message .conversation-file-link`);
+    await click(chatRow);
+    await shows(`${pane} .transcript-rows`, "Seeded independent prompt");
+    await absent(reader);
+    console.log("Standalone chat restores the active report at 920px and respects explicit tab close");
 
     await openMenu(chatRow, true);
     assert.deepEqual(await menuLabels(), conversationMenuLabels);
