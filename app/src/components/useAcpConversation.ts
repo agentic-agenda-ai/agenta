@@ -133,6 +133,11 @@ export function useAcpConversation(
     let rawOptions = (hasReportedOptions ? reportedOptions : undefined) ?? catalog?.options ?? [];
     if (!supported) return rawOptions;
     const catalogMode = catalog?.options?.find((entry) => entry.category === "mode");
+    // Some dormant sessions only have model/effort metadata. The fresh catalog
+    // supplies possible modes, never evidence of the saved session's current mode.
+    if (session && antigravityPreset && catalogMode && !rawOptions.some((entry) => entry.category === "mode")) {
+      rawOptions = [...rawOptions, { ...catalogMode, currentValue: undefined }];
+    }
     // An Agent default only belongs to its own runtime. A cross-runtime draft
     // switched to DSH must not inherit another runtime's saved default.
     const agentDefaultMode = agent && agent.runtime === runtime
@@ -167,10 +172,7 @@ export function useAcpConversation(
           && choices.some((choice) => choice.value === agentDefaultMode && !choice.disabled)
           ? agentDefaultMode : undefined;
         if (previewMode) return { ...option, currentValue: previewMode, choices };
-        if (antigravityPreset && choices.length === 1 && choices[0].value === NATIVE_FULL_ACCESS) {
-          return { ...option, currentValue: NATIVE_FULL_ACCESS, choices };
-        }
-        return option;
+        return { ...option, choices };
       }
       const sessionSelectedMode = session.acpOptions?.find((selection) => selection.configId === option.id)?.value;
       // Only a confirmed launch or a matching live selector and catalog may
@@ -203,8 +205,7 @@ export function useAcpConversation(
       const currentValue = (launched ? NATIVE_FULL_ACCESS : undefined)
         ?? reportedCurrent
         ?? reportedOptionCurrent
-        ?? sessionCurrent
-        ?? (antigravityPreset && choices.length === 1 && choices[0].value === NATIVE_FULL_ACCESS ? NATIVE_FULL_ACCESS : undefined);
+        ?? sessionCurrent;
       if (antigravityPreset && reconnectBlockedReason) {
         choices = choices.map((choice) => (choice.value === NATIVE_FULL_ACCESS) !== launched
           ? { ...choice, disabled: true } : choice);
@@ -212,7 +213,7 @@ export function useAcpConversation(
       return { ...option, currentValue, choices };
     });
   }, [reportedOptions, hasReportedOptions, catalog?.options, supported, antigravityPreset, dshPreset, session, dshLaunchPreset, reportedPermissionMode, reconnectBlockedReason,
-    sessionLaunchFullAccess, sessionRealMode, agent]);
+    sessionLaunchFullAccess, sessionRealMode, agent, runtime]);
   const remembered = useMemo(() => {
     return supported && workspaceId && !preferAgentPreset
       ? readChoicePreferences<Preferences>(projectKey) ?? {} : {};
@@ -318,15 +319,11 @@ export function useAcpConversation(
     }
   }
 
-  function safeDefaultOptions() {
-    return choices;
-  }
-
   return {
     catalog, model, choices, nativeOptions, pending, reconnectBlockedReason, chooseModel, chooseOption,
     resetDraft: () => setDraft(undefined),
     saveProjectDefault: (modelId: string | undefined) => writeChoicePreferences(projectKey, {
-      model: modelId, options: safeDefaultOptions(),
+      model: modelId, options: choices,
     }),
     clearProjectDefault: () => removeChoicePreferences(projectKey),
   };

@@ -1222,11 +1222,8 @@ function SessionComposer(props: ConversationComposerProps) {
     option.category === "mode"
       ? nativeModeDescription(choice, { existingSession: Boolean(session) })
       : choice.description ? t(choice.description) : undefined;
-  const hasAcpModePermission = Boolean(!nativeTurnOptions && acpMode && (
-    (dshPreset && (acpMode.id === DSH_LAUNCH_PERMISSION || acpMode.locked))
-    || acpMode.choices.length > 1
-    || acpMode.choices.some((choice) => permissionSwitchScope(choice, "hot") !== "hot" || permissionChoiceElevated(choice))
-  ));
+  const hasAcpModePermission = Boolean(!nativeTurnOptions && acpMode
+    && (acpMode.locked || acpMode.choices.length > 0));
   const acpPermissionMode = hasAcpModePermission ? acpMode : undefined;
   const acpOptionDefaultScope = (option: Pick<NativeOption, "id" | "locked">): PermissionSwitchScope =>
     option.locked || (dshPreset && option.id === DSH_LAUNCH_PERMISSION) ? "launch_only" : "hot";

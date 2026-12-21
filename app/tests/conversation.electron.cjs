@@ -3831,6 +3831,14 @@ async function run() {
     assert.equal(await permissionUsable("完全访问"), false,
       "without the catalog mode choice, native-full-access is unavailable");
     await setAcpModeChoices([...existingAgModes, nativeFullAccessChoice]);
+    await setExistingAgSession({ status: "failed" });
+    await page(() => window.fixture.event("status", { composer: {
+      options: [{ id: "thought_level", category: "thought_level", name: "Effort",
+        currentValue: "high", choices: [{ value: "high", name: "High" }] }],
+    } }));
+    await mountExistingAgSession();
+    assert.equal(await permissionUsable("完全访问"), true,
+      "a dormant session with partial metadata still gets the native catalog");
     await setExistingAgSession({ nativeSessionId: null });
     await mountExistingAgSession();
     assert.equal(await permissionUsable("完全访问"), false,
