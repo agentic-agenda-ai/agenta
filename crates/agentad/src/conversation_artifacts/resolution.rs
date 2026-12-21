@@ -42,16 +42,14 @@ fn exact(
     path: &Path,
 ) -> Result<Outcome, AssetError> {
     let workspace = workspace_root(session);
-    let native = native_root(home, session);
-    let doc = resolve_path_with_locator(
-        workspace.as_deref(),
-        native.as_deref(),
-        path,
-        p.base_path.as_deref(),
-        p.base_source,
-        None,
-        true,
+    let roots = native_artifact_roots(home, session);
+    let (slot, doc) = native_document(
+        &roots, path, p.base_path.as_deref(), p.base_source,
+        |native, requested, base| resolve_path_with_locator(
+            workspace.as_deref(), native, requested, base, p.base_source, None, true,
+        ),
     )?;
+    let slot = if doc.source == ArtifactSource::Antigravity { slot } else { 0 };
     if doc.file.is_dir() {
         let path = doc
             .file
@@ -61,7 +59,7 @@ fn exact(
             .ok_or(AssetError::NotFound)?;
         return Ok(Outcome::Directory {
             source: doc.source,
-            path: path.into(),
+            path: native_path(slot, path),
             session_id: session.id.clone(),
         });
     }
@@ -69,6 +67,7 @@ fn exact(
         return Err(AssetError::NotFound);
     }
     let mut artifact = artifact_from_document(doc).ok_or(AssetError::NotFound)?;
+    artifact.path = native_path(slot, &artifact.path);
     artifact.session_id = Some(session.id.clone());
     Ok(Outcome::Resolved { artifact })
 }
@@ -286,7 +285,7 @@ pub(crate) async fn resolve_link(
                 let name = agents
                     .iter()
                     .find(|a| a.id == peer.agent_id)
-                    .map(|a| a.name.clone());
+                    .map(|a| a.name.clone()).or_else(||peer.agent_name_snapshot.clone());
                 let Some(index) = registry::load_index(state, peer).await? else {
                     continue;
                 };

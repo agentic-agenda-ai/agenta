@@ -282,7 +282,7 @@ pub(crate) async fn validate_scope(
     session: &Session,
 ) -> Result<Option<Workspace>, RpcError> {
     if store
-        .get_agent(&session.agent_id)
+        .active_agent(&session.agent_id)
         .await
         .map_err(internal)?
         .is_none()
@@ -291,7 +291,7 @@ pub(crate) async fn validate_scope(
     }
     if let Some(group_id) = session.group_id.as_deref() {
         let group = store
-            .get_group(group_id)
+            .active_group(group_id)
             .await
             .map_err(internal)?
             .ok_or_else(|| not_found("会话所属小组不存在"))?;

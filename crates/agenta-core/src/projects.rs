@@ -186,8 +186,9 @@ async fn validate_on(conn: &mut SqliteConnection, project: &Project) -> Result<(
             .context("工作区不存在")?;
     }
     if let Some(id) = &project.default_group_id {
-        let group: Group = Store::get_on(&mut *conn, "group", id)
+        let group = Store::get_on::<Group>(&mut *conn, "group", id)
             .await?
+            .filter(|g| !g.archived)
             .context("小组不存在")?;
         if let Some(workspace_id) = &project.workspace_id {
             ensure!(group.allows_workspace(workspace_id), "小组无权访问此工作区");
@@ -196,6 +197,7 @@ async fn validate_on(conn: &mut SqliteConnection, project: &Project) -> Result<(
     if let Some(id) = &project.default_agent_id {
         Store::get_on::<Agent>(conn, "agent", id)
             .await?
+            .filter(|a| !a.archived)
             .context("Agent 不存在")?;
     }
     Ok(())

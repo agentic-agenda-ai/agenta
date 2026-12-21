@@ -578,6 +578,7 @@ export function MainWindow() {
   const sessionActionLock = useRef(false);
   const conversationNavigation = useRef(0);
   const [settingsWorkspaceId, setSettingsWorkspaceId] = useState<string>();
+  const [settingsGroupId, setSettingsGroupId] = useState<string>();
   const [capturedTodoId, setCapturedTodoId] = useState<string | null>(null);
   const [settingsTab, setSettingsTab] = useState<(typeof settingsTabs)[number]["id"]>("general");
   const [workerAgentId, setWorkerAgentId] = useState<string>();
@@ -696,6 +697,8 @@ export function MainWindow() {
     const followupTodos = new Map<string, WorkActivityItem>();
     const resultTodos = new Map<string, { kind: TodoUnreadResult; item: WorkActivityItem }>();
     const agents = new Map(bootstrap?.agents.map(({ id, name }) => [id, name]));
+    const sessionAgentName = (session: Session) =>
+      agents.get(session.agentId) ?? session.agentNameSnapshot ?? t("已删除的 Agent");
     const sessionsById = new Map(activeSessions.map((session) => [session.id, session]));
     const activityTime = (item: WorkActivityItem) => Date.parse(item.time);
 
@@ -716,7 +719,7 @@ export function MainWindow() {
         const item: WorkActivityItem = {
           id: `session:${session.id}`,
           title: sessionTitle(session),
-          context: [t("对话"), agents.get(session.agentId)].filter(Boolean).join(" · "),
+          context: [t("对话"), sessionAgentName(session)].filter(Boolean).join(" · "),
           time: session.updatedAt,
           sessionId: session.id,
         };
@@ -730,7 +733,7 @@ export function MainWindow() {
       if (anchor.status === "archived") continue;
       if (session.unread && !unreadSessions.has(todo.id)) unreadSessions.set(todo.id, session);
       if (executing && !runningTodos.has(anchor.id)) {
-        runningTodos.set(anchor.id, todoItem(todo, anchor, session.updatedAt, session.id, agents.get(session.agentId)));
+        runningTodos.set(anchor.id, todoItem(todo, anchor, session.updatedAt, session.id, sessionAgentName(session)));
       }
     }
 
@@ -1302,13 +1305,28 @@ export function MainWindow() {
     };
   }
 
-  function openSettings(tab?: typeof settingsTab, workspaceId?: string) {
+  function openSettings(tab?: typeof settingsTab, workspaceId?: string, groupId?: string) {
     if (!canLeaveSpace()) return;
     if (view !== "settings") viewBeforeSettings.current = view;
     if (tab) setSettingsTab(tab);
     setSettingsWorkspaceId(workspaceId ?? workspaceScope?.id);
+    setSettingsGroupId(groupId);
     setWorkerAgentId(undefined);
     setView("settings");
+  }
+
+  function openManagementSession(session: Session) {
+    if (session.todoId) {
+      const todo = bootstrap?.todos.find((entry) => entry.id === session.todoId);
+      if (todo) {
+        openTodoLocation(todo.id, session.id, todo);
+        return;
+      }
+    }
+    openStandaloneSessions(
+      session.id,
+      session.status === "archived" && isIndependentSession(session) ? "archived" : "standalone",
+    );
   }
 
   function openAttentionWorker(agentId: string) {
@@ -1769,7 +1787,10 @@ export function MainWindow() {
                   key={tab.id}
                   className="settings-nav-item"
                   aria-current={settingsTab === tab.id ? "page" : undefined}
-                  onClick={() => setSettingsTab(tab.id)}
+                  onClick={() => {
+                    setSettingsGroupId(undefined);
+                    setSettingsTab(tab.id);
+                  }}
                 >
                   <span className="side-icon" data-icon={tab.icon} aria-hidden="true" />
                   <span>{t(tab.label)}</span>
@@ -1807,8 +1828,20 @@ export function MainWindow() {
           onDraftChange={setSpaceDraft} onOpenSession={openSpaceSession} /> : null}
         {view === "settings" ? (
           settingsTab === "runtimes" ? <RuntimesView />
-            : settingsTab === "agents" ? <AgentsView initialWorkerAgentId={workerAgentId} onOpenSession={openStandaloneSessions} />
-            : settingsTab === "groups" ? <GroupsView />
+            : settingsTab === "agents" ? (
+              <AgentsView
+                initialWorkerAgentId={workerAgentId}
+                onOpenSession={openStandaloneSessions}
+                onOpenGroup={(groupId) => openSettings("groups", undefined, groupId)}
+                onOpenRemovalSession={openManagementSession}
+              />
+            )
+            : settingsTab === "groups" ? (
+              <GroupsView
+                initialGroupId={settingsGroupId}
+                onOpenRemovalSession={openManagementSession}
+              />
+            )
             : settingsTab === "memories" ? <MemoriesView onOpenTodo={openCreatedTodo} />
             : settingsTab === "workspaces" ? <WorkspacesView initialWorkspaceId={settingsWorkspaceId} />
             : settingsTab === "routines" ? <RoutinesView onOpenTodo={openCreatedTodo} />
@@ -2090,6 +2123,7 @@ export function MainWindow() {
               />
             ) : detailKey ? (
               <StandaloneChat
+                onContinued={openForkedConversation}
                 key={detailKey}
                 session={standaloneSession}
                 onCloseConversation={conversationView && standaloneSession ? () => {

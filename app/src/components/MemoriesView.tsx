@@ -5,6 +5,7 @@ import { useApp } from "../state";
 import { copyTextWithFeedback } from "../lib/clipboard";
 import { dateTime } from "../lib/format";
 import { t } from "../lib/i18n";
+import { agentOptionLabel, groupOptionLabel } from "../lib/entityLifecycle";
 import { summarizeTodoTitle } from "../lib/todos";
 import { ToggleSwitch } from "./ChoiceControls";
 import {
@@ -58,15 +59,15 @@ export function MemoriesView({ onOpenTodo }: { onOpenTodo?: (todo: Todo) => void
       key: memoryScopeKey("group", group.id),
       scope: "group" as const,
       scopeId: group.id,
-      label: t("小组共享 · {0}", group.name),
-      shortLabel: t("小组 · {0}", group.name),
+      label: t("小组共享 · {0}", groupOptionLabel(group)),
+      shortLabel: t("小组 · {0}", groupOptionLabel(group)),
     })),
     ...agents.map((agent) => ({
       key: memoryScopeKey("agent", agent.id),
       scope: "agent" as const,
       scopeId: agent.id,
-      label: t("Agent 个人 · {0}", agent.name),
-      shortLabel: t("Agent · {0}", agent.name),
+      label: t("Agent 个人 · {0}", agentOptionLabel(agent)),
+      shortLabel: t("Agent · {0}", agentOptionLabel(agent)),
     })),
   ], [agents, groups]);
 
@@ -74,11 +75,11 @@ export function MemoriesView({ onOpenTodo }: { onOpenTodo?: (todo: Todo) => void
     if (memory.scope === "global") return t("全局公共");
     if (memory.scope === "group") {
       const group = groupById.get(memory.scopeId);
-      return group ? t("小组 · {0}", group.name) : t("小组共享");
+      return group ? t("小组 · {0}", groupOptionLabel(group)) : t("小组 · {0}", t("已删除的小组"));
     }
     if (memory.scope === "agent") {
       const agent = agentById.get(memory.scopeId);
-      return agent ? t("Agent · {0}", agent.name) : t("Agent 个人");
+      return agent ? t("Agent · {0}", agentOptionLabel(agent)) : t("Agent · {0}", t("已删除的 Agent"));
     }
     const todo = todoById.get(memory.scopeId);
     return todo ? t("Todo · {0}", summarizeTodoTitle(todo.title)) : t("Todo 记忆");
@@ -322,9 +323,9 @@ export function MemoriesView({ onOpenTodo }: { onOpenTodo?: (todo: Todo) => void
   const placeholder = editorScope === "global"
     ? t("记给所有继承全局记忆的 Agent 共享的基础设施、路径或长期约定（支持 Markdown 所见即所得）")
     : editorScope === "agent"
-      ? t("记给「{0}」的个人偏好或跨任务规则（支持 Markdown 所见即所得）", editorAgent?.name ?? "")
+      ? t("记给「{0}」的个人偏好或跨任务规则（支持 Markdown 所见即所得）", editorAgent ? agentOptionLabel(editorAgent) : "")
       : editorScope === "group"
-        ? t("记给「{0}」小组成员共享的工作规范与结论（支持 Markdown 所见即所得）", editorGroup?.name ?? "")
+        ? t("记给「{0}」小组成员共享的工作规范与结论（支持 Markdown 所见即所得）", editorGroup ? groupOptionLabel(editorGroup) : "")
         : t("编辑当前 Todo 记忆（可在下方迁移到全局公共、小组或 Agent 长期复用）");
 
   const editorHeading = selectedNoteId === "new"
@@ -397,7 +398,7 @@ export function MemoriesView({ onOpenTodo }: { onOpenTodo?: (todo: Todo) => void
                     onClick={() => selectTreeNode(key)}
                   >
                     <UsersIcon size={14} className="memory-tree-icon" aria-hidden="true" />
-                    <span className="memory-tree-label" data-tooltip={group.name} data-tooltip-overflow="">{group.name}</span>
+                    <span className="memory-tree-label" data-tooltip={groupOptionLabel(group)} data-tooltip-overflow="">{groupOptionLabel(group)}</span>
                     <span className="memory-tree-count">{countsByKey.get(key) ?? 0}</span>
                   </button>
                 );
@@ -421,7 +422,7 @@ export function MemoriesView({ onOpenTodo }: { onOpenTodo?: (todo: Todo) => void
                     onClick={() => selectTreeNode(key)}
                   >
                     <BotIcon size={14} className="memory-tree-icon" aria-hidden="true" />
-                    <span className="memory-tree-label" data-tooltip={agent.name} data-tooltip-overflow="">{agent.name}</span>
+                    <span className="memory-tree-label" data-tooltip={agentOptionLabel(agent)} data-tooltip-overflow="">{agentOptionLabel(agent)}</span>
                     {!inherits ? <span className="memory-tree-muted-tag">{t("未继承")}</span> : null}
                     <span className="memory-tree-count">{countsByKey.get(key) ?? 0}</span>
                   </button>

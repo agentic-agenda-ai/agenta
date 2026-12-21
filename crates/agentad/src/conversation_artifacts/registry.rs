@@ -325,15 +325,24 @@ pub(super) struct RankedArtifact {
 
 pub(super) fn materialize(
     root: Option<&Path>,
-    native: Option<&Path>,
+    native: &[Option<PathBuf>],
     rows: Vec<IndexedArtifact>,
     legacy: Vec<WorkspaceArtifactReference>,
 ) -> Vec<RankedArtifact> {
     let mut result = Vec::new();
     for entry in rows {
-        let found = resolve_artifact(root, native, &entry.path, None, None, Some(entry.source))
+        let (slot, path) = match entry.source {
+            ArtifactSource::Antigravity => native_locator(&entry.path),
+            ArtifactSource::Workspace => (0, entry.path.as_str()),
+        };
+        let dir = native.get(slot).and_then(Option::as_deref);
+        let found = resolve_artifact(root, dir, path, None, None, Some(entry.source))
             .ok()
-            .filter(|a| a.source == entry.source && a.path == entry.path);
+            .filter(|a| a.source == entry.source && a.path == path)
+            .map(|mut a| {
+                a.path = entry.path.clone();
+                a
+            });
         let mut a = match found {
             Some(a) => a,
             None if entry.pinned => ConversationArtifact {
@@ -396,7 +405,7 @@ pub(super) fn materialize(
 pub(super) struct SessionIndex {
     pub session: Session,
     pub root: Option<PathBuf>,
-    native: Option<PathBuf>,
+    native: Vec<Option<PathBuf>>,
     pub rows: Vec<IndexedArtifact>,
 }
 
@@ -404,7 +413,7 @@ impl SessionIndex {
     pub fn materialize(self, legacy: Vec<WorkspaceArtifactReference>) -> Vec<RankedArtifact> {
         let mut artifacts = materialize(
             self.root.as_deref(),
-            self.native.as_deref(),
+            &self.native,
             self.rows,
             legacy,
         );
@@ -433,13 +442,15 @@ pub(super) async fn load_index(
         .await
         .map_err(internal)?;
     let root = workspace_root(&session);
-    let native = native_root(&state.home, &session);
-    if let Some(dir) = native.clone() {
+    let native = native_artifact_roots(&state.home, &session);
+    for (slot, dir) in native.iter().enumerate() {
+        let Some(dir) = dir.clone() else { continue };
         let current = tokio::task::spawn_blocking(move || native_artifacts(&dir))
             .await
             .map_err(internal)?;
         let mut additions = Vec::new();
-        for a in current {
+        for mut a in current {
+            a.path = native_path(slot, &a.path);
             if rows
                 .iter()
                 .any(|r| r.source == a.source && r.path == a.path)
@@ -526,10 +537,10 @@ pub(crate) async fn list_todo(
         .into_iter()
         .filter(|s| s.status != SessionStatus::Archived)
     {
-        let name = names.get(&session.agent_id);
+        let name = names.get(&session.agent_id).or(session.agent_name_snapshot.as_ref()).cloned();
         let mut artifacts = for_session(state, session, Vec::new()).await?;
         for a in &mut artifacts {
-            a.item.agent_name = name.cloned();
+            a.item.agent_name = name.clone();
         }
         result.extend(artifacts);
     }

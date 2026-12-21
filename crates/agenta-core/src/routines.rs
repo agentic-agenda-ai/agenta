@@ -129,8 +129,9 @@ async fn validate_target(conn: &mut SqliteConnection, routine: &Routine) -> Resu
             .context("定时任务的工作区已移除")?;
     }
     if let Some(id) = &routine.group_id {
-        let group: Group = Store::get_on(&mut *conn, "group", id)
+        let group = Store::get_on::<Group>(&mut *conn, "group", id)
             .await?
+            .filter(|g| !g.archived)
             .context("定时任务的小组已移除")?;
         ensure!(
             effective_workspace_id.is_none_or(|id| group.allows_workspace(id)),
@@ -140,6 +141,7 @@ async fn validate_target(conn: &mut SqliteConnection, routine: &Routine) -> Resu
     if let Some(id) = &routine.agent_id {
         Store::get_on::<Agent>(&mut *conn, "agent", id)
             .await?
+            .filter(|a| !a.archived)
             .context("定时任务的 Agent 已移除")?;
     }
     Ok(())

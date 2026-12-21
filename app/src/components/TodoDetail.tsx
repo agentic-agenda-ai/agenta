@@ -8,6 +8,7 @@ import { projectName, todoProject } from "../lib/personalProjects";
 import { useAddWorkspace } from "../lib/useAddWorkspace";
 import { TodoCopyActions } from "./TodoCopyActions";
 import { t } from "../lib/i18n";
+import { activeAgents, agentNameForId, agentOptionLabel, groupNameForId, groupOptionLabel, latestSessionAgentSnapshot, latestSessionGroupSnapshot, sessionAgentName, sessionAgentState } from "../lib/entityLifecycle";
 import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type KeyboardEvent, type SetStateAction } from "react";
 import type {
   Priority,
@@ -65,6 +66,7 @@ import {
 } from "../lib/conversation-tabs";
 import { latestRestartRecoveryPhase } from "../lib/conversationRecovery";
 import { ConversationArtifactWorkspace, useConversationTabs } from "./ConversationArtifacts";
+import { SessionAgentContinuation } from "./SessionAgentContinuation";
 import { PendingQuestionBanner } from "./ConversationInteraction";
 import { ConversationOverview } from "./ConversationOverview";
 import { Markdown } from "./Markdown";
@@ -351,9 +353,16 @@ export function TodoDetail({
     () => new Map([...sessionFollowupDetails.entries()].map(([id, detail]) => [id, detail.nextRunAt])),
     [sessionFollowupDetails],
   );
+  const allAgents = bootstrap?.agents ?? [];
+  const allGroups = bootstrap?.groups ?? [];
   const progress = todo.progressReport;
-  const progressAgent = progress && bootstrap?.agents.find((agent) => agent.id === progress.agentId);
+  const progressAgent = progress && allAgents.find((agent) => agent.id === progress.agentId);
   const progressSession = progress && sessions.find((session) => session.id === progress.sessionId);
+  const progressAgentName = progress
+    ? (progressAgent ? agentOptionLabel(progressAgent)
+      : progressSession ? sessionAgentName(progressSession, allAgents)
+        : agentNameForId(progress.agentId, allAgents, latestSessionAgentSnapshot(progress.agentId, sessions).name))
+    : undefined;
   const currentSessions = useMemo(
     () => sessions.filter((session) => session.status !== "archived"),
     [sessions],
@@ -460,7 +469,7 @@ export function TodoDetail({
     attentionSession ??
     questionSession ??
     (currentSessions.some((s) => s.assignment)
-      ? sortedActiveSessions.find((s) => !s.assignment && s.agentId === bootstrap?.groups.find((g) => g.id === todo.groupId)?.leadAgentId)
+      ? sortedActiveSessions.find((s) => !s.assignment && s.agentId === allGroups.find((g) => g.id === todo.groupId)?.leadAgentId)
       : undefined) ??
     stoppableSessions[0] ??
     (closed ? unreadSessions[0] : undefined) ??
@@ -564,10 +573,21 @@ export function TodoDetail({
   const actions = useConversationActions(displayedSession, displayedSessionId ? eventsBySession[displayedSessionId] : undefined,
     !readOnly, readOnly ? undefined : onForkedConversation);
   const events = actions.visible;
-  const group = bootstrap?.groups.find((entry) => entry.id === todo.groupId);
+  const group = allGroups.find((entry) => entry.id === todo.groupId);
   const delegationParent = bootstrap?.todos.find((entry) => entry.id === todo.parentId);
-  const assignee = bootstrap?.agents.find((entry) => entry.id === todo.assigneeAgentId);
-  const lead = bootstrap?.agents.find((entry) => entry.id === group?.leadAgentId);
+  const assignee = allAgents.find((entry) => entry.id === todo.assigneeAgentId);
+  const lead = allAgents.find((entry) => entry.id === group?.leadAgentId);
+  const groupLabel = group
+    ? groupOptionLabel(group)
+    : groupNameForId(todo.groupId, allGroups, todo.groupId ? latestSessionGroupSnapshot(todo.groupId, sessions) : undefined);
+  const assigneeLabel = todo.assigneeAgentId
+    ? (assignee ? agentOptionLabel(assignee)
+      : agentNameForId(todo.assigneeAgentId, allAgents, latestSessionAgentSnapshot(todo.assigneeAgentId, sessions).name))
+    : undefined;
+  const leadLabel = group?.leadAgentId
+    ? (lead ? agentOptionLabel(lead)
+      : agentNameForId(group.leadAgentId, allAgents, latestSessionAgentSnapshot(group.leadAgentId, sessions).name))
+    : undefined;
   const groupMemberIds = useMemo(() => {
     if (!group) return null;
     const ids = new Set<string>([group.leadAgentId]);
@@ -578,17 +598,17 @@ export function TodoDetail({
     return ids;
   }, [bootstrap?.memberships, group, todo.assigneeAgentId]);
   const composerAgents = useMemo(() => {
-    const all = bootstrap?.agents ?? [];
+    const all = activeAgents(bootstrap?.agents ?? []);
     if (!groupMemberIds || !group) return all;
     return all
       .filter((agent) => groupMemberIds.has(agent.id))
       .sort((a, b) => Number(b.id === group.leadAgentId) - Number(a.id === group.leadAgentId));
   }, [bootstrap?.agents, group, groupMemberIds]);
-  const draftAgent = (draftAgentChoice ? bootstrap?.agents.find((entry) => entry.id === draftAgentChoice) : undefined)
-    ?? assignee
-    ?? lead
+  const draftAgent = (draftAgentChoice ? composerAgents.find((entry) => entry.id === draftAgentChoice) : undefined)
+    ?? (assignee && !assignee.archived ? assignee : undefined)
+    ?? (lead && !lead.archived ? lead : undefined)
     ?? composerAgents[0]
-    ?? bootstrap?.agents.find((entry) => entry.id === bootstrap.settings.defaultAgentId);
+    ?? activeAgents(bootstrap?.agents ?? []).find((entry) => entry.id === bootstrap?.settings.defaultAgentId);
   const draftTargetSlot = activeDraftId ?? "todo";
   const updateDraftTarget = useCallback(
     (target: { runtime?: RuntimeKind; modelId?: string }) => {
@@ -680,8 +700,17 @@ export function TodoDetail({
     || (todo.status === "in_progress" && (hideHeaderStep || hideHeaderOutcome));
   const reviewer = nextStep?.kind === "running" ? stageAction?.chiefReview : undefined;
   const executorId = reviewer?.agentId ?? visibleApproval?.agentId ?? stageSession?.agentId;
-  const executor = bootstrap?.agents.find((agent) => agent.id === executorId);
+  const executor = allAgents.find((agent) => agent.id === executorId);
+  const executorLabel = executorId
+    ? (executor ? agentOptionLabel(executor)
+      : stageSession?.agentId === executorId ? sessionAgentName(stageSession, allAgents)
+        : displayedSession?.agentId === executorId ? sessionAgentName(displayedSession, allAgents)
+          : agentNameForId(executorId, allAgents, latestSessionAgentSnapshot(executorId, sessions).name))
+    : undefined;
   const owner = executor ?? assignee ?? lead;
+  const ownerColor = owner?.color ?? (displayedSession
+    ? sessionAgentState(displayedSession, allAgents).color
+    : executorId ? latestSessionAgentSnapshot(executorId, sessions).color : undefined);
   const canStart = !closed && todo.status !== "blocked" && !activeSession && !closureBlock && !startBlock;
   const changesBusy = Boolean(finishing || cleaning || sending || canStopConversation(displayedSession) ||
     displayedSession?.pendingApproval);
@@ -1053,9 +1082,11 @@ export function TodoDetail({
       : undefined;
     setCreating(true);
     try {
+      const chosenDraftAgent = activeAgents(bootstrap?.agents ?? []).find((entry) => entry.id === draftAgentChoice);
+      const activeAssigneeId = assignee && !assignee.archived ? todo.assigneeAgentId ?? undefined : undefined;
       const session = await rpc<Session>("session.create", {
         todoId: todo.id,
-        agentId: draftAgentChoice || todo.assigneeAgentId || undefined,
+        agentId: chosenDraftAgent?.id ?? activeAssigneeId ?? draftAgent?.id,
         temporaryWorkspace,
         ...(repoCheckout && repoCheckout.mode !== resolvedDefaultCheckoutMode
           ? { checkoutMode: repoCheckout.mode }
@@ -1084,7 +1115,8 @@ export function TodoDetail({
     const session = displayedSession;
     if ((!value && !attachments.length && !input.startFromTodo) || (input.startFromTodo && session)
         || startBlock || sending || creating || readOnly || actionInFlight || updatingTodo.current || !online
-        || (session !== undefined && isAssignmentClosed(session.assignment))) return false;
+        || (session !== undefined && isAssignmentClosed(session.assignment))
+        || (session !== undefined && sessionAgentState(session, allAgents).needsReplacement)) return false;
     const submittingDraftId = !session ? activeDraftId : undefined;
     const submittingAgentChoice = submittingDraftId ? draftAgents[submittingDraftId] : draftAgentChoice;
     if (!session) setSending(true);
@@ -1203,6 +1235,13 @@ export function TodoDetail({
     } catch {
       // handled by rpc
     }
+  }
+
+  function handleSessionSwitched(next: Session) {
+    setRecentSessions((prev) => [...prev.filter((entry) => entry.id !== next.id), next]);
+    setHistorySessionId((current) => current === next.id ? null : current);
+    setEvidence(undefined);
+    showCurrentConversation(next.id, true);
   }
 
   async function deleteSession(session: Session) {
@@ -1365,12 +1404,13 @@ export function TodoDetail({
 
   function copyHandoff() {
     const lastSession = stageSession ?? currentSessions[0] ?? sessions[0];
-    const handoffOwner = executor ?? bootstrap?.agents.find((agent) => agent.id === lastSession?.agentId)
-      ?? progressAgent ?? assignee ?? lead;
+    const handoffOwner = executorLabel
+      ?? (lastSession?.agentId ? sessionAgentName(lastSession, allAgents) : undefined)
+      ?? progressAgentName ?? assigneeLabel ?? leadLabel;
     const pullRequests = todo.pullRequests?.filter((link) => todoPullRequestUrl(link.url, link));
     return copyTextWithFeedback(todoHandoffMarkdown({ ...todo, pullRequests }, {
-      owner: reviewer?.agentName || handoffOwner?.name,
-      group: group?.name,
+      owner: reviewer?.agentName || handoffOwner,
+      group: groupLabel,
       nextStep,
       prerequisite: startBlock,
     }), toast, "已复制交接摘要");
@@ -1473,7 +1513,7 @@ export function TodoDetail({
     return { label: "继续这段对话", Icon: MessageCircle };
   }
   const { label: stageLinkLabel, Icon: StageLinkIcon } = stageLink();
-  const ownerName = reviewer?.agentName || owner?.name;
+  const ownerName = reviewer?.agentName || executorLabel || assigneeLabel || leadLabel;
   const startHint = !online ? t("连接恢复后可用") : !draftAgent ? t("没有可用的 Agent") : undefined;
   const assignmentBlock = displayedAssignment?.acceptedAt
     ? t("这份分工已采纳，请回到组长会话继续")
@@ -1493,13 +1533,12 @@ export function TodoDetail({
     />
   ) : undefined;
 
-  const sessionAgentName = (entry: Session) =>
-    bootstrap?.agents.find((agent) => agent.id === entry.agentId)?.name ?? runtimeLabel[entry.runtime];
+  const sessionAgentLabel = (entry: Session) => sessionAgentName(entry, allAgents);
 
   function approvalRequester(entry: Session) {
     if (currentSessions.length < 2) return undefined;
     const role = entry.assignment ? t("成员") : group && entry.agentId === group.leadAgentId ? t("组长") : undefined;
-    const name = [role, sessionAgentName(entry)].filter(Boolean).join(" ");
+    const name = [role, sessionAgentLabel(entry)].filter(Boolean).join(" ");
     const task = entry.assignment?.title.trim() || entry.title.trim();
     return task && runtimeApprovals.some((other) => other.id !== entry.id && other.agentId === entry.agentId)
       ? `${name} · ${task}` : name;
@@ -1510,7 +1549,7 @@ export function TodoDetail({
     ? {
         archivedSessions: archived ? undefined : archivedSessions,
         attentionSessionIds,
-        agentName: sessionAgentName,
+        agentName: sessionAgentLabel,
         defaultTitle: todo.title,
         canRename: (entry: Session) => online && !archived && !readOnly && entry.status !== "archived",
         onRename: renameSession,
@@ -1632,13 +1671,13 @@ export function TodoDetail({
           {ownerName ? (
             <span className="todo-detail-fact todo-detail-owner"
               data-tooltip={executor || reviewer ? ownerName : t("默认 · {0}", ownerName)}>
-              <span aria-hidden="true"><Avatar name={ownerName} color={owner?.color} /></span>
+              <span aria-hidden="true"><Avatar name={ownerName} color={ownerColor} /></span>
               <span>{ownerName}</span>
             </span>
           ) : null}
-          {group ? (
-            <span className="todo-detail-fact todo-detail-group" data-tooltip={group.name} data-tooltip-overflow="">
-              <span>{group.emoji} {group.name}</span>
+          {groupLabel ? (
+            <span className="todo-detail-fact todo-detail-group" data-tooltip={groupLabel} data-tooltip-overflow="">
+              <span>{group?.emoji ? `${group.emoji} ` : ""}{groupLabel}</span>
             </span>
           ) : null}
           {/* Medium is the default priority; only a deviation is worth a chip. */}
@@ -1904,6 +1943,10 @@ export function TodoDetail({
                 </div>
               </div>
             ) : null}
+            {historySession && !archived && displayedSession
+              && sessionAgentState(displayedSession, allAgents).needsReplacement ? (
+              <SessionAgentContinuation session={displayedSession} onSwitched={handleSessionSwitched} />
+            ) : null}
             {transcriptError ? (
               <div className="todo-action-source">
                 <p className="todo-inline-error" role="alert">{transcriptError}</p>
@@ -2027,7 +2070,7 @@ export function TodoDetail({
               {progress ? (
                 <section className="todo-progress-section">
                   <h3>{t(teamProgress ? "上次汇报" : "最近进展")} · {progress.percent}%
-                    <span className="settings-row-meta">{progressAgent?.name ?? t("Agent")} · {dateTime(progress.reportedAt)}</span>
+                    <span className="settings-row-meta">{progressAgentName ?? t("Agent")} · {dateTime(progress.reportedAt)}</span>
                   </h3>
                   <div className="todo-field-content">{progress.summary}</div>
                   {progressSession ? (
@@ -2073,15 +2116,15 @@ export function TodoDetail({
                 <span className="k">{t("优先级")}</span>
                 <span>{t(priorityLabel[todo.priority])} · {t(quadrantLabel[priorityToQuadrant(todo.priority)])}</span>
                 <span className="k">{t("小组")}</span>
-                <span>{group ? `${group.emoji} ${group.name}` : t("未分配")}</span>
+                <span>{groupLabel ? `${group?.emoji ? `${group.emoji} ` : ""}${groupLabel}` : t("未分配")}</span>
                 <span className="k">{t("Todo 默认 Agent")}</span>
                 <span>
-                  {assignee
-                    ? group && assignee.id !== group.leadAgentId
-                      ? t("{0}（指定成员，未启用组长派工）", assignee.name)
-                      : assignee.name
-                    : lead
-                      ? t("{0}（组长）", lead.name)
+                  {assigneeLabel
+                    ? group && todo.assigneeAgentId !== group.leadAgentId
+                      ? t("{0}（指定成员，未启用组长派工）", assigneeLabel)
+                      : assigneeLabel
+                    : leadLabel
+                      ? t("{0}（组长）", leadLabel)
                       : t("启动时使用默认 Agent")}
                 </span>
                 <span className="k">{t("工作区")}</span>
@@ -2216,7 +2259,7 @@ export function TodoDetail({
                         <span>{step.status === "done" ? t("完成") : step.status === "running" ? t("进行中") : step.status === "blocked" ? t("阻塞") : step.status === "failed" ? t("失败") : t("待开始")}</span>
                         {step.agentId ? (
                           <span>
-                            · {bootstrap?.agents.find((agent) => agent.id === step.agentId)?.name ?? step.agentId}
+                            · {agentNameForId(step.agentId, allAgents, latestSessionAgentSnapshot(step.agentId, sessions).name) ?? step.agentId}
                           </span>
                         ) : null}
                       </div>
@@ -2335,10 +2378,14 @@ export function TodoDetail({
           </>
         ) : null}
         {tab === "sessions" && !readOnly ? (
+          <>
+          {displayedSession && sessionAgentState(displayedSession, allAgents).needsReplacement ? (
+            <SessionAgentContinuation session={displayedSession} onSwitched={handleSessionSwitched} />
+          ) : null}
           <ConversationComposer
             key={activeDraftId ?? displayedSessionId ?? "todo"}
             session={displayedSession} draftAgent={draftAgent} availableAgents={composerAgents}
-            preferAgentPreset={Boolean(draftAgentChoice)}
+            preferAgentPreset={composerAgents.some((entry) => entry.id === draftAgentChoice)}
             onSelectDraftAgent={(agentId) => {
               if (!activeDraftId) return;
               setDraftAgents((prev) => ({ ...prev, [activeDraftId]: agentId }));
@@ -2355,7 +2402,11 @@ export function TodoDetail({
             draftKey={composerKey}
             draftPatch={actions.draftPatch} onDraftPatchApplied={actions.consumePatch}
             focusOnMount={messageTarget?.sessionId !== displayedSessionId || messageTarget?.seq === undefined}
-            onSend={send} submitBlock={assignmentBlock ?? startBlock} todoId={todo.id} groupId={todo.groupId ?? undefined}
+            onSend={send}
+            submitBlock={assignmentBlock ?? (displayedSession
+              && sessionAgentState(displayedSession, allAgents).needsReplacement
+              ? t("请先选择其他 Agent 继续此对话") : undefined) ?? startBlock}
+            todoId={todo.id} groupId={todo.groupId ?? undefined}
             onStop={(session) => void interrupt(session)} inputRef={composeRef}
             workspaceIsGit={activeWorkspace?.kind === "repo" && (Boolean(displayedSession) || !temporaryWorkspace)}
             workspaceName={activeWorkspace?.name}
@@ -2378,6 +2429,7 @@ export function TodoDetail({
               ) : undefined
             }
           />
+          </>
         ) : null}
       </div>
       {!readOnly ? actions.dialog : null}
@@ -2564,6 +2616,7 @@ export function EditTodoModal({
     prerequisiteIds.some((id) => !originalPrerequisites.includes(id));
 
   const groups = bootstrap?.groups ?? [];
+  const activeGroupOptions = groups.filter((entry) => !entry.archived);
   const group = groups.find((entry) => entry.id === groupId);
   const compatibleGroupIds = new Set(
     groups
@@ -2585,8 +2638,15 @@ export function EditTodoModal({
     const rank = (id: string) => (id === group.leadAgentId ? 2 : groupMemberIds.has(id) ? 1 : 0);
     return rank(b.id) - rank(a.id);
   });
+  const activeAgentOptions = agents.filter((entry) => !entry.archived);
   const editGroupLead = group ? agents.find((entry) => entry.id === group.leadAgentId) : undefined;
+  const editGroupLeadLabel = editGroupLead
+    ? agentOptionLabel(editGroupLead)
+    : group ? agentNameForId(group.leadAgentId, agents) : undefined;
   const selectedAssignee = assigneeId ? agents.find((entry) => entry.id === assigneeId) : undefined;
+  const selectedAssigneeLabel = selectedAssignee
+    ? agentOptionLabel(selectedAssignee)
+    : assigneeId ? agentNameForId(assigneeId, agents) : undefined;
   const nonLeadAssignee = Boolean(group && assigneeId && assigneeId !== group.leadAgentId);
   const workspaces = mergeWorkspaces(bootstrap?.workspaces ?? []);
   const selectedProject = projects?.find((entry) => entry.id === projectId);
@@ -2668,7 +2728,7 @@ export function EditTodoModal({
       (membership) => membership.groupId === nextGroupId && membership.agentId === assigneeId,
     );
     if (nextGroup && assigneeId && nextGroup.leadAgentId !== assigneeId && !isMember) {
-      const name = agents.find((agent) => agent.id === assigneeId)?.name ?? t("当前 Agent 不可用");
+      const name = selectedAssigneeLabel ?? t("当前 Agent 不可用");
       if (!window.confirm(t("切换小组会清除默认 Agent「{0}」。继续？", name))) return;
       setAssigneeId("");
     }
@@ -2943,8 +3003,14 @@ export function EditTodoModal({
               }]}
               options={[
                 { value: "", label: t("未分配"), icon: <UnsetIcon /> },
-                ...(groupId && !group ? [{ value: groupId, label: t("当前小组不可用"), disabled: true }] : []),
-                ...groups.map((entry) => ({
+                ...(groupId && (!group || group.archived)
+                  ? [{
+                      value: groupId,
+                      label: group ? groupOptionLabel(group) : t("当前小组不可用"),
+                      disabled: true,
+                    }]
+                  : []),
+                ...activeGroupOptions.map((entry) => ({
                   value: entry.id,
                   label: entry.name,
                   icon: <GroupBadge emoji={entry.emoji} />,
@@ -2970,16 +3036,20 @@ export function EditTodoModal({
                 {
                   value: "",
                   label: group
-                    ? editGroupLead
-                      ? t("由组长决定（{0}）", editGroupLead.name)
+                    ? editGroupLeadLabel
+                      ? t("由组长决定（{0}）", editGroupLeadLabel)
                       : t("由组长决定")
                     : t("未指定"),
                   icon: <UnsetIcon />,
                 },
-                ...(assigneeId && !agents.some((agent) => agent.id === assigneeId)
-                  ? [{ value: assigneeId, label: t("当前 Agent 不可用"), disabled: true }]
+                ...(assigneeId && (!selectedAssignee || selectedAssignee.archived)
+                  ? [{
+                      value: assigneeId,
+                      label: selectedAssignee ? agentOptionLabel(selectedAssignee) : t("当前 Agent 不可用"),
+                      disabled: true,
+                    }]
                   : []),
-                ...agents.map((agent) => {
+                ...activeAgentOptions.map((agent) => {
                   const roleLabel = group
                     ? agent.id === group.leadAgentId
                       ? t("组长")
@@ -3002,7 +3072,7 @@ export function EditTodoModal({
         {nonLeadAssignee ? (
           <div className="todo-edit-team-warning" role="status">
             <span>
-              {t("已指定非组长 Agent「{0}」：仅允许该 Agent 直接执行，组长会话无法委派成员分工，且已有组长主会话将受限。", selectedAssignee?.name ?? assigneeId)}
+              {t("已指定非组长 Agent「{0}」：仅允许该 Agent 直接执行，组长会话无法委派成员分工，且已有组长主会话将受限。", selectedAssigneeLabel ?? assigneeId)}
             </span>
             <button type="button" className="ghost-button" onClick={() => setAssigneeId("")}>
               {t("改由组长接手")}
@@ -3011,7 +3081,7 @@ export function EditTodoModal({
         ) : (
           <p className="settings-row-meta">
             {group
-              ? t("已指定小组「{0}」：开工默认由组长接手，也可在右侧指定由组内哪个 Agent 执行，并遵循小组规则与权限。", group.name)
+              ? t("已指定小组「{0}」：开工默认由组长接手，也可在右侧指定由组内哪个 Agent 执行，并遵循小组规则与权限。", groupOptionLabel(group))
               : assigneeId
                 ? t("将直接由该单个 Agent 独立执行，不受小组规则或工作区限制。")
                 : t("当前未分配具体小组或 Agent，创建/开工时将按所属项目默认配置处理。")}

@@ -97,6 +97,12 @@ function installFixture() {
     id: "7a6a5edd-5cf7-4c88-9aa2-da1601f96619",
     archivedId: "b27f9b2b-e339-4d56-8376-ec67b0b6f7ac",
     pending: [],
+    removeOwner() {
+      const old = snapshot.sessions.find((s) => s.id === this.archivedId);
+      old.agentId = "deleted";
+      old.agentNameSnapshot = "Past owner";
+      this.publish({ type: "bootstrap", bootstrap: snapshot });
+    },
     seed() {
       const idle = { ...session, todoId: null, status: "waiting_input", pendingApproval: null, turnId: null, eventCount: 1 };
       snapshot.sessions.push(
@@ -232,6 +238,10 @@ function installFixture() {
           diff: "diff --git a/report.md b/report.md\n--- a/report.md\n+++ b/report.md\n@@ -0,0 +1 @@\n+Fixture changed line\n",
           stat: "report.md | 1 +",
         });
+        case "session.configureTarget":
+          Object.assign(target, { agentId: params.agentId, status: "waiting_input", sidebar: null });
+          search.publish({ type: "sessionUpserted", session: target });
+          return reply(target);
         case "session.archive":
         case "session.restore":
           target.status = method === "session.archive" ? "archived" : "waiting_input";
@@ -1549,6 +1559,19 @@ async function run() {
     await shows(`${archived}[aria-current="true"]`, "Archived fixture chat");
     await shows(`${pane} .standalone-archive-message`, "已归档，恢复后可继续对话。");
     await absent(field);
+
+    // Changing the owner also moves this row out of the archived list.
+    await page(() => window.fixture.search.removeOwner());
+    await shows(".session-agent-continuation-copy", "原 Agent 已移除");
+    await page(() => {
+      const select = document.querySelector(".session-agent-continuation-select");
+      select.value = "alternate";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await showsListMode("standalone", "最近对话");
+    await shows(`${archived}[aria-current="true"]`, "Archived fixture chat");
+    await until((selector) => document.querySelector(selector)?.checkVisibility(), field);
+    await absent(".session-agent-continuation");
 
     await click('.side-collection[aria-label="工作区"] button', "Fixture repository");
     await click(".workspace-view-switch button", "对话");

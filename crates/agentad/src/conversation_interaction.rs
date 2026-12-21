@@ -368,6 +368,10 @@ mod tests {
 
         let now = Utc::now();
         let session = Session {
+            native_artifact_origins: None,
+            agent_name_snapshot: None,
+            agent_color_snapshot: None,
+            group_name_snapshot: None,
             id: uuid::Uuid::new_v4().to_string(),
             todo_id: None,
             agent_id: "agent-1".into(),

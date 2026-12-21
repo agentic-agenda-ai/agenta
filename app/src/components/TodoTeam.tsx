@@ -2,6 +2,7 @@ import { ArrowLeft, ArrowUp, ArrowUpRight, Check, ChevronRight, Plus, Quote, Use
 import { useEffect, useMemo, useRef, useState } from "react";
 import { dateTime, relativeTime } from "../lib/format";
 import { t } from "../lib/i18n";
+import { agentNameForId, agentOptionLabel, latestSessionAgentSnapshot, sessionAgentState } from "../lib/entityLifecycle";
 import { approvalLabel, executionLabel, shortIdentity } from "../lib/teamRuntime";
 import { assignmentOrigin, canDelegate, isAssignmentOpen, teamAssignments, type WorkState } from "../lib/teamTasks";
 import type { ConversationContextRef } from "../lib/conversation-context";
@@ -54,8 +55,11 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
   const agents = bootstrap?.agents ?? [];
   const agent = (id: string) => agents.find((a) => a.id === id);
   const origin = assignmentOrigin(current, sessions);
-  const members = (bootstrap?.memberships ?? []).filter((m) => group && m.groupId === group.id &&
-    m.agentId !== group.leadAgentId && agent(m.agentId));
+  const members = (bootstrap?.memberships ?? []).filter((m) => {
+    if (!group || m.groupId !== group.id || m.agentId === group.leadAgentId) return false;
+    const candidate = agent(m.agentId);
+    return Boolean(candidate && !candidate.archived);
+  });
   const tasks = useMemo(() => teamAssignments(todo, sessions, actions, followups, assignmentEvents),
     [todo, sessions, actions, followups, assignmentEvents]);
   const isLead = canDelegate(todo, group, current);
@@ -310,18 +314,29 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
       setBusy(false);
     }
   }
-  const name = (a?: Agent) => a?.name ?? t("已移除的成员");
+  const name = (a?: Agent, session?: Session) => a
+    ? agentOptionLabel(a)
+    : session ? sessionAgentState(session, agents).label : t("已移除的成员");
+  const agentColor = (a?: Agent, session?: Session) => a?.color
+    ?? (session ? sessionAgentState(session, agents).color : undefined);
   const pinnedAgent = pinnedNonLead && todo.assigneeAgentId ? agent(todo.assigneeAgentId) : undefined;
+  const pinnedAgentName = pinnedAgent
+    ? agentOptionLabel(pinnedAgent)
+    : todo.assigneeAgentId
+      ? agentNameForId(todo.assigneeAgentId, agents, latestSessionAgentSnapshot(todo.assigneeAgentId, sessions).name)
+        ?? t("已移除的成员")
+      : t("已移除的成员");
   const pinnedNoticeText = pinnedNonLead
     ? current.agentId === group?.leadAgentId
-      ? t("Todo 默认由「{0}」执行，当前组长会话暂不可委派", name(pinnedAgent))
-      : t("Todo 指定由「{0}」直接执行，未启用组长派工", name(pinnedAgent))
+      ? t("Todo 默认由「{0}」执行，当前组长会话暂不可委派", pinnedAgentName)
+      : t("Todo 指定由「{0}」直接执行，未启用组长派工", pinnedAgentName)
     : "";
   const leader = origin ?? (isLead ? current : sessions.find((s) => !s.assignment && s.agentId === group?.leadAgentId &&
     s.todoId === todo.id && s.groupId === todo.groupId && s.status !== "archived"));
   const taskIds = tasks.map(({ session }) => session.id);
   const runtime = (entry: Agent | Session) => executionLabel(entry, bootstrap?.runtimes);
   const contributor = active && agent(active.session.agentId);
+  const contributorName = active ? name(contributor, active.session) : undefined;
   const decision = active?.state === "approval" || active?.state === "question";
   const ready = active?.state === "replied" && active.session.lastTurnOutcome === "completed" && !active.followupAt;
   const assignmentHistory = active?.session.assignmentHistory ?? [];
@@ -377,7 +392,7 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
             <div className="modal-head">
               <UsersRound size={17} /><h2>{t("小组协作")}</h2><span data-tooltip={todo.title} data-tooltip-overflow="">{todo.title}</span>
               {leader ? <small className="team-lead" data-tooltip={runtime(leader)} data-tooltip-overflow="">
-                {t("组长")} {name(agent(leader.agentId))} · {runtime(leader)}
+                {t("组长")} {name(agent(leader.agentId), leader)} · {runtime(leader)}
               </small> : null}
               <button type="button" className="close" aria-label={t("关闭")} onClick={close} disabled={busy}><X size={16} /></button>
             </div>
@@ -407,8 +422,8 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
                         setPanel("list"); setSelection(session.id); setError("");
                         setCancellingId(undefined); setCancelReason(""); setCancelTakenOver(false);
                       }}>
-                      <Avatar name={name(a)} color={a?.color} />
-                      <span className="team-person" data-tooltip={name(a)} data-tooltip-overflow="">{name(a)}</span>
+                      <Avatar name={name(a, session)} color={agentColor(a, session)} />
+                      <span className="team-person" data-tooltip={name(a, session)} data-tooltip-overflow="">{name(a, session)}</span>
                       <span className="team-state" data-state={followupAt ? "followup" : state}>
                         {stateLabel}
                       </span>
@@ -498,7 +513,7 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
                 ) : active ? <>
                   <div className="team-task-head">
                     <strong>{active.work.title}</strong>
-                    <span data-tooltip={runtime(active.session)} data-tooltip-overflow="">{[name(contributor), runtime(active.session), active.session.branch].filter(Boolean).join(" · ")}</span>
+                    <span data-tooltip={runtime(active.session)} data-tooltip-overflow="">{[contributorName, runtime(active.session), active.session.branch].filter(Boolean).join(" · ")}</span>
                     <span className="team-identity" data-tooltip={active.session.id}>{t("分工 ID")} · {active.session.id}</span>
                     {active.state === "failed" ? (
                       <p className="team-task-notice" data-kind="failed" role="status">
@@ -557,7 +572,7 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
                   {isLead && !decision && previewId && isAssignmentOpen(active.work) &&
                     cancellingId !== active.session.id && active.session.status !== "completed" ?
                     <form className="team-guidance" onSubmit={(e) => { e.preventDefault(); void steer(); }}>
-                      <input aria-label={t("补充说明")} placeholder={t("给 {0} 补充说明…", name(contributor))}
+                      <input aria-label={t("补充说明")} placeholder={t("给 {0} 补充说明…", contributorName ?? t("已移除的成员"))}
                         value={instruction} disabled={busy} maxLength={8000}
                         onChange={(e) => setGuidance({ ...guidance, [previewId]: e.target.value })} />
                       <button type="submit" aria-label={t("发送补充说明")} disabled={!online || busy || !instruction.trim()}>

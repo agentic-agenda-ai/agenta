@@ -382,6 +382,7 @@ impl Harness {
         RuntimeContext {
             session_id: session_id.to_owned(),
             agent: Agent {
+                archived: false,
                 id: "agent-conformance".to_string(),
                 name: "Conformance Agent".to_string(),
                 title: String::new(),
@@ -624,6 +625,10 @@ pub async fn wait_pid_gone(pid: u32) -> bool {
 pub fn session(kind: RuntimeKind, status: SessionStatus, native: Option<&str>) -> Session {
     let now = chrono::Utc::now();
     Session {
+        native_artifact_origins: None,
+        agent_name_snapshot: None,
+        agent_color_snapshot: None,
+        group_name_snapshot: None,
         id: format!("conf-session-{}", uuid::Uuid::new_v4()),
         todo_id: None,
         agent_id: "agent-conformance".to_string(),

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
 import { copyTextWithFeedback } from "../lib/clipboard";
 import { t } from "../lib/i18n";
+import { activeGroups, groupOptionLabel } from "../lib/entityLifecycle";
 import type { Agent, BotBinding, BotRoute, LarkGroupTrigger, LarkProjectOption, LarkProfile, LarkProfiles, LarkSetup } from "../protocol";
 import { useApp } from "../state";
 import { GroupBadge, UnsetIcon } from "./choiceIcons";
@@ -45,10 +46,12 @@ export function EditBotModal({
 }) {
   const { bootstrap, connection, onEvent, rpc, toast } = useApp();
   const groups = bootstrap?.groups ?? [];
+  const activeGroupList = activeGroups(groups);
   const [profile, setProfile] = useState(agent.bot?.larkProfile ?? "");
   const [recipient, setRecipient] = useState(agent.bot?.ownerOpenId ?? "");
   const [route, setRoute] = useState<BotRoute>(agent.bot?.routeTo ?? "router");
   const [groupId, setGroupId] = useState(agent.bot?.groupId ?? "");
+  const selectedGroup = groups.find((group) => group.id === groupId);
   const [disabledByProfile, setDisabledByProfile] = useState(() => new Map<string, string[]>());
   const [groupTriggers, setGroupTriggers] = useState(() => new Map<string, LarkGroupTrigger>(
     agent.bot?.groupTrigger ? [[agent.bot.larkProfile, agent.bot.groupTrigger]] : [],
@@ -79,6 +82,16 @@ export function EditBotModal({
   const project = groupTrigger.project;
   const selectedProjectKey = project ? projectKey(project) : "";
   const selectedProject = projects.find((option) => projectKey(option) === selectedProjectKey);
+  const selectedProjectAgents = selectedProject?.agents ?? [];
+  const currentProjectAgent = project?.agentId
+    ? selectedProjectAgents.find((candidate) => candidate.id === project.agentId) : undefined;
+  const currentProjectAgentGlobal = project?.agentId
+    ? bootstrap?.agents.find((candidate) => candidate.id === project.agentId) : undefined;
+  const currentProjectAgentArchived = Boolean(currentProjectAgentGlobal?.archived);
+  const activeProjectAgents = selectedProjectAgents.filter((candidate) => {
+    const globalAgent = bootstrap?.agents.find((agent) => agent.id === candidate.id);
+    return !globalAgent || !globalAgent.archived;
+  });
   const topicId = project?.topicId?.trim() || null;
   const dispatchExample = `/do ${t("检查构建结果")}${project ? "" : `\n工作区：${t("名称")}`}`;
   const commands = bootstrap?.settings.inputCommands ?? [];
@@ -438,10 +451,14 @@ export function EditBotModal({
             value={groupId}
             options={[
               { value: "", label: t("默认小组"), icon: <UnsetIcon /> },
-              ...(groupId && !groups.some((group) => group.id === groupId)
-                ? [{ value: groupId, label: t("当前小组不可用"), disabled: true }]
+              ...(groupId && (!selectedGroup || selectedGroup.archived)
+                ? [{
+                    value: groupId,
+                    label: selectedGroup ? groupOptionLabel(selectedGroup) : t("当前小组不可用"),
+                    disabled: true,
+                  }]
                 : []),
-              ...groups.map((group) => ({
+              ...activeGroupList.map((group) => ({
                 value: group.id,
                 label: group.name,
                 icon: <GroupBadge emoji={group.emoji} />,
@@ -563,10 +580,16 @@ export function EditBotModal({
                     value={project.agentId ?? ""}
                     options={[
                       { value: "", label: t(project.spaceId ? "保存为待安排" : "使用绑定或项目默认 Agent") },
-                      ...(project.agentId && !selectedProject?.agents.some((candidate) => candidate.id === project.agentId)
-                        ? [{ value: project.agentId, label: t("当前 Agent 不可用"), disabled: true }]
+                      ...(project.agentId && (!currentProjectAgent || currentProjectAgentArchived)
+                        ? [{
+                            value: project.agentId,
+                            label: currentProjectAgent
+                              ? t("{0}（已归档）", currentProjectAgent.name)
+                              : t("当前 Agent 不可用"),
+                            disabled: true,
+                          }]
                         : []),
-                      ...(selectedProject?.agents.map(({ id, name }) => ({ value: id, label: name })) ?? []),
+                      ...activeProjectAgents.map(({ id, name }) => ({ value: id, label: name })),
                     ]}
                     onChange={(value) => changeGroupTrigger({ project: { ...project, agentId: value || null } })}
                     disabled={setupBusy || saving}

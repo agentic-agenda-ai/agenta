@@ -39,6 +39,7 @@ async fn personal_agents(
     let group = match ids {
         Some(id) => Store::get_on::<Group>(&mut *conn, "group", id)
             .await?
+            .filter(|group| !group.archived)
             .filter(|group| {
                 project
                     .workspace_id
@@ -63,7 +64,7 @@ async fn personal_agents(
             }
         }
         for id in ids {
-            if let Some(agent) = Store::get_on::<Agent>(&mut *conn, "agent", &id).await? {
+            if let Some(agent) = Store::get_on::<Agent>(&mut *conn, "agent", &id).await?.filter(|a| !a.archived) {
                 names.push(LarkProjectAgentOption {
                     id: agent.id,
                     name: agent.name,
@@ -71,7 +72,7 @@ async fn personal_agents(
             }
         }
     } else if route == BotRoute::Self_ {
-        if let Some(agent) = Store::get_on::<Agent>(conn, "agent", bot_agent_id).await? {
+        if let Some(agent) = Store::get_on::<Agent>(conn, "agent", bot_agent_id).await?.filter(|a| !a.archived) {
             names.push(LarkProjectAgentOption {
                 id: agent.id,
                 name: agent.name,

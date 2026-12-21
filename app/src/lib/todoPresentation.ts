@@ -2,6 +2,7 @@ import type { Bootstrap, PendingAction, Session, Todo } from "../protocol";
 import { sessionDisplayTime } from "./conversationRecovery";
 import { dateTime, formatNeedsMeReason } from "./format";
 import { t } from "./i18n";
+import { agentNameForId, groupOptionLabel, sessionAgentState, sessionGroupName } from "./entityLifecycle";
 import { isRestartAttention, todoStepLabel, type TodoNextStep } from "./todoLifecycle";
 import { summarizeTodoTitle } from "./todos";
 
@@ -101,16 +102,28 @@ export function todoRowContext({ agents, groups, sessions, pendingActions = [] }
     const reviewer = step?.kind === "running" ? request?.chiefReview : undefined;
     // In a list row the count only matters while it still blocks acceptance.
     const team = step?.kind === "review" ? reviewTeamCounts(todo, sessions) : undefined;
-    const agent = agentById.get(reviewer?.agentId ?? session?.agentId ?? "")
+    const sessionAgent = session ? sessionAgentState(session, agents) : undefined;
+    const fallbackAgent = agentById.get(reviewer?.agentId ?? session?.agentId ?? "")
       ?? agentById.get(todo.assigneeAgentId ?? "") ?? agentById.get(group?.leadAgentId ?? "");
+    const name = reviewer?.agentName
+      || (session ? sessionAgent?.label : undefined)
+      || (todo.assigneeAgentId ? agentNameForId(todo.assigneeAgentId, agents) : undefined)
+      || (group?.leadAgentId ? agentNameForId(group.leadAgentId, agents) : undefined);
+    const groupLabel = todo.groupId
+      ? (group ? groupOptionLabel(group)
+        : session?.groupId === todo.groupId
+          ? sessionGroupName(session, groups) ?? t("已删除的小组")
+          : t("已删除的小组"))
+      : undefined;
     const latestSessionActivity = latestSessionActivityByTodo.get(todo.id);
     const todoUpdatedAt = Date.parse(todo.updatedAt);
     const activityAt = latestSessionActivity && (!Number.isFinite(todoUpdatedAt) || latestSessionActivity.time > todoUpdatedAt)
       ? latestSessionActivity.at : todo.updatedAt;
     return {
       group,
-      name: reviewer?.agentName || agent?.name,
-      color: agent?.color,
+      groupLabel,
+      name,
+      color: sessionAgent?.color ?? fallbackAgent?.color,
       requestedAt: request?.createdAt ?? session?.pendingApproval?.createdAt,
       activityAt,
       teamProgress: team && team.open > 0

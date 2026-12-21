@@ -215,10 +215,26 @@ pub(crate) async fn clear(state: &AppState) -> Result<()> {
     Ok(())
 }
 
+// Called with space_worker_updates held, before taking any action on a
+// binding. A pending lease may not have a local session yet.
+pub(crate) fn agent_usage(state: &AppState, id: &str) -> Result<(bool, bool)> {
+    let connections = load(state)?;
+    let mut peers = connections.iter().filter(|peer| peer.agent_id == id);
+    Ok((peers.clone().any(|p| p.credential.is_some()), peers.any(|p| p.active().is_some())))
+}
+
+pub(crate) fn forget_agent(state: &AppState, id: &str) -> Result<()> {
+    let mut peers = load(state)?;
+    peers.retain(|p| p.agent_id != id);
+    save(state, &peers)?;
+    changed(state);
+    Ok(())
+}
+
 async fn local_agent(state: &AppState, id: &str) -> Result<Agent> {
     state
         .store
-        .get_agent(id)
+        .active_agent(id)
         .await?
         .filter(|agent| {
             agent

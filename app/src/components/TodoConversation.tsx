@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import { t } from "../lib/i18n";
+import { activeAgents, configureAgentTargetParams, sessionAgentName, sessionAgentState } from "../lib/entityLifecycle";
 import { usePreferences } from "../lib/preferences";
 import { conversationRecovery, latestRestartRecoveryPhase } from "../lib/conversationRecovery";
 import { sessionTurnOutcome, type ActiveSessionFollowup } from "../lib/todoLifecycle";
@@ -663,10 +664,12 @@ function SessionComposer(props: ConversationComposerProps) {
   const session = rawSession && switchedSession && switchedSession.id === rawSession.id && switchedSession.updatedAt >= rawSession.updatedAt
     ? switchedSession
     : rawSession;
-  const availableAgents = props.availableAgents ?? bootstrap?.agents ?? [];
-  const effectiveAgent = session
-    ? bootstrap?.agents.find((entry) => entry.id === session.agentId) ?? draftAgent
-    : draftAgent;
+  const availableAgents = activeAgents(props.availableAgents ?? bootstrap?.agents ?? []);
+  const sessionAgent = session ? sessionAgentState(session, bootstrap?.agents ?? []) : undefined;
+  const effectiveAgent = session ? sessionAgent?.agent : draftAgent;
+  const displayAgentName = session ? sessionAgent?.label : effectiveAgent?.name;
+  const displayAgentColor = session ? sessionAgent?.color : effectiveAgent?.color;
+  const sessionAgentNeedsReplacement = Boolean(session && sessionAgent?.needsReplacement);
   const {
     queue,
     request: queueRequest,
@@ -1503,7 +1506,7 @@ function SessionComposer(props: ConversationComposerProps) {
       id: branch, title: branch, icon: "review", disabled: runtimeBusy || busy,
     })) },
     status: { title: t("会话信息"), items: [
-      ...(effectiveAgent ? [{ id: "agent", title: t("承担 Agent"), detail: effectiveAgent.name, disabled: true }] : []),
+      ...(displayAgentName ? [{ id: "agent", title: t("承担 Agent"), detail: displayAgentName, disabled: true }] : []),
       { id: "runtime", title: t("运行时"), detail: providerName, disabled: true },
       { id: "activeModel", title: t("模型"), detail: session ? (activeModelName || identity.model) : activeModelName, disabled: true },
       ...(nativeTurnOptions && session && modelId && activeModelId !== modelId ? [{
@@ -1641,7 +1644,8 @@ function SessionComposer(props: ConversationComposerProps) {
     : "";
   const draftCompact = !session && nativeTurnOptions && /^\/compact(?:\s|$)/.test(typed);
   const queueNext = Boolean(session) && shouldQueueFollowup(runtimeBusy, queue, session?.status);
-  const canCompose = canSubmit && !submitBlock && draftReady && connected && !busy && !stopping && !resuming;
+  const canCompose = canSubmit && !submitBlock && draftReady && connected && !busy && !stopping && !resuming &&
+    !sessionAgentNeedsReplacement;
   const canSend = canCompose && hasDraft && typed !== "/" && !draftCompact;
   const showTodoStart = Boolean(todoId && !session && !hasDraft);
   const canStartTodo = showTodoStart && canCompose;
@@ -1651,6 +1655,7 @@ function SessionComposer(props: ConversationComposerProps) {
   const retryAnswer = hasUndeliveredAnswers && !question && (session?.status === "failed"
     || session?.status === "interrupted" || session?.status === "waiting_input");
   const showResume = !session?.assignment?.cancelledAt && !displayBusy && !hasDraft && !session?.pendingApproval &&
+    !sessionAgentNeedsReplacement &&
     (retryAnswer || (Boolean(session?.nativeSessionId?.trim()) && (session?.status === "interrupted"
       || (session?.status === "failed" && capabilities.resumeFromFailed))));
   const resumeLabel = t(resuming ? "正在恢复原会话…"
@@ -1680,6 +1685,7 @@ function SessionComposer(props: ConversationComposerProps) {
       runningSendBehavior === "immediate" ? queueHint : steerHint)
     : t("运行中：发消息将排到下一轮…");
   const messagePlaceholder = !connected ? t("连接恢复后可发消息")
+    : sessionAgentNeedsReplacement ? t("请先选择其他 Agent 继续此对话")
     : stopping ? t("正在停止…")
     : resuming ? t("正在恢复原会话…")
     : recovery?.kind === "reconnecting" ? t("模型正在重连，发消息将排到下一轮…")
@@ -1809,6 +1815,7 @@ function SessionComposer(props: ConversationComposerProps) {
       ? Boolean(overrideDraft.text.trim() || overrideDraft.files.length || overrideDraft.context.length) && canCompose
       : canSend;
     if (busy || stopping || sendingNow.current || !connected || !canSubmit || submitBlock) return;
+    if (session && sessionAgentNeedsReplacement) return;
     if (session && permissionSwitchLock.current?.sessionId === session.id) return;
     if (startFromTodo ? !canStartTodo : direct ? runtimeBusy : !canSendEffective) return;
     if (direct && !session && (pending.files.length || draft.context.length || (typed && !commandPrefix.test(text)))) {
@@ -2238,6 +2245,7 @@ function SessionComposer(props: ConversationComposerProps) {
   }
 
   async function handleSelectAgent(targetAgent: Agent) {
+    if (targetAgent.archived) return;
     if (!session) {
       onSelectDraftAgent?.(targetAgent.id);
       setDraftOverride(undefined);
@@ -2245,15 +2253,13 @@ function SessionComposer(props: ConversationComposerProps) {
       acpSetup.resetDraft();
       return;
     }
-    if (targetAgent.id === session.agentId || switchingTarget) return;
+    if (targetAgent.archived || targetAgent.id === session.agentId || switchingTarget) return;
     setSwitchingTarget(true);
     try {
-      const next = await rpc<Session>("session.configureTarget", {
-        sessionId: session.id,
-        agentId: targetAgent.id,
-        runtime: targetAgent.runtime,
-        model: targetAgent.model,
-      });
+      const next = await rpc<Session>(
+        "session.configureTarget",
+        configureAgentTargetParams(session, targetAgent),
+      );
       if (mounted.current) setSwitchedSession(next);
       await refresh().catch(() => {});
       toast(t("已切换 Agent 为「{0}」", targetAgent.name), "success");
@@ -2904,14 +2910,15 @@ function SessionComposer(props: ConversationComposerProps) {
             onClick={(event) => panel === "context" ? closePanel() : openPanel("context", undefined, event.currentTarget)}>
             <PlusIcon className="size-4" aria-hidden="true" />
           </button>
-          {effectiveAgent && availableAgents.length > 0 ? (
+          {displayAgentName && availableAgents.length > 0 ? (
             <button type="button" className="composer-setting composer-agent-trigger"
               disabled={busy || (Boolean(session) && runtimeBusy) || !connected}
-              data-tooltip={session && runtimeBusy ? waitForTurn : t("切换 Agent")} data-tooltip-side="top"
+              data-tooltip={session && runtimeBusy ? waitForTurn
+                : sessionAgentNeedsReplacement ? t("选择其他 Agent 继续") : t("切换 Agent")} data-tooltip-side="top"
               aria-haspopup="dialog" aria-expanded={pickerOpen === "agent"}
               onClick={(event) => pickerOpen === "agent" ? closePicker() : openPicker("agent", event.currentTarget)}>
-              <span className="composer-agent-dot" style={{ background: effectiveAgent.color || "#0a84ff" }} aria-hidden="true" />
-              <span data-tooltip={effectiveAgent.name} data-tooltip-overflow="">{effectiveAgent.name}{nativeTurnOptions && account ? ` · ${account.name}` : ""}</span>
+              <span className="composer-agent-dot" style={{ background: displayAgentColor || "#0a84ff" }} aria-hidden="true" />
+              <span data-tooltip={displayAgentName} data-tooltip-overflow="">{displayAgentName}{nativeTurnOptions && account ? ` · ${account.name}` : ""}</span>
               <ChevronDownIcon className="size-3 opacity-60 shrink-0" aria-hidden="true" />
             </button>
           ) : null}
@@ -3262,8 +3269,8 @@ export function TodoConversationControls({
 }) {
   const sessionsId = useId();
   const sessionsMenu = useRef<HTMLDivElement>(null);
-  const agentName = (session: Session) => agents.find((agent) => agent.id === session.agentId)?.name
-    ?? runtimeLabel[session.runtime];
+  const agentName = (session: Session) => sessionAgentName(session, agents);
+  const newSessionAgents = activeAgents(agents);
   const orderedSessions = [...sessions].sort((a, b) => Number(a.status === "archived") - Number(b.status === "archived"));
   const toolActions: ConversationToolAction[] = [];
   if (current) {
@@ -3308,10 +3315,10 @@ export function TodoConversationControls({
       ) : null}
       <div className="todo-conversation-controls">
         <ChoiceSelect<string> className="todo-new-session" aria-label={t("新会话")}
-          value="" emptyLabel={t("新会话")} disabled={busy || Boolean(startBlock) || agents.length === 0}
+          value="" emptyLabel={t("新会话")} disabled={busy || Boolean(startBlock) || newSessionAgents.length === 0}
           options={[
             { value: "", label: t("选择 Agent 预设"), disabled: true },
-            ...agents.map((agent) => ({ value: agent.id, label: `${agent.name} · ${runtimeLabel[agent.runtime]}` })),
+            ...newSessionAgents.map((agent) => ({ value: agent.id, label: `${agent.name} · ${runtimeLabel[agent.runtime]}` })),
           ]}
           onChange={onNewSession} />
         {current ? <ConversationOverview key={current.id} session={current} onOpenChanges={onOpenChanges} actions={toolActions} /> : null}

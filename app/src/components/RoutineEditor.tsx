@@ -3,6 +3,7 @@ import type { Routine, SaveRoutineParams, Todo } from "../protocol";
 import { useApp } from "../state";
 import { dateTime, groupAllowsWorkspace, groupIsWorkspaceRestricted, runtimeLabel } from "../lib/format";
 import { t } from "../lib/i18n";
+import { activeAgents, activeGroups, agentOptionLabel, groupOptionLabel } from "../lib/entityLifecycle";
 import { projectName } from "../lib/personalProjects";
 import { cadenceLabel, deviceTimeZone, inOneHour, localDateTimeInput, routineScopeError, routineTiming, type RoutinePreset, type ScheduleTimeError } from "../lib/schedule";
 import { summarizeTodoTitle } from "../lib/todos";
@@ -65,6 +66,8 @@ export function RoutineEditor({ routine, todo, preset, reschedule = false, onClo
       : t("按所选时区计算。");
   const groups = bootstrap?.groups ?? [];
   const agents = bootstrap?.agents ?? [];
+  const activeGroupOptions = activeGroups(groups);
+  const activeAgentOptions = activeAgents(agents);
   const projects = bootstrap?.projects ?? [];
   const workspaces = mergeWorkspaces(bootstrap?.workspaces ?? []);
   const group = groups.find((entry) => entry.id === groupId);
@@ -80,8 +83,8 @@ export function RoutineEditor({ routine, todo, preset, reschedule = false, onClo
     projectId: projectId || null,
     project,
   });
-  const projectAgent = agents.find((entry) => entry.id === project?.defaultAgentId);
-  const projectGroup = groups.find((entry) => entry.id === project?.defaultGroupId);
+  const projectAgent = activeAgentOptions.find((entry) => entry.id === project?.defaultAgentId);
+  const projectGroup = activeGroupOptions.find((entry) => entry.id === project?.defaultGroupId);
   const emptyExecutorLabel = projectAgent || projectGroup
     ? t("跟随项目默认（{0}）", projectAgent?.name ?? projectGroup?.name)
     : t("未指定");
@@ -90,21 +93,21 @@ export function RoutineEditor({ routine, todo, preset, reschedule = false, onClo
     : t("未指定");
   const executorValue = agentId ? `agent:${agentId}` : groupId ? `group:${groupId}` : "";
   const settings = bootstrap?.settings;
-  const workspaceDefaultGroup = groups.find((entry) => entry.id === effectiveWorkspace?.defaultGroupId);
-  const globalDefaultGroup = groups.find((entry) => entry.id === settings?.defaultGroupId);
-  const inheritedAgent = agents.find((entry) => entry.id === (
+  const workspaceDefaultGroup = activeGroupOptions.find((entry) => entry.id === effectiveWorkspace?.defaultGroupId);
+  const globalDefaultGroup = activeGroupOptions.find((entry) => entry.id === settings?.defaultGroupId);
+  const inheritedAgent = activeAgentOptions.find((entry) => entry.id === (
     project?.defaultAgentId ?? (workspaceDefaultGroup || globalDefaultGroup ? null : settings?.defaultAgentId)
   ));
-  const executorDisplay = agentId && !agent ? t("当前 Agent 不可用")
-    : groupId && !group ? t("当前小组不可用")
-      : agent ? t("单个 Agent · {0}", agent.name)
-        : group ? t("小组 · {0}", group.name)
-          : projectAgent ? t("跟随项目默认（{0}）", projectAgent.name)
-            : projectGroup ? t("跟随项目默认（{0}）", projectGroup.name)
-              : workspaceDefaultGroup ? t("跟随执行目录默认（{0}）", workspaceDefaultGroup.name)
-                : globalDefaultGroup ? t("跟随全局默认（{0}）", globalDefaultGroup.name)
-                  : inheritedAgent ? t("跟随全局默认（{0}）", inheritedAgent.name)
-                    : t("未指定");
+  const executorDisplay = agentId
+    ? (agent ? t("单个 Agent · {0}", agentOptionLabel(agent)) : t("当前 Agent 不可用"))
+    : groupId
+      ? (group ? t("小组 · {0}", groupOptionLabel(group)) : t("当前小组不可用"))
+      : projectAgent ? t("跟随项目默认（{0}）", projectAgent.name)
+        : projectGroup ? t("跟随项目默认（{0}）", projectGroup.name)
+          : workspaceDefaultGroup ? t("跟随执行目录默认（{0}）", workspaceDefaultGroup.name)
+            : globalDefaultGroup ? t("跟随全局默认（{0}）", globalDefaultGroup.name)
+              : inheritedAgent ? t("跟随全局默认（{0}）", inheritedAgent.name)
+                : t("未指定");
   const directoryDisplay = workspaceId && !workspace ? t("当前不可用")
     : workspace ? workspace.name
       : project?.workspaceId ? t("跟随项目目录（{0}）", projectWorkspace?.name ?? t("当前不可用"))
@@ -252,16 +255,28 @@ export function RoutineEditor({ routine, todo, preset, reschedule = false, onClo
                 <ChoiceSelect id={`${formId}-executor`} value={executorValue} onChange={selectExecutor} disabled={saving}
                   options={[
                     { value: "", label: emptyExecutorLabel, icon: <UnsetIcon /> },
-                    ...(groupId && !group ? [{ value: `group:${groupId}`, label: t("当前小组不可用"), disabled: true }] : []),
-                    ...(agentId && !agent ? [{ value: `agent:${agentId}`, label: t("当前 Agent 不可用"), disabled: true }] : []),
-                    ...groups.map((entry) => ({
+                    ...(groupId && (!group || group.archived)
+                      ? [{
+                          value: `group:${groupId}`,
+                          label: group ? groupOptionLabel(group) : t("当前小组不可用"),
+                          disabled: true,
+                        }]
+                      : []),
+                    ...(agentId && (!agent || agent.archived)
+                      ? [{
+                          value: `agent:${agentId}`,
+                          label: agent ? agentOptionLabel(agent) : t("当前 Agent 不可用"),
+                          disabled: true,
+                        }]
+                      : []),
+                    ...activeGroupOptions.map((entry) => ({
                       value: `group:${entry.id}`,
                       label: entry.name,
                       icon: <GroupBadge emoji={entry.emoji} />,
                       section: t("小组"),
                       disabled: Boolean(effectiveWorkspaceId && !groupAllowsWorkspace(entry, effectiveWorkspaceId)),
                     })),
-                    ...agents.map((entry) => ({
+                    ...activeAgentOptions.map((entry) => ({
                       value: `agent:${entry.id}`,
                       label: entry.name,
                       detail: entry.title || runtimeLabel[entry.runtime],

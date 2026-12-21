@@ -52,6 +52,7 @@ pub async fn record_start_on(
     let agent: Option<Agent> = Store::get_on(&mut *conn, "agent", bot_agent_id).await?;
     if agent
         .as_ref()
+        .filter(|agent| !agent.archived)
         .and_then(|agent| agent.bot.as_ref())
         .and_then(Binding::enabled)
         .as_ref()
@@ -109,6 +110,7 @@ pub(crate) async fn authorized_target_on(
     let agent: Option<Agent> = Store::get_on(conn, "agent", &agent_id).await?;
     let Some(binding) = agent
         .as_ref()
+        .filter(|agent| !agent.archived)
         .and_then(|agent| agent.bot.as_ref())
         .and_then(Binding::enabled)
     else {

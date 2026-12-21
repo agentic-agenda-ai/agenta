@@ -40,7 +40,7 @@ pub(crate) async fn should_pre_review(
     let Some(agent_id) = settings.default_agent_id.as_deref() else {
         return Ok(None);
     };
-    let Some(chief_agent) = state.store.get_agent(agent_id).await? else {
+    let Some(chief_agent) = state.store.active_agent(agent_id).await? else {
         return Ok(None);
     };
     let rejections = actions::count_chief_rejections(
@@ -218,12 +218,12 @@ async fn prepare_locked(
     let chief_agent = if review.agent_id.is_empty() {
         None
     } else {
-        state.store.get_agent(&review.agent_id).await?
+        state.store.active_agent(&review.agent_id).await?
     };
     let chief_agent = match chief_agent {
         Some(agent) => Some(agent),
         None => match settings.default_agent_id.as_deref() {
-            Some(id) => state.store.get_agent(id).await?,
+            Some(id) => state.store.active_agent(id).await?,
             None => None,
         },
     };

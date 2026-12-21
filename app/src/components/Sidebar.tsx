@@ -1,4 +1,5 @@
 import { t } from "../lib/i18n";
+import { activeAgents, activeGroups } from "../lib/entityLifecycle";
 import { syncElementAnimations } from "../lib/visibleAnimation";
 import { createContext, useContext, useEffect, useId, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from "react";
 import { Clock3, Ellipsis, FolderOpen, Pencil, Pin, PinOff, Plus, RefreshCw, SlidersHorizontal, UserPlus, WifiOff } from "lucide-react";
@@ -358,8 +359,8 @@ export function Sidebar({
     : !spaces.length ? t("还没有协作空间") : null;
   const sections = ([
     { kind: "workspace", label: t("工作区"), icon: "folder", entries: bootstrap.workspaces },
-    { kind: "group", label: t("小组"), icon: "team", entries: bootstrap.groups },
-    { kind: "agent", label: "Agent", icon: "agent", entries: bootstrap.agents },
+    { kind: "group", label: t("小组"), icon: "team", entries: activeGroups(bootstrap.groups) },
+    { kind: "agent", label: "Agent", icon: "agent", entries: activeAgents(bootstrap.agents) },
   ] as const).filter(({ kind }) => kind === "workspace" ? !projects : kind === "group" ? showSidebarGroups : showSidebarAgents);
   const showMachines = bootstrap.machines.some((machine) => !machine.isLocal);
   const archivedProjects = projects?.filter((project) => project.archived) ?? [];

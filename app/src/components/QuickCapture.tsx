@@ -1,6 +1,7 @@
 import { SharedQuickCapture } from "./SharedQuickCapture";
 import { projectName } from "../lib/personalProjects";
 import { t } from "../lib/i18n";
+import { activeAgents, activeGroups, agentOptionLabel, groupOptionLabel } from "../lib/entityLifecycle";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { Priority, SessionCheckoutMode, Todo, TriageSuggestion, Workspace } from "../protocol";
 import { useApp } from "../state";
@@ -47,6 +48,7 @@ export function QuickCapture({
   const { bootstrap, connection, rpc, refresh, toast } = useApp();
   const online = connection === "online";
   const groups = bootstrap?.groups ?? [];
+  const activeGroupList = activeGroups(groups);
   const memberships = bootstrap?.memberships ?? [];
   const workspaces = bootstrap?.workspaces ?? [];
   const commands = bootstrap?.settings.inputCommands ?? [];
@@ -115,6 +117,7 @@ export function QuickCapture({
   const allowsWorkspace = (group: (typeof groups)[number], id: string) =>
     groupAllowsWorkspace(group, id);
   const agents = bootstrap?.agents ?? [];
+  const activeAgentList = activeAgents(agents);
   const chosenGroup = command && groupChoice === "chat" ? null : groupChoice;
   const chosenGroupInfo = chosenGroup && !chosenGroup.startsWith("agent:")
     ? groups.find((group) => group.id === chosenGroup)
@@ -137,7 +140,7 @@ export function QuickCapture({
   const invalidWorkspace = !!workspaceId && !workspace;
   const canUseWorkspace = (group: (typeof groups)[number]) =>
     !workspaceId || allowsWorkspace(group, workspaceId);
-  const eligible = (id?: string | null) => groups.find((group) => group.id === id && canUseWorkspace(group))?.id;
+  const eligible = (id?: string | null) => activeGroupList.find((group) => group.id === id && canUseWorkspace(group))?.id;
   // Preview and quick start share one lookup. Changing input or reconnecting retires
   // both the result and any intent to start, even if the text later changes back.
   const lookup = useMemo(() => {
@@ -157,7 +160,7 @@ export function QuickCapture({
     rule.enabled && rule.groupId === routedGroupId && suggestion?.reason === `命中路由规则「${rule.name}」` &&
     !(rule.matchKind === "keyword" && rule.matchValue.trim() === "*"));
   const projectDefaultAgentId = projectTodo && project.defaultAgentId &&
-    agents.some((agent) => agent.id === project.defaultAgentId)
+    activeAgentList.some((agent) => agent.id === project.defaultAgentId)
     ? project.defaultAgentId
     : undefined;
   const suggestedGroupId = projectTodo
@@ -173,8 +176,8 @@ export function QuickCapture({
   const directAgent = directAgentId ? agents.find((agent) => agent.id === directAgentId) : undefined;
   const groupId = chat || !target || directAgentId ? null : target;
   const targetGroup = groups.find((group) => group.id === groupId);
-  const invalidGroup = !sendToInbox && !!groupId && (!targetGroup || !canUseWorkspace(targetGroup));
-  const invalidAgent = !sendToInbox && !!directAgentId && !directAgent;
+  const invalidGroup = !sendToInbox && !!groupId && (!targetGroup || targetGroup.archived || !canUseWorkspace(targetGroup));
+  const invalidAgent = !sendToInbox && !!directAgentId && (!directAgent || directAgent.archived);
   const content = !command && chat
     ? trimmedText.replace(/^只开个会话[：:\s]*/u, "").trim()
     : todoContent;
@@ -194,7 +197,7 @@ export function QuickCapture({
   const startSuggestion = !manualTodo && !chat && !sendToInbox && !saveOnly && !locked && !draft.plannedStart
     ? suggestedCaptureStart(content) : "";
   const choosingCommand = (!command && commandOptions.length > 0) || (commands.length > 0 && trimmedText === "/");
-  const noEligibleGroups = !groups.some(canUseWorkspace);
+  const noEligibleGroups = !activeGroupList.some(canUseWorkspace);
   const needsCommandBody = !!command && !title;
   const needsLookup = !!title && !manualTodo && todoFields && !saveOnly && chosenGroup === null && !noEligibleGroups && !suggestion;
   const canStart = (Boolean(groupId && !invalidGroup) || Boolean(directAgent && !invalidAgent)) && !saveOnly;
@@ -843,9 +846,21 @@ export function QuickCapture({
                 options={[
                   { value: "", label: t("未分配"), icon: <UnsetIcon /> },
                   ...(chosenGroup !== null ? [{ value: "automatic", label: t("恢复自动选择小组"), icon: <UnsetIcon /> }] : []),
-                  ...(groupId && !targetGroup ? [{ value: groupId, label: t("当前小组不可用"), disabled: true }] : []),
-                  ...(directAgentId && !directAgent ? [{ value: `agent:${directAgentId}`, label: t("当前 Agent 不可用"), disabled: true }] : []),
-                  ...groups.map((group) => {
+                  ...(groupId && (!targetGroup || targetGroup.archived)
+                    ? [{
+                        value: groupId,
+                        label: targetGroup ? groupOptionLabel(targetGroup) : t("当前小组不可用"),
+                        disabled: true,
+                      }]
+                    : []),
+                  ...(directAgentId && (!directAgent || directAgent.archived)
+                    ? [{
+                        value: `agent:${directAgentId}`,
+                        label: directAgent ? agentOptionLabel(directAgent) : t("当前 Agent 不可用"),
+                        disabled: true,
+                      }]
+                    : []),
+                  ...activeGroupList.map((group) => {
                     const memberCount = memberships.filter((entry) => entry.groupId === group.id).length || 1;
                     const defaultNote = projectTodo
                       ? (project.defaultGroupId === group.id ? t("项目默认") : "")
@@ -860,7 +875,7 @@ export function QuickCapture({
                       disabled: !canUseWorkspace(group),
                     };
                   }),
-                  ...agents.map((agent) => {
+                  ...activeAgentList.map((agent) => {
                     const roleDetail = agent.title || runtimeLabel[agent.runtime];
                     const defaultNote = projectTodo && project.defaultAgentId === agent.id ? t("项目默认") : "";
                     return {
@@ -889,9 +904,12 @@ export function QuickCapture({
             ) : invalidGroup ? (
               <p className="capture-error" role="alert">{t(!targetGroup
                 ? "上次选择的小组已不可用，请重新选择。"
+                : targetGroup.archived ? "上次选择的小组已归档，请重新选择。"
                 : "当前小组无法使用这个工作区，请更换小组或工作区。")}</p>
             ) : invalidAgent ? (
-              <p className="capture-error" role="alert">{t("上次选择的 Agent 已不可用，请重新选择。")}</p>
+              <p className="capture-error" role="alert">{t(!directAgent
+                ? "上次选择的 Agent 已不可用，请重新选择。"
+                : "上次选择的 Agent 已归档，请重新选择。")}</p>
             ) : needsGroup ? (
               <p className="capture-error" role="alert">{t(noEligibleGroups
                 ? "没有可在当前目录开工的小组，请更换执行目录或添加小组。"

@@ -880,6 +880,25 @@ pub async fn expire_for_session(
     Ok(expired)
 }
 
+/// An archived conversation cannot receive answers. Release only holds owned
+/// by the expired actions and keep the receipts for historical review.
+pub(crate) async fn retire_session_on(conn: &mut SqliteConnection, session_id: &str) -> Result<()> {
+    let expired = expire_for_session_on(conn, session_id, "会话已归档，待批准动作已失效").await?;
+    for action in expired {
+        let Some(id) = action.todo_id.as_deref() else { continue };
+        let Some(mut todo) = Store::get_todo_on(&mut *conn, id).await? else { continue };
+        if todo.status == TodoStatus::NeedsMe && todo.needs_me_reason.as_ref() == Some(&pending_reason(&action)) {
+            todo.needs_me_reason = next_pending_reason_on(&mut *conn, id).await?;
+            if todo.needs_me_reason.is_none() {
+                todo.status = TodoStatus::InProgress;
+            }
+            todo.updated_at = Utc::now();
+            Store::save_todo_on(&mut *conn, &todo).await?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn expire_for_session_on(
     conn: &mut SqliteConnection,
     session_id: &str,

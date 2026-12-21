@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { sourceKindLabel } from "../lib/format";
 import { t } from "../lib/i18n";
+import { groupOptionLabel } from "../lib/entityLifecycle";
 import type { Group, MatchKind, RouterRule, Workspace } from "../protocol";
 import { ChoiceSelect } from "./ChoiceControls";
 import { Modal } from "./ui";
@@ -77,14 +78,25 @@ export function RouterRuleEditor({ rule, groups, workspaces, saving, onSave, onC
   const choices = matchOptions(draft.matchKind, workspaces, rule);
   const choice = choices?.find(({ value }) => value === draft.matchValue);
   const matchValue = choices ? choice?.value ?? "" : draft.matchValue.trim();
-  const group = groups.find(({ id }) => id === draft.groupId);
+  const activeGroups = groups.filter((entry) => !entry.archived);
+  const currentGroup = groups.find(({ id }) => id === draft.groupId);
+  const group = activeGroups.find(({ id }) => id === draft.groupId);
   const canSave = !saving && Boolean(
     draft.name.trim() && matchValue.trim() && draft.priority !== "" && group && groupCanMatch(group, choice),
   );
   const prompt = { value: "", label: t("请选择…") };
-  const groupOptions = groups.map((group) => ({
-    value: group.id, label: `${group.emoji} ${group.name}`, disabled: !groupCanMatch(group, choice),
-  }));
+  const groupOptions = [
+    ...(draft.groupId && !group
+      ? [{
+        value: draft.groupId,
+        label: currentGroup ? groupOptionLabel(currentGroup) : t("当前小组不可用"),
+        disabled: true,
+      }]
+      : []),
+    ...activeGroups.map((entry) => ({
+      value: entry.id, label: `${entry.emoji} ${entry.name}`, disabled: !groupCanMatch(entry, choice),
+    })),
+  ];
 
   return (
     <Modal
@@ -132,7 +144,7 @@ export function RouterRuleEditor({ rule, groups, workspaces, saving, onSave, onC
           </div>
           <div>
             <label className="field-label" htmlFor="router-rule-group">{t("目标小组")}</label>
-            <ChoiceSelect id="router-rule-group" value={group?.id ?? ""} disabled={saving}
+            <ChoiceSelect id="router-rule-group" value={draft.groupId} disabled={saving}
               options={groupOptions.length ? [prompt, ...groupOptions] : []}
               onChange={(groupId) => setDraft({ ...draft, groupId })} />
           </div>

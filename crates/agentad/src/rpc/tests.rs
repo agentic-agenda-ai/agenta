@@ -12,6 +12,7 @@ mod codex_accounts;
 mod context_notes;
 mod conversation_skills;
 mod handoff;
+mod lifecycle;
 mod delegation;
 mod delivery;
 mod pr;
@@ -2748,9 +2749,10 @@ async fn session_send_broadcasts_starting_immediately_and_rolls_back_on_error() 
     let mut idle_session = state.store.get_session(&session.id).await.unwrap().unwrap();
     idle_session.status = SessionStatus::WaitingInput;
     state.store.save_session(&idle_session).await.unwrap();
-    state
-        .store
-        .delete_agent(&group.lead_agent_id)
+    // Simulate a corrupt legacy reference. Normal removal requires a successor.
+    sqlx::query("DELETE FROM entities WHERE kind='agent' AND id=?")
+        .bind(&group.lead_agent_id)
+        .execute(state.store.pool())
         .await
         .unwrap();
 

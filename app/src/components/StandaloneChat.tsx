@@ -4,6 +4,7 @@ import { groupAllowsWorkspace, groupIsWorkspaceRestricted, runtimeLabel } from "
 import { selectSessionInjectedMemories } from "../lib/memoryContext";
 import { runtimeCapabilities } from "../lib/runtimeCapabilities";
 import { summarizeTodoTitle } from "../lib/todos";
+import { activeAgents, sessionAgentState } from "../lib/entityLifecycle";
 import { useAddWorkspace } from "../lib/useAddWorkspace";
 import type { CreateSessionParams, RuntimeKind, Session, Todo, Workspace } from "../protocol";
 import { useApp } from "../state";
@@ -21,6 +22,7 @@ import { conversationDraftKey } from "../lib/conversation-drafts";
 import { useConversationActions } from "./useConversationActions";
 import type { MessageTarget } from "./ConversationSearch";
 import { SessionChangesPanel, reviewReference } from "./SessionChangesPanel";
+import { SessionAgentContinuation } from "./SessionAgentContinuation";
 import { ModalBackdrop, ResizableDialog } from "./ui";
 import "./standalone-chat.css";
 
@@ -37,6 +39,7 @@ export default function StandaloneChat({
   messageTarget,
   onForkedConversation,
   onRenameSession,
+  onContinued,
 }: {
   session?: Session;
   independent: boolean;
@@ -50,11 +53,17 @@ export default function StandaloneChat({
   messageTarget?: MessageTarget & { request: number };
   onForkedConversation?: (session: Session) => void;
   onRenameSession?: (session: Session, title: string) => Promise<boolean>;
+  onContinued?: (session: Session) => void;
 }) {
   const { bootstrap, connection, eventsBySession, loadEvents, rpc, refresh, toast } = useApp();
   const { canAddDirectory, addingDirectory, addWorkspace, mergeWorkspaces } = useAddWorkspace();
   const currentId = session?.id;
   const archived = independent && session?.status === "archived";
+  const allAgents = bootstrap?.agents ?? [];
+  const agents = activeAgents(allAgents);
+  const agentState = session ? sessionAgentState(session, allAgents) : undefined;
+  const agentNeedsReplacement = Boolean(session && agentState?.needsReplacement);
+  const replacementBlock = agentNeedsReplacement ? t("请先选择其他 Agent 继续此对话") : undefined;
   const targetSeq = messageTarget?.sessionId === currentId ? messageTarget?.seq : undefined;
   const [workspaceChoice, setWorkspaceChoice] = useState(workspaceId ?? "");
   const [agentChoice, setAgentChoice] = useState("");
@@ -90,7 +99,6 @@ export default function StandaloneChat({
   const workspaces = bootstrap?.workspaces ?? [];
   const directoryOptions = mergeWorkspaces(workspaces);
   const currentWorkspace = directoryOptions.find((entry) => entry.id === (session ? session.workspaceId : workspaceChoice));
-  const agents = bootstrap?.agents ?? [];
   const explicitGroup = groupId ? group : undefined;
   const options = explicitGroup
     ? agents.filter((agent) => agent.id === explicitGroup.leadAgentId ||
@@ -99,7 +107,7 @@ export default function StandaloneChat({
   const defaultAgentId = explicitGroup?.leadAgentId ?? bootstrap?.settings.defaultAgentId;
   const agentId = session?.agentId ?? (options.find((entry) => entry.id === agentChoice)?.id ||
     options.find((entry) => entry.id === defaultAgentId)?.id || options[0]?.id);
-  const agent = agents.find((entry) => entry.id === agentId);
+  const agent = allAgents.find((entry) => entry.id === agentId);
   const heroRuntime = draftTarget?.runtime ?? agent?.runtime;
   const draftMemories = useMemo(
     () => (session
@@ -133,7 +141,8 @@ export default function StandaloneChat({
     const { attachments } = input;
     const value = input.text.trim();
     if ((!value && !attachments.length) || !online || submitLock.current ||
-        (!session && (!agentId || !eligibleDirectory || addingDirectory))) return false;
+        (!session && (!agentId || !eligibleDirectory || addingDirectory)) ||
+        (session && sessionAgentState(session, allAgents).needsReplacement)) return false;
     submitLock.current = true;
     if (!session) setSending(true);
     if (independent && session && !input.queue && !input.expectedTurnId) setPendingSendAt(Date.now());
@@ -331,7 +340,8 @@ export default function StandaloneChat({
         </div>
       </div>
       <div className="detail-meta">
-        {[agent?.name, runtimeLabel[session.runtime], currentWorkspace?.name ?? t("临时工作区")]
+        {[session ? sessionAgentState(session, allAgents).label : agent?.name,
+          runtimeLabel[session.runtime], currentWorkspace?.name ?? t("临时工作区")]
           .filter(Boolean).join(" · ")}
       </div>
     </header>
@@ -376,7 +386,14 @@ export default function StandaloneChat({
         )}
         {session?.pendingApproval && !archived ? <ConversationApproval session={session} events={events} onApprove={approve} /> : null}
         {!session && !workspaceAllowed ? <p className="capture-error" role="alert">{t("当前小组无法使用这个工作区，请更换小组或工作区。")}</p> : null}
-        {archived ? <p className="standalone-archive-message" role="status">{t("已归档，恢复后可继续对话。")}</p> : <ConversationComposer
+        {!archived && session && agentNeedsReplacement ? (
+          <SessionAgentContinuation session={session} onSwitched={(next) => onContinued?.(next)} />
+        ) : null}
+        {archived ? (
+          agentNeedsReplacement && session ? (
+            <SessionAgentContinuation session={session} onSwitched={(next) => onContinued?.(next)} />
+          ) : <p className="standalone-archive-message" role="status">{t("已归档，恢复后可继续对话。")}</p>
+        ) : <ConversationComposer
           standalone={independent} contextControl={directoryControl}
           session={session} draftAgent={agent} availableAgents={session ? agents : options} onSelectDraftAgent={setAgentChoice}
           onDraftTargetChange={updateDraftTarget}
@@ -387,8 +404,9 @@ export default function StandaloneChat({
           onDraftPatchApplied={actions.consumePatch}
           focusOnMount={targetSeq === undefined}
           onSend={send} onStop={(target) => void stop(target)}
-          canSubmit={Boolean(session || (agentId && eligibleDirectory && !addingDirectory))}
-          submitBlock={!session && workspaceChoice && !currentWorkspace && independent ? t("当前工作区不可用，请选择其他工作区。") : undefined}
+          canSubmit={Boolean(session || (agentId && eligibleDirectory && !addingDirectory)) && !agentNeedsReplacement}
+          submitBlock={!session && workspaceChoice && !currentWorkspace && independent
+            ? t("当前工作区不可用，请选择其他工作区。") : replacementBlock}
           workspaceIsGit={currentWorkspace?.kind === "repo"}
           workspaceName={currentWorkspace?.name}
           workspaceDefaultBranch={currentWorkspace?.defaultBranch}

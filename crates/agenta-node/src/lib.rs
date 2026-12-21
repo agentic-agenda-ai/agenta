@@ -1415,6 +1415,10 @@ mod tests {
 
         let now = Utc::now();
         let session = Session {
+            native_artifact_origins: None,
+            agent_name_snapshot: None,
+            agent_color_snapshot: None,
+            group_name_snapshot: None,
             id: "session-gh".to_string(),
             todo_id: Some(todo.id.clone()),
             agent_id: "agent".to_string(),
@@ -1579,6 +1583,10 @@ mod tests {
 
         let now = Utc::now();
         let session = Session {
+            native_artifact_origins: None,
+            agent_name_snapshot: None,
+            agent_color_snapshot: None,
+            group_name_snapshot: None,
             id: "session-1".to_string(),
             todo_id: Some(todo.id.clone()),
             agent_id: "agent".to_string(),
@@ -1767,6 +1775,10 @@ mod tests {
             .unwrap();
         let now = Utc::now();
         let session = Session {
+            native_artifact_origins: None,
+            agent_name_snapshot: None,
+            agent_color_snapshot: None,
+            group_name_snapshot: None,
             id: "session-custom".to_string(),
             todo_id: Some(todo.id.clone()),
             agent_id: "agent".to_string(),

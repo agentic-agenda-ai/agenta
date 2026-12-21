@@ -1,6 +1,7 @@
 import { useId, useRef, useState, type FormEvent } from "react";
 import { createPortal } from "react-dom";
 import { t } from "../lib/i18n";
+import { activeAgents } from "../lib/entityLifecycle";
 import type { SpaceWorkerConnectParams, SpaceWorkerConnection } from "../protocol";
 import { useApp } from "../state";
 import { ChoiceSelect } from "./ChoiceControls";
@@ -44,7 +45,8 @@ function LocalAgentConnect({ spaceId, projectId, projectName, disabled = false, 
   const trigger = useRef<HTMLButtonElement>(null);
   const agentField = useId();
   const formId = useId();
-  const agents = (bootstrap?.agents ?? []).filter((agent) => agent.permissions.allowedMachines.includes("local"));
+  const agents = activeAgents(bootstrap?.agents ?? [])
+    .filter((agent) => agent.permissions.allowedMachines.includes("local"));
   const workspaces = bootstrap?.workspaces ?? [];
   const agent = agents.find((entry) => entry.id === agentId);
   const workspace = workspaces.find((entry) => entry.id === scope);

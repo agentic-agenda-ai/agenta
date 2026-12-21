@@ -151,6 +151,7 @@ export type { SubscriptionQuotaLimit } from "./SubscriptionQuotaLimit";
 export type { SubscriptionQuotaStatus } from "./SubscriptionQuotaStatus";
 export type { SendMessageParams } from "./SendMessageParams";
 export type { UploadAttachment } from "./UploadAttachment";
+export type { RemovalImpact } from "./RemovalImpact";
 export type { StorageStats } from "./StorageStats";
 export type { ServerEvent } from "./ServerEvent";
 export type { Session } from "./Session";

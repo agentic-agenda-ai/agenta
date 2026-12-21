@@ -1,6 +1,7 @@
 import { useRef, useState, type RefObject } from "react";
 import { groupAllowsWorkspace, runtimeLabel } from "../lib/format";
 import { t } from "../lib/i18n";
+import { activeAgents, activeGroups, agentOptionLabel, groupOptionLabel } from "../lib/entityLifecycle";
 import { useAddWorkspace } from "../lib/useAddWorkspace";
 import type { CreateProjectParams, Project, SessionCheckoutMode, UpdateProjectParams } from "../protocol";
 import { useApp } from "../state";
@@ -38,6 +39,8 @@ export function PersonalProjectDialog({ project, returnFocus, onClose, onSaved }
   const workspaces = mergeWorkspaces(bootstrap?.workspaces ?? []);
   const groups = bootstrap?.groups ?? [];
   const agents = bootstrap?.agents ?? [];
+  const activeGroupList = activeGroups(groups);
+  const activeAgentList = activeAgents(agents);
   const memberships = bootstrap?.memberships ?? [];
   const isAgentTarget = target.startsWith("agent:");
   const groupId = isAgentTarget ? "" : target;
@@ -59,8 +62,8 @@ export function PersonalProjectDialog({ project, returnFocus, onClose, onSaved }
   const group = groups.find((entry) => entry.id === groupId);
   const agent = agents.find((entry) => entry.id === agentId);
   const bindingError = workspaceId && !directory ? "当前工作区不可用"
-    : groupId && !group ? "当前小组不可用"
-    : agentId && !agent ? "当前 Agent 不可用"
+    : groupId && (!group || group.archived) ? (group ? "当前小组已归档" : "当前小组不可用")
+    : agentId && (!agent || agent.archived) ? (agent ? "当前 Agent 已归档" : "当前 Agent 不可用")
     : group && !allowed(group, workspaceId) ? "小组无权访问此工作区" : undefined;
   const canSave = !disabled && !!name.trim() && !(bindingsChanged && bindingError);
   const formId = "personal-project-form";
@@ -212,11 +215,11 @@ export function PersonalProjectDialog({ project, returnFocus, onClose, onSaved }
               ]}
               options={[
                 { value: "", label: t("未分配"), icon: <UnsetIcon /> },
-                ...(groupId && !group
-                  ? [{ value: groupId, label: t("当前小组不可用"), disabled: true }] : []),
-                ...(agentId && !agent
-                  ? [{ value: `agent:${agentId}`, label: t("当前 Agent 不可用"), disabled: true }] : []),
-                ...groups.map((entry) => {
+                ...(groupId && (!group || group.archived)
+                  ? [{ value: groupId, label: group ? groupOptionLabel(group) : t("当前小组不可用"), disabled: true }] : []),
+                ...(agentId && (!agent || agent.archived)
+                  ? [{ value: `agent:${agentId}`, label: agent ? agentOptionLabel(agent) : t("当前 Agent 不可用"), disabled: true }] : []),
+                ...activeGroupList.map((entry) => {
                   const memberCount = memberships.filter((item) => item.groupId === entry.id).length || 1;
                   return {
                     value: entry.id,
@@ -227,7 +230,7 @@ export function PersonalProjectDialog({ project, returnFocus, onClose, onSaved }
                     disabled: !allowed(entry, workspaceId),
                   };
                 }),
-                ...agents.map((entry) => ({
+                ...activeAgentList.map((entry) => ({
                   value: `agent:${entry.id}`,
                   label: entry.name,
                   detail: entry.title || runtimeLabel[entry.runtime],

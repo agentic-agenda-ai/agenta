@@ -1,9 +1,25 @@
-import { BotIcon, CodeXmlIcon, FileCheck2Icon, FilePenLineIcon, GroupIcon, PencilIcon, PlusIcon, SearchIcon, ShapesIcon, Trash2Icon } from "lucide-react";
+import {
+  ArchiveIcon,
+  ArchiveRestoreIcon,
+  BotIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+  CodeXmlIcon,
+  CopyIcon,
+  FileCheck2Icon,
+  FilePenLineIcon,
+  GroupIcon,
+  PencilIcon,
+  PlusIcon,
+  SearchIcon,
+  ShapesIcon,
+  Trash2Icon,
+} from "lucide-react";
 import { ModelSelect } from "./ModelControls";
 import { CodexAccountSelect } from "./CodexAccounts";
 import { t } from "../lib/i18n";
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import type { CodexAccount, AddGroupMemberParams, Agent, AgentPermissions, AntigravityPermissionMode, ApprovalReviewer, CreateAgentParams, DshPermissionMode, Group, RuntimeKind } from "../protocol";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import type { CodexAccount, AddGroupMemberParams, Agent, AgentPermissions, AntigravityPermissionMode, ApprovalReviewer, Bootstrap, CreateAgentParams, DshPermissionMode, Group, Membership, RuntimeKind, Session, UpdateMembershipParams } from "../protocol";
 import { useApp } from "../state";
 import {
   acpModeAllowedByPermissions,
@@ -30,16 +46,18 @@ import { AddGroupIcon, GroupBadge, UnsetIcon } from "./choiceIcons";
 import { ChoiceSelect, ToggleSwitch, type ChoiceOption } from "./ChoiceControls";
 import { EditAgentSkillsModal } from "./EditAgentSkillsModal";
 import { EditBotModal } from "./EditBotModal";
+import { EntityRemovalModal, type RemovalIntent } from "./EntityRemovalModal";
 import { GroupFormModal } from "./GroupsView";
 import { SkillPicker } from "./SkillPicker";
 import { RuntimeIcon } from "./RuntimeIcon";
 import { Avatar, EmptyState, Modal } from "./ui";
-import { SettingsDisclosure, SettingsEntityPanel, SettingsPage } from "./SettingsPage";
+import { SettingsDisclosure, SettingsPage } from "./SettingsPage";
 import { SpaceWorkerSettings } from "./SpaceWorkerSettings";
 
 const templateIcons = { dev: CodeXmlIcon, review: FileCheck2Icon, research: SearchIcon, pm: FilePenLineIcon };
 
 const AGENT_COLORS = ["#30d158", "#0a84ff", "#bf5af2", "#ff9f0a", "#ff453a", "#64d2ff", "#ff375f"];
+const DUTY_HINT = "10~20 字路由标签，如：主力编码与定向单测 / 只读对抗审查与排版 QA";
 
 const AGENT_TEMPLATES: ReadonlyArray<{
   id: keyof typeof templateIcons;
@@ -167,13 +185,17 @@ function agentDefaultModeSelectOptions<Value extends string>(
   return selected === "" ? [{ value: "", label: t("跟随运行时默认") }, ...options] : options;
 }
 
-export function AgentsView({ initialWorkerAgentId, onOpenSession }: {
+export function AgentsView({ initialWorkerAgentId, onOpenSession, onOpenGroup, onOpenRemovalSession }: {
   initialWorkerAgentId?: string;
   onOpenSession: (sessionId: string) => void;
+  onOpenGroup?: (groupId: string) => void;
+  onOpenRemovalSession?: (session: Session) => void;
 }) {
   const { bootstrap, rpc, refresh, toast } = useApp();
-  const agents = bootstrap?.agents ?? [];
-  const [selectedId, setSelectedId] = useState<string | null>(initialWorkerAgentId ?? null);
+  const allAgents = bootstrap?.agents ?? [];
+  const activeAgents = allAgents.filter((agent) => !agent.archived);
+  const archivedAgents = allAgents.filter((agent) => agent.archived);
+  const [selectedId, setSelectedId] = useState<string | null>(initialWorkerAgentId ?? activeAgents[0]?.id ?? null);
   const workerPanel = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     if (initialWorkerAgentId) workerPanel.current?.scrollIntoView({ block: "start" });
@@ -183,26 +205,44 @@ export function AgentsView({ initialWorkerAgentId, onOpenSession }: {
   const [editingSkillsId, setEditingSkillsId] = useState<string | null>(null);
   const [editingBotId, setEditingBotId] = useState<string | null>(null);
   const [groupSetup, setGroupSetup] = useState<{ agent: Agent; creating: boolean }>();
-  const selected = agents.find((agent) => agent.id === selectedId)
-    ?? agents.find((agent) => agent.id === bootstrap?.settings.defaultAgentId)
-    ?? agents[0];
-  const editingAgent = agents.find((agent) => agent.id === editingAgentId);
-  const editingSkills = agents.find((agent) => agent.id === editingSkillsId);
-  const editingBot = agents.find((agent) => agent.id === editingBotId);
+  const [removal, setRemoval] = useState<{ intent: RemovalIntent; agent: Agent } | null>(null);
+  const [cloning, setCloning] = useState(false);
+  const [restoring, setRestoring] = useState(false);
+  const selected = allAgents.find((agent) => agent.id === selectedId)
+    ?? activeAgents.find((agent) => agent.id === bootstrap?.settings.defaultAgentId)
+    ?? activeAgents[0]
+    ?? archivedAgents[0];
+  const editingAgent = allAgents.find((agent) => agent.id === editingAgentId);
+  const editingSkills = allAgents.find((agent) => agent.id === editingSkillsId);
+  const editingBot = allAgents.find((agent) => agent.id === editingBotId);
 
-  async function deleteAgent(agent: Agent) {
-    if (bootstrap?.groups.some((group) => group.leadAgentId === agent.id)) {
-      toast(t("这个 Agent 还是小组组长，先更换组长"), "error");
-      return;
-    }
-    if (!window.confirm(t("删除 Agent「{0}」？已归档会话和对应 worktree 也会被清理。", agent.name))) return;
+  async function cloneAgent(agent: Agent) {
+    if (cloning) return;
+    setCloning(true);
     try {
-      await rpc("agent.delete", { agentId: agent.id });
+      const cloned = await rpc<Agent>("agent.clone", { agentId: agent.id });
       await refresh();
-      setSelectedId((id) => id === agent.id ? null : id);
-      toast(t("Agent 已删除"), "success");
+      setSelectedId(cloned.id);
+      toast(t("已复制 Agent「{0}」", cloned.name), "success");
     } catch {
       // The RPC surfaces the error.
+    } finally {
+      setCloning(false);
+    }
+  }
+
+  async function restoreAgent(agent: Agent) {
+    if (restoring) return;
+    setRestoring(true);
+    try {
+      await rpc<Bootstrap>("agent.setArchived", { agentId: agent.id, archived: false });
+      await refresh();
+      setSelectedId(agent.id);
+      toast(t("已恢复 Agent「{0}」", agent.name), "success");
+    } catch {
+      // The RPC surfaces the error.
+    } finally {
+      setRestoring(false);
     }
   }
 
@@ -217,23 +257,49 @@ export function AgentsView({ initialWorkerAgentId, onOpenSession }: {
         )}
       >
         {selected ? (
-          <SettingsEntityPanel
-            listLabel={t("Agent 列表")}
-            items={agents.map((agent) => ({
-              id: agent.id,
-              name: agent.name,
-              subtitle: [bootstrap?.codexAccounts?.find((a) => a.id === agent.codexAccountId)?.name ?? runtimeLabel[agent.runtime], agent.model].join(" · "),
-              icon: <Avatar name={agent.name} color={agent.color} />,
-            }))}
-            selectedId={selected.id}
+          <AgentLibraryPanel
+            activeAgents={activeAgents}
+            archivedAgents={archivedAgents}
+            selected={selected}
+            codexAccounts={bootstrap?.codexAccounts}
             onSelect={setSelectedId}
             title={selected.name}
             subtitle={[...new Set([selected.title, selected.description].filter(Boolean))].join(" · ")}
-            action={<button className="ghost-button" type="button" onClick={() => setEditingAgentId(selected.id)}><PencilIcon size={14} aria-hidden="true" />{t("编辑")}</button>}
-            footer={<button className="settings-entity-delete" type="button" onClick={() => void deleteAgent(selected)}><Trash2Icon size={13} aria-hidden="true" />{t("删除 Agent")}</button>}
+            action={(
+              <div className="settings-entity-actions">
+                <button className="ghost-button" type="button"
+                  disabled={Boolean(selected.archived) || cloning} onClick={() => void cloneAgent(selected)}>
+                  <CopyIcon size={14} aria-hidden="true" />{t(cloning ? "复制中…" : "复制")}
+                </button>
+                <button className="ghost-button" type="button"
+                  disabled={Boolean(selected.archived)} onClick={() => setEditingAgentId(selected.id)}>
+                  <PencilIcon size={14} aria-hidden="true" />{t("编辑")}
+                </button>
+              </div>
+            )}
+            footer={(
+              <>
+                {selected.archived ? (
+                  <button className="ghost-button" type="button" disabled={restoring}
+                    onClick={() => void restoreAgent(selected)}>
+                    <ArchiveRestoreIcon size={14} aria-hidden="true" />{t(restoring ? "恢复中…" : "恢复 Agent")}
+                  </button>
+                ) : (
+                  <button className="ghost-button" type="button"
+                    onClick={() => setRemoval({ intent: "archive", agent: selected })}>
+                    <ArchiveIcon size={14} aria-hidden="true" />{t("归档 Agent")}
+                  </button>
+                )}
+                <button className="settings-entity-delete" type="button"
+                  onClick={() => setRemoval({ intent: "delete", agent: selected })}>
+                  <Trash2Icon size={13} aria-hidden="true" />{t("删除 Agent")}
+                </button>
+              </>
+            )}
           >
             <AgentDetails
               agent={selected}
+              onOpenGroup={onOpenGroup}
               editSkills={() => setEditingSkillsId(selected.id)}
               editBot={() => setEditingBotId(selected.id)}
               editGroups={(creating) => setGroupSetup({ agent: selected, creating })}
@@ -243,7 +309,7 @@ export function AgentsView({ initialWorkerAgentId, onOpenSession }: {
                 <SpaceWorkerSettings key={selected.id} agent={selected} onOpenSession={onOpenSession} />
               </div>
             ) : null}
-          </SettingsEntityPanel>
+          </AgentLibraryPanel>
         ) : (
           <div className="settings-panel"><EmptyState icon="agent" title={t("还没有 Agent")} /></div>
         )}
@@ -312,18 +378,138 @@ export function AgentsView({ initialWorkerAgentId, onOpenSession }: {
           }}
         />
       ) : null}
+      {removal ? (
+        <EntityRemovalModal
+          key={`${removal.agent.id}:${removal.intent}`}
+          target={{ kind: "agent", agent: removal.agent }}
+          intent={removal.intent}
+          onClose={() => setRemoval(null)}
+          onOpenSession={onOpenRemovalSession}
+          onCompleted={({ action, id }) => {
+            if (action !== "deleted") {
+              setSelectedId(id);
+              return;
+            }
+            const index = activeAgents.findIndex((agent) => agent.id === id);
+            const remaining = activeAgents.filter((agent) => agent.id !== id);
+            const next = remaining[Math.min(Math.max(index, 0), Math.max(remaining.length - 1, 0))]
+              ?? archivedAgents.find((agent) => agent.id !== id);
+            setSelectedId(next?.id ?? null);
+          }}
+        />
+      ) : null}
     </>
   );
 }
 
-function AgentDetails({ agent, editSkills, editBot, editGroups }: {
+function AgentLibraryPanel({
+  activeAgents, archivedAgents, selected, codexAccounts, onSelect, title, subtitle, action, footer, children,
+}: {
+  activeAgents: Agent[];
+  archivedAgents: Agent[];
+  selected: Agent;
+  codexAccounts?: Bootstrap["codexAccounts"];
+  onSelect: (id: string) => void;
+  title: string;
+  subtitle?: string;
+  action?: ReactNode;
+  footer?: ReactNode;
+  children: ReactNode;
+}) {
+  const detailId = useId();
+  const titleId = `${detailId}-title`;
+  const [archivedOpen, setArchivedOpen] = useState(false);
+
+  useEffect(() => {
+    if (selected.archived) setArchivedOpen(true);
+  }, [selected.archived, selected.id]);
+
+  function itemSubtitle(agent: Agent) {
+    return [
+      codexAccounts?.find((account) => account.id === agent.codexAccountId)?.name ?? runtimeLabel[agent.runtime],
+      agent.model,
+    ].join(" · ");
+  }
+
+  function renderRow(agent: Agent, archived: boolean) {
+    const subtitle = itemSubtitle(agent);
+    return (
+      <button
+        className="settings-entity-row"
+        data-agent-id={agent.id}
+        data-has-badge={archived ? "" : undefined}
+        type="button"
+        aria-pressed={agent.id === selected.id}
+        aria-controls={detailId}
+        onClick={() => onSelect(agent.id)}
+      >
+        <span className="settings-entity-icon" aria-hidden="true"><Avatar name={agent.name} color={agent.color} /></span>
+        <span className="settings-entity-label">
+          <strong data-tooltip={agent.name} data-tooltip-overflow="">{agent.name}</strong>
+          <span className="settings-row-meta" data-tooltip={subtitle} data-tooltip-overflow="">{subtitle}</span>
+        </span>
+        {archived ? <span className="settings-entity-badge"><span className="chip dim">{t("已归档")}</span></span> : null}
+      </button>
+    );
+  }
+
+  return (
+    <div className="settings-panel settings-entity-panel">
+      <ul className="settings-entity-list" aria-label={t("Agent 列表")}>
+        {activeAgents.map((agent) => <li key={agent.id}>{renderRow(agent, false)}</li>)}
+        {archivedAgents.length > 0 ? (
+          <li className="settings-entity-archived">
+            <button
+              type="button"
+              className="settings-entity-archived-toggle"
+              aria-expanded={archivedOpen}
+              onClick={() => setArchivedOpen((open) => !open)}
+            >
+              {archivedOpen
+                ? <ChevronDownIcon size={13} aria-hidden="true" />
+                : <ChevronRightIcon size={13} aria-hidden="true" />}
+              <span>{t("已归档 Agent（{0}）", archivedAgents.length)}</span>
+            </button>
+            {archivedOpen ? (
+              <ul className="settings-entity-archived-list" aria-label={t("已归档 Agent")}>
+                {archivedAgents.map((agent) => <li key={agent.id}>{renderRow(agent, true)}</li>)}
+              </ul>
+            ) : null}
+          </li>
+        ) : null}
+      </ul>
+      <article className="settings-entity-detail" id={detailId} key={selected.id} aria-labelledby={titleId}>
+        <header className="settings-entity-heading">
+          <div>
+            <h2 id={titleId}>
+              {title}
+              {selected.archived ? <span className="chip dim entity-archived-chip">{t("已归档")}</span> : null}
+            </h2>
+            {subtitle ? <p className="settings-row-meta">{subtitle}</p> : null}
+          </div>
+          {action}
+        </header>
+        <div className="settings-entity-body">
+          {children}
+          {footer ? <footer className="settings-entity-footer">{footer}</footer> : null}
+        </div>
+      </article>
+    </div>
+  );
+}
+
+function AgentDetails({ agent, onOpenGroup, editSkills, editBot, editGroups }: {
   agent: Agent;
+  onOpenGroup?: (groupId: string) => void;
   editSkills: () => void;
   editBot: () => void;
   editGroups: (creating: boolean) => void;
 }) {
   const { bootstrap, rpc, refresh, toast, connection } = useApp();
   const [savingPerm, setSavingPerm] = useState(false);
+  const [editingDuty, setEditingDuty] = useState<{ membershipId: string; duty: string } | null>(null);
+  const [savingDuty, setSavingDuty] = useState(false);
+  const [leavingMembershipId, setLeavingMembershipId] = useState<string | null>(null);
   const { bot, skillIsolation } = agent;
   const permissions: AgentPermissions = {
     canWrite: agent.permissions?.canWrite === true,
@@ -345,7 +531,8 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
   const supportsNativeFullAccess = usesAntigravityPermissionPreset(capabilities) && Boolean(modeChoices?.some((choice) => choice.value === NATIVE_FULL_ACCESS));
   const restriction = permissionRestrictionSummary(permissions);
   const memberships = (bootstrap?.memberships ?? []).filter((entry) => entry.agentId === agent.id);
-  const canJoinGroup = bootstrap?.groups.some((group) => !memberships.some((entry) => entry.groupId === group.id));
+  const canJoinGroup = bootstrap?.groups.some((group) => !group.archived && !memberships.some((entry) => entry.groupId === group.id));
+  const groupBusy = savingDuty || leavingMembershipId !== null;
   const botGroupName = bot?.groupId
     ? bootstrap?.groups.find((group) => group.id === bot.groupId)?.name ?? t("当前小组不可用")
     : t("默认小组");
@@ -384,8 +571,47 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
     }
   }
 
+  async function saveDuty(membership: Membership) {
+    if (!editingDuty || editingDuty.membershipId !== membership.id || savingDuty) return;
+    setSavingDuty(true);
+    try {
+      await rpc("membership.update", {
+        membershipId: membership.id,
+        duty: editingDuty.duty.trim(),
+      } satisfies UpdateMembershipParams);
+      setEditingDuty(null);
+      await refresh();
+      toast(t("职责已更新"), "success");
+    } catch {
+      // handled by rpc
+    } finally {
+      setSavingDuty(false);
+    }
+  }
+
+  async function leaveGroup(membership: Membership) {
+    if (groupBusy || agent.archived) return;
+    setLeavingMembershipId(membership.id);
+    try {
+      await rpc<Group>("group.removeMember", { groupId: membership.groupId, agentId: agent.id });
+      if (editingDuty?.membershipId === membership.id) setEditingDuty(null);
+      await refresh();
+      toast(t("已退出小组"), "success");
+    } catch {
+      // handled by rpc
+    } finally {
+      setLeavingMembershipId(null);
+    }
+  }
+
   return (
     <>
+      {agent.archived ? (
+        <div className="entity-archived-note" role="status">
+          <ArchiveIcon size={14} aria-hidden="true" />
+          <span>{t("这个 Agent 已归档。恢复后可继续用于新建 Todo、会话和派工。")}</span>
+        </div>
+      ) : null}
       <div className="settings-entity-block">
         <h3>{t("行为指令（系统提示词）")}<span className="role-scope">{t("注入模型")}</span></h3>
         {agent.systemPrompt?.trim() ? (
@@ -534,22 +760,85 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
             <h3>{t("所在小组")}</h3>
             {!memberships.length ? <div className="settings-row-meta">{t("还没有加入小组。")}</div> : null}
           </div>
-          <button className="ghost-button" type="button" onClick={() => editGroups(!canJoinGroup)}>
+          <button className="ghost-button" type="button" disabled={Boolean(agent.archived)}
+            onClick={() => editGroups(!canJoinGroup)}>
             <GroupIcon size={14} aria-hidden="true" />{t(canJoinGroup ? "加入小组" : "新建小组")}
           </button>
         </div>
         {memberships.map((membership) => {
           const group = bootstrap?.groups.find((entry) => entry.id === membership.groupId);
+          const editing = editingDuty?.membershipId === membership.id;
+          const leaving = leavingMembershipId === membership.id;
+          const disabled = Boolean(agent.archived) || groupBusy;
           return (
-            <div className="settings-member" key={membership.id}>
+            <div
+              className="settings-member"
+              key={membership.id}
+              data-group-id={membership.groupId}
+              data-membership-id={membership.id}
+            >
               <div className="settings-member-copy">
-                <strong>{group?.emoji} {group?.name ?? membership.groupId}</strong>
+                <div className="settings-member-title">
+                  {group ? (
+                    <button
+                      className="group-link"
+                      type="button"
+                      onClick={() => onOpenGroup?.(group.id)}
+                    >
+                      <span aria-hidden="true">{group.emoji}</span> {group.name}
+                    </button>
+                  ) : (
+                    <strong>{t("已删除的小组")}</strong>
+                  )}
+                  {group?.archived ? <span className="chip dim">{t("已归档")}</span> : null}
+                </div>
                 <div className="settings-row-meta">{membership.duty?.trim() || t("未配置组内职责")}</div>
+                {editing ? (
+                  <div className="member-duty-edit">
+                    <input
+                      className="text-input"
+                      aria-label={t("{0} 的职责", group?.name ?? membership.groupId)}
+                      value={editingDuty.duty}
+                      onChange={(event) => setEditingDuty({ membershipId: membership.id, duty: event.target.value })}
+                      placeholder={t(DUTY_HINT)}
+                    />
+                    <button className="primary-button" type="button" disabled={savingDuty}
+                      onClick={() => void saveDuty(membership)}>
+                      {t(savingDuty ? "保存中…" : "保存")}
+                    </button>
+                    <button className="ghost-button" type="button" disabled={savingDuty}
+                      onClick={() => setEditingDuty(null)}>
+                      {t("取消")}
+                    </button>
+                  </div>
+                ) : null}
                 {membership.extraSkills.length > 0 ? (
                   <div className="settings-row-meta">{t("额外技能")} · {membership.extraSkills.join("、")}</div>
                 ) : null}
               </div>
-              <span className="chip dim">{t(membership.role === "lead" ? "组长" : "成员")}</span>
+              <div className="settings-member-actions">
+                {!editing ? (
+                  <button
+                    className="ghost-button"
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => setEditingDuty({ membershipId: membership.id, duty: membership.duty })}
+                  >
+                    {t("改职责")}
+                  </button>
+                ) : null}
+                {membership.role !== "lead" && !editing ? (
+                  <button
+                    className="ghost-button"
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => void leaveGroup(membership)}
+                  >
+                    {t(leaving ? "移出中…" : "退出小组")}
+                  </button>
+                ) : null}
+                <span className="chip dim">{t(membership.role === "lead" ? "组长" : "成员")}</span>
+              </div>
             </div>
           );
         })}
@@ -568,7 +857,7 @@ function JoinAgentGroupModal({ agent, onClose, onCreate, onJoined }: {
   const [groupId, setGroupId] = useState("");
   const [saving, setSaving] = useState(false);
   const joined = new Set(bootstrap?.memberships.filter((entry) => entry.agentId === agent.id).map((entry) => entry.groupId));
-  const groups = (bootstrap?.groups ?? []).filter((group) => !joined.has(group.id));
+  const groups = (bootstrap?.groups ?? []).filter((group) => !group.archived && !joined.has(group.id));
   const selected = groups.find((group) => group.id === groupId);
   const close = () => { if (!saving) onClose(); };
 

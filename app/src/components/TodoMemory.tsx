@@ -4,6 +4,7 @@ import type { Memory, MemoryScope, Session, Todo, UpdateMemoryParams } from "../
 import { useApp } from "../state";
 import { useConversationDraft } from "../lib/conversation-drafts";
 import { t } from "../lib/i18n";
+import { agentNameForId, agentOptionLabel, groupNameForId, groupOptionLabel, latestSessionGroupSnapshot, sessionAgentState } from "../lib/entityLifecycle";
 import { MemoryCard, MemoryComposer, memoryScopeKey, type MemoryScopeOption } from "./MemoryEditor";
 
 type InheritedFilter = "all" | "agent" | "group" | "global";
@@ -36,10 +37,18 @@ export function TodoMemory({ todo, onOpenSession, onManageMemories }: {
     () => sortLatest(allMemories.filter((memory) => memory.scope === "todo" && memory.scopeId === todo.id)),
     [allMemories, todo.id],
   );
-  const group = bootstrap?.groups.find((entry) => entry.id === todo.groupId);
+  const allAgents = bootstrap?.agents ?? [];
+  const allGroups = bootstrap?.groups ?? [];
+  const group = allGroups.find((entry) => entry.id === todo.groupId);
+  const groupLabel = group
+    ? groupOptionLabel(group)
+    : groupNameForId(todo.groupId, allGroups, todo.groupId
+      ? latestSessionGroupSnapshot(todo.groupId, bootstrap?.sessions ?? []) : undefined);
   const groupMemories = useMemo(
-    () => (group ? sortLatest(allMemories.filter((memory) => memory.scope === "group" && memory.scopeId === group.id)) : []),
-    [allMemories, group],
+    () => (todo.groupId
+      ? sortLatest(allMemories.filter((memory) => memory.scope === "group" && memory.scopeId === todo.groupId))
+      : []),
+    [allMemories, todo.groupId],
   );
   const latestSession = (bootstrap?.sessions ?? [])
     .filter((session) => session.todoId === todo.id && session.status !== "archived")
@@ -54,11 +63,20 @@ export function TodoMemory({ todo, onOpenSession, onManageMemories }: {
     projectDefaultAgentId ??
     bootstrap?.settings.defaultAgentId;
   const agent = effectiveAgentId
-    ? bootstrap?.agents.find((entry) => entry.id === effectiveAgentId)
+    ? allAgents.find((entry) => entry.id === effectiveAgentId)
     : undefined;
+  const agentLabel = agent
+    ? agentOptionLabel(agent)
+    : effectiveAgentId
+      ? (latestSession?.agentId === effectiveAgentId
+        ? sessionAgentState(latestSession, allAgents).label
+        : agentNameForId(effectiveAgentId, allAgents))
+      : undefined;
   const agentMemories = useMemo(
-    () => (agent ? sortLatest(allMemories.filter((memory) => memory.scope === "agent" && memory.scopeId === agent.id)) : []),
-    [allMemories, agent],
+    () => (effectiveAgentId
+      ? sortLatest(allMemories.filter((memory) => memory.scope === "agent" && memory.scopeId === effectiveAgentId))
+      : []),
+    [allMemories, effectiveAgentId],
   );
   const globalMemories = useMemo(
     () => sortLatest(allMemories.filter((memory) => memory.scope === "global")),
@@ -75,7 +93,7 @@ export function TodoMemory({ todo, onOpenSession, onManageMemories }: {
         key: memoryScopeKey("agent", agent.id),
         scope: "agent",
         scopeId: agent.id,
-        label: t("Agent 个人 · {0}", agent.name),
+        label: t("Agent 个人 · {0}", agentLabel ?? agent.name),
       });
     }
     if (group) {
@@ -83,11 +101,11 @@ export function TodoMemory({ todo, onOpenSession, onManageMemories }: {
         key: memoryScopeKey("group", group.id),
         scope: "group",
         scopeId: group.id,
-        label: t("小组共享 · {0}", group.name),
+        label: t("小组共享 · {0}", groupLabel ?? group.name),
       });
     }
     return list;
-  }, [agent, group, todo.id]);
+  }, [agent, agentLabel, group, groupLabel, todo.id]);
 
   const activeTarget = scopeOptions.find((option) => option.key === targetScopeKey) ?? scopeOptions[0];
   const activeScope = activeTarget.scope;
@@ -105,14 +123,14 @@ export function TodoMemory({ todo, onOpenSession, onManageMemories }: {
 
   const inheritedEntries = useMemo(() => {
     const list: { memory: Memory; scopeBadge: string; inactiveBadge?: string }[] = [];
-    if (agent) {
+    if (agentMemories.length) {
       for (const memory of agentMemories) {
-        list.push({ memory, scopeBadge: t("Agent · {0}", agent.name) });
+        list.push({ memory, scopeBadge: t("Agent · {0}", agentLabel ?? t("已删除的 Agent")) });
       }
     }
-    if (group) {
+    if (groupMemories.length) {
       for (const memory of groupMemories) {
-        list.push({ memory, scopeBadge: t("小组 · {0}", group.name) });
+        list.push({ memory, scopeBadge: t("小组 · {0}", groupLabel ?? t("已删除的小组")) });
       }
     }
     for (const memory of globalMemories) {
@@ -123,7 +141,7 @@ export function TodoMemory({ todo, onOpenSession, onManageMemories }: {
       });
     }
     return list;
-  }, [agent, agentMemories, globalMemories, group, groupMemories, inheritsGlobal]);
+  }, [agent, agentLabel, agentMemories, globalMemories, group, groupLabel, groupMemories, inheritsGlobal]);
 
   const inheritedLayerTabs = useMemo(() => {
     const layers: { id: Exclude<InheritedFilter, "all">; label: string; count: number }[] = [];
@@ -260,8 +278,11 @@ export function TodoMemory({ todo, onOpenSession, onManageMemories }: {
       ? bootstrap?.sessions.find((entry) => entry.id === memory.sourceSessionId)
       : undefined;
     const sourceAgent = session
-      ? bootstrap?.agents.find((entry) => entry.id === session.agentId)
+      ? allAgents.find((entry) => entry.id === session.agentId)
       : undefined;
+    const sourceAgentName = session
+      ? sessionAgentState(session, allAgents).label
+      : sourceAgent ? agentOptionLabel(sourceAgent) : undefined;
     const mutable = todo.status !== "archived";
     const collapsible = Boolean(options?.collapsible);
     return (
@@ -271,6 +292,7 @@ export function TodoMemory({ todo, onOpenSession, onManageMemories }: {
         anchor={anchor}
         sourceSession={session}
         sourceAgent={sourceAgent}
+        sourceAgentName={sourceAgentName}
         scopeBadge={options?.scopeBadge}
         inactiveBadge={options?.inactiveBadge}
         scopeOptions={scopeOptions}

@@ -30,6 +30,7 @@ pub fn default_agent(
     let name = name.into();
     let timestamp = Utc::now();
     Agent {
+        archived: false,
         id: new_id(),
         avatar: name.chars().next().unwrap_or('助').to_string(),
         name,
@@ -58,6 +59,7 @@ pub fn default_agent(
 pub fn default_group(lead_agent_id: &str) -> Group {
     let timestamp = Utc::now();
     Group {
+        archived: false,
         id: new_id(),
         name: "默认组".to_string(),
         emoji: "⚡".to_string(),
@@ -103,7 +105,7 @@ pub async fn complete_onboarding(
     let mut settings = store.settings(home).await?;
     if store.count("agent").await? > 0 {
         if !settings.onboarded {
-            if let Some(agent) = store.list_agents().await?.first() {
+            if let Some(agent) = store.active_agents().await?.first() {
                 settings
                     .default_agent_id
                     .get_or_insert_with(|| agent.id.clone());
@@ -111,7 +113,7 @@ pub async fn complete_onboarding(
                     .router_agent_id
                     .get_or_insert_with(|| agent.id.clone());
             }
-            if let Some(group) = store.list_groups().await?.first() {
+            if let Some(group) = store.active_groups().await?.first() {
                 settings
                     .default_group_id
                     .get_or_insert_with(|| group.id.clone());
@@ -358,6 +360,13 @@ pub async fn create_todo_once(
         )
     };
     let mut todo = build_todo(params, default_group_id, default_agent_id)?;
+    for (kind, id) in [("agent", &todo.assignee_agent_id), ("group", &todo.group_id)] {
+        if let Some(id) = id {
+            let archived: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM entities WHERE kind=? AND id=? AND json_extract(data,'$.archived')=1)")
+                .bind(kind).bind(id).fetch_one(&mut *tx).await?;
+            ensure!(!archived, "已归档的 Agent 或小组不可分配新任务");
+        }
+    }
     todo.project_id = Some(project.id);
     if let Some(id) = reserved_id {
         todo.id = id;
@@ -933,6 +942,9 @@ async fn check_session_scope(
     scratch_reply: bool,
     allow_choice: bool,
 ) -> Result<Option<&'static str>> {
+    if store.get_agent(&session.agent_id).await?.is_some_and(|a| a.archived) {
+        return Ok(Some("会话 Agent 已归档，请先切换 Agent"));
+    }
     let owner = if let Some(work) = &session.assignment {
         if work.cancelled_at.is_some() {
             return Ok(Some("这份分工已取消，仅可查看记录"));
@@ -963,8 +975,8 @@ async fn check_session_scope(
         return Ok(Some("当前会话的任务授权已变更"));
     }
     if let Some(group_id) = &session.group_id {
-        let Some(group) = store.get_group(group_id).await? else {
-            return Ok(Some("会话小组已移除"));
+        let Some(group) = store.active_group(group_id).await? else {
+            return Ok(Some("会话小组已归档或移除"));
         };
         if alternate && session.membership_id.is_none() && group.lead_agent_id != *owner {
             return Ok(Some("会话成员授权已移除"));
@@ -2289,6 +2301,10 @@ mod tests {
     fn recovery_session(id: &str, todo_id: &str, status: SessionStatus) -> Session {
         let now = Utc::now();
         Session {
+            native_artifact_origins: None,
+            agent_name_snapshot: None,
+            agent_color_snapshot: None,
+            group_name_snapshot: None,
             id: id.to_string(),
             todo_id: Some(todo_id.to_string()),
             agent_id: "agent-1".to_string(),
@@ -3515,6 +3531,7 @@ mod tests {
     #[test]
     fn triage_prefers_keyword_group_and_marks_urgent() {
         let mut inference = Group {
+            archived: false,
             id: "g-inference".to_string(),
             name: "推理优化".to_string(),
             emoji: "⚡".to_string(),

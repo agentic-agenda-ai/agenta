@@ -195,7 +195,14 @@ pub(crate) async fn configure_target(
         .await
         .map_err(internal)?
         .ok_or_else(|| not_found("会话不存在"))?;
-    if initial.status == SessionStatus::Archived {
+    // This is the sole write allowed directly from archived history.
+    // A normal archive still requires the explicit restore operation.
+    let recover_owner = initial.status == SessionStatus::Archived
+        && params.agent_id.as_ref().is_some_and(|id|id != &initial.agent_id)
+        && state.store.active_agent(&initial.agent_id).await.map_err(internal)?.is_none();
+    if recover_owner {
+        crate::standalone_session::validate_restore(state, &initial).await?;
+    } else if initial.status == SessionStatus::Archived {
         return Err(conflict("会话已归档"));
     }
 
@@ -207,7 +214,7 @@ pub(crate) async fn configure_target(
     let target_agent_id = requested_agent_id.unwrap_or(initial.agent_id.as_str());
     let target_agent = state
         .store
-        .get_agent(target_agent_id)
+        .active_agent(target_agent_id)
         .await
         .map_err(internal)?
         .ok_or_else(|| not_found("Agent 不存在"))?;
@@ -221,7 +228,7 @@ pub(crate) async fn configure_target(
     if let Some(group_id) = initial.group_id.as_deref() {
         let group = state
             .store
-            .get_group(group_id)
+            .active_group(group_id)
             .await
             .map_err(internal)?
             .ok_or_else(|| not_found("会话所属小组不存在"))?;
@@ -242,7 +249,7 @@ pub(crate) async fn configure_target(
             if let Some(todo) = state.store.get_todo(todo_id).await.map_err(internal)? {
                 if todo.status.is_open() {
                     if let Some(group_id) = todo.group_id.as_deref() {
-                        if let Some(group) = state.store.get_group(group_id).await.map_err(internal)? {
+                        if let Some(group) = state.store.active_group(group_id).await.map_err(internal)? {
                             let ws_ok = initial
                                 .workspace_id
                                 .as_deref()
@@ -501,7 +508,13 @@ pub(crate) async fn configure_target(
             .map_err(internal)?
             .ok_or_else(|| not_found("会话不存在"))?;
         if session.status == SessionStatus::Archived {
-            return Err(conflict("会话已归档"));
+            if !recover_owner || !agent_changed
+                || state.store.active_agent(&session.agent_id).await.map_err(internal)?.is_some()
+            {
+                return Err(conflict("会话已归档"));
+            }
+            crate::standalone_session::validate_restore(state, &session).await?;
+            session.sidebar = None;
         }
         if session_busy(&session) {
             return Err(conflict("请先结束当前回合并处理待审批请求"));
@@ -512,7 +525,7 @@ pub(crate) async fn configure_target(
         {
             return Err(conflict("会话执行者已变更，请刷新后再试"));
         }
-        if agent_changed && state.store.get_agent(&target_agent.id).await.map_err(internal)?
+        if agent_changed && state.store.active_agent(&target_agent.id).await.map_err(internal)?
             .is_none_or(|agent| agent.updated_at != target_agent.updated_at)
         {
             return Err(conflict("Agent 配置已变更，请重新选择"));
@@ -527,6 +540,7 @@ pub(crate) async fn configure_target(
             .await
             .map_err(internal)?;
 
+        agenta_runtime::adapter::remember_artifact_origin(&mut session);
         let previous_agent_id = session.agent_id.clone();
         let previous_runtime = session.runtime;
         let previous_model = std::mem::replace(&mut session.model, target_model.clone());
@@ -535,6 +549,13 @@ pub(crate) async fn configure_target(
             session.group_id = attached_group_id;
         }
         if agent_changed {
+            session.agent_name_snapshot = Some(target_agent.name.clone());
+            session.agent_color_snapshot = Some(target_agent.color.clone());
+            if let Some(group_id) = &session.group_id {
+                let group = state.store.active_group(group_id).await.map_err(internal)?
+                    .ok_or_else(||conflict("会话所属小组已归档或删除"))?;
+                session.group_name_snapshot = Some(group.name);
+            }
             session.default_approval_reviewer = ApprovalReviewer::User;
         }
         session.codex_account_id = account_id.map(str::to_owned);

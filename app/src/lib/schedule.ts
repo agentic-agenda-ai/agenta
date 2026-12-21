@@ -114,6 +114,7 @@ export function routineScopeError(
   if (options?.project?.archived) return "定时任务的所属项目已归档";
   if (workspaceId && !workspace) return "定时任务的工作区已移除";
   if (groupId && !group) return "定时任务的小组已移除";
+  if (groupId && group?.archived) return "定时任务的小组已归档";
   const effectiveWorkspaceId = workspaceId || options?.project?.workspaceId || null;
   if (
     effectiveWorkspaceId
@@ -124,6 +125,7 @@ export function routineScopeError(
     return "小组没有此工作区的执行权限";
   }
   if (options?.agentId && !options.agent) return "定时任务的 Agent 已移除";
+  if (options?.agentId && options.agent?.archived) return "定时任务的 Agent 已归档";
   return null;
 }
 

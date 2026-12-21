@@ -122,7 +122,7 @@ async fn compose_delegation_followup(
         let work = member.assignment.as_ref().context("缺少成员分工")?;
         let agent = state
             .store
-            .get_agent(&member.agent_id)
+            .active_agent(&member.agent_id)
             .await?
             .map(|agent| agent.name)
             .unwrap_or_else(|| "已移除的成员".to_string());

@@ -141,9 +141,8 @@ pub(crate) async fn archive(
     Ok(session)
 }
 
-pub(crate) async fn restore(state: &AppState, id: &str) -> Result<Session, RpcError> {
-    let mut session = load(state, id).await?;
-    ensure_not_shared(&session)?;
+pub(crate) async fn validate_restore(state: &AppState, session: &Session) -> Result<(), RpcError> {
+    ensure_not_shared(session)?;
     if session.status != SessionStatus::Archived {
         return Err(conflict("只有已归档的会话可以恢复"));
     }
@@ -154,9 +153,15 @@ pub(crate) async fn restore(state: &AppState, id: &str) -> Result<Session, RpcEr
             }
         }
     }
-    if state.runtime_manager.is_running(id).await {
+    if state.runtime_manager.is_running(&session.id).await {
         return Err(conflict("请先停止会话"));
     }
+    Ok(())
+}
+
+pub(crate) async fn restore(state: &AppState, id: &str) -> Result<Session, RpcError> {
+    let mut session = load(state, id).await?;
+    validate_restore(state, &session).await?;
     conversation_history::validate_scope(&state.store, &session).await?;
     // Older archived sessions can retain in-flight state from their stopped
     // process. Keep the provider ID and pause the queue for explicit recovery.

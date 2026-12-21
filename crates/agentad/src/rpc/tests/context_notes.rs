@@ -45,6 +45,10 @@ async fn synced_session(
         .find(|m| m.group_id == group.id && m.agent_id == agent_id);
     let now = Utc::now();
     let session = Session {
+        native_artifact_origins: None,
+        agent_name_snapshot: None,
+        agent_color_snapshot: None,
+        group_name_snapshot: None,
         id: new_id(),
         todo_id: Some(todo.id.clone()),
         agent_id: agent_id.to_owned(),

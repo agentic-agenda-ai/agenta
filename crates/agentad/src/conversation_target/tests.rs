@@ -185,6 +185,10 @@ async fn cross_runtime_handoff_preserves_history_worktree_and_todo() {
     state.store.save_todo(&todo).await.unwrap();
     let now = Utc::now();
     let session = Session {
+        native_artifact_origins: None,
+        agent_name_snapshot: None,
+        agent_color_snapshot: None,
+        group_name_snapshot: None,
         id: new_id(),
         todo_id: Some(todo.id.clone()),
         agent_id: agent.id.clone(),
@@ -319,6 +323,10 @@ async fn switching_agent_mid_conversation_updates_membership_and_passes_scope_ch
 
     let now = Utc::now();
     let session = Session {
+        native_artifact_origins: None,
+        agent_name_snapshot: None,
+        agent_color_snapshot: None,
+        group_name_snapshot: None,
         id: new_id(),
         todo_id: None,
         agent_id: lead.id.clone(),
@@ -392,6 +400,10 @@ async fn same_runtime_codex_switch_keeps_native_id_and_resets_fast_for_non_fast_
     let agent = save_base_agent(&state, RuntimeKind::Codex, "gpt-6.2-sol", "Codex").await;
     let now = Utc::now();
     let session = Session {
+        native_artifact_origins: None,
+        agent_name_snapshot: None,
+        agent_color_snapshot: None,
+        group_name_snapshot: None,
         id: new_id(),
         todo_id: None,
         agent_id: agent.id.clone(),
@@ -488,6 +500,10 @@ async fn stopped_acp_switch_updates_model_effort_and_strips_stale_effort_options
         save_base_agent(&state, RuntimeKind::Antigravity, "gemini-4-neon", "AGY").await;
     let now = Utc::now();
     let session = Session {
+        native_artifact_origins: None,
+        agent_name_snapshot: None,
+        agent_color_snapshot: None,
+        group_name_snapshot: None,
         id: new_id(),
         todo_id: None,
         agent_id: agent.id.clone(),
@@ -582,6 +598,10 @@ async fn busy_session_rejects_runtime_or_agent_switch() {
 
     for status in [SessionStatus::Running, SessionStatus::WaitingApproval] {
         let session = Session {
+            native_artifact_origins: None,
+            agent_name_snapshot: None,
+            agent_color_snapshot: None,
+            group_name_snapshot: None,
             id: new_id(),
             todo_id: None,
             agent_id: agent.id.clone(),
@@ -684,6 +704,10 @@ async fn configure_target_preserves_agent_reasoning_effort_when_switching_agents
 
     let now = Utc::now();
     let session = Session {
+        native_artifact_origins: None,
+        agent_name_snapshot: None,
+        agent_color_snapshot: None,
+        group_name_snapshot: None,
         id: new_id(),
         todo_id: None,
         agent_id: lead.id.clone(),

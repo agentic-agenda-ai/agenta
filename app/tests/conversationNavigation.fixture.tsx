@@ -65,6 +65,7 @@ class SearchSocket {
     const { id, method, params } = JSON.parse(message);
     const respond = (payload: object) => this.onmessage?.({ data: JSON.stringify({ jsonrpc: "2.0", id, ...payload }) });
     if (method === "app.bootstrap") respond({ result: snapshot });
+    else if (method === "runtime.update.status") respond({ result: [] });
     else if (method === "session.search") {
       fixture.reads.push({
         query: params.query,

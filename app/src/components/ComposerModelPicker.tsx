@@ -20,6 +20,7 @@ import type { Agent, CodexAccount, RuntimeInfo, RuntimeKind } from "../protocol"
 import { runtimeCapabilities, supportsAccountIsolation, usesNativeTurnOptions } from "../lib/runtimeCapabilities";
 import { RUNTIME_ORDER } from "../lib/runtimeRegistry";
 import { cn } from "../lib/cn";
+import { activeAgents } from "../lib/entityLifecycle";
 import { reasoningName } from "./useCodexComposer";
 import { RuntimeIcon } from "./RuntimeIcon";
 import { Avatar } from "./ui";
@@ -765,6 +766,7 @@ export function ComposerAgentPicker({
   onClose: () => void;
 }) {
   const popover = useComposerPopover(anchor);
+  const selectableAgents = activeAgents(agents);
   useLayoutEffect(() => {
     popover.current?.focus({ preventScroll: true });
   }, [anchor, popover]);
@@ -791,7 +793,7 @@ export function ComposerAgentPicker({
         <span>{t("使用所选 Agent 的提示词、技能和默认模型与强度")}</span>
       </div>
       <div className="composer-agent-picker__list" role="listbox" aria-label={t("承担 Agent")}>
-        {agents.map((agent) => {
+        {selectableAgents.map((agent) => {
           const active = agent.id === activeAgentId;
           const accountId = active ? activeAccountId : agent.codexAccountId;
           const account = accounts?.find((entry) => entry.id === accountId);

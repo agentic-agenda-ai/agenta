@@ -1,0 +1,49 @@
+.session-agent-continuation {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin: 10px 20px 0;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+  font-size: 0.86rem;
+  box-sizing: border-box;
+  min-width: 0;
+}
+
+.session-agent-continuation-copy {
+  color: var(--text-soft);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.session-agent-continuation-select {
+  flex: 0 1 auto;
+  max-width: min(100%, 260px);
+  min-width: 0;
+}
+
+.session-agent-continuation .choice-select > button {
+  max-width: 100%;
+}
+
+.session-agent-continuation .choice-summary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 620px) {
+  .session-agent-continuation {
+    align-items: stretch;
+  }
+
+  .session-agent-continuation-select {
+    flex: 1 1 100%;
+    max-width: 100%;
+  }
+}

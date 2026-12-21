@@ -83,6 +83,7 @@ mod tests {
             mcp: None,
             session_id: "agenta-session".into(),
             agent: agenta_protocol::Agent {
+                archived: false,
                 id: "agent".into(),
                 name: "Agent".into(),
                 title: String::new(),

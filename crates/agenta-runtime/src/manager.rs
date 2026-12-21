@@ -1654,6 +1654,7 @@ mod tests {
         RuntimeContext {
             session_id: session_id.into(),
             agent: Agent {
+                archived: false,
                 id: "agent".into(),
                 name: "Agent".into(),
                 title: String::new(),
@@ -1875,6 +1876,7 @@ done
         let mut ctx = RuntimeContext {
             session_id: "s1".into(),
             agent: Agent {
+                archived: false,
                 id: "a1".into(),
                 avatar: "O".into(),
                 name: "Oncall bot".into(),

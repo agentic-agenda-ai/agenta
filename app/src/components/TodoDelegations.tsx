@@ -4,6 +4,7 @@ import { useApp } from "../state";
 import { compareSessionsByRecency } from "../lib/conversationRecovery";
 import { dateTime, followupLabel, relativeTime, sessionStatusLabel, todoStatusLabel, truncate } from "../lib/format";
 import { t } from "../lib/i18n";
+import { agentNameForId, agentOptionLabel, latestSessionAgentSnapshot, sessionAgentName, sessionAgentState } from "../lib/entityLifecycle";
 import { approvalLabel, executionLabel, shortIdentity } from "../lib/teamRuntime";
 import { assignmentLastActivityAt, isDelegation, recordedDelegation, teamAssignments, type DelegationProvenance, type WorkState } from "../lib/teamTasks";
 import { compareTodoRequests, isChiefReviewActive, todoSessionFollowups } from "../lib/todoLifecycle";
@@ -163,7 +164,7 @@ export function TodoDelegations({ todo, sessions, onOpenTodo, onOpenConversation
       const action = item.id === todo.id ? { label: t("查看对话"), onOpen: () => onOpenConversation(session) }
         : onOpenTodo ? { label: t("查看对话"), onOpen: () => onOpenTodo(item, session.id) } : undefined;
       const followupAt = followups.get(session.id);
-      const actor = session.agentId !== ownerId ? agentsById.get(session.agentId)?.name : undefined;
+      const actor = session.agentId !== ownerId ? sessionAgentState(session, agents).label : undefined;
       const { assignment } = session;
       if (assignment) {
         const { progress, note, cancelledAt, cancelReason, takenOverByLead } = assignment;
@@ -228,11 +229,14 @@ export function TodoDelegations({ todo, sessions, onOpenTodo, onOpenConversation
     const existing = agentNodes.get(agentId);
     if (existing) return existing;
     const agent = agentsById.get(agentId);
+    const snapshot = latestSessionAgentSnapshot(agentId, allSessions);
     const role = agentId === rootGroup?.leadAgentId ? t("组长")
       : agentId === rootOwnerId ? t("负责人")
       : rootMembers.has(agentId) ? t("成员") : undefined;
     const node: AgentNode = {
-      id: `agent:${agentId}`, name: agent?.name ?? `Agent · ${agentId}`, kind: "agent", role, color: agent?.color, tasks: [],
+      id: `agent:${agentId}`,
+      name: agent ? agentOptionLabel(agent) : agentNameForId(agentId, agents, snapshot.name) ?? `Agent · ${agentId}`,
+      kind: "agent", role, color: agent?.color ?? snapshot.color, tasks: [],
     };
     agentNodes.set(agentId, node);
     return node;
@@ -331,7 +335,7 @@ export function TodoDelegations({ todo, sessions, onOpenTodo, onOpenConversation
         <div className="collaboration-assignment-links">
           {assignments.map(({ session, activity, lastActivityAt }) => {
             if (!activity.action) return null;
-            const name = agentsById.get(session.agentId)?.name ?? `Agent · ${session.agentId}`;
+            const name = sessionAgentName(session, agents);
             const label = `${name} · ${session.assignment?.title}`;
             const execution = executionLabel(session, bootstrap.runtimes);
             const suffix = shortIdentity(session.id, assignments.map((entry) => entry.session.id));

@@ -1,5 +1,6 @@
 import { CalendarDays, Clock3, Flag, X } from "lucide-react";
 import { t } from "../lib/i18n";
+import { activeAgents, activeGroups, agentOptionLabel, groupOptionLabel } from "../lib/entityLifecycle";
 import type { Bootstrap, Todo } from "../protocol";
 import type { TodoSort } from "../lib/todoAgenda";
 import type { TodoFilters as Filters, TodoShortcut } from "../types";
@@ -37,11 +38,21 @@ export function TodoFilters({
   const statuses = candidates.some((todo) => todo.status === "archived")
     ? [...todoStages, "archived" as const] : todoStages;
   const projectNavigation = bootstrap?.projects !== undefined;
+  const groupOptions = activeGroups(bootstrap.groups);
+  const agentOptions = activeAgents(bootstrap.agents);
+  const selectedFilterAgentId = filters.groupId.startsWith("agent:") ? filters.groupId.slice(6) : undefined;
+  const selectedFilterAgent = selectedFilterAgentId
+    ? bootstrap.agents.find((agent) => agent.id === selectedFilterAgentId) : undefined;
+  const selectedFilterGroup = !selectedFilterAgentId
+    ? bootstrap.groups.find((group) => group.id === filters.groupId) : undefined;
+  const selectedFilterArchived = Boolean(filters.groupId) && (
+    selectedFilterAgentId ? !selectedFilterAgent || selectedFilterAgent.archived
+      : !selectedFilterGroup || selectedFilterGroup.archived);
   const showWorkspaceFilter = scope?.kind !== "workspace" && (bootstrap.workspaces.length > 0 || Boolean(filters.workspaceId));
   const showAssigneeFilter = scope?.kind !== "group" && scope?.kind !== "agent" &&
-    (bootstrap.groups.length > 0 || bootstrap.agents.length > 0);
-  const assigneeLabel = t(bootstrap.agents.length > 0 ? "执行者" : "小组");
-  const splitAssigneeSections = bootstrap.groups.length > 0 && bootstrap.agents.length > 0;
+    (groupOptions.length > 0 || agentOptions.length > 0 || Boolean(filters.groupId));
+  const assigneeLabel = t(agentOptions.length > 0 ? "执行者" : "小组");
+  const splitAssigneeSections = groupOptions.length > 0 && agentOptions.length > 0;
   const hasActiveFilters = Object.values(filters).some(Boolean);
 
   return (
@@ -86,16 +97,25 @@ export function TodoFilters({
           options={[
             {
               value: "",
-              label: bootstrap.agents.length > 0 ? t("全部执行者") : t("所有小组"),
+              label: agentOptions.length > 0 ? t("全部执行者") : t("所有小组"),
               icon: <AllItemsIcon />,
             },
-            ...bootstrap.groups.map((entry) => ({
+            ...(selectedFilterArchived
+              ? [{
+                  value: filters.groupId,
+                  label: selectedFilterAgentId
+                    ? (selectedFilterAgent ? agentOptionLabel(selectedFilterAgent) : t("当前 Agent 不可用"))
+                    : (selectedFilterGroup ? groupOptionLabel(selectedFilterGroup) : t("当前小组不可用")),
+                  disabled: true,
+                }]
+              : []),
+            ...groupOptions.map((entry) => ({
               value: entry.id,
               label: entry.name,
               icon: <GroupBadge emoji={entry.emoji} />,
               ...(splitAssigneeSections ? { section: t("小组") } : {}),
             })),
-            ...bootstrap.agents.map((agent) => ({
+            ...agentOptions.map((agent) => ({
               value: `agent:${agent.id}`,
               label: agent.name,
               icon: <AgentBadge name={agent.name} color={agent.color} />,

@@ -121,7 +121,7 @@ pub(crate) async fn list_group_member_details(
     group: &Group,
     memberships: &[Membership],
 ) -> Result<Vec<GroupMemberDetail>, RpcError> {
-    let agents = state.store.list_agents().await.map_err(internal)?;
+    let agents = state.store.active_agents().await.map_err(internal)?;
     Ok(memberships
         .iter()
         .filter(|m| m.group_id == group.id && m.agent_id != group.lead_agent_id)
@@ -154,7 +154,7 @@ pub(crate) async fn get_todo_context(
     let todo = require_todo(&scope)?;
     let mut group_member_details = None;
     let group = match scope.session.group_id.as_deref() {
-        Some(id) => state.store.get_group(id).await.map_err(internal)?,
+        Some(id) => state.store.active_group(id).await.map_err(internal)?,
         None => None,
     };
     let (group_name, group_rules, member_duty) = if let Some(group) = group {
@@ -583,7 +583,7 @@ pub(crate) async fn recall(state: &AppState, params: RecallParams) -> Result<Vec
     let scope = load_scope(state, &params.session_id).await?;
     let inherit_global = state
         .store
-        .get_agent(&scope.session.agent_id)
+        .active_agent(&scope.session.agent_id)
         .await
         .map_err(internal)?
         .is_none_or(|agent| agent.inherit_global_memory);
@@ -715,6 +715,7 @@ pub(crate) async fn create_todo(
 ) -> Result<Todo, RpcError> {
     let scope = load_scope(state, &params.session_id).await?;
     let parent = require_todo(&scope)?;
+    validate_handoff(state, &scope, false).await?;
     let title = params.title.trim();
     if title.is_empty() {
         return Err(invalid_params("Todo 标题不能为空"));
@@ -784,6 +785,7 @@ pub(crate) async fn register_artifact(
         validate_handoff(state, &scope, false).await?;
     } else {
         validate_open_session(&scope.session)?;
+        crate::conversation_history::validate_scope(&state.store, &scope.session).await?;
     }
     let path = params.path.trim();
     if path.is_empty() {
@@ -1204,7 +1206,7 @@ async fn require_lead(state: &AppState, scope: &SessionScope) -> Result<Group, R
     }
     let group = state
         .store
-        .get_group(&group_id)
+        .active_group(&group_id)
         .await
         .map_err(internal)?
         .ok_or_else(|| not_found("小组不存在"))?;
@@ -1230,11 +1232,11 @@ async fn resolve_member(state: &AppState, group: &Group, wanted: &str) -> Result
         .map(|m| m.agent_id)
         .collect();
     let member = if member_ids.contains(wanted) {
-        state.store.get_agent(wanted).await.map_err(internal)?
+        state.store.active_agent(wanted).await.map_err(internal)?
     } else {
         let mut matches = state
             .store
-            .list_agents()
+            .active_agents()
             .await
             .map_err(internal)?
             .into_iter()
@@ -1973,7 +1975,7 @@ pub(crate) async fn link_pull_request(
     state: &AppState,
     params: LinkPullRequestParams,
 ) -> Result<PullRequestLink, RpcError> {
-    let scope = load_scope(state, &params.session_id).await?;
+    let scope = handoff_scope(state, &params.session_id).await?;
     let mut todo = require_todo(&scope)?.clone();
     let (repo, number) = match params.url.as_deref().map(str::trim) {
         Some(url) if !url.is_empty() => crate::pr_watch::parse_pull_request_url(url)

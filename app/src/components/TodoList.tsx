@@ -146,7 +146,7 @@ export function TodoRow({
   layout?: "list" | "board" | "quadrant";
 }) {
   const title = summarizeTodoTitle(todo.title);
-  const { info, name, group, requestedAt, activityAt, teamProgress } = context(todo, step);
+  const { info, name, groupLabel, requestedAt, activityAt, teamProgress } = context(todo, step);
   const time = entry ? new Date(entry.at).toISOString() : undefined;
   const upcomingLabel = entry?.bucket === "planned" ? "计划开始"
     : entry?.bucket === "followup" ? "下次跟进" : "截止";
@@ -276,10 +276,10 @@ export function TodoRow({
             <span className="todo-item-stage"><TodoStageIcon status={todo.status} />{t(todoStatusLabel[todo.status])}</span>
           ) : null}
           {name ? (
-            <span className="todo-item-owner" data-tooltip={[group?.name, name].filter(Boolean).join(" · ")}>
+            <span className="todo-item-owner" data-tooltip={[groupLabel, name].filter(Boolean).join(" · ")}>
               {name}
             </span>
-          ) : group ? <span className="todo-item-group" data-tooltip={group.name} data-tooltip-overflow="">{group.name}</span> : null}
+          ) : groupLabel ? <span className="todo-item-group" data-tooltip={groupLabel} data-tooltip-overflow="">{groupLabel}</span> : null}
           {teamProgress ? <span className="todo-item-team">{teamProgress}</span> : null}
           <TodoTagChips tags={todo.tags} limit={layout === "list" ? 2 : 1} />
           {!needsMe && upcoming && time ? <span>{t(upcomingLabel)} {dateTime(time)}</span>

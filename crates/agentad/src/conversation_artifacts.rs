@@ -88,17 +88,14 @@ async fn open_document(
     let base_path = base_path.map(str::to_owned);
     tokio::task::spawn_blocking(move || {
         let workspace = workspace_root(&session);
-        let native = native_root(&home, &session);
+        let roots = native_artifact_roots(&home, &session);
         let requested = link_path(&path).ok_or(anyhow::Error::new(AssetError::NotFound))?;
-        let (_, _, file) = resolve_document_asset(
-            workspace.as_deref(),
-            native.as_deref(),
-            &requested,
-            base_path.as_deref(),
-            Some(source),
-            Some(source),
-        )
-        .map_err(anyhow::Error::new)?;
+        let (_, (_, _, file)) = native_document(
+            &roots, &requested, base_path.as_deref(), Some(source),
+            |native, requested, base| resolve_document_asset(
+                workspace.as_deref(), native, requested, base, Some(source), Some(source),
+            ),
+        ).map_err(anyhow::Error::new)?;
         let mime = mime_type(&file).ok_or(anyhow::Error::new(AssetError::Unsupported))?;
         let file = open_canonical_file(&file).ok_or(anyhow::Error::new(AssetError::NotFound))?;
         Ok((file, mime))
@@ -157,8 +154,57 @@ fn workspace_root(session: &Session) -> Option<PathBuf> {
     root.is_dir().then_some(root)
 }
 
-fn native_root(home: &Path, session: &Session) -> Option<PathBuf> {
-    agenta_runtime::adapter::native_artifact_root(home, session)
+use agenta_runtime::adapter::native_artifact_roots;
+
+// Keep original links unchanged, and distinguish newer providers' files
+// without putting absolute paths or provider credentials on the wire.
+fn native_path(slot: usize, path: &str) -> String {
+    if slot == 0 { path.to_owned() } else { format!("@origin-{slot}/{path}") }
+}
+
+fn native_locator(path: &str) -> (usize, &str) {
+    if let Some((slot, relative)) = path.strip_prefix("@origin-").and_then(|s| s.split_once('/')) {
+        if let Ok(slot) = slot.parse::<usize>() {
+            return (slot, relative);
+        }
+    }
+    (0, path)
+}
+
+fn native_document<T>(
+    roots: &[Option<PathBuf>],
+    path: &Path,
+    base: Option<&str>,
+    source: Option<ArtifactSource>,
+    resolve: impl Fn(Option<&Path>, &Path, Option<&str>) -> Result<T, AssetError>,
+) -> Result<(usize, T), AssetError> {
+    if path.is_absolute() {
+        let mut error = AssetError::NotFound;
+        for (slot, root) in roots.iter().enumerate() {
+            match resolve(root.as_deref(), path, base) {
+                Ok(file) => return Ok((slot, file)),
+                Err(AssetError::NotFound) => {}
+                Err(other) => error = other,
+            }
+        }
+        if !roots.is_empty() { return Err(error); }
+    }
+    let (slot, request, base) = if source == Some(ArtifactSource::Antigravity) {
+        if let Some(base) = base.filter(|value| !value.is_empty()) {
+            let (slot, base) = native_locator(base);
+            (slot, path, Some(base))
+        } else {
+            let (slot, path) = native_locator(path.to_str().ok_or(AssetError::NotFound)?);
+            (slot, Path::new(path), None)
+        }
+    } else {
+        (0, path, base)
+    };
+    let root = roots.get(slot).and_then(Option::as_deref);
+    if root.is_none() && slot != 0 {
+        return Err(AssetError::NotFound);
+    }
+    resolve(root, request, base).map(|file| (slot, file))
 }
 
 fn artifact_file(
@@ -168,17 +214,12 @@ fn artifact_file(
     path: &str,
 ) -> Option<PathBuf> {
     let workspace = workspace_root(session);
-    let native = native_root(home, session);
+    let roots = native_artifact_roots(home, session);
     let requested = link_path(path)?;
-    let (resolved_source, _root, file) = resolve_document_asset(
-        workspace.as_deref(),
-        native.as_deref(),
-        &requested,
-        None,
-        None,
-        Some(source),
-    )
-    .ok()?;
+    let (_, (resolved_source, _, file)) = native_document(
+        &roots, &requested, None, Some(source),
+        |native, path, _| resolve_document_asset(workspace.as_deref(), native, path, None, None, Some(source)),
+    ).ok()?;
     (resolved_source == source).then_some(file)
 }
 

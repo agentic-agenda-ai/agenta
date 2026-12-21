@@ -3753,6 +3753,7 @@ mod composer_tests {
             mcp: None,
             session_id: "session".into(),
             agent: Agent {
+                archived: false,
                 id: "agent".into(),
                 name: "Agent".into(),
                 title: String::new(),

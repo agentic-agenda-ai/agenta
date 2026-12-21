@@ -1,16 +1,26 @@
 import { t } from "../lib/i18n";
-import { Fragment, useState } from "react";
-import type { Agent, CreateGroupParams, Group, GroupMemberInput, GroupPermissions, Membership, UpdateGroupParams, UpdateMembershipParams } from "../protocol";
+import { Fragment, useEffect, useId, useState, type ReactNode } from "react";
+import {
+  ArchiveIcon,
+  ArchiveRestoreIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+  CopyIcon,
+  PencilIcon,
+  Trash2Icon,
+} from "lucide-react";
+import type { Agent, Bootstrap, CreateGroupParams, Group, GroupMemberInput, GroupPermissions, Membership, Session, UpdateGroupParams, UpdateMembershipParams } from "../protocol";
 import { useApp } from "../state";
 import { groupIsWorkspaceRestricted, runtimeLabel } from "../lib/format";
 import { useAddWorkspace } from "../lib/useAddWorkspace";
 import { AddAgentIcon, AddDirectoryIcon, AgentBadge, WorkspaceBadge } from "./choiceIcons";
 import { AgentFormModal } from "./AgentsView";
 import { ChoiceSelect, ToggleSwitch } from "./ChoiceControls";
+import { EntityRemovalModal, type RemovalIntent } from "./EntityRemovalModal";
 import { MultiChoicePicker } from "./MultiChoicePicker";
 import { SkillPicker } from "./SkillPicker";
 import { groupContextPreview, groupPermissionSummary } from "../lib/groupContext";
-import { SettingsDisclosure, SettingsEntityPanel, SettingsPage } from "./SettingsPage";
+import { SettingsDisclosure, SettingsPage } from "./SettingsPage";
 import { Avatar, EmptyState, Modal } from "./ui";
 
 const DUTY_HINT = "10~20 字路由标签，如：主力编码与定向单测 / 只读对抗审查与排版 QA";
@@ -49,25 +59,57 @@ const GROUP_TEMPLATES: ReadonlyArray<{
   },
 ];
 
-export function GroupsView() {
+export function GroupsView({ initialGroupId, onOpenRemovalSession }: {
+  initialGroupId?: string;
+  onOpenRemovalSession?: (session: Session) => void;
+} = {}) {
   const { bootstrap, rpc, refresh, toast } = useApp();
-  const groups = bootstrap?.groups ?? [];
-  const [selectedId, setSelectedId] = useState<string | null>(groups[0]?.id ?? null);
+  const allGroups = bootstrap?.groups ?? [];
+  const activeGroups = allGroups.filter((group) => !group.archived);
+  const archivedGroups = allGroups.filter((group) => group.archived);
+  const [selectedId, setSelectedId] = useState<string | null>(
+    initialGroupId ?? activeGroups[0]?.id ?? archivedGroups[0]?.id ?? null,
+  );
+  useEffect(() => {
+    if (initialGroupId) setSelectedId(initialGroupId);
+  }, [initialGroupId]);
   const [creating, setCreating] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
-  const selected = groups.find((group) => group.id === selectedId) ?? groups[0];
-  const editingGroup = groups.find((group) => group.id === editingId);
+  const [removal, setRemoval] = useState<{ intent: RemovalIntent; group: Group } | null>(null);
+  const [cloning, setCloning] = useState(false);
+  const [restoring, setRestoring] = useState(false);
+  const selected = allGroups.find((group) => group.id === selectedId)
+    ?? activeGroups[0] ?? archivedGroups[0];
+  const editingGroup = allGroups.find((group) => group.id === editingId);
   const memberships = bootstrap?.memberships ?? [];
 
-  async function deleteGroup(group: Group) {
-    if (!window.confirm(t("删除小组「{0}」？已归档会话会保留，但不再属于这个小组。", group.name))) return;
+  async function cloneGroup(group: Group) {
+    if (cloning) return;
+    setCloning(true);
     try {
-      await rpc("group.delete", { groupId: group.id });
+      const cloned = await rpc<Group>("group.clone", { groupId: group.id });
       await refresh();
-      setSelectedId((id) => id === group.id ? null : id);
-      toast(t("小组已删除"), "success");
+      setSelectedId(cloned.id);
+      toast(t("已复制小组「{0}」", cloned.name), "success");
     } catch {
       // The RPC surfaces the error.
+    } finally {
+      setCloning(false);
+    }
+  }
+
+  async function restoreGroup(group: Group) {
+    if (restoring) return;
+    setRestoring(true);
+    try {
+      await rpc<Bootstrap>("group.setArchived", { groupId: group.id, archived: false });
+      await refresh();
+      setSelectedId(group.id);
+      toast(t("已恢复小组「{0}」", group.name), "success");
+    } catch {
+      // The RPC surfaces the error.
+    } finally {
+      setRestoring(false);
     }
   }
 
@@ -84,26 +126,48 @@ export function GroupsView() {
         }
       >
         {selected ? (
-          <SettingsEntityPanel
-            listLabel={t("小组列表")}
-            items={groups.map((group) => {
-              const count = memberships.filter((membership) => membership.groupId === group.id).length;
-              return {
-                id: group.id,
-                name: group.name,
-                subtitle: count === 1 ? t("1 位成员") : t("{0} 位成员", count),
-                icon: group.emoji,
-              };
-            })}
-            selectedId={selected.id}
+          <GroupLibraryPanel
+            activeGroups={activeGroups}
+            archivedGroups={archivedGroups}
+            selected={selected}
+            memberships={memberships}
             onSelect={setSelectedId}
             title={selected.name}
             subtitle={selected.description}
-            action={<button className="ghost-button" type="button" onClick={() => setEditingId(selected.id)}>{t("编辑")}</button>}
-            footer={<button className="settings-entity-delete" type="button" onClick={() => void deleteGroup(selected)}>{t("删除小组")}</button>}
+            action={(
+              <div className="settings-entity-actions">
+                <button className="ghost-button" type="button"
+                  disabled={Boolean(selected.archived) || cloning} onClick={() => void cloneGroup(selected)}>
+                  <CopyIcon size={14} aria-hidden="true" />{t(cloning ? "复制中…" : "复制")}
+                </button>
+                <button className="ghost-button" type="button"
+                  disabled={Boolean(selected.archived)} onClick={() => setEditingId(selected.id)}>
+                  <PencilIcon size={14} aria-hidden="true" />{t("编辑")}
+                </button>
+              </div>
+            )}
+            footer={(
+              <>
+                {selected.archived ? (
+                  <button className="ghost-button" type="button" disabled={restoring}
+                    onClick={() => void restoreGroup(selected)}>
+                    <ArchiveRestoreIcon size={14} aria-hidden="true" />{t(restoring ? "恢复中…" : "恢复小组")}
+                  </button>
+                ) : (
+                  <button className="ghost-button" type="button"
+                    onClick={() => setRemoval({ intent: "archive", group: selected })}>
+                    <ArchiveIcon size={14} aria-hidden="true" />{t("归档小组")}
+                  </button>
+                )}
+                <button className="settings-entity-delete" type="button"
+                  onClick={() => setRemoval({ intent: "delete", group: selected })}>
+                  <Trash2Icon size={13} aria-hidden="true" />{t("删除小组")}
+                </button>
+              </>
+            )}
           >
             <GroupDetails group={selected} />
-          </SettingsEntityPanel>
+          </GroupLibraryPanel>
         ) : (
           <div className="settings-panel"><EmptyState icon="team" title={t("还没有小组")} /></div>
         )}
@@ -125,7 +189,117 @@ export function GroupsView() {
           }}
         />
       ) : null}
+      {removal ? (
+        <EntityRemovalModal
+          key={`${removal.group.id}:${removal.intent}`}
+          target={{ kind: "group", group: removal.group }}
+          intent={removal.intent}
+          onClose={() => setRemoval(null)}
+          onOpenSession={onOpenRemovalSession}
+          onCompleted={({ action, id }) => {
+            if (action !== "deleted") {
+              setSelectedId(id);
+              return;
+            }
+            const index = activeGroups.findIndex((group) => group.id === id);
+            const remaining = activeGroups.filter((group) => group.id !== id);
+            const next = remaining[Math.min(Math.max(index, 0), Math.max(remaining.length - 1, 0))]
+              ?? archivedGroups.find((group) => group.id !== id);
+            setSelectedId(next?.id ?? null);
+          }}
+        />
+      ) : null}
     </>
+  );
+}
+
+function GroupLibraryPanel({
+  activeGroups, archivedGroups, selected, memberships, onSelect, title, subtitle, action, footer, children,
+}: {
+  activeGroups: Group[];
+  archivedGroups: Group[];
+  selected: Group;
+  memberships: Membership[];
+  onSelect: (id: string) => void;
+  title: string;
+  subtitle?: string;
+  action?: ReactNode;
+  footer?: ReactNode;
+  children: ReactNode;
+}) {
+  const detailId = useId();
+  const titleId = `${detailId}-title`;
+  const [archivedOpen, setArchivedOpen] = useState(false);
+
+  useEffect(() => {
+    if (selected.archived) setArchivedOpen(true);
+  }, [selected.archived, selected.id]);
+
+  function renderRow(group: Group, archived: boolean) {
+    const count = memberships.filter((membership) => membership.groupId === group.id).length;
+    const countLabel = count === 1 ? t("1 位成员") : t("{0} 位成员", count);
+    return (
+      <button
+        className="settings-entity-row"
+        data-group-id={group.id}
+        data-has-badge={archived ? "" : undefined}
+        type="button"
+        aria-pressed={group.id === selected.id}
+        aria-controls={detailId}
+        onClick={() => onSelect(group.id)}
+      >
+        <span className="settings-entity-icon" aria-hidden="true">{group.emoji}</span>
+        <span className="settings-entity-label">
+          <strong data-tooltip={group.name} data-tooltip-overflow="">{group.name}</strong>
+          <span className="settings-row-meta" data-tooltip={countLabel} data-tooltip-overflow="">{countLabel}</span>
+        </span>
+        {archived ? <span className="settings-entity-badge"><span className="chip dim">{t("已归档")}</span></span> : null}
+      </button>
+    );
+  }
+
+  return (
+    <div className="settings-panel settings-entity-panel">
+      <ul className="settings-entity-list" aria-label={t("小组列表")}>
+        {activeGroups.map((group) => <li key={group.id}>{renderRow(group, false)}</li>)}
+        {archivedGroups.length > 0 ? (
+          <li className="settings-entity-archived">
+            <button
+              type="button"
+              className="settings-entity-archived-toggle"
+              aria-expanded={archivedOpen}
+              onClick={() => setArchivedOpen((open) => !open)}
+            >
+              {archivedOpen
+                ? <ChevronDownIcon size={13} aria-hidden="true" />
+                : <ChevronRightIcon size={13} aria-hidden="true" />}
+              <span>{t("已归档小组（{0}）", archivedGroups.length)}</span>
+            </button>
+            {archivedOpen ? (
+              <ul className="settings-entity-archived-list" aria-label={t("已归档小组")}>
+                {archivedGroups.map((group) => <li key={group.id}>{renderRow(group, true)}</li>)}
+              </ul>
+            ) : null}
+          </li>
+        ) : null}
+      </ul>
+      <article className="settings-entity-detail" id={detailId} key={selected.id} aria-labelledby={titleId}>
+        <header className="settings-entity-heading">
+          <div>
+            <h2 id={titleId}>
+              {title}
+              {selected.archived ? <span className="chip dim entity-archived-chip">{t("已归档")}</span> : null}
+            </h2>
+            {subtitle ? <p className="settings-row-meta">{subtitle}</p> : null}
+          </div>
+          {action}
+        </header>
+        <div className="settings-entity-body">
+          {children}
+          {footer ? <footer className="settings-entity-footer">{footer}</footer> : null}
+        </div>
+      </article>
+    </div>
   );
 }
 
@@ -133,10 +307,16 @@ function GroupDetails({ group }: { group: Group }) {
   const { bootstrap, rpc, refresh, toast } = useApp();
   const [editingDuty, setEditingDuty] = useState<{ membershipId: string; duty: string } | null>(null);
   const [savingDuty, setSavingDuty] = useState(false);
+  const [addingMember, setAddingMember] = useState(false);
+  const [memberAction, setMemberAction] = useState<string | null>(null);
   const memberships = (bootstrap?.memberships ?? []).filter((membership) => membership.groupId === group.id);
   const leadMembership = memberships.find((membership) => membership.agentId === group.leadAgentId);
   const lead = bootstrap?.agents.find((agent) => agent.id === group.leadAgentId);
   const restrictedWorkspaces = groupIsWorkspaceRestricted(group);
+  const availableAgents = (bootstrap?.agents ?? []).filter((agent) =>
+    !agent.archived && agent.id !== group.leadAgentId && !memberships.some((membership) => membership.agentId === agent.id));
+  const memberBusy = addingMember || memberAction !== null || savingDuty;
+  const memberDisabled = Boolean(group.archived) || memberBusy;
 
   async function saveDuty(membership: Membership) {
     if (!editingDuty || editingDuty.membershipId !== membership.id || savingDuty) return;
@@ -156,94 +336,179 @@ function GroupDetails({ group }: { group: Group }) {
     }
   }
 
+  async function addMember(agentId: string) {
+    if (!agentId || memberBusy || group.archived) return;
+    setAddingMember(true);
+    try {
+      await rpc("group.addMember", { groupId: group.id, agentId });
+      await refresh();
+      toast(t("已添加成员"), "success");
+    } catch {
+      // handled by rpc
+    } finally {
+      setAddingMember(false);
+    }
+  }
+
+  async function setLead(membership: Membership) {
+    if (memberBusy || group.archived) return;
+    setMemberAction(`lead:${membership.id}`);
+    try {
+      await rpc<Group>("group.setLead", { groupId: group.id, agentId: membership.agentId });
+      await refresh();
+      toast(t("已设为组长"), "success");
+    } catch {
+      // handled by rpc
+    } finally {
+      setMemberAction(null);
+    }
+  }
+
+  async function removeMember(membership: Membership) {
+    if (memberBusy || group.archived) return;
+    setMemberAction(`remove:${membership.id}`);
+    try {
+      await rpc<Group>("group.removeMember", { groupId: group.id, agentId: membership.agentId });
+      if (editingDuty?.membershipId === membership.id) setEditingDuty(null);
+      await refresh();
+      toast(t("已移出小组"), "success");
+    } catch {
+      // handled by rpc
+    } finally {
+      setMemberAction(null);
+    }
+  }
+
+  function renderDutyEditor(membership: Membership) {
+    if (editingDuty?.membershipId !== membership.id) return null;
+    return (
+      <div className="member-duty-edit">
+        <input
+          className="text-input"
+          aria-label={t("{0} 的职责", bootstrap?.agents.find((entry) => entry.id === membership.agentId)?.name ?? membership.agentId)}
+          value={editingDuty.duty}
+          onChange={(event) => setEditingDuty({ membershipId: membership.id, duty: event.target.value })}
+          placeholder={t(DUTY_HINT)}
+        />
+        <button className="primary-button" type="button" disabled={savingDuty} onClick={() => void saveDuty(membership)}>
+          {t(savingDuty ? "保存中…" : "保存")}
+        </button>
+        <button className="ghost-button" type="button" disabled={savingDuty} onClick={() => setEditingDuty(null)}>
+          {t("取消")}
+        </button>
+      </div>
+    );
+  }
+
   return (
     <>
+      {group.archived ? (
+        <div className="entity-archived-note" role="status">
+          <ArchiveIcon size={14} aria-hidden="true" />
+          <span>{t("这个小组已归档。恢复后可继续用于新建 Todo、会话和派工。")}</span>
+        </div>
+      ) : null}
       <section className="settings-entity-block">
-        <h3>{t("成员")}</h3>
+        <div className="settings-block-heading">
+          <h3>{t("成员")}</h3>
+          <ChoiceSelect
+            className="member-add-select"
+            aria-label={t("添加成员")}
+            value=""
+            disabled={memberDisabled || availableAgents.length === 0}
+            options={[
+              { value: "", label: t("+ 添加成员"), icon: <AddAgentIcon /> },
+              ...availableAgents.map((agent) => ({
+                value: agent.id,
+                label: agent.name,
+                description: [agent.title, runtimeLabel[agent.runtime]].filter(Boolean).join(" · "),
+                icon: <AgentBadge name={agent.name} color={agent.color} />,
+              })),
+            ]}
+            onChange={(agentId) => { if (agentId) void addMember(agentId); }}
+          />
+        </div>
         {lead ? (
-          <div className="settings-member">
+          <div className="settings-member" data-agent-id={lead.id} data-membership-id={leadMembership?.id}>
             <Avatar name={lead.name} color={lead.color} />
             <div className="settings-member-copy">
               <strong>{lead.name}</strong>
               <div className="settings-row-meta">
                 {leadMembership?.duty?.trim() || t("未配置组内职责")}
               </div>
-              {leadMembership && editingDuty?.membershipId === leadMembership.id ? (
-                <div className="member-duty-edit">
-                  <input
-                    className="text-input"
-                    value={editingDuty.duty}
-                    onChange={(event) => setEditingDuty({ membershipId: leadMembership.id, duty: event.target.value })}
-                    placeholder={t(DUTY_HINT)}
-                  />
-                  <button className="primary-button" type="button" disabled={savingDuty} onClick={() => void saveDuty(leadMembership)}>
-                    {t(savingDuty ? "保存中…" : "保存")}
-                  </button>
-                  <button className="ghost-button" type="button" disabled={savingDuty} onClick={() => setEditingDuty(null)}>
-                    {t("取消")}
-                  </button>
-                </div>
-              ) : null}
+              {leadMembership ? renderDutyEditor(leadMembership) : null}
               {leadMembership?.extraSkills.length ? (
                 <div className="skill-summary">
                   {leadMembership.extraSkills.map((skill) => <span className="chip purple" key={skill}>{skill}</span>)}
                 </div>
               ) : null}
             </div>
-            {leadMembership && editingDuty?.membershipId !== leadMembership.id ? (
-              <button
-                className="ghost-button"
-                type="button"
-                onClick={() => setEditingDuty({ membershipId: leadMembership.id, duty: leadMembership.duty })}
-              >
-                {t("改职责")}
-              </button>
-            ) : null}
-            <span className="chip dim">{t("组长")}</span>
+            <div className="settings-member-actions">
+              {leadMembership && editingDuty?.membershipId !== leadMembership.id ? (
+                <button
+                  className="ghost-button"
+                  type="button"
+                  disabled={memberDisabled}
+                  onClick={() => setEditingDuty({ membershipId: leadMembership.id, duty: leadMembership.duty })}
+                >
+                  {t("改职责")}
+                </button>
+              ) : null}
+              <span className="chip dim">{t("组长")}</span>
+            </div>
           </div>
         ) : (
           <div className="settings-row-meta">{t("没有组长。")}</div>
         )}
         {memberships.filter((membership) => membership.agentId !== lead?.id).map((membership) => {
           const agent = bootstrap?.agents.find((entry) => entry.id === membership.agentId);
+          const editing = editingDuty?.membershipId === membership.id;
+          const action = memberAction === `lead:${membership.id}` ? "lead"
+            : memberAction === `remove:${membership.id}` ? "remove" : null;
           return (
-            <div className="settings-member" key={membership.id}>
+            <div className="settings-member" key={membership.id} data-agent-id={membership.agentId} data-membership-id={membership.id}>
               <Avatar name={agent?.name ?? "?"} color={agent?.color} />
               <div className="settings-member-copy">
                 <strong>{agent?.name ?? membership.agentId}</strong>
                 <div className="settings-row-meta">{membership.duty?.trim() || t("未配置组内职责（组长仅按名称与模型派工）")}</div>
-                {editingDuty?.membershipId === membership.id ? (
-                  <div className="member-duty-edit">
-                    <input
-                      className="text-input"
-                      value={editingDuty.duty}
-                      onChange={(event) => setEditingDuty({ membershipId: membership.id, duty: event.target.value })}
-                      placeholder={t(DUTY_HINT)}
-                    />
-                    <button className="primary-button" type="button" disabled={savingDuty} onClick={() => void saveDuty(membership)}>
-                      {t(savingDuty ? "保存中…" : "保存")}
-                    </button>
-                    <button className="ghost-button" type="button" disabled={savingDuty} onClick={() => setEditingDuty(null)}>
-                      {t("取消")}
-                    </button>
-                  </div>
-                ) : null}
+                {renderDutyEditor(membership)}
                 {membership.extraSkills.length > 0 ? (
                   <div className="skill-summary">
                     {membership.extraSkills.map((skill) => <span className="chip purple" key={skill}>{skill}</span>)}
                   </div>
                 ) : null}
               </div>
-              {editingDuty?.membershipId !== membership.id ? (
-                <button
-                  className="ghost-button"
-                  type="button"
-                  onClick={() => setEditingDuty({ membershipId: membership.id, duty: membership.duty })}
-                >
-                  {t("改职责")}
-                </button>
-              ) : null}
-              <span className="chip dim">{t(membership.role === "lead" ? "组长" : "成员")}</span>
+              <div className="settings-member-actions">
+                {!editing ? (
+                  <>
+                    <button
+                      className="ghost-button"
+                      type="button"
+                      disabled={memberDisabled}
+                      onClick={() => setEditingDuty({ membershipId: membership.id, duty: membership.duty })}
+                    >
+                      {t("改职责")}
+                    </button>
+                    <button
+                      className="ghost-button"
+                      type="button"
+                      disabled={memberDisabled}
+                      onClick={() => void setLead(membership)}
+                    >
+                      {t(action === "lead" ? "处理中…" : "设为组长")}
+                    </button>
+                    <button
+                      className="ghost-button"
+                      type="button"
+                      disabled={memberDisabled}
+                      onClick={() => void removeMember(membership)}
+                    >
+                      {t(action === "remove" ? "处理中…" : "移出")}
+                    </button>
+                  </>
+                ) : null}
+                <span className="chip dim">{t(membership.role === "lead" ? "组长" : "成员")}</span>
+              </div>
             </div>
           );
         })}

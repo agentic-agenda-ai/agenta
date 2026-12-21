@@ -4,6 +4,7 @@ import { useApp } from "../state";
 import { copyTextWithFeedback } from "../lib/clipboard";
 import { dateTime, formatNeedsMeReason, todoStatusLabel } from "../lib/format";
 import { t } from "../lib/i18n";
+import { activeAgents, activeGroups, agentOptionLabel, groupOptionLabel } from "../lib/entityLifecycle";
 import { projectName } from "../lib/personalProjects";
 import { cadenceLabel, routinePhase, routineScopeError, weeklyReviewRoutineTemplate, type RoutinePreset } from "../lib/schedule";
 import { matchesTodoFollowupTarget } from "../lib/todoLifecycle";
@@ -54,21 +55,23 @@ function describeRoutine(
   const projectLabel = routine.projectId
     ? project ? projectName(project, t("个人待办")) : t("当前不可用")
     : t("默认（个人待办）");
-  const projectAgent = agents.find((entry) => entry.id === project?.defaultAgentId);
-  const projectGroup = groups.find((entry) => entry.id === project?.defaultGroupId);
-  const workspaceGroup = groups.find((entry) => entry.id === effectiveWorkspace?.defaultGroupId);
-  const globalGroup = groups.find((entry) => entry.id === settings?.defaultGroupId);
-  const globalAgent = agents.find((entry) => entry.id === settings?.defaultAgentId);
-  const executorLabel = routine.agentId && !agent ? t("当前 Agent 不可用")
-    : routine.groupId && !group ? t("当前小组不可用")
-      : agent ? t("单个 Agent · {0}", agent.name)
-        : group ? t("小组 · {0}", group.name)
-          : projectAgent ? t("跟随项目默认（{0}）", projectAgent.name)
-            : projectGroup ? t("跟随项目默认（{0}）", projectGroup.name)
-              : workspaceGroup ? t("跟随执行目录默认（{0}）", workspaceGroup.name)
-                : globalGroup ? t("跟随全局默认（{0}）", globalGroup.name)
-                  : globalAgent ? t("跟随全局默认（{0}）", globalAgent.name)
-                    : t("未指定");
+  const activeAgentList = activeAgents(agents);
+  const activeGroupList = activeGroups(groups);
+  const projectAgent = activeAgentList.find((entry) => entry.id === project?.defaultAgentId);
+  const projectGroup = activeGroupList.find((entry) => entry.id === project?.defaultGroupId);
+  const workspaceGroup = activeGroupList.find((entry) => entry.id === effectiveWorkspace?.defaultGroupId);
+  const globalGroup = activeGroupList.find((entry) => entry.id === settings?.defaultGroupId);
+  const globalAgent = activeAgentList.find((entry) => entry.id === settings?.defaultAgentId);
+  const executorLabel = routine.agentId
+    ? (agent ? t("单个 Agent · {0}", agentOptionLabel(agent)) : t("当前 Agent 不可用"))
+    : routine.groupId
+      ? (group ? t("小组 · {0}", groupOptionLabel(group)) : t("当前小组不可用"))
+      : projectAgent ? t("跟随项目默认（{0}）", projectAgent.name)
+        : projectGroup ? t("跟随项目默认（{0}）", projectGroup.name)
+          : workspaceGroup ? t("跟随执行目录默认（{0}）", workspaceGroup.name)
+            : globalGroup ? t("跟随全局默认（{0}）", globalGroup.name)
+              : globalAgent ? t("跟随全局默认（{0}）", globalAgent.name)
+                : t("未指定");
   const directoryLabel = routine.workspaceId && !workspace ? t("当前不可用")
     : workspace ? workspace.name
       : project?.workspaceId ? t("跟随项目目录（{0}）", projectWorkspace?.name ?? t("当前不可用"))

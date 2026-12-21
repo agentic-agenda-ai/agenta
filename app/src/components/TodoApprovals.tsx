@@ -9,6 +9,7 @@ import { artifactFileName } from "../lib/conversation-artifacts";
 import { useConversationDraft } from "../lib/conversation-drafts";
 import { dateTime } from "../lib/format";
 import { t } from "../lib/i18n";
+import { sessionAgentName } from "../lib/entityLifecycle";
 import { isAssignmentClosed } from "../lib/teamTasks";
 import { executionLabel } from "../lib/teamRuntime";
 import { compareTodoRequests, isChiefReviewActive } from "../lib/todoLifecycle";
@@ -133,7 +134,7 @@ function ReviewDetails({ action, session, sessions, currentCriteria, onOpenLink,
     const work = s.assignment;
     if (s.todoId !== action.todoId || work?.sourceSessionId !== action.sessionId || !work.acceptedAt ||
         (action.status !== "pending" && Date.parse(work.acceptedAt) > Date.parse(action.createdAt))) return [];
-    return [{ sessionId: s.id, agentName: bootstrap?.agents.find(a => a.id === s.agentId)?.name ?? "",
+    return [{ sessionId: s.id, agentName: sessionAgentName(s, bootstrap?.agents ?? []),
       runtime: s.runtime, model: s.model, progress: work.progress,
       title: work.title, acceptedAt: work.acceptedAt, note: work.note }];
   }) : []);

@@ -1,4 +1,5 @@
 import { t } from "../lib/i18n";
+import { activeAgents, activeGroups, agentOptionLabel, groupOptionLabel } from "../lib/entityLifecycle";
 import { Moon } from "lucide-react";
 import { useEffect, useState } from "react";
 import type {
@@ -206,6 +207,10 @@ export function SettingsView({ section }: { section: SettingsSection }) {
   const { bootstrap, rpc, refresh, toast } = useApp();
   const { canAddDirectory, addingDirectory, addWorkspace, mergeWorkspaces } = useAddWorkspace();
   const workspaces = mergeWorkspaces(bootstrap?.workspaces ?? []);
+  const allAgents = bootstrap?.agents ?? [];
+  const allGroups = bootstrap?.groups ?? [];
+  const activeAgentOptions = activeAgents(allAgents);
+  const activeGroupOptions = activeGroups(allGroups);
   const { title, description } = sectionHeaders[section];
   const settings = bootstrap?.settings;
   const {
@@ -302,11 +307,23 @@ export function SettingsView({ section }: { section: SettingsSection }) {
                     aria-labelledby="settings-default-agent-label"
                     aria-describedby="settings-default-agent-help"
                     value={defaultAgentId}
-                    options={(bootstrap?.agents ?? []).map((agent) => ({
-                      value: agent.id,
-                      label: `${agent.name} · ${agent.title}`,
-                      icon: <AgentBadge name={agent.name} color={agent.color} />,
-                    }))}
+                    options={[
+                      ...(defaultAgentId && !activeAgentOptions.some((agent) => agent.id === defaultAgentId)
+                        ? [{
+                            value: defaultAgentId,
+                            label: (() => {
+                              const current = allAgents.find((agent) => agent.id === defaultAgentId);
+                              return current ? agentOptionLabel(current) : t("当前 Agent 不可用");
+                            })(),
+                            disabled: true,
+                          }]
+                        : []),
+                      ...activeAgentOptions.map((agent) => ({
+                        value: agent.id,
+                        label: `${agent.name} · ${agent.title}`,
+                        icon: <AgentBadge name={agent.name} color={agent.color} />,
+                      })),
+                    ]}
                     onChange={setDefaultAgentId}
                   />
                 </div>
@@ -319,11 +336,23 @@ export function SettingsView({ section }: { section: SettingsSection }) {
                     aria-labelledby="settings-default-group-label"
                     aria-describedby="settings-default-group-help"
                     value={defaultGroupId}
-                    options={(bootstrap?.groups ?? []).map((group) => ({
-                      value: group.id,
-                      label: group.name,
-                      icon: <GroupBadge emoji={group.emoji} />,
-                    }))}
+                    options={[
+                      ...(defaultGroupId && !activeGroupOptions.some((group) => group.id === defaultGroupId)
+                        ? [{
+                            value: defaultGroupId,
+                            label: (() => {
+                              const current = allGroups.find((group) => group.id === defaultGroupId);
+                              return current ? groupOptionLabel(current) : t("当前小组不可用");
+                            })(),
+                            disabled: true,
+                          }]
+                        : []),
+                      ...activeGroupOptions.map((group) => ({
+                        value: group.id,
+                        label: group.name,
+                        icon: <GroupBadge emoji={group.emoji} />,
+                      })),
+                    ]}
                     onChange={setDefaultGroupId}
                   />
                 </div>
@@ -408,11 +437,23 @@ export function SettingsView({ section }: { section: SettingsSection }) {
                   <ChoiceSelect
                     aria-label={t("路由 Agent")}
                     value={routerAgentId}
-                    options={(bootstrap?.agents ?? []).map((agent) => ({
-                      value: agent.id,
-                      label: agent.name,
-                      icon: <AgentBadge name={agent.name} color={agent.color} />,
-                    }))}
+                    options={[
+                      ...(routerAgentId && !activeAgentOptions.some((agent) => agent.id === routerAgentId)
+                        ? [{
+                            value: routerAgentId,
+                            label: (() => {
+                              const current = allAgents.find((agent) => agent.id === routerAgentId);
+                              return current ? agentOptionLabel(current) : t("当前 Agent 不可用");
+                            })(),
+                            disabled: true,
+                          }]
+                        : []),
+                      ...activeAgentOptions.map((agent) => ({
+                        value: agent.id,
+                        label: agent.name,
+                        icon: <AgentBadge name={agent.name} color={agent.color} />,
+                      })),
+                    ]}
                     onChange={setRouterAgentId}
                   />
                 </div>
@@ -437,7 +478,10 @@ export function SettingsView({ section }: { section: SettingsSection }) {
                     label={
                       <span className="settings-row-info">
                         <strong>{rule.name}</strong>
-                        <span className="settings-row-meta">{bootstrap?.groups.find((group) => group.id === rule.groupId)?.name ?? rule.groupId}</span>
+                        <span className="settings-row-meta">{(() => {
+                          const group = allGroups.find((entry) => entry.id === rule.groupId);
+                          return group ? groupOptionLabel(group) : rule.groupId ? t("已删除的小组") : "";
+                        })()}</span>
                       </span>
                     }
                     summary={<SettingsStatus tone={rule.enabled ? "ok" : "off"}>{t(rule.enabled ? "已启用" : "未启用")}</SettingsStatus>}

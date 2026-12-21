@@ -1,4 +1,5 @@
 import { t } from "../lib/i18n";
+import { agentNameForId } from "../lib/entityLifecycle";
 import type { SpaceSummary } from "../protocol/SpaceSummary";
 import type { SpaceTodo } from "../protocol/SpaceTodo";
 import type { SpaceWorkerConnection, SpaceWorkerRun } from "../protocol";
@@ -83,7 +84,7 @@ export function SpaceAttention({ spaces, onOpenTodo, onOpenWorker }: {
           space.members.some((member) => member.id === space.actorId && member.active) &&
           space.runs.filter((item) => item.todoId === todo.id).at(-1)?.id === run.runId &&
           shares.filter((share) => share.run?.runId === run.runId && belongsToSpace(share, space.id) && workerHasCredential(share)).length === 1;
-        const agentName = bootstrap?.agents.find((agent) => agent.id === worker.agentId)?.name;
+        const agentName = agentNameForId(worker.agentId, bootstrap?.agents ?? []);
         return (
           <button type="button" className="todo-row" key={key}
             onClick={() => {

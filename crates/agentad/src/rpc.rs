@@ -21,6 +21,8 @@ use std::collections::HashSet;
 use std::path::Path;
 
 mod background;
+mod lifecycle;
+mod membership;
 pub(crate) mod codex_accounts;
 mod conversation_skills;
 pub(crate) mod network_recovery;
@@ -137,7 +139,7 @@ async fn dispatch_inner(
     if method.starts_with("spaceWorker.") {
         return crate::space_worker::dispatch(state, method, params).await;
     }
-    let _worker_reset = if method == "app.reset" {
+    let _worker_reset = if matches!(method,"app.reset" | "agent.delete" | "agent.setArchived" | "agent.inspectRemoval") {
         Some(state.space_worker_updates.lock().await)
     } else {
         None
@@ -206,6 +208,8 @@ async fn dispatch_inner(
         | "session.copy"
         | "session.promoteProject"
         | "workspace.remove"
+        | "agent.setArchived" | "group.setArchived"
+        | "agent.clone" | "group.clone" | "group.setLead" | "group.removeMember"
         | "agent.create"
         | "agent.update"
         | "agent.delete"
@@ -220,7 +224,8 @@ async fn dispatch_inner(
     // Agent edits and legacy owner discovery also write the binding. Keep an
     // older Agent snapshot from restoring a policy the user just disabled.
     let _lark_binding = match method {
-        "agent.updateBot" | "agent.update" | "agent.delete" | "workspace.add"
+        "agent.setArchived" | "group.setArchived" | "group.delete"
+        | "agent.updateBot" | "agent.update" | "agent.delete" | "workspace.add"
         | "workspace.remove" | "app.reset" | "app.completeOnboarding" => {
             Some(state.lark_bindings.lock().await)
         }
@@ -1303,7 +1308,7 @@ async fn dispatch_inner(
             if let Some(group_id) = params.group_id.as_deref() {
                 let group = state
                     .store
-                    .get_group(group_id)
+                    .active_group(group_id)
                     .await
                     .map_err(internal)?
                     .ok_or_else(|| not_found("小组不存在"))?;
@@ -1523,8 +1528,8 @@ async fn dispatch_inner(
             };
             if method == "router.saveRule" {
                 let mut rule: RouterRule = parse(params)?;
-                let groups = state.store.list_groups().await.map_err(internal)?;
-                let agents = state.store.list_agents().await.map_err(internal)?;
+                let groups = state.store.active_groups().await.map_err(internal)?;
+                let agents = state.store.active_agents().await.map_err(internal)?;
                 let workspaces = state.store.list_workspaces().await.map_err(internal)?;
                 agenta_orch::validate_rule(&mut rule, &groups, &agents, &workspaces)
                     .map_err(|error| invalid_params(format!("{error:#}")))?;
@@ -1556,8 +1561,8 @@ async fn dispatch_inner(
         }
         "router.suggest" | "triage.suggest" => {
             let params: TriageParams = parse(params)?;
-            let groups = state.store.list_groups().await.map_err(internal)?;
-            let agents = state.store.list_agents().await.map_err(internal)?;
+            let groups = state.store.active_groups().await.map_err(internal)?;
+            let agents = state.store.active_agents().await.map_err(internal)?;
             let workspaces = state.store.list_workspaces().await.map_err(internal)?;
             let role = state.store.router().await.map_err(internal)?;
             let settings = state
@@ -1600,7 +1605,11 @@ async fn dispatch_inner(
         }
         "agent.create" => Box::pin(handle_agent_create(state, params)).await,
         "agent.update" => Box::pin(handle_agent_update(state, params)).await,
-        "agent.delete" => Box::pin(handle_agent_delete(state, params)).await,
+        "agent.inspectRemoval" | "group.inspectRemoval" | "agent.setArchived"
+        | "group.setArchived" | "agent.delete" | "group.delete" =>
+            Box::pin(lifecycle::handle(state, method, params)).await,
+        "agent.clone" | "group.clone" | "group.removeMember" | "group.setLead" =>
+            Box::pin(membership::handle(state, method, params)).await,
         "lark.listBots" => {
             let mut result = LarkProfiles {
                 available: false,
@@ -1706,7 +1715,7 @@ async fn dispatch_inner(
             let params: UpdateAgentBotParams = parse(params)?;
             let mut agent = state
                 .store
-                .get_agent(&params.agent_id)
+                .active_agent(&params.agent_id)
                 .await
                 .map_err(internal)?
                 .ok_or_else(|| not_found("Agent 不存在"))?;
@@ -1838,13 +1847,13 @@ async fn dispatch_inner(
             let params: AddGroupMemberParams = parse(params)?;
             state
                 .store
-                .get_group(&params.group_id)
+                .active_group(&params.group_id)
                 .await
                 .map_err(internal)?
                 .ok_or_else(|| not_found("小组不存在"))?;
             state
                 .store
-                .get_agent(&params.agent_id)
+                .active_agent(&params.agent_id)
                 .await
                 .map_err(internal)?
                 .ok_or_else(|| not_found(format!("成员 Agent 不存在：{}", params.agent_id)))?;
@@ -1874,7 +1883,6 @@ async fn dispatch_inner(
             to_value(membership)
         }
         "membership.update" => Box::pin(handle_membership_update(state, params)).await,
-        "group.delete" => Box::pin(handle_group_delete(state, params)).await,
         "settings.update" => {
             // Preserve absent fields for clients patching just one setting. Explicit null clears it.
             let fields = params.as_ref().and_then(|p| p.get("runtimeConfig")).cloned().unwrap_or_default();
@@ -1884,6 +1892,16 @@ async fn dispatch_inner(
                 .settings(&state.home.to_string_lossy())
                 .await
                 .map_err(internal)?;
+            for id in [&params.default_agent_id, &params.router_agent_id].into_iter().flatten() {
+                if state.store.get_agent(id).await.map_err(internal)?.is_some_and(|a|a.archived) {
+                    return Err(conflict("不能将已归档 Agent 设为默认执行者或路由"));
+                }
+            }
+            if let Some(id) = &params.default_group_id {
+                if state.store.get_group(id).await.map_err(internal)?.is_some_and(|g|g.archived) {
+                    return Err(conflict("不能将已归档小组设为默认小组"));
+                }
+            }
             if let Some(value) = params.default_agent_id {
                 settings.default_agent_id = Some(value);
             }
@@ -3508,6 +3526,13 @@ pub(crate) async fn create_scoped_session_locked(
         .or_else(|| todo.as_ref().map(|todo| todo.title.clone()))
         .unwrap_or_else(|| "新会话".to_string());
     let mut session = Session {
+        native_artifact_origins: None,
+        agent_name_snapshot: Some(agent.name.clone()),
+        agent_color_snapshot: Some(agent.color.clone()),
+        group_name_snapshot: match &group_id {
+            Some(id) => state.store.get_group(id).await.map_err(internal)?.map(|g|g.name),
+            None => None,
+        },
         id: session_id,
         todo_id: todo.as_ref().map(|todo| todo.id.clone()),
         agent_id: agent.id.clone(),
@@ -4168,14 +4193,15 @@ pub(crate) async fn recovery_agent(
     group_id: Option<&str>,
 ) -> Result<Agent, RpcError> {
     let mut agent = store
-        .get_agent(agent_id)
+        .active_agent(agent_id)
         .await
         .map_err(internal)?
         .ok_or_else(|| not_found("Agent 不存在"))?;
     let Some(group_id) = group_id else {
         return Ok(agent);
     };
-    let group = store.get_group(group_id).await.map_err(internal)?;
+    let group = Some(store.active_group(group_id).await.map_err(internal)?
+        .ok_or_else(|| conflict("会话所属小组已归档或删除"))?);
     let memberships = store.list_memberships().await.map_err(internal)?;
     let membership = memberships
         .iter()
@@ -4742,6 +4768,7 @@ async fn handle_agent_create(state: &AppState, params: Option<Value>) -> Result<
         .filter(|c| !c.is_empty())
         .unwrap_or_else(|| "#30d158".to_string());
     let agent = Agent {
+        archived: false,
         id: new_id(),
         avatar: name.chars().next().unwrap_or('A').to_string(),
         name,
@@ -4885,110 +4912,6 @@ async fn handle_agent_update(state: &AppState, params: Option<Value>) -> Result<
     to_value(agent)
 }
 
-async fn handle_agent_delete(state: &AppState, params: Option<Value>) -> Result<Value, RpcError> {
-    let params: DeleteAgentParams = parse(params)?;
-    let agent = state
-        .store
-        .get_agent(&params.agent_id)
-        .await
-        .map_err(internal)?
-        .ok_or_else(|| not_found("Agent 不存在"))?;
-    let sessions = state.store.list_sessions().await.map_err(internal)?;
-    let agent_sessions: Vec<_> = sessions
-        .into_iter()
-        .filter(|session| session.agent_id == agent.id)
-        .collect();
-    if agent_sessions
-        .iter()
-        .any(|session| session.status != SessionStatus::Archived)
-    {
-        return Err(conflict("这个 Agent 还有未归档会话，先归档后再删除"));
-    }
-    let groups = state.store.list_groups().await.map_err(internal)?;
-    if groups.iter().any(|group| group.lead_agent_id == agent.id) {
-        return Err(conflict("这个 Agent 还是小组组长，先更换组长"));
-    }
-    for session in &agent_sessions {
-        let _ = state.runtime_manager.stop(&session.id).await;
-    }
-    for session in &agent_sessions {
-        cleanup_session_worktree(state, session).await?;
-    }
-    for session in &agent_sessions {
-        state
-            .store
-            .delete_session(&session.id)
-            .await
-            .map_err(internal)?;
-    }
-    for membership in state.store.list_memberships().await.map_err(internal)? {
-        if membership.agent_id == agent.id {
-            state
-                .store
-                .delete_membership(&membership.id)
-                .await
-                .map_err(internal)?;
-        }
-    }
-    state
-        .store
-        .delete_agent(&agent.id)
-        .await
-        .map_err(internal)?;
-    agenta_core::memory::delete_for_scope(&state.store, MemoryScope::Agent, &agent.id)
-        .await
-        .map_err(internal)?;
-    for mut todo in state.store.list_todos().await.map_err(internal)? {
-        if todo.assignee_agent_id.as_deref() == Some(agent.id.as_str()) {
-            todo.assignee_agent_id = None;
-            todo.assignee_is_explicit = false;
-            todo.updated_at = Utc::now();
-            state.store.save_todo(&todo).await.map_err(internal)?;
-        }
-    }
-    agenta_core::routines::clear_agent(&state.store, &agent.id)
-        .await
-        .map_err(internal)?;
-    let mut settings = state
-        .store
-        .settings(&state.home.to_string_lossy())
-        .await
-        .map_err(internal)?;
-    let clear_default = settings.default_agent_id.as_deref() == Some(agent.id.as_str());
-    let clear_router = settings.router_agent_id.as_deref() == Some(agent.id.as_str());
-    if clear_default {
-        settings.default_agent_id = None;
-    }
-    if clear_router {
-        settings.router_agent_id = None;
-    }
-    if clear_default || clear_router {
-        state
-            .store
-            .save_settings(&settings)
-            .await
-            .map_err(internal)?;
-    }
-    if let Some(mut router) = state.store.router().await.map_err(internal)? {
-        if router.agent_id == agent.id {
-            let remaining_agents = state.store.list_agents().await.map_err(internal)?;
-            router.agent_id = settings
-                .default_agent_id
-                .clone()
-                .filter(|id| remaining_agents.iter().any(|a| a.id == *id))
-                .or_else(|| remaining_agents.first().map(|a| a.id.clone()))
-                .unwrap_or_default();
-            state.store.save_router(&router).await.map_err(internal)?;
-        }
-    }
-    state.refresh_sources().await.map_err(internal)?;
-    let bootstrap = state.bootstrap().await.map_err(internal)?;
-    state.broadcast(ServerEvent::Bootstrap {
-        bootstrap: bootstrap.clone(),
-    });
-    to_value(bootstrap)
-}
-
 async fn handle_group_create(state: &AppState, params: Option<Value>) -> Result<Value, RpcError> {
     let params: CreateGroupParams = parse(params)?;
     let name = params.name.trim().to_string();
@@ -5023,6 +4946,7 @@ async fn handle_group_create(state: &AppState, params: Option<Value>) -> Result<
         .unwrap_or_else(|| vec!["组长负责拆解、派活和验收。".to_string()]);
     let restrict_workspaces = !allowed_workspace_ids.is_empty();
     let group = Group {
+        archived: false,
         id: new_id(),
         name,
         emoji: params.emoji.unwrap_or_else(|| "👥".to_string()),
@@ -5146,209 +5070,58 @@ async fn handle_group_update(state: &AppState, params: Option<Value>) -> Result<
             .filter(|s| !s.is_empty())
             .collect();
     }
-    let old_lead_id = group.lead_agent_id.clone();
-    if let Some(lead_agent_id) = params.lead_agent_id {
-        if state
-            .store
-            .get_agent(&lead_agent_id)
-            .await
-            .map_err(internal)?
-            .is_none()
-        {
-            return Err(not_found("组长 Agent 不存在"));
-        }
-        group.lead_agent_id = lead_agent_id;
-    }
-    group.updated_at = Utc::now();
-    state.store.save_group(&group).await.map_err(internal)?;
-
     let mut memberships = state.store.list_memberships().await.map_err(internal)?;
-    memberships.retain(|membership| membership.group_id == group.id);
-    if group.lead_agent_id != old_lead_id {
-        for membership in memberships
-            .iter_mut()
-            .filter(|membership| membership.agent_id == old_lead_id)
-        {
-            membership.role = MembershipRole::Member;
-            if membership.duty.trim().is_empty() || membership.duty == "组长：拆解、执行、验收"
-            {
-                membership.duty = "成员".to_string();
-            }
-            state
-                .store
-                .save_membership(membership)
-                .await
-                .map_err(internal)?;
-        }
-        if let Some(membership) = memberships
-            .iter_mut()
-            .find(|membership| membership.agent_id == group.lead_agent_id)
-        {
-            membership.role = MembershipRole::Lead;
-            if membership.duty.trim().is_empty() || membership.duty == "成员" {
-                membership.duty = "组长：拆解、执行、验收".to_string();
-            }
-            state
-                .store
-                .save_membership(membership)
-                .await
-                .map_err(internal)?;
-        } else {
-            let lead = Membership {
-                id: new_id(),
-                agent_id: group.lead_agent_id.clone(),
-                group_id: group.id.clone(),
-                role: MembershipRole::Lead,
-                duty: "组长：拆解、执行、验收".to_string(),
-                extra_skills: Vec::new(),
-            };
-            state.store.save_membership(&lead).await.map_err(internal)?;
-            memberships.push(lead);
+    memberships.retain(|m| m.group_id == group.id);
+    if let Some(lead) = params.lead_agent_id {
+        if group.lead_agent_id != lead {
+            agenta_core::store::lifecycle::handover(&mut group, &mut memberships, &lead);
         }
     }
-    if params.lead_duty.is_some() || params.lead_extra_skills.is_some() {
-        let mut current = state.store.list_memberships().await.map_err(internal)?;
-        if let Some(lead_membership) = current
-            .iter_mut()
-            .find(|m| m.group_id == group.id && m.agent_id == group.lead_agent_id)
-        {
-            if let Some(duty) = params.lead_duty.as_deref() {
-                lead_membership.duty = duty.trim().to_string();
+    let mut removed = Vec::new();
+    let inputs = params.members.or_else(|| params.member_ids.map(|ids| {
+        ids.into_iter().map(|agent_id| agenta_protocol::GroupMemberInput {
+            agent_id, duty: None, extra_skills: None,
+        }).collect()
+    }));
+    if let Some(inputs) = inputs {
+        let wanted: HashSet<_> = inputs.iter().map(|m| &m.agent_id).collect();
+        for m in &memberships {
+            if m.agent_id != group.lead_agent_id && !wanted.contains(&m.agent_id) {
+                membership::check_removal(state, &group.id, &m.agent_id).await?;
+                removed.push(m.id.clone());
             }
-            if let Some(extra_skills) = params.lead_extra_skills.as_ref() {
-                lead_membership.extra_skills = extra_skills.clone();
-            }
-            state
-                .store
-                .save_membership(lead_membership)
-                .await
-                .map_err(internal)?;
         }
-    }
-    if let Some(member_inputs) = params.members {
+        memberships.retain(|m| !removed.contains(&m.id));
         let mut seen = HashSet::new();
-        let mut non_lead = Vec::new();
-        let mut lead_input = None;
-        for member in member_inputs {
-            if member.agent_id == group.lead_agent_id {
-                lead_input = Some(member);
+        for input in inputs {
+            if !seen.insert(input.agent_id.clone()) {
                 continue;
             }
-            if seen.insert(member.agent_id.clone()) {
-                non_lead.push(member);
+            let member = match memberships.iter_mut().find(|m| m.agent_id == input.agent_id) {
+                Some(m) => m,
+                None => {
+                    memberships.push(default_group_member(input.agent_id, &group.id));
+                    memberships.last_mut().unwrap()
+                }
+            };
+            if let Some(duty) = input.duty {
+                member.duty = duty.trim().to_string();
             }
-        }
-        let mut current = state.store.list_memberships().await.map_err(internal)?;
-        current.retain(|membership| membership.group_id == group.id);
-        if let Some(lead_override) = lead_input {
-            if params.lead_duty.is_none() || params.lead_extra_skills.is_none() {
-                if let Some(lead_m) = current
-                    .iter_mut()
-                    .find(|m| m.agent_id == group.lead_agent_id)
-                {
-                    if params.lead_duty.is_none() {
-                        if let Some(duty) = lead_override.duty.as_deref() {
-                            lead_m.duty = duty.trim().to_string();
-                        }
-                    }
-                    if params.lead_extra_skills.is_none() {
-                        if let Some(extra) = lead_override.extra_skills {
-                            lead_m.extra_skills = extra;
-                        }
-                    }
-                    state
-                        .store
-                        .save_membership(lead_m)
-                        .await
-                        .map_err(internal)?;
-                }
-            }
-        }
-        let wanted_ids: HashSet<String> = non_lead.iter().map(|m| m.agent_id.clone()).collect();
-        for membership in current
-            .iter()
-            .filter(|membership| membership.role == MembershipRole::Member)
-        {
-            if !wanted_ids.contains(&membership.agent_id) {
-                state
-                    .store
-                    .delete_membership(&membership.id)
-                    .await
-                    .map_err(internal)?;
-            }
-        }
-        for input in non_lead {
-            if let Some(mut existing) = current
-                .iter()
-                .find(|m| m.agent_id == input.agent_id)
-                .cloned()
-            {
-                let mut changed = false;
-                if let Some(duty) = input.duty {
-                    existing.duty = duty.trim().to_string();
-                    changed = true;
-                }
-                if let Some(extra) = input.extra_skills {
-                    existing.extra_skills = extra;
-                    changed = true;
-                }
-                if changed {
-                    state
-                        .store
-                        .save_membership(&existing)
-                        .await
-                        .map_err(internal)?;
-                }
-            } else {
-                let mut membership = default_group_member(input.agent_id, &group.id);
-                if let Some(duty) = input.duty.as_deref().map(str::trim) {
-                    membership.duty = duty.to_string();
-                }
-                if let Some(extra) = input.extra_skills {
-                    membership.extra_skills = extra;
-                }
-                state
-                    .store
-                    .save_membership(&membership)
-                    .await
-                    .map_err(internal)?;
-            }
-        }
-    } else if let Some(member_ids) = params.member_ids {
-        let mut seen = HashSet::new();
-        let member_ids: Vec<String> = member_ids
-            .into_iter()
-            .filter(|agent_id| agent_id != &group.lead_agent_id && seen.insert(agent_id.clone()))
-            .collect();
-        let mut current = state.store.list_memberships().await.map_err(internal)?;
-        current.retain(|membership| membership.group_id == group.id);
-        for membership in current
-            .iter()
-            .filter(|membership| membership.role == MembershipRole::Member)
-        {
-            if !member_ids.contains(&membership.agent_id) {
-                state
-                    .store
-                    .delete_membership(&membership.id)
-                    .await
-                    .map_err(internal)?;
-            }
-        }
-        let existing: Vec<String> = current
-            .iter()
-            .map(|membership| membership.agent_id.clone())
-            .collect();
-        for agent_id in member_ids {
-            if !existing.contains(&agent_id) {
-                let membership = default_group_member(agent_id, &group.id);
-                state
-                    .store
-                    .save_membership(&membership)
-                    .await
-                    .map_err(internal)?;
+            if let Some(extra) = input.extra_skills {
+                member.extra_skills = extra;
             }
         }
     }
+    if let Some(lead) = memberships.iter_mut().find(|m| m.agent_id == group.lead_agent_id) {
+        if let Some(duty) = params.lead_duty {
+            lead.duty = duty.trim().to_string();
+        }
+        if let Some(extra) = params.lead_extra_skills {
+            lead.extra_skills = extra;
+        }
+    }
+    group.updated_at = Utc::now();
+    state.store.save_roster(&group, &memberships, &removed).await.map_err(internal)?;
     let bootstrap = state.bootstrap().await.map_err(internal)?;
     state.broadcast(ServerEvent::Bootstrap {
         bootstrap: bootstrap.clone(),
@@ -5383,115 +5156,6 @@ async fn handle_membership_update(
     let bootstrap = state.bootstrap().await.map_err(internal)?;
     state.broadcast(ServerEvent::Bootstrap { bootstrap });
     to_value(membership)
-}
-
-async fn handle_group_delete(state: &AppState, params: Option<Value>) -> Result<Value, RpcError> {
-    let params: DeleteGroupParams = parse(params)?;
-    let group = state
-        .store
-        .get_group(&params.group_id)
-        .await
-        .map_err(internal)?
-        .ok_or_else(|| not_found("小组不存在"))?;
-    let sessions = state.store.list_sessions().await.map_err(internal)?;
-    let group_sessions: Vec<_> = sessions
-        .into_iter()
-        .filter(|session| session.group_id.as_deref() == Some(group.id.as_str()))
-        .collect();
-    if group_sessions
-        .iter()
-        .any(|session| session.status != SessionStatus::Archived)
-    {
-        return Err(conflict("这个小组还有未归档会话，先归档后再删除"));
-    }
-    for mut session in group_sessions {
-        session.group_id = None;
-        session.membership_id = None;
-        session.updated_at = Utc::now();
-        state.store.save_session(&session).await.map_err(internal)?;
-    }
-    for membership in state.store.list_memberships().await.map_err(internal)? {
-        if membership.group_id == group.id {
-            state
-                .store
-                .delete_membership(&membership.id)
-                .await
-                .map_err(internal)?;
-        }
-    }
-    for workspace in state.store.list_workspaces().await.map_err(internal)? {
-        if workspace.default_group_id.as_deref() == Some(group.id.as_str()) {
-            state
-                .store
-                .set_workspace_default_group(&workspace.id, None)
-                .await
-                .map_err(internal)?;
-        }
-    }
-    state
-        .store
-        .delete_group(&group.id)
-        .await
-        .map_err(internal)?;
-    if let Some(mut router) = state.store.router().await.map_err(internal)? {
-        let before = router.rules.len();
-        router.rules.retain(|rule| rule.group_id != group.id);
-        if router.rules.len() != before {
-            state.store.save_router(&router).await.map_err(internal)?;
-        }
-    }
-    let mut bots_changed = false;
-    for mut agent in state.store.list_agents().await.map_err(internal)? {
-        let points_to_group = agent
-            .bot
-            .as_ref()
-            .is_some_and(|bot| bot.group_id.as_deref() == Some(group.id.as_str()));
-        if points_to_group {
-            if let Some(ref mut bot) = agent.bot {
-                bot.group_id = None;
-                if bot.route_to == BotRoute::Group {
-                    bot.route_to = BotRoute::Self_;
-                }
-            }
-            agent.updated_at = Utc::now();
-            state.store.save_agent(&agent).await.map_err(internal)?;
-            bots_changed = true;
-        }
-    }
-    if bots_changed {
-        state.refresh_sources().await.map_err(internal)?;
-    }
-    agenta_core::routines::clear_group(&state.store, &group.id)
-        .await
-        .map_err(internal)?;
-    agenta_core::memory::delete_for_scope(&state.store, MemoryScope::Group, &group.id)
-        .await
-        .map_err(internal)?;
-    for mut todo in state.store.list_todos().await.map_err(internal)? {
-        if todo.group_id.as_deref() == Some(group.id.as_str()) {
-            todo.group_id = None;
-            todo.updated_at = Utc::now();
-            state.store.save_todo(&todo).await.map_err(internal)?;
-        }
-    }
-    let mut settings = state
-        .store
-        .settings(&state.home.to_string_lossy())
-        .await
-        .map_err(internal)?;
-    if settings.default_group_id.as_deref() == Some(group.id.as_str()) {
-        settings.default_group_id = None;
-        state
-            .store
-            .save_settings(&settings)
-            .await
-            .map_err(internal)?;
-    }
-    let bootstrap = state.bootstrap().await.map_err(internal)?;
-    state.broadcast(ServerEvent::Bootstrap {
-        bootstrap: bootstrap.clone(),
-    });
-    to_value(bootstrap)
 }
 
 pub(crate) fn message_uploads(
@@ -5580,11 +5244,11 @@ async fn validate_group_refs(
     workspace_ids: &[String],
 ) -> Result<(), RpcError> {
     let agents = state.store.list_agents().await.map_err(internal)?;
-    if !lead.is_empty() && !agents.iter().any(|agent| agent.id == lead) {
+    if !lead.is_empty() && !agents.iter().any(|agent| agent.id == lead && !agent.archived) {
         return Err(not_found("组长 Agent 不存在"));
     }
     for member in members {
-        if !agents.iter().any(|agent| agent.id == *member) {
+        if !agents.iter().any(|agent| agent.id == *member && !agent.archived) {
             return Err(not_found(format!("成员 Agent 不存在：{member}")));
         }
     }

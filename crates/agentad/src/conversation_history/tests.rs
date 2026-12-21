@@ -59,6 +59,10 @@ async fn fixture() -> (AppState, Session) {
     };
     let now = Utc::now();
     let session = Session {
+        native_artifact_origins: None,
+        agent_name_snapshot: None,
+        agent_color_snapshot: None,
+        group_name_snapshot: None,
         id: new_id(),
         todo_id: Some(new_id()),
         agent_id: agent.id,

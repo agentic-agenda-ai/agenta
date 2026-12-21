@@ -2140,6 +2140,10 @@ async fn startup_reconciliation_heals_historical_ungrouped_lead_session_without_
 
     let now = Utc::now();
     let make_session = |agent_id: String, group_id: Option<String>, status: SessionStatus| Session {
+        native_artifact_origins: None,
+        agent_name_snapshot: None,
+        agent_color_snapshot: None,
+        group_name_snapshot: None,
         id: new_id(),
         todo_id: Some(todo.id.clone()),
         agent_id,

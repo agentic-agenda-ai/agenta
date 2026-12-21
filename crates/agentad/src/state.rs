@@ -187,7 +187,11 @@ impl AppState {
     /// Called after onboarding and after any mutation that can add or remove a
     /// Lark bot binding or a GitHub-backed workspace.
     pub async fn refresh_sources(&self) -> Result<()> {
-        let mut agents = self.store.list_agents().await?;
+        let mut agents = self.store.active_agents().await?;
+        let archived_groups: std::collections::HashSet<_> = self.store.list_groups().await?
+            .into_iter().filter(|g| g.archived).map(|g|g.id).collect();
+        agents.retain(|agent| !agent.bot.as_ref().is_some_and(|bot|
+            bot.group_id.as_ref().is_some_and(|id| archived_groups.contains(id))));
         let workspaces = self.store.list_workspaces().await?;
         let lark_cli = find_cli("AGENTA_LARK_CLI", "lark-cli");
 

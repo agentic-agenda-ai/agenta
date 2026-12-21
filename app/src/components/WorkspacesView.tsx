@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import { groupAllowsWorkspace } from "../lib/format";
 import { t } from "../lib/i18n";
+import { activeGroups, groupOptionLabel } from "../lib/entityLifecycle";
 import type { SetWorkspaceDefaultGroupParams, Workspace } from "../protocol";
 import { useApp } from "../state";
 import { GroupBadge, UnsetIcon } from "./choiceIcons";
@@ -23,7 +24,9 @@ export function WorkspacesView({ initialWorkspaceId }: { initialWorkspaceId?: st
   const selected = workspaces.find((workspace) => workspace.id === selectedId) ?? workspaces[0];
   const linkedProjects = bootstrap?.projects?.filter((project) => project.workspaceId === selected?.id) ?? [];
   const groupId = selected?.defaultGroupId ?? "";
-  const groups = (bootstrap?.groups ?? []).filter((group) =>
+  const allGroups = bootstrap?.groups ?? [];
+  const currentGroup = allGroups.find((group) => group.id === groupId);
+  const groups = activeGroups(allGroups).filter((group) =>
     !selected || groupAllowsWorkspace(group, selected.id),
   );
 
@@ -132,8 +135,12 @@ export function WorkspacesView({ initialWorkspaceId }: { initialWorkspaceId?: st
               disabled={!canWrite}
               options={[
                 { value: "", label: t("未设置"), icon: <UnsetIcon /> },
-                ...(groupId && !groups.some((group) => group.id === groupId)
-                  ? [{ value: groupId, label: t("当前小组不可用"), disabled: true }]
+                ...(groupId && (!currentGroup || currentGroup.archived)
+                  ? [{
+                      value: groupId,
+                      label: currentGroup ? groupOptionLabel(currentGroup) : t("当前小组不可用"),
+                      disabled: true,
+                    }]
                   : []),
                 ...groups.map((group) => ({
                   value: group.id,

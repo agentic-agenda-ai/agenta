@@ -125,7 +125,7 @@ pub(crate) async fn resolve_session_scope_with_default_group(
         Some(id) => Some(
             state
                 .store
-                .get_group(id)
+                .active_group(id)
                 .await
                 .map_err(internal)?
                 .ok_or_else(|| not_found("小组不存在"))?,
@@ -171,7 +171,7 @@ pub(crate) async fn resolve_session_scope_with_default_group(
     .ok_or_else(|| invalid_params("还没有默认 Agent，请先完成引导"))?;
     let mut agent = state
         .store
-        .get_agent(agent_id)
+        .active_agent(agent_id)
         .await
         .map_err(internal)?
         .ok_or_else(|| not_found("Agent 不存在"))?;
@@ -881,7 +881,7 @@ pub(crate) async fn effective_acp_permissions(
     if let Some(group_id) = session.group_id.as_deref() {
         let group = state
             .store
-            .get_group(group_id)
+            .active_group(group_id)
             .await
             .map_err(internal)?
             .ok_or_else(|| conflict("会话的小组已不存在"))?;

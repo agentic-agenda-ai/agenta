@@ -518,6 +518,10 @@ mod tests {
 
         let now = Utc::now();
         let session = Session {
+            native_artifact_origins: None,
+            agent_name_snapshot: None,
+            agent_color_snapshot: None,
+            group_name_snapshot: None,
             id: crate::new_id(),
             todo_id: Some(child.id.clone()),
             agent_id: member.id.clone(),
@@ -699,6 +703,10 @@ mod tests {
         let member_agent = agent(store, "小查").await;
         let now = Utc::now();
         let session = Session {
+            native_artifact_origins: None,
+            agent_name_snapshot: None,
+            agent_color_snapshot: None,
+            group_name_snapshot: None,
             id: crate::new_id(),
             todo_id: Some(parent.id.clone()),
             agent_id: member_agent.id.clone(),

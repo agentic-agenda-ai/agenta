@@ -40,7 +40,7 @@ pub(crate) async fn enqueue_event(store: &Store, event: &SourceEvent) -> Result<
     let mut payload = serde_json::to_value(event)?;
     if event.source == SourceKind::Lark && event.chat_type.as_deref() == Some("group") {
         let agent = match event.bot_agent_id.as_deref() {
-            Some(id) => store.get_agent(id).await?,
+            Some(id) => store.active_agent(id).await?,
             None => None,
         };
         let scope = project_scope(agent.as_ref().and_then(|agent| agent.bot.as_ref()));
@@ -124,8 +124,8 @@ async fn ingest(
     runtime: Option<&agenta_runtime::RuntimeManager>,
     queued_scope: Option<&Value>,
 ) -> Result<IngestOutcome> {
-    let agents = store.list_agents().await?;
-    let groups = store.list_groups().await?;
+    let agents = store.active_agents().await?;
+    let groups = store.active_groups().await?;
     let workspaces = store.list_workspaces().await?;
     let settings = store.settings(&home.to_string_lossy()).await?;
     let role = store.router().await?;
@@ -698,7 +698,7 @@ pub async fn has_legacy_direct_assignee(
                 return Ok(false);
             };
             Ok(store
-                .get_agent(agent_id)
+                .active_agent(agent_id)
                 .await?
                 .and_then(|agent| agent.bot)
                 .is_some_and(|bot| {
@@ -778,6 +778,7 @@ mod tests {
         let store = Store::open(&root.join("agenta.db")).await.unwrap();
         let now = Utc::now();
         let agent = Agent {
+            archived: false,
             id: "agent-1".to_string(),
             name: "助手".to_string(),
             title: "默认".to_string(),
@@ -1196,6 +1197,7 @@ mod tests {
         store.save_workspace(&workspace).await.unwrap();
         let now = Utc::now();
         let mut group = agenta_protocol::Group {
+            archived: false,
             id: "workspace-group".to_string(),
             name: "项目组".to_string(),
             emoji: String::new(),

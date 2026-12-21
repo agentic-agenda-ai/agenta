@@ -187,6 +187,7 @@ export function MemoryCard({
   anchor,
   sourceSession,
   sourceAgent,
+  sourceAgentName,
   scopeBadge,
   inactiveBadge,
   scopeOptions,
@@ -206,6 +207,7 @@ export function MemoryCard({
   anchor?: string;
   sourceSession?: Session;
   sourceAgent?: Agent;
+  sourceAgentName?: string;
   scopeBadge?: string;
   inactiveBadge?: string;
   scopeOptions?: MemoryScopeOption[];
@@ -365,7 +367,7 @@ export function MemoryCard({
               {inactiveBadge ? <span className="memory-compact-inactive">{inactiveBadge}</span> : null}
               {memory.sourceSessionId ? (
                 <span className="memory-origin-badge agent">
-                  {sourceAgent ? t("Agent 记录 · {0}", sourceAgent.name) : t("Agent 记录")}
+                  {sourceAgentName || sourceAgent ? t("Agent 记录 · {0}", sourceAgentName ?? sourceAgent!.name) : t("Agent 记录")}
                 </span>
               ) : (
                 <span className="memory-origin-badge manual">{t("手动记录")}</span>

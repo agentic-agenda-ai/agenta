@@ -207,6 +207,10 @@ async fn file_rewind_prepares_a_new_worktree_from_the_exact_start() -> Result<()
     let info = manager.ensure(Some(&workspace), None, "session").await?;
     let cwd = fs::canonicalize(&info.path).await?;
     let session = Session {
+        native_artifact_origins: None,
+        agent_name_snapshot: None,
+        agent_color_snapshot: None,
+        group_name_snapshot: None,
         id: "session".into(),
         todo_id: None,
         group_id: None,

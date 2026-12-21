@@ -13,6 +13,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
+pub mod lifecycle;
 mod search;
 
 const DELETE_SESSION_CHECKS: &str = "SELECT
@@ -527,17 +528,6 @@ impl Store {
         Ok(())
     }
 
-    pub async fn delete_agent(&self, id: &str) -> Result<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::query("DELETE FROM entities WHERE kind='agent' AND id=?")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        crate::lark_results::revoke_changed_on(&mut tx, id, None).await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
     // -- groups & memberships --------------------------------------------------
 
     pub async fn list_groups(&self) -> Result<Vec<Group>> {
@@ -552,8 +542,20 @@ impl Store {
         self.put("group", &group.id, group).await
     }
 
-    pub async fn delete_group(&self, id: &str) -> Result<()> {
-        self.delete_project_reference("group", id, "$.defaultGroupId").await
+    /// All group edits use the same atomic write, including the full editor.
+    pub async fn save_roster(&self, group: &Group, members: &[Membership], removed: &[String]) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::put_on(&mut *tx, "group", &group.id, group).await?;
+        for id in removed {
+            sqlx::query("DELETE FROM entities WHERE kind='membership' AND id=? AND json_extract(data,'$.groupId')=?")
+                .bind(id).bind(&group.id).execute(&mut *tx).await?;
+        }
+        for member in members {
+            anyhow::ensure!(member.group_id == group.id, "小组成员归属错误");
+            Self::put_on(&mut *tx, "membership", &member.id, member).await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn list_memberships(&self) -> Result<Vec<Membership>> {

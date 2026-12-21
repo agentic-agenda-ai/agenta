@@ -307,6 +307,7 @@ mod tests {
         let ctx = RuntimeContext {
             session_id: "oneshot".into(),
             agent: agenta_protocol::Agent {
+                archived: false,
                 id: "agent".into(),
                 name: "Agent".into(),
                 title: String::new(),
@@ -393,18 +394,35 @@ pub fn model_label(runtime: RuntimeKind, model_id: &str) -> String {
 
 pub const PRESET_PROVIDER: RuntimeKind = RuntimeKind::Codex;
 
-/// Native artifact layouts belong to the provider, outside workspace discovery.
-pub fn native_artifact_root(
+/// Preserve only provider identities, never a client-supplied filesystem path.
+pub fn remember_artifact_origin(session: &mut agenta_protocol::Session) {
+    if session.runtime != RuntimeKind::Antigravity {
+        return;
+    }
+    if let Some(native) = &session.native_session_id {
+        let origin = (session.runtime, session.agent_id.clone(), native.clone());
+        let previous = session.native_artifact_origins.get_or_insert_with(Vec::new);
+        if !previous.contains(&origin) {
+            previous.push(origin);
+        }
+    }
+}
+
+/// Origin slots are append-only. An absent directory must not renumber
+/// later origins, or a bookmark could start pointing at different evidence.
+pub fn native_artifact_roots(
     home: &std::path::Path,
     session: &agenta_protocol::Session,
-) -> Option<PathBuf> {
-    match session.runtime {
-        RuntimeKind::Antigravity => crate::antigravity_artifact_root(
-            home,
-            &session.id,
-            &session.agent_id,
-            session.native_session_id.as_deref()?,
-        ),
-        _ => None,
+) -> Vec<Option<PathBuf>> {
+    let mut origins = session.native_artifact_origins.as_deref().unwrap_or_default().to_vec();
+    if let Some(native) = &session.native_session_id {
+        let live = (session.runtime, session.agent_id.clone(), native.clone());
+        if session.runtime == RuntimeKind::Antigravity && !origins.contains(&live) {
+            origins.push(live);
+        }
     }
+    origins.into_iter().map(|(runtime, agent, native)| match runtime {
+        RuntimeKind::Antigravity => crate::antigravity_artifact_root(home, &session.id, &agent, &native),
+        _ => None,
+    }).collect()
 }

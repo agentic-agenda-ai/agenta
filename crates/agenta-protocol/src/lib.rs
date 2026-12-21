@@ -911,6 +911,8 @@ pub struct LarkSetup {
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct Agent {
+    #[serde(default)]
+    pub archived: bool,
     pub id: Id,
     pub name: String,
     pub title: String,
@@ -979,6 +981,8 @@ pub struct Membership {
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct Group {
+    #[serde(default)]
+    pub archived: bool,
     pub id: Id,
     pub name: String,
     pub emoji: String,
@@ -1675,6 +1679,19 @@ pub struct Session {
     /// same native conversation already worked on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assignment_history: Vec<MemberAssignment>,
+    // Previous provider identities for resolving this session's read-only artifacts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub native_artifact_origins: Option<Vec<(RuntimeKind, Id, String)>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub agent_name_snapshot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub agent_color_snapshot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub group_name_snapshot: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -3586,6 +3603,12 @@ pub struct UpdateAgentParams {
 #[ts(export, rename_all = "camelCase")]
 pub struct DeleteAgentParams {
     pub agent_id: Id,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub archive_idle_sessions: Option<bool>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub replacement_lead_by_group: Option<BTreeMap<Id, Id>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
@@ -3628,6 +3651,31 @@ pub struct AddGroupMemberParams {
 #[ts(export, rename_all = "camelCase")]
 pub struct DeleteGroupParams {
     pub group_id: Id,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub archive_idle_sessions: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RemovalImpact {
+    pub running_sessions: Vec<Session>,
+    pub idle_sessions: Vec<Session>,
+    pub active_todos: Vec<Todo>,
+    pub leading_groups: Vec<Group>,
+    pub member_groups: Vec<Group>,
+    pub linked_projects: Vec<Project>,
+    pub linked_workspaces: Vec<Workspace>,
+    pub linked_routines_count: u32,
+    pub linked_bots_count: u32,
+    pub memories_count: u32,
+    pub has_bot: bool,
+    pub has_space_worker: bool,
+    pub active_worker: bool,
+    pub is_default_group: bool,
+    pub is_default_agent: bool,
+    pub is_router_agent: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
