@@ -70,6 +70,7 @@ import { RUNTIME_ORDER } from "../lib/runtimeRegistry";
 import { ConversationPrompt, type ComposerKeyDownEvent, type ConversationPromptHandle } from "./ConversationPrompt";
 import { inlineComposerTrigger, insertSkill } from "../lib/skillMentions";
 import { useConversationSkills } from "./useConversationSkills";
+import { useConversationWorkspace } from "./ConversationArtifacts";
 import { useSkillInspector } from "./ConversationSkillDialog";
 import { composerShortcuts, matchesShortcut, shortcutLabel } from "../lib/shortcuts";
 import { ConversationContextStrip } from "./ConversationContextStrip";
@@ -1193,7 +1194,7 @@ function SessionComposer(props: ConversationComposerProps) {
     return map;
   }, [skillCatalog.skills, nativeCommands]);
   const skillNames = useMemo(() => [...skillSeen.keys()], [skillSeen]);
-  const { links: skillLinks, dialog: skillDialog } = useSkillInspector(skillCatalog, skillSeen);
+  const { links: skillLinks, dialog: skillDialog } = useSkillInspector(skillCatalog, skillSeen, useConversationWorkspace().openFile);
   const skillItems = useMemo<ComposerPaletteItem[]>(() => [...skillSeen].map(([name, description]) => ({
     id: name, title: `$${name}`, description, icon: "skill",
   })), [skillSeen]);

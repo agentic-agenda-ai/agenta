@@ -113,6 +113,7 @@ export type SessionConversationProps = {
   session?: Session;
   events: SessionEvent[] | undefined;
   preview?: boolean;
+  openPreviewFile?: ReturnType<typeof useConversationWorkspace>["openFile"];
   pendingSendAt?: number;
   workProgressEnabled?: boolean;
   logRef?: Ref<HTMLDivElement>;
@@ -243,6 +244,7 @@ const ConversationLog = memo(function ConversationLog({
   sessionId,
   session: selectedSession,
   preview = false,
+  openPreviewFile,
   workspace,
   events,
   pendingSendAt,
@@ -269,11 +271,7 @@ const ConversationLog = memo(function ConversationLog({
   const restoredScrollKey = useRef<string | undefined>(undefined);
   const saveScrollFrame = useRef(0);
   const { bootstrap, connection, toast, historyStart, loadOlder } = useApp();
-  const openPreviewFile = useCallback((path: string) => {
-    void window.agenta?.openSessionFile?.(sessionId, path).catch(() => toast(t("文件不可用"), "error"));
-  }, [sessionId, toast]);
-  const openFile = preview && typeof window !== "undefined" && window.agenta?.openSessionFile
-    ? openPreviewFile : workspace?.openFile;
+  const openFile = preview ? openPreviewFile : workspace?.openFile;
   const language = interfaceLanguage();
   const session = selectedSession ?? bootstrap?.sessions.find((entry) => entry.id === sessionId);
   const sessionStatus =
@@ -313,7 +311,7 @@ const ConversationLog = memo(function ConversationLog({
       || optimisticMessages.some((entry) => entry.text.includes("$"))
     ),
   });
-  const { links: skillLinks, dialog: skillDialog } = useSkillInspector(catalog);
+  const { links: skillLinks, dialog: skillDialog } = useSkillInspector(catalog, undefined, openFile);
   const unmatchedOptimistic = useMemo(() => {
     if (!optimisticMessages.length) return [];
     const matched = matchedOptimisticIds(optimisticMessages, events ?? emptyEvents);

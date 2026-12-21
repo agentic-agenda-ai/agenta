@@ -399,6 +399,9 @@ export const Markdown = memo(function Markdown({
   const sessionId = useContext(DocumentSession);
   const inheritedKnownArtifacts = useContext(KnownArtifactsContext);
   const doc = useMemo<MarkdownDocumentContext>(() => {
+    if (documentContext?.mode === "external") {
+      return { mode: "external", onOpenFile: documentContext.onOpenFile ?? onOpenFile };
+    }
     const base: MarkdownDocumentContext = { mode: "chat", sessionId, onOpenFile, ...documentContext };
     // Documents previewed from a basePath resolve relative links against their
     // own directory; only chat messages use the session artifact index.

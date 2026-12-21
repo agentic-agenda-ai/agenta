@@ -22,7 +22,7 @@ async function resolveLink(rpc: AppRpc, params: ResolveSessionLinkParams): Promi
     return await rpc<FileResolutionOutcome>("session.resolveLink", params, { quiet: true });
   } catch (error) {
     // Only older daemons lack the method. Never reinterpret a business outcome.
-    if (!(error instanceof Error && "code" in error && error.code === -32601)) throw error;
+    if (params.baseExternalPath || !(error instanceof Error && "code" in error && error.code === -32601)) throw error;
     const artifact = await rpc<ConversationArtifact>("session.resolveFile", params, { quiet: true });
     return { status: "resolved", artifact };
   }
@@ -169,7 +169,12 @@ export function useOpenConversationFile(
         case "directory":
         case "external_directory": return setPanel({ result, anchor });
         case "outside_scope": return fail(t("链接指向会话目录外的文件：{0}。请让 Agent 将文件保存到当前会话目录。", shortConversationFilePath(result.requested)));
-        case "not_found": return fail(t("未找到文件：{0}。请确认文件在当前会话目录中。", shortConversationFilePath(result.requested)));
+        case "not_found": {
+          const name = shortConversationFilePath(result.requested);
+          return fail(baseExternalPath || /^(?:\/|~\/|file:)/.test(path)
+            ? t("未找到文件：{0}。请确认路径是否正确。", name)
+            : t("未找到文件：{0}。请确认文件在当前会话目录中。", name));
+        }
         default: result satisfies never;
       }
     } catch (error) {

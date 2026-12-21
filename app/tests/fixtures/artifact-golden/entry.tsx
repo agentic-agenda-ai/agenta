@@ -164,6 +164,8 @@ class FixtureSocket {
       this.onmessage?.({ data: JSON.stringify({ jsonrpc: "2.0", id, ...payload }) });
     const ok = (result: unknown) => reply({ result });
     switch (method) {
+      case "runtime.update.status":
+        return ok([]);
       case "app.bootstrap":
         return ok(bootstrap);
       case "session.artifactPreview":

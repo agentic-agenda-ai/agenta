@@ -74,7 +74,7 @@ export function conversationFileTarget(value: string, encoded = false): string |
   const basename = path.split("/").at(-1)?.trimEnd() ?? "";
   const fileShapedName = filename.test(basename) || commonFilename.test(basename);
   if (!isDestination) {
-    const explicitPath = /^(?:\/|\.{1,2}\/)/.test(path);
+    const explicitPath = /^(?:\/|\.{1,2}\/|~\/)/.test(path);
     if (/[<>`|*?]/.test(path) || (!explicitPath && hostname.test(path.split("/", 1)[0])) ||
         (/\s/.test(path) && (!explicitPath || !fileShapedName || /(?:^|\/)\.?s?bin\/|\s[-;&]/.test(path)))) return;
     // Keep the static fallback conservative: unknown extensions and bare code

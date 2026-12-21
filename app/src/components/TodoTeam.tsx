@@ -10,6 +10,7 @@ import type { Agent, Delegation, PendingAction, Session, SessionEvent, Todo } fr
 import { useApp } from "../state";
 import { Avatar, ModalBackdrop, ResizableDialog } from "./ui";
 import { MarkdownField } from "./MarkdownField";
+import { useConversationWorkspace } from "./ConversationArtifacts";
 import { SessionConversation } from "./SessionConversation";
 import { visibleConversationEvents } from "../lib/historyPage";
 import "./TodoTeam.css";
@@ -50,6 +51,7 @@ function assignmentFailureDetail(events: readonly SessionEvent[] | undefined, se
 }
 
 export function TodoTeam({ todo, sessions, current, actions, followups, assignmentEvents, onOpen, onAction, onReference, compact = false }: Props) {
+  const { openFile } = useConversationWorkspace();
   const { bootstrap, connection, loadEvents, eventsBySession, rpc, refresh, toast } = useApp();
   const group = bootstrap?.groups.find((g) => g.id === todo.groupId);
   const agents = bootstrap?.agents ?? [];
@@ -568,6 +570,10 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
                   {previewId === loadError ? <button type="button" className="ghost-button" onClick={() => setAttempt(attempt + 1)}>
                     {t("加载失败，点击重试")}</button> : null}
                   <SessionConversation preview sessionId={active.session.id} session={active.session} events={events}
+                    openPreviewFile={openFile && !busy ? (path, base, _owner, external) => {
+                      close();
+                      openFile(path, base, active.session.id, external);
+                    } : undefined}
                     onQuote={isLead ? quote : undefined} />
                   {isLead && !decision && previewId && isAssignmentOpen(active.work) &&
                     cancellingId !== active.session.id && active.session.status !== "completed" ?

@@ -31,7 +31,9 @@ async function resolveLocalFileTarget(requestedPath, action) {
   const target = await fs.realpath(requestedPath).catch(() => null);
   if (!target) return null;
   const stat = await fs.lstat(target).catch(() => null);
-  if (!stat || !(stat.isFile() || (action === "reveal" && stat.isDirectory()))) return null;
+  // A macOS app bundle is a directory. Default-open may only reveal it.
+  const revealDirectory = action === "reveal" || (action === "default" && APP_EXTENSION.test(target));
+  if (!stat || !(stat.isFile() || (revealDirectory && stat.isDirectory()))) return null;
   return { target, stat };
 }
 

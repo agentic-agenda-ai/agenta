@@ -500,7 +500,7 @@ function installFixture() {
               sourceSessionId: leadSession.id, progress: { percent: 100, summary: "检查完成", reportedAt: at,
                 agentId: params.agent, sessionId: "shared-review" } } };
           extraEvents.set(assigned.id, [{ id: "result", sessionId: assigned.id, seq: 2, createdAt: at,
-            kind: "assistant_message", text: "已核对三个样本，所有回归测试均已通过。", data: null }]);
+            kind: "assistant_message", text: "已核对三个样本，所有回归测试均已通过。检查 `~/bin/verify`。", data: null }]);
           fixture.pushEvent({ type: "sessionUpserted", session: assigned });
           return reply({ sessionId: assigned.id, assignment: assigned.assignment, todo: lead });
         }
@@ -728,7 +728,14 @@ function installFixture() {
             source: "workspace", format: "markdown", path: "reports/member-15.md",
             title: "Member 15 report", updatedAt: "2026-12-04T09:00:00Z",
           }] : []);
+        case "file.preview":
+          if (params.path === "/Users/demo/bin/verify") return reply({ content: "member script", truncated: false });
+          return fail("Unexpected external file");
         case "session.resolveLink":
+          if (params.sessionId === "shared-review" && params.path === "~/bin/verify") {
+            return reply({ status: "external_file", file: { title: "verify", path: "/Users/demo/bin/verify",
+              displayPath: params.path, format: "text", updatedAt: at } });
+          }
           if (params.sessionId !== origin.id) return reply({ status: "not_found", requested: params.path });
           if (params.path === "reports/acceptance.md") {
             return reply({ status: "resolved", artifact: {
@@ -1692,6 +1699,13 @@ async function run(check) {
       return row && document.activeElement === row && row.dataset.tooltip?.includes("最近活动") &&
         row.querySelector("time .sr-only")?.textContent.includes("本地时间");
     });
+    await shows(".team-right .session-conversation", "所有回归测试均已通过");
+    await click(".team-right .conversation-file-link", "~/bin/verify");
+    await shows("[data-external-file]", "member script");
+    await click('button[aria-label^="关闭标签 verify"]');
+    await shows(".conversation-reader-tab[data-active]", "核对回归测试结果");
+    await click(".team-back", "组长");
+    await click(".team-trigger", "1 份分工");
     await shows(".team-right .session-conversation", "所有回归测试均已通过");
     await setField(".team-guidance input", "再核对所有样本");
     assert.equal(await page(() => document.querySelector(".team-accept").disabled), true);

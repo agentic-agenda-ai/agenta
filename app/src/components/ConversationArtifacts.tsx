@@ -1565,19 +1565,10 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
         const tabs = previous?.sessionId === sessionId ? previous.tabs : [];
         const index = tabs.findIndex((item) => legacyReaderTabKey(item) === key);
         if (index < 0) return { sessionId, active: key, tabs: [...tabs, tab] };
-        const existing = tabs[index];
-        const unchanged = existing.kind === "file" &&
-          existing.sessionId === tab.sessionId &&
-          existing.file.line === file.line &&
-          existing.file.column === file.column &&
-          existing.file.updatedAt === file.updatedAt &&
-          existing.file.format === file.format &&
-          existing.file.title === file.title &&
-          existing.file.displayPath === file.displayPath;
         return {
           sessionId,
           active: key,
-          tabs: unchanged ? tabs : tabs.map((item, offset) => (offset === index ? tab : item)),
+          tabs: tabs.map((item, offset) => (offset === index ? tab : item)),
         };
       });
     },
@@ -1972,6 +1963,7 @@ function PreviewBody({
   frame?: ReactNode;
   streamedImage?: ReactNode;
 }) {
+  const unavailable = documentContext.mode === "external" ? "无法预览文件" : "无法预览产物";
   if (format === "file") {
     return <p className="conversation-artifact-unavailable">{t("此文件格式暂无应用内预览。")}</p>;
   }
@@ -1996,7 +1988,7 @@ function PreviewBody({
                 src={preview.content}
               />
             ) : (
-              <p role="status">{t("无法预览产物")}</p>
+              <p role="status">{t(unavailable)}</p>
             )
           ) : format === "markdown" && !line ? (
             <Markdown text={preview.content} documentContext={documentContext} />
@@ -2013,7 +2005,7 @@ function PreviewBody({
       ) : (
         <>
           <p role="status">
-            {t(connection !== "online" ? "连接恢复后可用" : error ? "无法预览产物" : "正在读取文件…")}
+            {t(connection !== "online" ? "连接恢复后可用" : error ? unavailable : "正在读取文件…")}
           </p>
           {error && connection === "online" ? (
             <button type="button" className="ghost-button" onClick={onRetry}>

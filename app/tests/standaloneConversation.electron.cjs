@@ -85,6 +85,9 @@ function installFixture() {
       fixture.openTarget = callback;
       return () => { delete fixture.openTarget; };
     },
+    async openLocalFile(path, action) {
+      fixture.calls.push({ method: "openLocalFile", params: { path, action } });
+    },
     async openSessionArtifact(sessionId, source, path, action) {
       fixture.calls.push({ method: "openSessionArtifact", params: { sessionId, source, path, action } });
     },
@@ -196,7 +199,20 @@ function installFixture() {
           return reply(params.source === "antigravity"
             ? "/fixture/antigravity/" + params.path
             : "/fixture/worktree/" + params.path);
+        case "file.preview":
+          return reply({ content: params.path.endsWith(".md")
+            ? "![local diagram](fig.png) [source](demo.html) [directory](scripts/)"
+            : "<script>window.fixtureExecuted = true</script>", truncated: false });
         case "session.resolveLink": {
+          if (params.path === "~/demo.md" || params.path === "demo.html") {
+            const title = params.path.split("/").pop();
+            return reply({ status: "external_file", file: {
+              path: "/Users/demo/" + title, displayPath: "~/" + title, title,
+              format: title.endsWith("md") ? "markdown" : "text", updatedAt: at,
+            } });
+          }
+          if (params.path === "scripts/") return reply({ status: "external_directory",
+            path: "/Users/demo/scripts", displayPath: "~/scripts" });
           if (params.path === "interactive.html") return reply({ status: "resolved", artifact: htmlArtifact });
           if (params.path === "legacy.htm") return reply({ status: "resolved", artifact: htmArtifact });
           if (params.path === "ambiguous.md") return reply({ status: "ambiguous", candidates: businessArtifacts });
@@ -707,7 +723,7 @@ async function run() {
           "[Ambiguous report](ambiguous.md) · [Business directory](results/business-pa8/) · " +
           "[Legacy daemon report](legacy-daemon.md) · [Broken report](broken.md) · " +
           "[Long missing report](/tmp/fixture-very-long-directory-name/nested/missing-report.md) · " +
-          "[Interactive report](interactive.html) · [Legacy report](legacy.htm)" });
+          "[Interactive report](interactive.html) · [Legacy report](legacy.htm) · `~/demo.md`" });
       window.fixture.pushActivity({ kind: "turn_completed", status: "completed", createdAt: window.fixture.turnTime(55),
         data: { turnId: "live" } },
         { status: "waiting_input", turnId: null });
@@ -974,7 +990,7 @@ async function run() {
     const fileToast = ".toast.error";
     const outsideScopeFragment = "链接指向会话目录外的文件";
     const unavailable = "未找到文件：missing.md。请确认文件在当前会话目录中。";
-    const longMissing = "未找到文件：…/nested/missing-report.md。请确认文件在当前会话目录中。";
+    const longMissing = "未找到文件：…/nested/missing-report.md。请确认路径是否正确。";
     const fileToasts = () => page((selector) => [...document.querySelectorAll(selector)].map((toast) => toast.textContent), fileToast);
     const replyLink = (index, outcome) => page((index, outcome) => window.fixture.linkReplies[index](outcome), index, outcome);
     const linkPaths = async () => (await calls("session.resolveLink")).map(({ path }) => path);
@@ -1075,6 +1091,37 @@ async function run() {
     assert.ok((await fileToasts()).includes(longMissing));
     console.log("Repeated Markdown file clicks share a lookup, suppress duplicate errors, and can retry successfully");
 
+    const external = `${pane} .conversation-reader-page:not([hidden]) [data-external-file]`;
+    const artifactReads = (await calls("session.artifactPreview")).length;
+    await page(() => window.fixture.updateSession({ worktreePath: null }));
+    await click(fileLink, "~/demo.md");
+    await shows(external, "外部文件");
+    await shows(external, "打开文件");
+    assert.equal(await page(selector => document.querySelector(selector).querySelectorAll("img,iframe").length, external), 0);
+    await click(external + " .conversation-file-link", "directory");
+    const directoryPanel = '.artifact-link-choices[aria-label="外部目录"]';
+    await shows(directoryPanel, "~/scripts");
+    await click(directoryPanel + " button", "在 Finder 中显示");
+    assert.deepEqual(await calls("openLocalFile"), [{ path: "/Users/demo/scripts", action: "reveal" }]);
+    await page(() => { window.agenta.remoteId = "remote"; });
+    await click(external + " .conversation-file-link", "source");
+    await shows(external, "window.fixtureExecuted");
+    assert.deepEqual((await calls("session.resolveLink")).at(-1),
+      { path: "demo.html", sessionId: "standalone", baseExternalPath: "/Users/demo/demo.md" });
+    assert.deepEqual(await calls("file.preview"), [{ path: "/Users/demo/demo.md" }, { path: "/Users/demo/demo.html" }]);
+    assert.equal((await calls("session.artifactPreview")).length, artifactReads);
+    assert.equal(await page(selector => !!window.fixtureExecuted ||
+      !!document.querySelector(selector).querySelector('iframe,button[aria-label="打开方式"]'), external), false);
+    await page(() => {
+      delete window.agenta.remoteId;
+      window.fixture.updateSession({ worktreePath: "/fixture/worktree" });
+    });
+    for (const title of ["demo.html", "demo.md"]) {
+      await click(`${tabs}[aria-label^="关闭标签 ${title}"]`);
+    }
+    await absent("[data-external-file]");
+    await shows(fileLink, "Interactive report");
+    console.log("PASS: no-worktree external Markdown, directory reveal, relative HTML source and remote isolation");
     await page(() => {
       window.fixture.htmlMessages = [];
       window.addEventListener("message", (event) => {

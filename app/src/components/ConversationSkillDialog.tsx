@@ -4,6 +4,7 @@ import { copyTextWithFeedback } from "../lib/clipboard";
 import { t } from "../lib/i18n";
 import type { ConversationSkillDetail, ConversationSkillParams } from "../protocol";
 import { useApp } from "../state";
+import type { useConversationWorkspace } from "./ConversationArtifacts";
 import type { SkillLinks } from "./ConversationSkillLink";
 import { Markdown } from "./Markdown";
 import { ModalBackdrop, ResizableDialog } from "./ui";
@@ -13,6 +14,7 @@ import "./ConversationSkillDialog.css";
 export function useSkillInspector(
   { scope, params, skills }: ReturnType<typeof useConversationSkills>,
   available?: ReadonlyMap<string, string | undefined>,
+  openFile?: ReturnType<typeof useConversationWorkspace>["openFile"],
 ) {
   const trigger = useRef<HTMLElement>(null);
   const [chosen, setChosen] = useState<{ scope: string; name: string; afterClose?: () => void }>();
@@ -33,6 +35,7 @@ export function useSkillInspector(
   const skill = skills.find((entry) => entry.name === selected);
   const dialog = request && links.names.has(request.name) ? (
     <SkillDialog key={request.name} params={request} description={skill?.description ?? available?.get(request.name)}
+      openFile={openFile ? (path, base) => openFile(path, undefined, request.sessionId ?? undefined, base) : undefined}
       hasFile={Boolean(skill?.path)} trigger={trigger} onClose={() => {
         setChosen(undefined);
         chosen?.afterClose?.();
@@ -41,7 +44,8 @@ export function useSkillInspector(
   return { links, dialog };
 }
 
-function SkillDialog({ params, description, hasFile, trigger, onClose }: {
+function SkillDialog({ params, description, hasFile, trigger, onClose, openFile }: {
+  openFile?: (path: string, base: string) => void;
   params: ConversationSkillParams;
   description?: string;
   hasFile: boolean;
@@ -70,9 +74,10 @@ function SkillDialog({ params, description, hasFile, trigger, onClose }: {
     return () => { active = false; };
   }, [hasFile, online, params, revision, rpc]);
 
-  const desktop = window.agenta?.remoteId ? undefined : window.agenta?.openSkill;
-  const open = (action: "open" | "reveal") =>
-    void desktop?.(params, action).catch(() => toast(t("文件不可用"), "error"));
+  const desktop = window.agenta?.remoteId ? undefined : window.agenta?.openLocalFile;
+  const open = (action: "default" | "reveal") => {
+    if (detail) void desktop?.(detail.path, action).catch(() => toast(t("文件不可用"), "error"));
+  };
   const body = detail?.content.replace(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, "").trim();
   return (
     <ModalBackdrop onClose={onClose} returnFocus={trigger}>
@@ -89,14 +94,16 @@ function SkillDialog({ params, description, hasFile, trigger, onClose }: {
               <button type="button" aria-pressed={!source} onClick={() => setSource(false)}>{t("说明")}</button>
               <button type="button" aria-pressed={source} onClick={() => setSource(true)}>{t("源文件")}</button>
             </div>
-            {desktop && <button type="button" onClick={() => open("open")} disabled={!online}>
+            {desktop && <button type="button" onClick={() => open("default")} disabled={!online}>
               {t("打开 SKILL.md")} <SquareArrowOutUpRightIcon size={13} />
             </button>}
           </div>
         )}
         {detail ? (
           <div className="skill-document t3-chat-scope" key={String(source)} tabIndex={0}>
-            {source ? <pre>{detail.content}</pre> : <Markdown text={body || t("技能文件中没有正文。")} />}
+            {source ? <pre>{detail.content}</pre> : <Markdown text={body || t("技能文件中没有正文。")}
+              documentContext={{ mode: "external" }}
+              onOpenFile={openFile ? path => { onClose(); openFile(path, detail.path); } : undefined} />}
           </div>
         ) : (
           <div className="skill-status" role="status">

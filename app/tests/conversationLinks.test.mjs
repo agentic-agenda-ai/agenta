@@ -185,3 +185,11 @@ test("typed file resolution only falls back for missing methods and never branch
   assert.match(hook, /error\.code === -32601/);
   assert.doesNotMatch(hook, /(?:\.message|errorMessage)\s*(?:!={1,2}|={2,3})/);
 });
+
+test("inline code treats home-relative paths as explicit without expanding them on the renderer", () => {
+  for (const path of ["~/.agents/skills/demo/scripts/verify_dataset.py:11:3", "~/bin/tool", "~/技能 说明/a.py", "~/data/"]) {
+    assert.equal(conversationFileTarget(path), path);
+  }
+  assert.equal(conversationFileTarget("~other/bin/tool"), undefined);
+  assert.equal(conversationFileTarget("~/bad\nname"), undefined);
+});

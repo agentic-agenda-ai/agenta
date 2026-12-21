@@ -101,6 +101,8 @@ test("app paths must be real .app directories and renderer-supplied apps stay in
   await fs.writeFile(fileNamedApp, "not a bundle");
   await fs.symlink(outside, escaped);
 
+  const bundle = await resolveLocalFileTarget(allowed, "default");
+  assert.equal(decideLocalOpenAction(bundle.target, bundle.stat, "default"), "reveal");
   assert.equal(await resolveAllowedApp(allowed, [root]), allowed);
   assert.equal(await resolveAllowedApp(outside, [root]), null);
   assert.equal(await resolveAllowedApp(sibling, [root]), null);

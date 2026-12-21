@@ -146,8 +146,8 @@ function installFixture() {
     async openWorkspaceFile(workspaceId, path) {
       fixture.opens.push({ workspaceId, path });
     },
-    async openSkill(params, action) {
-      fixture.opens.push({ params: JSON.parse(JSON.stringify(params)), action });
+    async openLocalFile(path, action) {
+      fixture.opens.push({ path, action });
     },
     async openExternal(url) {
       fixture.externalOpens.push(url);
@@ -230,7 +230,13 @@ function installFixture() {
         case "session.changeSources": return respond(sources);
         case "session.changes": return respond(params.source.kind === "uncommitted" ? { diff: "", stat: "" } : diff);
         case "session.artifacts": return respond([report]);
-        case "session.resolveLink": return respond({ status:"resolved", artifact:report });
+        case "session.resolveLink":
+          if (params.path === "scripts/check.py") return respond({ status: "external_file", file: {
+            title: "check.py", path: "/skills/fixture-skill/scripts/check.py", displayPath: "~/scripts/check.py",
+            format: "text", updatedAt: new Date().toISOString(),
+          } });
+          return respond({ status:"resolved", artifact:report });
+        case "file.preview": return respond({ content: "print(1234)", truncated: false });
         case "session.artifactPreview": return respond({ content: "Report contents", truncated: false });
         case "conversation.searchFiles": return respond(params.query === "draftfile"
           ? [{ name: "draftfile.md", dir: "notes", path: "notes/draftfile.md" }] : []);
@@ -331,7 +337,7 @@ function installFixture() {
           name: params.name, path: "/skills/" + params.name + "/SKILL.md",
           content: "---\nname: " + params.name + "\n---\n# 日志诊断\n\n按时间范围查找相关日志。\n\n"
             + "## 使用步骤\n\n1. 确认区域和服务名称。\n2. 选择需要检查的时间范围。\n3. 对照请求 ID 检查日志。\n\n"
-            + "## 输出\n\n汇总关键时间点，附上对应的日志链接。",
+            + "## 输出\n\n汇总关键时间点，附上对应的日志链接。[验证脚本](scripts/check.py)",
         });
         case "spaceWorker.list": return respond([]);
         case "session.getApprovalReviewer": return respond("user");
@@ -2249,9 +2255,9 @@ async function run() {
     await click(skillDialog + ' button[aria-label="复制路径"]');
     assert.equal(await page(() => window.fixture.clipboard), "/skills/maas-mixinfer-diagnosis/SKILL.md");
     await click(skillDialog + ' button[aria-label="在 Finder 中显示"]');
-    assert.deepEqual(await page(() => window.fixture.opens.at(-1)), { params: detailParams, action: "reveal" });
+    assert.deepEqual(await page(() => window.fixture.opens.at(-1)), { path: "/skills/maas-mixinfer-diagnosis/SKILL.md", action: "reveal" });
     await click(skillDialog + " button", "打开 SKILL.md");
-    assert.deepEqual(await page(() => window.fixture.opens.at(-1)), { params: detailParams, action: "open" });
+    assert.deepEqual(await page(() => window.fixture.opens.at(-1)), { path: "/skills/maas-mixinfer-diagnosis/SKILL.md", action: "default" });
     await dismissSkill();
     await until(() => document.activeElement?.matches('[data-composer-input="true"]'));
     await page(() => document.execCommand("insertText", false, "。"));
@@ -2791,7 +2797,13 @@ async function run() {
     await dismissSkill();
     await click(".transcript-rows .event.assistant .md .conversation-skill-token", "技能说明");
     await shows(skillDialog + " h2", "fixture-skill");
-    await dismissSkill();
+    await click(skillDialog + " .conversation-file-link", "验证脚本");
+    await shows("[data-external-file]", "print(1234)");
+    assert.deepEqual(await lastCall("session.resolveLink"), {
+      sessionId: "project", path: "scripts/check.py", baseExternalPath: "/skills/fixture-skill/SKILL.md",
+    });
+    assert.deepEqual(await lastCall("file.preview"), { path: "/skills/fixture-skill/scripts/check.py" });
+    await click(openedTabs, "Project transcript");
     const markdownUserText = "请按 **加粗** 和 `inline_code` 检查\n第二行保留换行\n\n- 列表项 `report.md`\n- 使用 $maas-mixinfer-diagnosis";
     await page((text) => window.fixture.event("user_message", {}, { text }), markdownUserText);
     await until(() => [...document.querySelectorAll(".user-message .md strong")].some((el) => el.textContent === "加粗"));

@@ -4,7 +4,7 @@ import { t } from "../lib/i18n";
 import type { ArtifactSource } from "../protocol";
 
 export type MarkdownDocumentContext = {
-  mode: "chat" | "artifact";
+  mode: "chat" | "artifact" | "external";
   sessionId?: string;
   source?: ArtifactSource;
   documentPath?: string;
@@ -16,7 +16,7 @@ export const DocumentSession = createContext<string | undefined>(undefined);
 export const AssetEndpoint = createContext<{ port: number; token: string } | undefined>(undefined);
 
 export function assetUrl(endpoint: React.ContextType<typeof AssetEndpoint>, doc: MarkdownDocumentContext, path: string) {
-  if (!endpoint?.port || !endpoint.token || !doc.sessionId || !path) return;
+  if (doc.mode === "external" || !endpoint?.port || !endpoint.token || !doc.sessionId || !path) return;
   // Encode dot segments together with the slash. Chromium strips literal
   // ../ segments before the daemon gets a chance to apply the document base.
   const encoded = path.startsWith("/") || path.startsWith("file:") || path.split("/").includes("..")
@@ -55,6 +55,10 @@ function ImageContent({ doc, src, alt, title, local, url, width, height, linked,
   }
   if (!target || failed) {
     if (linked) return <span>{alt || src}</span>;
+    if (doc.mode === "external" && local && doc.onOpenFile) {
+      return <button type="button" className="conversation-file-link" data-tooltip={local}
+        onClick={() => doc.onOpenFile?.(local)}>{t("打开文件")} · {alt || src}</button>;
+    }
     if (!url && !doc.sessionId && local && doc.onOpenFile) {
       return <button type="button" className="conversation-file-link" onClick={() => doc.onOpenFile?.(local)}>{alt || src}</button>;
     }
