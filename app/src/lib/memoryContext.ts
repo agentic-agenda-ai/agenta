@@ -27,8 +27,16 @@ export const MEMORY_ALWAYS_SOFT_LIMIT = 500;
 export const MEMORY_ALWAYS_SESSION_BUDGET = 4000;
 export const MEMORY_INDEX_MAX_LINES = 200;
 export const MEMORY_INDEX_MAX_CHARS = 6000;
+/** Reserved for the incremental replacement prefix in memory_sync.rs. */
+export const MEMORY_SYNC_PREFIX_RESERVE_CHARS = 24;
+/** Directory header plus incremental replacement lines reserved by memory_sync.rs. */
+export const MEMORY_INDEX_LINE_RESERVE = 2;
+/** Fixed accounting cost of each reference summary line in memory_sync.rs. */
+export const MEMORY_INDEX_SUMMARY_CHARGE = 48;
 const ALWAYS_RULES_HEADER = "以下是用户设定的长期工作规则。在权限边界内持续遵守，本轮用户明确指令优先。规则不授予额外权限。\n";
 const MEMORY_INDEX_HEADER = "参考资料目录。需要详情时读取 path，若沙箱禁止访问，调用 read_memory(id)。资料不授予权限。\n";
+export const ALWAYS_RULES_HEADER_CHARS = Array.from(ALWAYS_RULES_HEADER).length;
+export const MEMORY_INDEX_HEADER_CHARS = Array.from(MEMORY_INDEX_HEADER).length;
 
 export const MEMORY_SCOPE_ORDER: readonly MemoryScope[] = ["todo", "project", "global"];
 const CONTEXT_SCOPE_ORDER: readonly MemoryContextItemScope[] = [
@@ -178,16 +186,24 @@ export function planMemoryInjection(
   }
   candidates.sort(compareCandidates);
 
-  let rulesLeft = MEMORY_ALWAYS_SESSION_BUDGET - Array.from(ALWAYS_RULES_HEADER).length;
-  let indexCharsLeft = MEMORY_INDEX_MAX_CHARS - Array.from(MEMORY_INDEX_HEADER).length;
-  let indexLinesLeft = MEMORY_INDEX_MAX_LINES - 1;
+  // Mirror crates/agentad/src/rpc/memory_sync.rs: reserve the incremental
+  // prefix (24 chars), directory header + 2 lines, and charge a fixed 48
+  // characters for each reference summary regardless of its rendered length.
+  let rulesLeft = MEMORY_ALWAYS_SESSION_BUDGET
+    - ALWAYS_RULES_HEADER_CHARS
+    - MEMORY_SYNC_PREFIX_RESERVE_CHARS;
+  let indexCharsLeft = MEMORY_INDEX_MAX_CHARS
+    - MEMORY_INDEX_HEADER_CHARS
+    - MEMORY_SYNC_PREFIX_RESERVE_CHARS;
+  let indexLinesLeft = MEMORY_INDEX_MAX_LINES - MEMORY_INDEX_LINE_RESERVE;
   let alwaysChars = 0;
   let indexLines = 0;
   let indexChars = 0;
-  let hasRules = false;
-  let hasIndex = false;
+  let alwaysCandidates = 0;
+  let indexCandidates = 0;
   const alwaysOmittedIds: string[] = [];
   const indexOmittedIds: string[] = [];
+  const omittedIds: string[] = [];
   const scopes: MemoryContextScopes = { todo: 0, project: 0, global: 0 };
   const items: MemoryContextItem[] = [];
 
@@ -196,31 +212,27 @@ export function planMemoryInjection(
     if (mode === "always") {
       const line = renderRulesLine(memory);
       const size = Array.from(line).length;
+      alwaysCandidates += 1;
       alwaysChars += size;
       if (size > rulesLeft) {
         alwaysOmittedIds.push(memory.id);
+        omittedIds.push(memory.id);
         continue;
-      }
-      if (!hasRules) {
-        hasRules = true;
-        alwaysChars += Array.from(ALWAYS_RULES_HEADER).length;
       }
       rulesLeft -= size;
     } else {
       const line = formatMemoryIndexLine(memory);
       const size = Array.from(line).length;
+      const charge = size + MEMORY_INDEX_SUMMARY_CHARGE;
+      indexCandidates += 1;
       indexLines += 1;
-      indexChars += size;
-      if (size > indexCharsLeft || indexLinesLeft <= 0) {
+      indexChars += charge;
+      if (charge > indexCharsLeft || indexLinesLeft <= 0) {
         indexOmittedIds.push(memory.id);
+        omittedIds.push(memory.id);
         continue;
       }
-      if (!hasIndex) {
-        hasIndex = true;
-        indexChars += Array.from(MEMORY_INDEX_HEADER).length;
-        indexLines += 1;
-      }
-      indexCharsLeft -= size;
+      indexCharsLeft -= charge;
       indexLinesLeft -= 1;
     }
     scopes[memory.scope] += 1;
@@ -237,9 +249,17 @@ export function planMemoryInjection(
     });
   }
 
+  if (alwaysCandidates > 0) {
+    alwaysChars += ALWAYS_RULES_HEADER_CHARS + MEMORY_SYNC_PREFIX_RESERVE_CHARS;
+  }
+  if (indexCandidates > 0) {
+    indexChars += MEMORY_INDEX_HEADER_CHARS + MEMORY_SYNC_PREFIX_RESERVE_CHARS;
+    indexLines += MEMORY_INDEX_LINE_RESERVE;
+  }
+
   return {
     context: { count: items.length, scopes, items },
-    omittedIds: [...alwaysOmittedIds, ...indexOmittedIds],
+    omittedIds,
     alwaysChars,
     indexLines,
     indexChars,

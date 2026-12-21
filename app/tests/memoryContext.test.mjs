@@ -1,8 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  ALWAYS_RULES_HEADER_CHARS,
+  MEMORY_ALWAYS_SESSION_BUDGET,
+  MEMORY_INDEX_HEADER_CHARS,
+  MEMORY_INDEX_LINE_RESERVE,
+  MEMORY_INDEX_MAX_CHARS,
+  MEMORY_INDEX_MAX_LINES,
+  MEMORY_INDEX_SUMMARY_CHARGE,
+  MEMORY_SYNC_PREFIX_RESERVE_CHARS,
   computeMemoryBudget,
   findSessionMemoryContext,
+  formatMemoryIndexLine,
   formatMemoryScopeSummary,
   memoryAlwaysCharCount,
   normalizeMemoryMode,
@@ -56,9 +65,68 @@ test("on-demand index orders by creation time so body edits do not reorder or ev
   assert.equal(plan.context.items[0].preview, "Title");
 });
 
-test("on-demand index reserves the header line and enforces the 199-entry budget", () => {
+test("always rules reserve the header and 24-char incremental prefix", () => {
+  const options = { includeGlobal: true };
+  const targetLine = MEMORY_ALWAYS_SESSION_BUDGET
+    - ALWAYS_RULES_HEADER_CHARS
+    - MEMORY_SYNC_PREFIX_RESERVE_CHARS;
+  const fixed = Array.from("[global] T\n\n").length;
+  const contentChars = targetLine - fixed;
+  const fitting = memory({
+    id: "fit", scope: "global", title: "T", mode: "always",
+    content: "x".repeat(contentChars),
+  });
+  assert.equal(Array.from(`[global] T\n${"x".repeat(contentChars)}\n`).length, targetLine);
+  const accepted = planMemoryInjection([fitting], options);
+  assert.equal(accepted.context.count, 1);
+  assert.equal(accepted.alwaysChars, MEMORY_ALWAYS_SESSION_BUDGET);
+  assert.deepEqual(accepted.alwaysOmittedIds, []);
+
+  const overflowing = { ...fitting, id: "over", content: "x".repeat(contentChars + 1) };
+  const rejected = planMemoryInjection([overflowing], options);
+  assert.equal(rejected.context.count, 0);
+  assert.deepEqual(rejected.alwaysOmittedIds, ["over"]);
+  assert.equal(computeMemoryBudget([overflowing], options).alwaysOverBudget, true);
+});
+
+test("reference index reserves 24 chars, two lines and charges 48 chars per summary", () => {
+  assert.equal(MEMORY_SYNC_PREFIX_RESERVE_CHARS, 24);
+  assert.equal(MEMORY_INDEX_LINE_RESERVE, 2);
+  assert.equal(MEMORY_INDEX_SUMMARY_CHARGE, 48);
+  const options = { includeGlobal: true };
+  const targetLine = MEMORY_INDEX_MAX_CHARS
+    - MEMORY_INDEX_HEADER_CHARS
+    - MEMORY_SYNC_PREFIX_RESERVE_CHARS
+    - MEMORY_INDEX_SUMMARY_CHARGE;
+  const base = memory({
+    id: "ref", scope: "global", title: "T", mode: "on_demand",
+    filePath: "", content: "short",
+  });
+  const pathChars = targetLine - Array.from(formatMemoryIndexLine(base)).length;
+  const fitting = { ...base, filePath: "p".repeat(pathChars) };
+  assert.equal(Array.from(formatMemoryIndexLine(fitting)).length, targetLine);
+  const accepted = planMemoryInjection([fitting], options);
+  assert.equal(accepted.context.count, 1);
+  assert.deepEqual(accepted.indexOmittedIds, []);
+  assert.equal(accepted.indexChars, MEMORY_INDEX_MAX_CHARS);
+  assert.equal(accepted.indexLines, MEMORY_INDEX_LINE_RESERVE + 1);
+
+  const overflowing = { ...fitting, filePath: "p".repeat(pathChars + 1) };
+  const rejected = planMemoryInjection([overflowing], options);
+  assert.equal(rejected.context.count, 0);
+  assert.deepEqual(rejected.indexOmittedIds, ["ref"]);
+  assert.equal(computeMemoryBudget([overflowing], options).indexOverBudget, true);
+
+  // Summary length/content must not change the fixed 48-character accounting.
+  const short = planMemoryInjection([{ ...fitting, content: "short" }], options);
+  const long = planMemoryInjection([{ ...fitting, content: "长".repeat(5000) }], options);
+  assert.equal(short.indexChars, long.indexChars);
+  assert.equal(short.context.count, long.context.count);
+});
+
+test("reference index enforces the shared character budget with uniform entries", () => {
   const entries = Array.from({ length: 200 }, (_, index) => memory({
-    id: `m${index}`,
+    id: `m${String(index).padStart(3, "0")}`,
     scope: "todo",
     scopeId: "todo-1",
     mode: "on_demand",
@@ -67,13 +135,25 @@ test("on-demand index reserves the header line and enforces the 199-entry budget
     createdAt: new Date(Date.UTC(2026, 11, 1, 0, index)).toISOString(),
     updatedAt: new Date(Date.UTC(2026, 11, 1, 0, index)).toISOString(),
   }));
-  const plan = planMemoryInjection(entries, { todoId: "todo-1", includeGlobal: false });
-  assert.equal(plan.context.count, 199);
-  assert.equal(plan.indexLines, 201);
-  assert.deepEqual(plan.indexOmittedIds, ["m0"]);
-  assert.ok(plan.indexChars < 6000);
-  const budget = computeMemoryBudget(entries, { todoId: "todo-1", includeGlobal: false });
-  assert.equal(budget.indexOverBudget, true);
+  const options = { todoId: "todo-1", includeGlobal: false };
+  const charge = Array.from(formatMemoryIndexLine(entries[0])).length + MEMORY_INDEX_SUMMARY_CHARGE;
+  const available = MEMORY_INDEX_MAX_CHARS
+    - MEMORY_INDEX_HEADER_CHARS
+    - MEMORY_SYNC_PREFIX_RESERVE_CHARS;
+  const expectedAccepted = Math.min(
+    MEMORY_INDEX_MAX_LINES - MEMORY_INDEX_LINE_RESERVE,
+    Math.floor(available / charge),
+  );
+  const plan = planMemoryInjection(entries, options);
+  assert.equal(plan.context.count, expectedAccepted);
+  assert.equal(plan.indexLines, MEMORY_INDEX_LINE_RESERVE + entries.length);
+  assert.equal(plan.indexOmittedIds.length, entries.length - expectedAccepted);
+  assert.equal(
+    plan.indexOmittedIds[0],
+    `m${String(entries.length - 1 - expectedAccepted).padStart(3, "0")}`,
+  );
+  assert.equal(plan.omittedIds.length, entries.length - expectedAccepted);
+  assert.equal(computeMemoryBudget(entries, options).indexOverBudget, true);
 });
 
 test("on-demand index rejects a single entry over the 6000 character budget", () => {
