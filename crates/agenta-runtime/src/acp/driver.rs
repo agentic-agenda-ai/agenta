@@ -1250,6 +1250,7 @@ struct PendingAcpSteer {
     text: String,
     attachments: Vec<RuntimeAttachment>,
     queue_id: Option<String>,
+    event_data: Option<Value>,
 }
 
 #[derive(Clone)]
@@ -2896,7 +2897,7 @@ impl AcpClient {
             &steer.text,
             &steer.attachments,
             steer.queue_id.as_deref(),
-            None,
+            steer.event_data.as_ref(),
         );
         if let Err(error) = self
             .prompt(&steer.text, &steer.attachments, Some(message), tx, ctx)
@@ -3949,7 +3950,7 @@ pub(super) async fn run_inner(
                         };
                         let _ = reply.send(result);
                     }
-                    RuntimeCommand::Steer { text, attachments, queue_id, reply, .. } => {
+                    RuntimeCommand::Steer { text, attachments, queue_id, event_data, reply, .. } => {
                         client.drain_updates(&mut msg_rx, &tx, &ctx).await?;
                         if !client.pending_permissions.is_empty() {
                             let _ = reply.send(Err(anyhow!("请先处理当前回合的审批")));
@@ -3974,7 +3975,7 @@ pub(super) async fn run_inner(
                                 &text,
                                 &attachments,
                                 queue_id.as_deref(),
-                                None,
+                                event_data.as_ref(),
                             );
                             let result = client
                                 .prompt(&text, &attachments, Some(message), &tx, &ctx)
@@ -4009,6 +4010,7 @@ pub(super) async fn run_inner(
                             text,
                             attachments,
                             queue_id,
+                            event_data,
                         });
                         match client
                             .send_notification("session/cancel", json!({"sessionId": native_id}))

@@ -2139,7 +2139,13 @@ done
                     text: "Steered prompt".into(),
                     attachments: vec![],
                     queue_id: None,
-                    event_data: None,
+                    event_data: Some(json!({
+                        "questionAnswer": {
+                            "actionId": "acp-steer-question",
+                            "question": "Use prod or canary?",
+                            "answer": "Canary",
+                        }
+                    })),
                     reply,
                 })
                 .await?;
@@ -2166,6 +2172,13 @@ done
                     SessionEventKind::UserMessage
                         if event.text.as_deref() == Some("Steered prompt") =>
                     {
+                        assert_eq!(
+                            event
+                                .data
+                                .as_ref()
+                                .and_then(|data| data.pointer("/questionAnswer/actionId")),
+                            Some(&json!("acp-steer-question"))
+                        );
                         saw_steered_user = true;
                     }
                     SessionEventKind::AssistantMessage
@@ -2185,6 +2198,92 @@ done
             assert!(!saw_interrupted_status);
             assert!(saw_steered_user);
             assert!(saw_steered_reply);
+
+            cmd_tx.send(RuntimeCommand::Stop).await?;
+            task.await??;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn acp_idle_steer_preserves_user_message_metadata() -> Result<()> {
+        let launch = AcpLaunch::shell(
+            "ACP idle steer fixture",
+            r#"
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native"}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*'"text":"Idle steered prompt"'*)
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Handled idle steer"}}}}\n'
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 1 ;;
+    esac
+done
+"#,
+        );
+        let ctx = composer_context(std::env::temp_dir());
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        let (event_tx, mut events) = crate::lifecycle::test_channel();
+        let task = tokio::spawn(run(ctx, cmd_rx, event_tx, launch));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = events.recv().await {
+                if event.status.as_deref() == Some("waiting_input") {
+                    break;
+                }
+            }
+            let (reply, ack) = tokio::sync::oneshot::channel();
+            cmd_tx
+                .send(RuntimeCommand::Steer {
+                    expected_turn_id: "acp-idle".into(),
+                    text: "Idle steered prompt".into(),
+                    attachments: vec![],
+                    queue_id: Some("idle-q".into()),
+                    event_data: Some(json!({
+                        "questionAnswer": {
+                            "actionId": "acp-idle-question",
+                            "question": "Continue?",
+                            "answer": "Yes",
+                        }
+                    })),
+                    reply,
+                })
+                .await?;
+            ack.await??;
+
+            let mut steered_user = None;
+            while let Some(event) = events.recv().await {
+                if event.kind == SessionEventKind::UserMessage
+                    && event.text.as_deref() == Some("Idle steered prompt")
+                {
+                    steered_user = Some(event);
+                }
+                if event.kind == SessionEventKind::Status
+                    && event.status.as_deref() == Some("waiting_input")
+                    && steered_user.is_some()
+                {
+                    break;
+                }
+            }
+            let data = steered_user.expect("idle steer user message").data.unwrap();
+            assert_eq!(data["queueId"], json!("idle-q"));
+            assert_eq!(
+                data["questionAnswer"]["actionId"],
+                json!("acp-idle-question")
+            );
+            assert_eq!(data["questionAnswer"]["question"], json!("Continue?"));
+            assert_eq!(data["questionAnswer"]["answer"], json!("Yes"));
 
             cmd_tx.send(RuntimeCommand::Stop).await?;
             task.await??;
