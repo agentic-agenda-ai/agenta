@@ -1,4 +1,4 @@
-use agenta_protocol::{AgentPermissions, CodexPermissionPreset};
+use agenta_protocol::{CodexPermissionPreset, ModeSwitchScope, NativePermissionChoice};
 use anyhow::{ensure, Result};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -7,14 +7,14 @@ use std::collections::{BTreeMap, HashSet};
 pub(super) const DEFAULT_PERMISSION_MODE: &str = "on-request";
 pub(super) const PERMISSION_MODES: [&str; 2] = [DEFAULT_PERMISSION_MODE, "never"];
 
-pub fn permission_preset_allowed(preset: CodexPermissionPreset, limits: &AgentPermissions) -> bool {
-    match preset {
-        CodexPermissionPreset::AutoAcceptEdits => limits.can_write,
-        CodexPermissionPreset::FullAccess => {
-            limits.can_write && limits.can_network && limits.can_run_commands
-        }
-        _ => true,
-    }
+pub fn native_permission_choices(presets: &[CodexPermissionPreset]) -> Vec<NativePermissionChoice> {
+    presets.iter().map(|preset| NativePermissionChoice {
+        value: json!(preset).as_str().unwrap().to_owned(),
+        name: None,
+        description: None,
+        switch_scope: ModeSwitchScope::Hot,
+        elevated: *preset == CodexPermissionPreset::FullAccess,
+    }).collect()
 }
 
 pub(super) fn permission_modes(requirements: &Value) -> Value {
@@ -27,32 +27,19 @@ pub(super) fn permission_modes(requirements: &Value) -> Value {
         .collect::<Vec<_>>())
 }
 
-pub(super) fn permission_profile(preset: CodexPermissionPreset, can_write: bool) -> &'static str {
+pub(super) fn permission_profile(preset: CodexPermissionPreset) -> &'static str {
     match preset {
         CodexPermissionPreset::AskForApproval | CodexPermissionPreset::ReadOnly => ":read-only",
-        CodexPermissionPreset::AutoAcceptEdits | CodexPermissionPreset::ApproveForMe => {
-            if can_write {
-                ":workspace"
-            } else {
-                ":read-only"
-            }
-        }
-        CodexPermissionPreset::FullAccess => {
-            if can_write {
-                ":danger-full-access"
-            } else {
-                ":read-only"
-            }
-        }
+        CodexPermissionPreset::AutoAcceptEdits | CodexPermissionPreset::ApproveForMe => ":workspace",
+        CodexPermissionPreset::FullAccess => ":danger-full-access",
     }
 }
 
 pub(super) fn permission_presets(
     requirements: &Value,
     profiles: &Value,
-    limits: &AgentPermissions,
 ) -> Vec<CodexPermissionPreset> {
-    use CodexPermissionPreset::{ApproveForMe, AskForApproval, AutoAcceptEdits, FullAccess};
+    use CodexPermissionPreset::{ApproveForMe, AskForApproval, AutoAcceptEdits, FullAccess, ReadOnly};
 
     let Some(requirements) = requirements
         .get("requirements")
@@ -65,13 +52,10 @@ pub(super) fn permission_presets(
         Some(Value::Array(choices)) => choices.contains(&choice),
         _ => false,
     };
-    [AskForApproval, AutoAcceptEdits, ApproveForMe, FullAccess]
+    [AskForApproval, AutoAcceptEdits, ApproveForMe, FullAccess, ReadOnly]
         .into_iter()
         .filter(|&preset| {
-            if !permission_preset_allowed(preset, limits) {
-                return false;
-            }
-            let profile = permission_profile(preset, limits.can_write);
+            let profile = permission_profile(preset);
             let sandbox = match profile {
                 ":workspace" => "workspace-write",
                 ":danger-full-access" => "danger-full-access",

@@ -212,7 +212,7 @@ for line in sys.stdin:
 fn preset_context(mode: AntigravityPermissionMode) -> RuntimeContext {
     let mut ctx = composer_context(std::env::temp_dir());
     ctx.agent.antigravity_permission_mode = Some(mode);
-    ctx.initial_antigravity_permission_mode = Some(mode);
+    ctx.initial_permission_mode = Some(mode.as_str().into());
     ctx.initial_prompt = Some("Run the command".into());
     ctx
 }
@@ -1497,7 +1497,7 @@ async fn dsh_initial_permission_mode_uses_native_selector_and_falls_back() -> Re
     allowed_ctx.agent.runtime = RuntimeKind::Dsh;
     allowed_ctx.agent.permissions.can_network = true;
     allowed_ctx.agent.dsh_permission_mode = Some(DshPermissionMode::FullAccess);
-    allowed_ctx.initial_dsh_permission_mode = Some(DshPermissionMode::FullAccess);
+    allowed_ctx.initial_permission_mode = Some(DshPermissionMode::FullAccess.as_str().into());
     allowed_ctx.initial_prompt = Some("Run the command".into());
     let allowed_events = first_prompt_events(
         allowed_ctx,
@@ -1540,7 +1540,7 @@ async fn dsh_initial_permission_mode_uses_native_selector_and_falls_back() -> Re
         ctx.agent.permissions.can_run_commands = can_run_commands;
         ctx.agent.permissions.can_network = can_network;
         ctx.agent.dsh_permission_mode = Some(DshPermissionMode::FullAccess);
-        ctx.initial_dsh_permission_mode = Some(DshPermissionMode::FullAccess);
+        ctx.initial_permission_mode = Some(DshPermissionMode::FullAccess.as_str().into());
         ctx.initial_prompt = Some("Run the command".into());
         let events = first_prompt_events(
             ctx,
@@ -1572,7 +1572,7 @@ async fn dsh_initial_permission_mode_uses_native_selector_and_falls_back() -> Re
     ctx.agent.runtime = RuntimeKind::Dsh;
     ctx.agent.permissions.can_network = true;
     ctx.agent.dsh_permission_mode = Some(DshPermissionMode::FullAccess);
-    ctx.initial_dsh_permission_mode = Some(DshPermissionMode::FullAccess);
+    ctx.initial_permission_mode = Some(DshPermissionMode::FullAccess.as_str().into());
     ctx.initial_prompt = Some("Run the command".into());
     let events = first_prompt_events(ctx, json!({"modes": [], "expected_config": []})).await?;
     assert_eq!(composer_mode(&events), None);
@@ -1765,7 +1765,7 @@ async fn dsh_native_full_access_never_auto_approves_elicitation() -> Result<()> 
     ctx.agent.runtime = RuntimeKind::Dsh;
     ctx.agent.permissions.can_network = true;
     ctx.agent.dsh_permission_mode = Some(DshPermissionMode::FullAccess);
-    ctx.initial_dsh_permission_mode = Some(DshPermissionMode::FullAccess);
+    ctx.initial_permission_mode = Some(DshPermissionMode::FullAccess.as_str().into());
     ctx.initial_prompt = Some("Run the command".into());
     let events = first_prompt_events(
         ctx,

@@ -179,7 +179,7 @@ pub(crate) async fn configure_permissions(
     if preset.is_none() && !matches!(mode.as_str(), "on-request" | "never") {
         return Err(rpc_error(-32602, "当前 Codex 会话不支持此权限模式"));
     }
-    let limits = validate_permission_scope(state, &session, preset).await?;
+    validate_permission_scope(state, &session, preset).await?;
     let mut running = state.runtime_manager.is_running(session_id).await;
     if !confirm_idle_permissions(state, &session, &mode, running).await? {
         // During a turn, the saved choice belongs to the next admission. Use
@@ -197,8 +197,8 @@ pub(crate) async fn configure_permissions(
                 ).await?;
                 update = state.session_updates.for_session(session_id).await;
                 let latest = open_session(state, session_id).await?;
+                validate_permission_scope(state, &latest, Some(preset)).await?;
                 if !same_permission_scope(&session, &latest)
-                    || validate_permission_scope(state, &latest, Some(preset)).await? != limits
                 {
                     return Err(rpc_error(-32009, "会话权限配置已变化，请重试"));
                 }
@@ -268,7 +268,7 @@ pub(crate) async fn validate_permission_scope(
     state: &AppState,
     session: &Session,
     preset: Option<CodexPermissionPreset>,
-) -> Result<Option<(bool, bool, bool)>, RpcError> {
+) -> Result<(), RpcError> {
     if let Some(group_id) = &session.group_id {
         let group = state.store.get_group(group_id).await
             .map_err(|error| rpc_error(-32000, error))?
@@ -277,13 +277,10 @@ pub(crate) async fn validate_permission_scope(
             return Err(rpc_error(-32009, "小组无权访问此工作区"));
         }
     }
-    let Some(preset) = preset else { return Ok(None); };
-    let agent = crate::rpc::recovery_agent(&state.store, &session.agent_id, session.group_id.as_deref()).await?;
-    let limits = &agent.permissions;
-    if !codex::permission_preset_allowed(preset, limits) {
-        return Err(rpc_error(-32009, "当前 Agent 或小组不允许此权限配置"));
+    if preset.is_some() {
+        crate::rpc::recovery_agent(&state.store, &session.agent_id, session.group_id.as_deref()).await?;
     }
-    Ok(Some((limits.can_write, limits.can_network, limits.can_run_commands)))
+    Ok(())
 }
 
 fn same_permission_scope(previous: &Session, latest: &Session) -> bool {

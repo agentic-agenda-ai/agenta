@@ -3,7 +3,7 @@ use crate::{
     state::AppState,
 };
 use agenta_protocol::{
-    AcpOptionSelection, Agent, AgentPermissions, CodexPermissionPreset, ConfigureAcpOptionParams,
+    AcpOptionSelection, Agent, CodexPermissionPreset, ConfigureAcpOptionParams,
     ConversationCatalogParams, CreateSessionParams, Group, Membership, RpcError, RuntimeKind,
     ServerEvent, Session, SessionCheckoutMode, SessionEvent, SessionEventKind, SessionStatus,
     Todo, Workspace, WorkspaceKind,
@@ -297,12 +297,6 @@ pub(crate) fn apply_group_policy(
     group: Option<&Group>,
     membership: Option<&Membership>,
 ) {
-    if let Some(group) = group {
-        // Group permissions form an intersection ceiling: they can only restrict, never widen.
-        agent.permissions.can_write &= group.permissions.can_write;
-        agent.permissions.can_run_commands &= group.permissions.can_run_commands;
-        agent.permissions.can_network &= group.permissions.can_network;
-    }
     merge_skill_grants(agent, group, membership);
 }
 
@@ -352,12 +346,14 @@ pub(crate) async fn conversation_catalog(
     if let Some(override_runtime) = params.runtime_override {
         if override_runtime != scope.agent.runtime {
             scope.agent.runtime = override_runtime;
+            scope.agent.default_permission_mode = None;
+            scope.agent.antigravity_permission_mode = None;
             scope.agent.dsh_permission_mode = None;
             scope.agent.model.clear();
         }
     }
     let runtime = scope.agent.runtime;
-    if !is_acp(runtime) {
+    if !is_acp(runtime) && !runtime.capabilities().native_turn_options() {
         return Ok(empty_catalog(
             runtime,
             "unsupported",
@@ -425,9 +421,7 @@ pub(crate) fn catalog_cache_key(
             &scope.agent.skills,
             scope.agent.updated_at,
             (
-                scope.agent.permissions.can_write,
-                scope.agent.permissions.can_run_commands,
-                scope.agent.permissions.can_network,
+                &scope.agent.codex_account_id,
                 &scope.agent.permissions.allowed_machines,
             ),
         ),
@@ -469,7 +463,7 @@ pub(crate) async fn codex_permission_presets(
     // Keep probe cleanup running if the draft or requested session is closed.
     tokio::spawn(async move {
         match probe_catalog(&state, scope).await {
-            Ok(catalog) => serde_json::from_value(catalog).map_err(internal),
+            Ok(catalog) => serde_json::from_value(catalog["permissionPresets"].clone()).map_err(internal),
             Err(error) => {
                 tracing::debug!(%error, "Codex permission profiles unavailable");
                 Ok(Vec::new())
@@ -531,8 +525,8 @@ async fn probe_catalog(state: &AppState, scope: SessionScope) -> Result<Value> {
             initial_attachments: Vec::new(),
             require_acp_model: false,
             acp_options: Vec::new(),
-            initial_antigravity_permission_mode: None,
-            initial_dsh_permission_mode: None,
+            internal_review: false,
+            initial_permission_mode: None,
             codex_options: None,
             effort_override: None,
             permission_mode: None,
@@ -541,7 +535,14 @@ async fn probe_catalog(state: &AppState, scope: SessionScope) -> Result<Value> {
         if runtime.capabilities().native_turn_options() {
             let presets = tokio::time::timeout(PROBE_TIMEOUT, agenta_runtime::codex::probe_permission_presets(&ctx, &dir))
                 .await??;
-            return Ok(json!(presets));
+            let mut catalog = empty_catalog(runtime, "ready", "");
+            catalog["permissionPresets"] = json!(presets);
+            catalog["options"] = json!([{
+                "id": "permission_preset", "category": "mode", "name": "权限模式",
+                "currentValue": null,
+                "choices": agenta_runtime::codex::native_permission_choices(&presets),
+            }]);
+            return Ok(catalog);
         }
         let mut data = acp::conversation_catalog(&ctx, &dir, PROBE_TIMEOUT).await?;
         data.insert("runtime".into(), json!(runtime));
@@ -651,7 +652,7 @@ fn is_known_non_mode_config_id(config_id: &str) -> bool {
     )
 }
 
-fn looks_like_other_mode(selection: &AcpOptionSelection) -> bool {
+pub(crate) fn looks_like_other_mode(selection: &AcpOptionSelection) -> bool {
     if selection.config_id == "mode" {
         return true;
     }
@@ -737,15 +738,12 @@ pub(crate) fn validate_initial_acp_options(
     {
         if agent.runtime.capabilities().permission_preset != agenta_protocol::PermissionPreset::Dsh
             || shared
-            || !acp::is_dsh_preset(&selection.value)
+            || selection.value.trim().is_empty()
         {
             return Err(invalid_params("无效的 DeepSeek Harness 会话启动权限"));
         }
         if options.iter().filter(|s| looks_like_other_mode(s)).count() != 1 {
             return Err(invalid_params("DeepSeek Harness 只能选择一种启动权限"));
-        }
-        if !acp::mode_allowed_for(agent.runtime, &selection.value, &agent.permissions) {
-            return Err(conflict("当前 Agent 或小组权限不允许此 DeepSeek Harness 权限模式"));
         }
     }
     let launch_selections: Vec<_> = options
@@ -768,10 +766,6 @@ pub(crate) fn validate_initial_acp_options(
             .any(|selection| selection.value != NATIVE_FULL_ACCESS && looks_like_other_mode(selection))
     {
         return Err(invalid_params("原生完全访问只能作为唯一的 mode 选项选择"));
-    }
-    let permissions = &agent.permissions;
-    if !(permissions.can_write && permissions.can_run_commands && permissions.can_network) {
-        return Err(conflict("当前 Agent 或小组权限不允许原生完全访问"));
     }
     Ok(())
 }
@@ -865,20 +859,17 @@ fn option_has_choice(option: &Value, value: &str) -> bool {
     })
 }
 
-/// ACP immediate send cancels and replaces the running prompt in the same
-/// process. Never cancel it if the replacement needs a stricter launch.
 pub(crate) async fn check_steer_permissions(state: &AppState, session: &Session) -> Result<(), RpcError> {
     if session.runtime.capabilities().acp_options() {
-        let permissions = effective_acp_permissions(state, session).await?;
-        state.runtime_manager.check_steer_permissions(&session.id, &permissions).await.map_err(conflict)?;
+        validate_acp_scope(state, session).await?;
     }
     Ok(())
 }
 
-pub(crate) async fn effective_acp_permissions(
+pub(crate) async fn validate_acp_scope(
     state: &AppState,
     session: &Session,
-) -> Result<AgentPermissions, RpcError> {
+) -> Result<(), RpcError> {
     if let Some(group_id) = session.group_id.as_deref() {
         let group = state
             .store
@@ -894,13 +885,13 @@ pub(crate) async fn effective_acp_permissions(
             return Err(conflict("小组无权访问此工作区"));
         }
     }
-    let agent = crate::rpc::recovery_agent(
+    crate::rpc::recovery_agent(
         &state.store,
         &session.agent_id,
         session.group_id.as_deref(),
     )
     .await?;
-    Ok(agent.permissions)
+    Ok(())
 }
 
 fn push_unique_selection(
@@ -983,7 +974,7 @@ fn mode_selector_offers_ordinary_full_access(option: &Value) -> bool {
     let is_full_access = |value: &Value| {
         value
             .as_str()
-            .is_some_and(|value| normalized_mode_value(value) == "fullaccess")
+            .is_some_and(acp::is_unrestricted_mode)
     };
     is_full_access(&option["currentValue"])
         || option["choices"]
@@ -1106,11 +1097,11 @@ async fn validate_antigravity_switch_state(
         return Err(conflict("请先处理当前审批或提问后再切换权限模式"));
     }
     crate::conversation_queue::ensure_no_delivery(state, &session.id).await?;
-    let permissions = effective_acp_permissions(state, session).await?;
+    validate_acp_scope(state, session).await?;
+    if target_mode.trim().is_empty() {
+        return Err(invalid_params("权限模式不能为空"));
+    }
     if entering {
-        if !(permissions.can_write && permissions.can_run_commands && permissions.can_network) {
-            return Err(conflict("当前 Agent 或小组权限不允许原生完全访问"));
-        }
         if has_authorized_launch_mode(session.acp_options.as_deref()) {
             return Err(conflict("当前会话已处于原生完全访问"));
         }
@@ -1119,13 +1110,10 @@ async fn validate_antigravity_switch_state(
                 "会话的启动型完全访问记录无效，无法通过会话配置修改",
             ));
         }
-    } else {
-        if !has_authorized_launch_mode(session.acp_options.as_deref()) {
-            return Err(conflict("当前会话没有合法的启动型完全访问，无法退出"));
-        }
-        if !acp::mode_allowed_for(session.runtime, target_mode, &permissions) {
-            return Err(conflict("当前 Agent 或小组权限不允许所选权限模式"));
-        }
+    } else if !has_authorized_launch_mode(session.acp_options.as_deref())
+        && state.runtime_manager.is_running(&session.id).await
+    {
+        return Err(conflict("当前会话没有合法的启动型完全访问，无法退出"));
     }
     Ok(())
 }
@@ -1146,6 +1134,10 @@ async fn validate_antigravity_switch_locked(
         .is_some()
     {
         return Err(conflict("请先回答当前提问后再切换权限模式"));
+    }
+    if !state.runtime_manager.is_running(&session.id).await {
+        // A stopped provider validates its saved selection on resume.
+        return Ok(());
     }
     let snapshot = latest_acp_composer_snapshot(state, &session.id).await?;
     let mode_option = reported_mode_selector(&snapshot)?;
@@ -1202,6 +1194,14 @@ async fn configure_antigravity_permission_switch(
     let options = launch_switch_options(session.acp_options.as_deref(), &target_mode);
     if entering && !has_authorized_launch_mode(Some(&options)) {
         return Err(conflict("无法构建原生完全访问启动配置"));
+    }
+    if !state.runtime_manager.is_running(&session.id).await {
+        let mut session = session;
+        session.acp_options = Some(options);
+        session.updated_at = Utc::now();
+        state.store.save_session(&session).await.map_err(internal)?;
+        state.broadcast(ServerEvent::SessionUpserted { session: session.clone() });
+        return Ok(session);
     }
     let ctx = permission_switch_context(state, &session, &native_id, options).await?;
     if state.runtime_manager.is_running(&session.id).await
@@ -1293,7 +1293,10 @@ pub(crate) async fn configure_acp_option(
                 .await;
             }
             if params.config_id == "mode" {
-                if has_authorized_launch_mode(previous.acp_options.as_deref()) {
+                if has_authorized_launch_mode(previous.acp_options.as_deref())
+                    || (!has_any_launch_mode(previous.acp_options.as_deref())
+                        && !state.runtime_manager.is_running(&previous.id).await)
+                {
                     return configure_antigravity_permission_switch(
                         &state,
                         previous,
@@ -1344,10 +1347,7 @@ pub(crate) async fn configure_acp_option(
                     return Err(conflict("此会话不支持所选权限模式"));
                 }
             }
-            let permissions = effective_acp_permissions(&state, &previous).await?;
-            if !acp::mode_allowed_for(previous.runtime, &params.value, &permissions) {
-                return Err(conflict("当前 Agent 或小组权限不允许所选权限模式"));
-            }
+            validate_acp_scope(&state, &previous).await?;
         }
         let confirmed = if active {
             let confirmed = state
@@ -1370,10 +1370,7 @@ pub(crate) async fn configure_acp_option(
                 return Err(conflict("运行时未确认所选配置"));
             }
             if is_mode {
-                let permissions = effective_acp_permissions(&state, &previous).await?;
-                if !acp::mode_allowed_for(previous.runtime, &params.value, &permissions) {
-                    return Err(conflict("当前 Agent 或小组权限不允许所选权限模式"));
-                }
+                validate_acp_scope(&state, &previous).await?;
             }
             confirmed
         } else {

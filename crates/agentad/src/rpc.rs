@@ -3369,6 +3369,18 @@ pub(crate) async fn create_scoped_session_locked(
     if params.acp_options.as_ref().is_some_and(|options| !options.is_empty()) && !is_acp {
         return Err(invalid_params("这些会话设置需要 ACP 运行时"));
     }
+    let default_mode = (!shared && !runtime_changed)
+        .then(|| agent.effective_default_permission_mode()).flatten();
+    let initial_permission_mode = default_mode.clone().filter(|_| is_acp &&
+        !params.acp_options.iter().flatten().any(crate::conversation_provider::looks_like_other_mode));
+    if agent.runtime.capabilities().permission_preset == PermissionPreset::Antigravity
+        && initial_permission_mode.as_deref() == Some(crate::conversation_provider::NATIVE_FULL_ACCESS)
+    {
+        params.acp_options.get_or_insert_with(Vec::new).push(agenta_protocol::AcpOptionSelection {
+            config_id: "mode".into(),
+            value: crate::conversation_provider::NATIVE_FULL_ACCESS.into(),
+        });
+    }
     crate::conversation_provider::validate_initial_acp_options(
         &agent,
         shared,
@@ -3409,6 +3421,15 @@ pub(crate) async fn create_scoped_session_locked(
             .ok_or_else(|| invalid_params(format!("没有可选的 {} 模型，请刷新模型目录", agent.runtime.display_name())))?;
     }
     let mut session_codex_options = params.codex_options.clone();
+    if agent.runtime.capabilities().native_turn_options()
+        && session_codex_options.as_ref().is_none_or(|o| o.permission_preset.is_none() && o.permission_mode.is_none())
+    {
+        if let Some(mode) = default_mode.as_deref() {
+            let preset = codex::parse_permission_preset(mode)
+                .ok_or_else(|| invalid_params("Codex 不支持此默认权限模式，请重新选择"))?;
+            session_codex_options.get_or_insert_with(Default::default).permission_preset = Some(preset);
+        }
+    }
     if let Some(options) = session_codex_options.as_mut() {
         if let Some(preset) = options.permission_preset {
             if shared {
@@ -3657,16 +3678,6 @@ pub(crate) async fn create_scoped_session_locked(
     let runtime_env = state.runtime_env_for(agent.runtime).await;
     let require_acp_model = require_acp_model || (agent.runtime.capabilities().acp_options()
         && agenta_runtime::runtime_env::is_custom_model(&runtime_env, &agent.model));
-    let initial_antigravity_permission_mode = agent.antigravity_permission_mode.filter(|_| {
-        agent.runtime.capabilities().permission_preset == PermissionPreset::Antigravity
-            && !shared
-            && !runtime_changed
-    });
-    let initial_dsh_permission_mode = agent.dsh_permission_mode.filter(|_| {
-        agent.runtime.capabilities().permission_preset == PermissionPreset::Dsh
-            && !shared
-            && !runtime_changed
-    });
     let context = RuntimeContext {
         session_id: session.id.clone(),
         agent,
@@ -3685,8 +3696,8 @@ pub(crate) async fn create_scoped_session_locked(
         initial_attachments: staged.clone(),
         require_acp_model,
         acp_options: params.acp_options.unwrap_or_default(),
-        initial_antigravity_permission_mode,
-        initial_dsh_permission_mode,
+        internal_review: false,
+        initial_permission_mode,
         effort_override: resolved_reasoning_effort,
         history_context: None,
         context_notes: context_notes.notes,
@@ -4051,22 +4062,6 @@ async fn build_session_context_notes_with_memories(
             build_group_context_section(state, group, &agent.id, is_lead, &memberships).await?;
         notes.push_untrusted("agenta_group", group_section);
     }
-    let mut restrictions = Vec::new();
-    if !agent.permissions.can_write {
-        restrictions.push("只读模式，禁止修改文件");
-    }
-    if !agent.permissions.can_run_commands {
-        restrictions.push("禁止执行命令");
-    }
-    if !agent.permissions.can_network {
-        restrictions.push("禁止访问网络");
-    }
-    if !restrictions.is_empty() {
-        notes.push_application(
-            "agenta_permissions",
-            format!("当前会话权限限制：{}。", restrictions.join("；")),
-        );
-    }
     if let Some(todo) = todo.filter(|_| has_custom_initial_prompt) {
         let status_label = match todo.status {
             TodoStatus::Unscheduled => "未安排",
@@ -4217,20 +4212,12 @@ pub(crate) async fn ensure_runtime_started(
     ensure_runtime_started_with_resume(state, session, false).await
 }
 
-/// Callers hold session_updates through turn admission. Group and Agent edits
-/// use the same lock, so a new turn cannot reuse an obsolete permission ceiling.
 async fn reusable_runtime(state: &AppState, session: &Session) -> Result<bool, RpcError> {
     if !state.runtime_manager.is_running(&session.id).await {
         return Ok(false);
     }
     if session.runtime.capabilities().acp_options() {
-        let permissions = crate::conversation_provider::effective_acp_permissions(state, session).await?;
-        let can_resume = session.native_session_id.as_deref().is_some_and(|id| !id.trim().is_empty());
-        if state.runtime_manager.retire_if_restricted(&session.id, &permissions, can_resume)
-            .await.map_err(conflict)?
-        {
-            return Ok(false);
-        }
+        crate::conversation_provider::validate_acp_scope(state, session).await?;
     }
     Ok(true)
 }
@@ -4414,8 +4401,8 @@ async fn runtime_recovery_context_with_memories(
                 session.acp_options.clone(),
             )
             .unwrap_or_default(),
-            initial_antigravity_permission_mode: None,
-            initial_dsh_permission_mode: None,
+            internal_review: false,
+            initial_permission_mode: None,
             effort_override: session.reasoning_effort.clone(),
             history_context,
             context_notes: context_notes.notes,
@@ -4579,7 +4566,7 @@ async fn sync_ungrouped_sessions_for_todo_locked(
         if !is_lead && membership.is_none() {
             continue;
         }
-        let Some(agent) = state
+        let Some(_agent) = state
             .store
             .get_agent(&session.agent_id)
             .await
@@ -4587,25 +4574,6 @@ async fn sync_ungrouped_sessions_for_todo_locked(
         else {
             continue;
         };
-        let tightens = (!group.permissions.can_write && agent.permissions.can_write)
-            || (!group.permissions.can_run_commands && agent.permissions.can_run_commands)
-            || (!group.permissions.can_network && agent.permissions.can_network);
-        let busy = session.pending_approval.is_some()
-            || session.turn_id.is_some()
-            || matches!(
-                session.status,
-                SessionStatus::Starting | SessionStatus::Running | SessionStatus::WaitingApproval
-            );
-        if tightens && state.runtime_manager.is_running(&session.id).await {
-            if busy {
-                continue;
-            }
-            state
-                .runtime_manager
-                .stop_for_history(&session.id)
-                .await
-                .map_err(internal)?;
-        }
         session.group_id = Some(group.id.clone());
         session.membership_id = membership.map(|m| m.id.clone());
         session.updated_at = Utc::now();
@@ -4739,16 +4707,6 @@ async fn handle_agent_create(state: &AppState, params: Option<Value>) -> Result<
     {
         return Err(invalid_params("自动审查仅适用于 Codex"));
     }
-    if params.runtime.capabilities().permission_preset != PermissionPreset::Antigravity
-        && params.antigravity_permission_mode.is_some()
-    {
-        return Err(invalid_params("此默认权限模式仅适用于 Antigravity"));
-    }
-    if params.runtime.capabilities().permission_preset != PermissionPreset::Dsh
-        && params.dsh_permission_mode.is_some()
-    {
-        return Err(invalid_params("此默认权限模式仅适用于 DeepSeek Harness"));
-    }
     let reasoning_effort =
         crate::conversation_target::normalize_effort(params.reasoning_effort.as_deref());
     let effort = reasoning_effort
@@ -4781,6 +4739,7 @@ async fn handle_agent_create(state: &AppState, params: Option<Value>) -> Result<
         reasoning_effort,
         approval_reviewer: reviewer,
         codex_account_id: codex_accounts::binding(state, params.runtime, params.codex_account_id).await?,
+        default_permission_mode: params.default_permission_mode.filter(|v| !v.trim().is_empty()),
         antigravity_permission_mode: params.antigravity_permission_mode,
         dsh_permission_mode: params.dsh_permission_mode,
         system_prompt: params.system_prompt.unwrap_or_default(),
@@ -4805,6 +4764,8 @@ async fn handle_agent_create(state: &AppState, params: Option<Value>) -> Result<
 }
 
 async fn handle_agent_update(state: &AppState, params: Option<Value>) -> Result<Value, RpcError> {
+    // A missing field is a legacy/partial update. Explicit null means follow the runtime.
+    let mode_changed = params.as_ref().is_some_and(|v| v.get("defaultPermissionMode").is_some());
     let params: UpdateAgentParams = parse(params)?;
     let mut agent = state
         .store
@@ -4832,6 +4793,7 @@ async fn handle_agent_update(state: &AppState, params: Option<Value>) -> Result<
             agent.color = color;
         }
     }
+    let runtime_changed = params.runtime.is_some_and(|runtime| runtime != agent.runtime);
     if let Some(runtime) = params.runtime {
         agent.runtime = runtime;
     }
@@ -4873,21 +4835,19 @@ async fn handle_agent_update(state: &AppState, params: Option<Value>) -> Result<
     if !agent.runtime.capabilities().native_turn_options() {
         agent.approval_reviewer = ApprovalReviewer::User;
     }
-    if let Some(mode) = params.antigravity_permission_mode {
-        if agent.runtime.capabilities().permission_preset != PermissionPreset::Antigravity {
-            return Err(invalid_params("此默认权限模式仅适用于 Antigravity"));
-        }
-        agent.antigravity_permission_mode = Some(mode);
-    } else if agent.runtime.capabilities().permission_preset != PermissionPreset::Antigravity {
+    if mode_changed || runtime_changed {
+        agent.default_permission_mode = params.default_permission_mode.filter(|v| !v.trim().is_empty());
         agent.antigravity_permission_mode = None;
-    }
-    if let Some(mode) = params.dsh_permission_mode {
-        if agent.runtime.capabilities().permission_preset != PermissionPreset::Dsh {
-            return Err(invalid_params("此默认权限模式仅适用于 DeepSeek Harness"));
-        }
-        agent.dsh_permission_mode = Some(mode);
-    } else if agent.runtime.capabilities().permission_preset != PermissionPreset::Dsh {
         agent.dsh_permission_mode = None;
+        agent.approval_reviewer = ApprovalReviewer::User;
+    }
+    if !mode_changed {
+        if let Some(mode) = params.antigravity_permission_mode {
+            agent.antigravity_permission_mode = Some(mode);
+        }
+        if let Some(mode) = params.dsh_permission_mode {
+            agent.dsh_permission_mode = Some(mode);
+        }
     }
     if let Some(system_prompt) = params.system_prompt {
         agent.system_prompt = system_prompt;

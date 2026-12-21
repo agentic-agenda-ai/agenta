@@ -961,7 +961,15 @@ impl AcpComposerState {
                         let id = option["id"].as_str()?;
                         let choices = flatten_options(option)
                             .iter()
-                            .filter_map(|entry| format_choice(entry, "value"))
+                            .filter_map(|entry| {
+                                let mut choice = format_choice(entry, "value")?;
+                                if option_category(option) == "mode" {
+                                    choice["switchScope"] = json!("hot");
+                                    choice["elevated"] = json!(entry["elevated"] == true ||
+                                        choice["value"].as_str().is_some_and(permissions::is_unrestricted_mode));
+                                }
+                                Some(choice)
+                            })
                             .collect::<Vec<_>>();
                         if choices.is_empty() {
                             return None;
@@ -1620,10 +1628,6 @@ impl AcpClient {
                 );
             }
             selector.ok_or_else(|| anyhow!("此会话未提供原生权限模式"))?;
-            anyhow::ensure!(
-                permissions::mode_allowed_for(ctx.agent.runtime, value, &ctx.agent.permissions),
-                "所选权限模式超出 Agent 或小组权限"
-            );
             // A native mode switch while a tool is waiting for approval is
             // allowed, but pending requests must stay manual.
         } else {
@@ -2592,17 +2596,6 @@ impl AcpClient {
         Ok(())
     }
 
-    fn ensure_prompt_mode_allowed(&self, ctx: &RuntimeContext) -> Result<()> {
-        let Some(mode) = self.effective_permission_mode() else {
-            return Ok(());
-        };
-        anyhow::ensure!(
-            permissions::mode_allowed_for(ctx.agent.runtime, &mode, &ctx.agent.permissions),
-            "当前权限模式 {mode} 超出 Agent 或小组权限上限，未发送消息"
-        );
-        Ok(())
-    }
-
     async fn prompt(
         &mut self,
         text: &str,
@@ -2615,7 +2608,6 @@ impl AcpClient {
             self.pending_prompt_id.is_none(),
             "ACP 会话已有正在运行的回合"
         );
-        self.ensure_prompt_mode_allowed(ctx)?;
         let session_id = self
             .session_id
             .clone()
@@ -2700,9 +2692,7 @@ impl AcpClient {
             return Ok(());
         };
         let turn_id = active.turn_id.clone();
-        let sent = if let Err(error) = self.ensure_prompt_mode_allowed(ctx) {
-            Err(error)
-        } else if let Some(session_id) = self.session_id.as_deref() {
+        let sent = if let Some(session_id) = self.session_id.as_deref() {
             let params = match &active.retry_params {
                 Some(params) => params.clone(),
                 None => {
@@ -3155,11 +3145,7 @@ async fn configure_session(
     if ctx.require_acp_model || ctx.send_initial_prompt {
         client.drain_updates(msg_rx, tx, ctx).await?;
     }
-    let dialect = client.dialect.clone();
-    dialect
-        .configure_initial_mode(client, msg_rx, tx, ctx)
-        .await?;
-    ensure_session_permission_ceiling(client, msg_rx, tx, ctx).await?;
+    configure_initial_acp_mode(client, msg_rx, tx, ctx).await?;
     if ctx.require_acp_model {
         anyhow::ensure!(
             client
@@ -3332,14 +3318,8 @@ pub(super) async fn configure_saved_mode_default(
     let available = selector
         .as_ref()
         .is_some_and(|option| has_config_choice(option, &selection.value));
-    let allowed =
-        permissions::mode_allowed_for(ctx.agent.runtime, &selection.value, &ctx.agent.permissions);
-    if selector.is_none() || !available || !allowed {
-        let (reason, detail) = if !allowed {
-            ("restricted", "受 Agent 或小组权限限制")
-        } else {
-            ("unavailable", "运行时未提供该原生权限模式")
-        };
+    if !available {
+        let (reason, detail) = ("unavailable", "运行时未提供该原生权限模式");
         fallback_to_supervised_mode(client, msg_rx, tx, ctx).await?;
         client.drain_updates(msg_rx, tx, ctx).await?;
         let effective = client.effective_permission_mode();
@@ -3366,87 +3346,76 @@ pub(super) async fn configure_saved_mode_default(
     Ok(())
 }
 
-fn emit_permission_ceiling_fallback_notice(
-    tx: &RuntimeEvents,
-    ctx: &RuntimeContext,
-    dialect: &dyn AcpDialect,
-    requested: &str,
-    effective: Option<&str>,
-) {
-    let fallback = json!({
-        "requestedMode": requested,
-        "effectiveMode": effective,
-        "reason": "restricted",
-    });
-    let mut event = SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Notice);
-    event.text = Some(format!(
-        "当前权限模式 {requested} 超出 Agent 或小组权限上限，已切换到受监督模式（default）。"
-    ));
-    let mut data = Map::new();
-    data.insert("acpPermissionFallback".into(), fallback.clone());
-    if let Some(key) = dialect.permission_fallback_data_key() {
-        data.insert(key.into(), fallback);
-    }
-    event.data = Some(Value::Object(data));
-    emit(tx, event);
-}
-
-/// The provider's own default, a failed selection, or a failed fallback can
-/// all leave the session above the Agent's permission ceiling. Never send a
-/// prompt until the final effective mode is within bounds.
-async fn ensure_session_permission_ceiling(
+async fn configure_initial_acp_mode(
     client: &mut AcpClient,
     msg_rx: &mut mpsc::UnboundedReceiver<Value>,
     tx: &RuntimeEvents,
     ctx: &RuntimeContext,
 ) -> Result<()> {
-    client.drain_updates(msg_rx, tx, ctx).await?;
-    let Some(effective) = client.effective_permission_mode() else {
+    let Some(wanted) = ctx.initial_permission_mode.as_deref() else {
         return Ok(());
     };
-    if permissions::mode_allowed_for(ctx.agent.runtime, &effective, &ctx.agent.permissions) {
+    if ctx.resume_session_id.is_some() || client.native_full_access
+        || has_mode_selection(client, &ctx.acp_options) {
         return Ok(());
     }
-    if client.native_full_access {
-        anyhow::bail!("此会话以完全访问模式启动，但当前 Agent 或小组权限不允许，未发送消息");
+    // Providers may publish the mode selector in a startup update, including
+    // after the model or effort has changed.
+    client
+        .wait_for_startup_options(msg_rx, tx, ctx, |composer| composer.mode().is_none())
+        .await?;
+    if has_mode_selection(client, &ctx.acp_options) {
+        return Ok(());
     }
-    let fallback = client
+    let available = client
         .composer
         .mode()
-        .filter(|option| {
-            option["currentValue"].as_str() != Some("default")
-                && has_config_choice(option, "default")
-        })
-        .and_then(|option| option["id"].as_str().map(str::to_owned));
-    if let Some(config_id) = fallback {
-        match client
-            .set_option(msg_rx, &config_id, "default", tx, ctx)
-            .await
-        {
-            Ok(_) => {
-                client.drain_updates(msg_rx, tx, ctx).await?;
-                let confirmed = client.effective_permission_mode();
-                if confirmed.as_deref().is_some_and(|mode| {
-                    permissions::mode_allowed_for(ctx.agent.runtime, mode, &ctx.agent.permissions)
-                }) {
-                    emit_permission_ceiling_fallback_notice(
-                        tx,
-                        ctx,
-                        client.dialect.as_ref(),
-                        &effective,
-                        confirmed.as_deref(),
-                    );
-                    return Ok(());
+        .is_some_and(|option| has_config_choice(option, wanted));
+    let config_id = client
+        .composer
+        .mode()
+        .and_then(|option| option["id"].as_str())
+        .map(str::to_owned);
+    if available {
+        if let Some(config_id) = config_id.as_deref() {
+            match client
+                .configure_option(msg_rx, config_id, wanted, tx, ctx)
+                .await
+            {
+                Ok(_) => {
+                    client.drain_updates(msg_rx, tx, ctx).await?;
+                    if client.option_selected(config_id, wanted) {
+                        return Ok(());
+                    }
                 }
-            }
-            Err(error) => {
-                tracing::warn!(%error, %effective, "could not switch over-limit ACP mode to default");
+                Err(error) => {
+                    tracing::debug!(%error, %wanted, "could not apply Agent's native permission mode");
+                }
             }
         }
     }
-    anyhow::bail!(
-        "当前权限模式 {effective} 超出 Agent 或小组权限上限，且无法确认回退到 default，未发送消息"
-    )
+    client.drain_updates(msg_rx, tx, ctx).await?;
+    let effective = client.effective_permission_mode();
+    if effective.as_deref() == Some(wanted) {
+        return Ok(());
+    }
+    let (reason, detail) = ("unavailable", "运行时未提供或未确认该模式");
+    let confirmed = confirmed_permission_mode(client, effective.as_deref());
+    emit_permission_fallback_notice(
+        client,
+        tx,
+        ctx,
+        PermissionFallback {
+            requested: wanted,
+            effective: effective.as_deref(),
+            reason,
+            detail,
+            saved: false,
+            config_id: config_id.as_deref(),
+            confirmed,
+        },
+    );
+    Ok(())
 }
 
 async fn set_default_option(

@@ -110,15 +110,10 @@ impl AcpDialect for ClaudeDialect {
             options.insert("settingSources".into(), serde_json::json!(["user"]));
             options.insert("strictMcpConfig".into(), true.into());
         }
-        if !super::super::permissions::all_permissions_granted(&ctx.agent.permissions) {
+        if ctx.internal_review {
             options.insert("allowDangerouslySkipPermissions".into(), false.into());
         }
         (!options.is_empty()).then(|| serde_json::json!({"claudeCode":{"options":options}}))
-    }
-
-    // Claude can also auto-approve filesystem commands in acceptEdits.
-    fn edits_require_commands(&self) -> bool {
-        true
     }
 
     fn reports_auth_status(&self) -> bool {

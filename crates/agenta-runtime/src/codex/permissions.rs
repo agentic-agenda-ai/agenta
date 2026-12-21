@@ -1,4 +1,4 @@
-use agenta_protocol::{AgentPermissions, ApprovalOption};
+use agenta_protocol::ApprovalOption;
 use serde_json::Value;
 
 /// A Codex `item/permissions/requestApproval` scope, parsed for display and
@@ -51,38 +51,14 @@ impl RequestedPermissions {
         self.malformed
     }
 
+    #[cfg(test)]
     pub(super) fn requires_write(&self) -> bool {
         !self.write.is_empty() || self.unknown_access
     }
 
+    #[cfg(test)]
     pub(super) fn requires_network(&self) -> bool {
         self.network
-    }
-
-    /// Returns a user-facing reason when the request exceeds the effective
-    /// Agent/group permissions. Such a request is never auto-approved.
-    pub(super) fn over_limit(&self, limits: &AgentPermissions) -> Option<String> {
-        let mut reasons = Vec::new();
-        if self.requires_write() && !limits.can_write {
-            reasons.push("不允许写入文件");
-        }
-        if self.requires_network() && !limits.can_network {
-            reasons.push("不允许联网");
-        }
-        // Unknown fields may grant a capability this module cannot map. When
-        // the effective Agent/group permissions are restricted, refuse rather
-        // than assume the unknown part fits under the ceiling.
-        if !self.unknown.is_empty()
-            && (!limits.can_write || !limits.can_network || !limits.can_run_commands)
-        {
-            reasons.push("包含无法识别的权限项");
-        }
-        (!reasons.is_empty()).then(|| {
-            format!(
-                "超出当前 Agent 或小组的权限上限（{}），无法批准，只能拒绝。",
-                reasons.join("、")
-            )
-        })
     }
 
     pub(super) fn detail(
@@ -420,29 +396,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_write_and_network_above_the_agent_ceiling() {
-        let scope = RequestedPermissions::parse(&json!({
-            "fileSystem": {"write": ["/repo/out"]},
-            "network": {"enabled": true}
-        }));
-        let limits = AgentPermissions {
-            can_write: false,
-            can_network: false,
-            can_run_commands: true,
-            allowed_machines: vec!["local".to_string()],
-        };
-        let reason = scope.over_limit(&limits).unwrap();
-        assert!(reason.contains("不允许写入文件"));
-        assert!(reason.contains("不允许联网"));
-
-        let read_only = RequestedPermissions::parse(&json!({
-            "fileSystem": {"read": ["/repo"]},
-            "network": {"enabled": false}
-        }));
-        assert!(read_only.over_limit(&limits).is_none());
-    }
-
-    #[test]
     fn malformed_or_empty_profiles_are_distinct() {
         let empty = RequestedPermissions::parse(&json!({}));
         assert!(empty.is_empty());
@@ -483,27 +436,4 @@ mod tests {
         assert_eq!(ids(false), ["decline"]);
     }
 
-    #[test]
-    fn unknown_fields_are_blocked_only_when_the_agent_is_restricted() {
-        let scope = RequestedPermissions::parse(&json!({
-            "fileSystem": {"read": ["/repo"]},
-            "futureTopLevel": {"keep": true}
-        }));
-        let restricted = AgentPermissions {
-            can_write: true,
-            can_network: true,
-            can_run_commands: false,
-            allowed_machines: vec!["local".to_string()],
-        };
-        let reason = scope.over_limit(&restricted).unwrap();
-        assert!(reason.contains("无法识别的权限项"));
-
-        let unrestricted = AgentPermissions {
-            can_write: true,
-            can_network: true,
-            can_run_commands: true,
-            allowed_machines: vec!["local".to_string()],
-        };
-        assert!(scope.over_limit(&unrestricted).is_none());
-    }
 }

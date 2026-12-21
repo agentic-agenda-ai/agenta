@@ -932,6 +932,10 @@ pub struct Agent {
     pub approval_reviewer: ApprovalReviewer,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
+    pub default_permission_mode: Option<String>,
+    // Legacy fields are read only as defaults for their original provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
     pub antigravity_permission_mode: Option<AntigravityPermissionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
@@ -947,6 +951,47 @@ pub struct Agent {
     pub bot: Option<BotBinding>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl Agent {
+    pub fn effective_default_permission_mode(&self) -> Option<String> {
+        if let Some(mode) = self.default_permission_mode.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            return Some(mode.to_owned());
+        }
+        match self.runtime {
+            RuntimeKind::Antigravity => self.antigravity_permission_mode.map(|mode| mode.as_str().into()),
+            RuntimeKind::Dsh => self.dsh_permission_mode.map(|mode| mode.as_str().into()),
+            RuntimeKind::Codex if self.approval_reviewer == ApprovalReviewer::AutoReview => Some("approve-for-me".into()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum ModeSwitchScope {
+    #[default]
+    Hot,
+    ReconnectIdle,
+    LaunchOnly,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct NativePermissionChoice {
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub switch_scope: ModeSwitchScope,
+    #[serde(default)]
+    pub elevated: bool,
 }
 
 fn legacy_skill_isolation() -> bool {
@@ -3542,6 +3587,10 @@ pub struct CreateAgentParams {
     pub approval_reviewer: Option<ApprovalReviewer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
+    pub default_permission_mode: Option<String>,
+    // Legacy fields are read only as defaults for their original provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
     pub antigravity_permission_mode: Option<AntigravityPermissionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
@@ -3578,6 +3627,10 @@ pub struct UpdateAgentParams {
     #[ts(optional = nullable)]
     pub reasoning_effort: Option<String>,
     pub approval_reviewer: Option<ApprovalReviewer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub default_permission_mode: Option<String>,
+    // Legacy fields are read only as defaults for their original provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub antigravity_permission_mode: Option<AntigravityPermissionMode>,

@@ -25,7 +25,7 @@ use tokio::sync::{mpsc, oneshot};
 
 mod interaction;
 mod permissions;
-pub use interaction::permission_preset_allowed;
+pub use interaction::native_permission_choices;
 pub(crate) use interaction::rate_limit_buckets;
 use interaction::{
     context_usage, permission_modes, permission_presets, permission_profile, runtime_limit,
@@ -425,7 +425,7 @@ impl CodexClient {
                 return Ok(PermissionUpdate::NextTurn);
             }
             json!({
-                "permissions": permission_profile(preset, ctx.agent.permissions.can_write),
+                "permissions": permission_profile(preset),
                 "approvalPolicy": preset.approval_policy(),
                 "approvalsReviewer": preset.reviewer(),
             })
@@ -483,7 +483,7 @@ impl CodexClient {
             let requirements = self
                 .request(msg_rx, "configRequirements/read", Value::Null, tx, ctx)
                 .await?;
-            Ok(permission_presets(&requirements, &profiles, &ctx.agent.permissions))
+            Ok(permission_presets(&requirements, &profiles))
         })
         .await
         .context("读取 Codex 权限配置超时")?
@@ -1573,7 +1573,7 @@ impl CodexClient {
                 let over_limit = if scope.malformed() {
                     Some("Codex 的权限请求格式无法识别，无法批准，只能拒绝。".to_string())
                 } else {
-                    scope.over_limit(&ctx.agent.permissions)
+                    None
                 };
                 let can_grant = over_limit.is_none();
                 let approval_id = id
@@ -2361,13 +2361,9 @@ fn turn_permission_preset(
     }
 }
 
-fn apply_turn_permissions(params: &mut Value, options: &CodexTurnOptions, ctx: &RuntimeContext) -> Result<()> {
+fn apply_turn_permissions(params: &mut Value, options: &CodexTurnOptions, _ctx: &RuntimeContext) -> Result<()> {
     if let Some(preset) = options.permission_preset {
-        ensure!(
-            permission_preset_allowed(preset, &ctx.agent.permissions),
-            "当前 Agent 或小组不允许此权限配置"
-        );
-        params["permissions"] = json!(permission_profile(preset, ctx.agent.permissions.can_write));
+        params["permissions"] = json!(permission_profile(preset));
         params["approvalsReviewer"] = json!(preset.reviewer());
     }
     if let Some(policy) = saved_permission_policy(options) {
@@ -2439,11 +2435,6 @@ fn thread_start_params(ctx: &RuntimeContext) -> Value {
         .or(ctx.effort_override.as_deref())
         .or(ctx.agent.reasoning_effort.as_deref())
         .unwrap_or_else(|| ctx.agent.effort.as_str());
-    let sandbox = if ctx.agent.permissions.can_write {
-        "workspace-write"
-    } else {
-        "read-only"
-    };
     let mut params = json!({
         "cwd": ctx.cwd,
         "model": model,
@@ -2455,12 +2446,12 @@ fn thread_start_params(ctx: &RuntimeContext) -> Value {
         "approvalsReviewer": options
             .and_then(|options| options.permission_preset.map(CodexPermissionPreset::reviewer))
             .unwrap_or(ctx.approval_reviewer),
-        "sandbox": sandbox,
         "ephemeral": false,
     });
-    if let Some(preset) = options.and_then(|options| options.permission_preset) {
-        params.as_object_mut().unwrap().remove("sandbox");
-        params["permissions"] = json!(permission_profile(preset, ctx.agent.permissions.can_write));
+    if ctx.internal_review {
+        params["sandbox"] = json!("read-only");
+    } else if let Some(preset) = options.and_then(|options| options.permission_preset) {
+        params["permissions"] = json!(permission_profile(preset));
     }
     if let Some(fast) = options.and_then(|options| options.fast) {
         params["serviceTier"] = json!(service_tier(fast));
@@ -3505,6 +3496,7 @@ pub async fn run(
     client.thread_permissions = permission_settings(&thread_params);
     emit(&tx, native_session_event(&session_id, &thread_id));
     let mut composer = thread_composer_fields(&thread, &thread["thread"]);
+    composer.insert("permissionChoices".to_owned(), json!(native_permission_choices(&presets)));
     composer.insert("permissionPresets".to_owned(), json!(presets));
     composer.insert(
         "permissionMode".to_owned(),
@@ -3765,6 +3757,7 @@ mod composer_tests {
                 effort: Effort::Medium,
                 reasoning_effort: None,
                 codex_account_id: None,
+                default_permission_mode: None,
                 antigravity_permission_mode: None,
                 dsh_permission_mode: None,
                 approval_reviewer: Default::default(),
@@ -3791,8 +3784,8 @@ mod composer_tests {
             codex_options: None,
             permission_mode: None,
             acp_options: Vec::new(),
-            initial_antigravity_permission_mode: None,
-            initial_dsh_permission_mode: None,
+            internal_review: false,
+            initial_permission_mode: None,
             effort_override: None,
             history_context: None,
             context_notes: None,
@@ -4427,47 +4420,37 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
     }
 
     #[test]
-    fn native_permission_presets_require_provider_offers_within_the_agent_sandbox() {
-        use CodexPermissionPreset::{ApproveForMe, AskForApproval, AutoAcceptEdits, FullAccess};
-        let all = agenta_protocol::AgentPermissions { can_network: true, ..Default::default() };
-        let no_write = agenta_protocol::AgentPermissions { can_write: false, ..all.clone() };
+    fn native_permission_presets_respect_provider_requirements() {
+        use CodexPermissionPreset::{ApproveForMe, AskForApproval, AutoAcceptEdits, FullAccess, ReadOnly};
         let profiles = json!({"data": [
             {"id": ":workspace", "allowed": true},
             {"id": ":read-only", "allowed": true},
             {"id": ":danger-full-access", "allowed": true},
             {"id": "custom", "allowed": true}
         ]});
-        assert_eq!(
-            permission_presets(&json!({"requirements": null}), &profiles, &all),
-            [AskForApproval, AutoAcceptEdits, ApproveForMe, FullAccess]
-        );
-        assert_eq!(
-            permission_presets(&json!({"requirements": null}), &profiles, &no_write),
-            [AskForApproval, ApproveForMe]
-        );
+        let presets = permission_presets(&json!({"requirements": null}), &profiles);
+        assert_eq!(presets, [AskForApproval, AutoAcceptEdits, ApproveForMe, FullAccess, ReadOnly]);
+        let choices = json!(native_permission_choices(&presets));
+        assert_eq!(choices[3]["switchScope"], "hot");
+        assert_eq!(choices[3]["elevated"], true);
+        assert_eq!(choices[4]["value"], "read-only");
         assert_eq!(
             permission_presets(&json!({"requirements": {
                 "allowedApprovalsReviewers": ["user"],
                 "allowedSandboxModes": ["read-only"]
-            }}), &profiles, &all),
-            [AskForApproval]
+            }}), &profiles),
+            [AskForApproval, ReadOnly]
         );
         assert_eq!(
             permission_presets(&json!({"requirements": {
                 "allowedApprovalPolicies": ["on-request"],
                 "allowedApprovalsReviewers": ["auto_review"]
-            }}), &profiles, &no_write),
+            }}), &profiles),
             [ApproveForMe]
         );
         let denied = json!({"data": [{"id": ":read-only", "allowed": false}]});
-        assert!(permission_presets(&json!({"requirements": null}), &denied, &no_write).is_empty());
-        assert!(permission_presets(&json!({}), &profiles, &all).is_empty());
-        for restricted in [
-            agenta_protocol::AgentPermissions { can_network: false, ..all.clone() },
-            agenta_protocol::AgentPermissions { can_run_commands: false, ..all.clone() },
-        ] {
-            assert!(!permission_presets(&json!({"requirements": null}), &profiles, &restricted).contains(&FullAccess));
-        }
+        assert!(permission_presets(&json!({"requirements": null}), &denied).is_empty());
+        assert!(permission_presets(&json!({}), &profiles).is_empty());
     }
 
     #[tokio::test]

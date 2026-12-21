@@ -24,13 +24,13 @@ pub use dialects::antigravity::{
 };
 pub(crate) use dialects::claude::claude_auth_launch;
 pub use dialects::dsh::{
-    dsh_binary, dsh_descriptor, is_dsh_preset, prepare_dsh_home, DSH_LAUNCH_PERMISSION,
+    dsh_binary, dsh_descriptor, prepare_dsh_home, DSH_LAUNCH_PERMISSION,
 };
 pub use driver::{
     conversation_catalog, format_acp_question_answers, probe, run, AcpLaunch,
     AcpOptionConfirmation, AcpProbe,
 };
-pub use permissions::mode_allowed_for;
+pub use permissions::is_unrestricted_mode;
 
 pub(crate) fn is_permission_selector(id: &str) -> bool {
     matches!(id, "mode" | DSH_LAUNCH_PERMISSION)
@@ -95,6 +95,7 @@ mod tests {
                 effort: Effort::Medium,
                 reasoning_effort: None,
                 codex_account_id: None,
+                default_permission_mode: None,
                 antigravity_permission_mode: None,
                 dsh_permission_mode: None,
                 approval_reviewer: Default::default(),
@@ -119,8 +120,8 @@ mod tests {
             initial_attachments: Vec::new(),
             require_acp_model: false,
             acp_options: Vec::new(),
-            initial_antigravity_permission_mode: None,
-            initial_dsh_permission_mode: None,
+            internal_review: false,
+            initial_permission_mode: None,
             effort_override: None,
             history_context: None,
             context_notes: None,
@@ -1341,46 +1342,17 @@ done
     }
 
     #[test]
-    fn acp_mode_bounds_cover_native_and_synonym_modes() {
-        let all = all_permissions();
-        let no_write = agenta_protocol::AgentPermissions {
-            can_write: false,
-            ..all.clone()
-        };
-        let no_network = agenta_protocol::AgentPermissions {
-            can_network: false,
-            ..all.clone()
-        };
-        let no_commands = agenta_protocol::AgentPermissions {
-            can_run_commands: false,
-            ..all.clone()
-        };
-        for mode in ["acceptEdits", "auto-accept-edits"] {
-            assert!(!permissions::mode_allowed_for(agenta_protocol::RuntimeKind::Claude, mode, &no_commands));
-            assert!(permissions::mode_allowed_for(agenta_protocol::RuntimeKind::Claude, mode, &no_network));
-            assert!(permissions::mode_allowed_for(agenta_protocol::RuntimeKind::Antigravity, mode, &no_commands));
+    fn mode_classification_preserves_native_and_unknown_ids() {
+        for value in ["turbo", "full-access", "bypassPermissions", "danger_full_access"] {
+            assert!(is_unrestricted_mode(value));
         }
-        for mode in ["default", "plan", "ask-for-approval", "read-only", "custom"] {
-            assert!(permissions::mode_allowed(mode, &no_write), "{mode}");
-            assert!(permissions::mode_allowed(mode, &no_network), "{mode}");
-            assert!(permissions::mode_allowed(mode, &no_commands), "{mode}");
-        }
-        for mode in ["accept-edits", "auto-accept-edits"] {
-            assert!(permissions::mode_allowed(mode, &all), "{mode}");
-            assert!(!permissions::mode_allowed(mode, &no_write), "{mode}");
-            assert!(permissions::mode_allowed(mode, &no_network), "{mode}");
-        }
-        for mode in [
-            "auto",
-            "approve-for-me",
-            "full-access",
-            "native-full-access",
-        ] {
-            assert!(permissions::mode_allowed(mode, &all), "{mode}");
-            assert!(!permissions::mode_allowed(mode, &no_write), "{mode}");
-            assert!(!permissions::mode_allowed(mode, &no_network), "{mode}");
-            assert!(!permissions::mode_allowed(mode, &no_commands), "{mode}");
-        }
+        assert!(!is_unrestricted_mode("native-full-access"));
+        let mut mode = json!({"id":"mode","options":[{"group":"g","options":[
+            {"value":"native-full-access"},{"value":"custom-v2"}
+        ]}],"currentValue":"native-full-access"});
+        permissions::strip_reserved_mode_value(&mut mode, "native-full-access");
+        assert_eq!(mode["options"][0]["options"], json!([{"value":"custom-v2"}]));
+        assert!(mode["currentValue"].is_null());
     }
 
     #[test]

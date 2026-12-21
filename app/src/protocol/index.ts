@@ -278,3 +278,5 @@ export type { RuntimeUpdateState } from "./RuntimeUpdateState";
 export type { RuntimeDetectOneParams } from "./RuntimeDetectOneParams";
 export type { RuntimeCheckUpdateParams } from "./RuntimeCheckUpdateParams";
 export type { RuntimeUpdateParams } from "./RuntimeUpdateParams";
+export type { ModeSwitchScope } from "./ModeSwitchScope";
+export type { NativePermissionChoice } from "./NativePermissionChoice";

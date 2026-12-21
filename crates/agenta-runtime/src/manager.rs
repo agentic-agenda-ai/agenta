@@ -1,6 +1,6 @@
 use agenta_protocol::{
-    AcpOptionSelection, Agent, AntigravityPermissionMode, ApprovalReviewer, CodexTurnOptions,
-    ContextInjectionMode, DshPermissionMode, RuntimeKind, RuntimeSubscriptionQuota, SessionEvent,
+    AcpOptionSelection, Agent, ApprovalReviewer, CodexTurnOptions,
+    ContextInjectionMode, RuntimeKind, RuntimeSubscriptionQuota, SessionEvent,
     SessionEventKind, SessionStatus, Workspace,
 };
 use anyhow::{anyhow, Context, Result};
@@ -114,10 +114,9 @@ pub struct RuntimeContext {
     /// An explicit ACP model override must be accepted before the first prompt.
     pub require_acp_model: bool,
     pub acp_options: Vec<AcpOptionSelection>,
-    /// Agent preset for a new Antigravity session, superseded by a session mode.
-    pub initial_antigravity_permission_mode: Option<AntigravityPermissionMode>,
-    /// Agent preset for a new DSH session, superseded by a session mode.
-    pub initial_dsh_permission_mode: Option<DshPermissionMode>,
+    /// Only applied on creation, after explicit draft selections.
+    pub internal_review: bool,
+    pub initial_permission_mode: Option<String>,
     pub effort_override: Option<String>,
     pub history_context: Option<String>,
     /// Structured context prepended to the first user message: durable memory,
@@ -268,20 +267,10 @@ impl std::fmt::Display for SteerError {
 impl std::error::Error for SteerError {}
 
 struct SessionHandle {
-    launch_permissions: agenta_protocol::AgentPermissions,
     permission_switch: agenta_protocol::PermissionSwitchMode,
     tx: mpsc::Sender<RuntimeCommand>,
     join: JoinHandle<()>,
     events: RuntimeEvents,
-}
-
-impl SessionHandle {
-    fn permissions_exceed(&self, current: &agenta_protocol::AgentPermissions) -> bool {
-        let previous = &self.launch_permissions;
-        (previous.can_write && !current.can_write)
-            || (previous.can_network && !current.can_network)
-            || (previous.can_run_commands && !current.can_run_commands)
-    }
 }
 
 /// Keeps the readiness result tied to the runtime that was actually started.
@@ -673,7 +662,6 @@ impl RuntimeManager {
         // Start RPCs return before native setup completes. Waiting for the
         // ready handshake in the spawned task bounds a hung new-session setup
         // without blocking the caller. Fake has no setup handshake to guard.
-        let launch_permissions = ctx.agent.permissions.clone();
         let permission_switch = adapter.capabilities().permission_switch;
         let wait_ready = adapter.waits_for_ready(require_resume);
         let setup_timeout = self.setup_timeout_for(adapter.as_ref(), require_resume, restart_only);
@@ -803,7 +791,6 @@ impl RuntimeManager {
         sessions.insert(
             handle_id,
             SessionHandle {
-                launch_permissions,
                 permission_switch,
                 tx: cmd_tx,
                 join,
@@ -1085,42 +1072,6 @@ impl RuntimeManager {
         }
     }
 
-    pub async fn check_steer_permissions(
-        &self,
-        session_id: &str,
-        current: &agenta_protocol::AgentPermissions,
-    ) -> Result<()> {
-        let sessions = self.sessions.read().await;
-        if sessions.get(session_id).is_some_and(|handle| handle.permissions_exceed(current)) {
-            anyhow::bail!("权限已收紧，无法立即发送。请等当前回合结束，或将消息排队。");
-        }
-        Ok(())
-    }
-
-    /// A persistent process may still hold a previously authorized native mode.
-    /// Reconnect only at a turn boundary, never in the middle of an interaction.
-    pub async fn retire_if_restricted(
-        &self,
-        session_id: &str,
-        current: &agenta_protocol::AgentPermissions,
-        can_resume: bool,
-    ) -> Result<bool> {
-        let handle = {
-            let mut sessions = self.sessions.write().await;
-            let Some(handle) = sessions.get(session_id) else { return Ok(false) };
-            if !handle.permissions_exceed(current) {
-                return Ok(false);
-            }
-            anyhow::ensure!(can_resume, "权限已收紧，缺少原生会话 ID，消息尚未发送");
-            anyhow::ensure!(handle.events.idle(), "权限已收紧，请等待当前会话空闲后再发送");
-            sessions.remove(session_id).expect("checked under write lock")
-        };
-        handle.events.retire();
-        handle.join.abort();
-        let _ = handle.join.await;
-        Ok(true)
-    }
-
     pub async fn is_running(&self, session_id: &str) -> bool {
         let sessions = self.sessions.read().await;
         sessions
@@ -1317,9 +1268,10 @@ impl RuntimeManager {
             .is_some_and(|prompt| !prompt.trim().is_empty());
         anyhow::ensure!(prompt_present, "缺少一次性审查提示词");
 
-        ctx.agent.permissions.can_write = false;
-        ctx.agent.permissions.can_run_commands = false;
-        ctx.agent.permissions.can_network = false;
+        // One-shot review never inherits interactive session privileges.
+        ctx.initial_permission_mode = None;
+        ctx.acp_options.clear();
+        ctx.internal_review = true;
         ctx.mcp = None;
         ctx.resume_session_id = None;
         ctx.send_initial_prompt = true;
@@ -1666,6 +1618,7 @@ mod tests {
                 effort: agenta_protocol::Effort::Medium,
                 reasoning_effort: None,
                 codex_account_id: None,
+                default_permission_mode: None,
                 antigravity_permission_mode: None,
                 dsh_permission_mode: None,
                 approval_reviewer: Default::default(),
@@ -1691,8 +1644,8 @@ mod tests {
             initial_attachments: Vec::new(),
             require_acp_model: false,
             acp_options: Vec::new(),
-            initial_antigravity_permission_mode: None,
-            initial_dsh_permission_mode: None,
+            internal_review: false,
+            initial_permission_mode: None,
             effort_override: None,
             history_context: None,
             context_notes: None,
@@ -1888,6 +1841,7 @@ done
                 effort: agenta_protocol::Effort::High,
                 reasoning_effort: None,
                 codex_account_id: None,
+                default_permission_mode: None,
                 antigravity_permission_mode: None,
                 dsh_permission_mode: None,
                 approval_reviewer: ApprovalReviewer::User,
@@ -1913,8 +1867,8 @@ done
             initial_attachments: Vec::new(),
             require_acp_model: false,
             acp_options: Vec::new(),
-            initial_antigravity_permission_mode: None,
-            initial_dsh_permission_mode: None,
+            internal_review: false,
+            initial_permission_mode: None,
             effort_override: None,
             history_context: None,
             context_notes: Some({

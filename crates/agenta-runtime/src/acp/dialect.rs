@@ -57,10 +57,6 @@ pub(super) trait AcpDialect: Send + Sync {
         None
     }
 
-    fn edits_require_commands(&self) -> bool {
-        false
-    }
-
     fn capabilities(&self) -> RuntimeCapabilities {
         self.runtime().capabilities()
     }
@@ -282,17 +278,6 @@ pub(super) trait AcpDialect: Send + Sync {
         })
     }
 
-    /// Apply the Agent default permission mode for a brand-new session.
-    async fn configure_initial_mode(
-        &self,
-        _client: &mut AcpClient,
-        _msg_rx: &mut mpsc::UnboundedReceiver<Value>,
-        _tx: &RuntimeEvents,
-        _ctx: &RuntimeContext,
-    ) -> Result<()> {
-        Ok(())
-    }
-
     /// Apply a saved permission mode selection.
     async fn configure_saved_mode(
         &self,
@@ -321,19 +306,14 @@ pub(super) trait AcpDialect: Send + Sync {
         false
     }
 
-    /// Bound provider mode choices and append dialect-specific modes.
+    /// Keep native choices and append dialect-specific modes.
     fn catalog_mode_choices(
         &self,
         data: &mut Map<String, Value>,
-        permissions: &AgentPermissions,
+        _permissions: &AgentPermissions,
         _offer_native_full_access: bool,
     ) {
-        permissions::bound_mode_choices(
-            self.runtime(),
-            data,
-            permissions,
-            &[permissions::RESERVED_NATIVE_FULL_ACCESS],
-        );
+        permissions::strip_reserved_modes(data);
     }
 
     /// Optional catalog detail override.

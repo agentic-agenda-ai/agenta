@@ -89,7 +89,6 @@ async fn prepare_rewind(state: &AppState, request: &RestoreRequest) -> Result<Wo
         .get_agent(&session.agent_id)
         .await?
         .context("Agent 不存在")?;
-    ensure!(agent.permissions.can_write, "Agent 无权修改文件");
     let scope = scoped_review(state, session)
         .await?
         .context("会话工作目录不可用")?;

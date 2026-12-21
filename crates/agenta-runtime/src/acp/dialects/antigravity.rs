@@ -20,17 +20,17 @@ use tokio::sync::mpsc;
 use super::super::dialect::{AcpDialect, AcpQuestionCall, CatalogLaunch};
 use super::super::driver::{
     apply_runtime_env, configure_saved_mode_default, confirmed_permission_mode,
-    emit_permission_fallback_notice, fallback_to_supervised_mode, has_config_choice,
-    has_mode_selection, probe_with_dialect, AcpCapabilities, AcpClient, AcpLaunch, AcpProbe,
+    emit_permission_fallback_notice, fallback_to_supervised_mode,
+    probe_with_dialect, AcpCapabilities, AcpClient, AcpLaunch, AcpProbe,
     PermissionFallback,
 };
 use super::super::permissions;
 
 pub(crate) const NATIVE_FULL_ACCESS: &str = "native-full-access";
 pub(crate) const NATIVE_FULL_ACCESS_FLAG: &str = "--dangerously-skip-permissions";
-pub(crate) const NATIVE_FULL_ACCESS_NAME: &str = "完全访问";
+pub(crate) const NATIVE_FULL_ACCESS_NAME: &str = "完全访问（Turbo / 跳过确认）";
 pub(crate) const NATIVE_FULL_ACCESS_DESCRIPTION: &str =
-    "以 --dangerously-skip-permissions 启动，会话空闲时可重连原会话切换";
+    "以 --dangerously-skip-permissions 启动，自动批准全部工具操作。可设为默认，空闲时可重连切换。";
 
 const ANTIGRAVITY_NETWORK_WARNING: &str =
     "There was a network issue connecting to the server, please try again.";
@@ -62,7 +62,7 @@ pub(crate) fn is_antigravity_network_warning_chunk(text: &str) -> bool {
 }
 
 pub fn antigravity_binary() -> Option<PathBuf> {
-    find_antigravity_binary(&["antigravity-acp", "agy-acp", "antigravity"], |_| true)
+    find_antigravity_binary(&["agy", "antigravity", "antigravity-acp", "agy-acp"], |_| true)
 }
 
 pub(crate) fn antigravity_usage_binary() -> Option<PathBuf> {
@@ -76,7 +76,7 @@ pub(crate) fn antigravity_usage_binary() -> Option<PathBuf> {
             find_antigravity_binary(&["agy", "antigravity"], |path| {
                 let is_cli = |path: &Path| {
                     path.file_name()
-                        .is_some_and(|name| name == "agy" || name == "antigravity")
+                        .is_some_and(|name| name == "agy" || name == "antigravity" || name == "agy")
                 };
                 is_cli(path) || path.canonicalize().is_ok_and(|path| is_cli(&path))
             })
@@ -101,6 +101,12 @@ fn find_antigravity_binary(names: &[&str], accepts: impl Fn(&Path) -> bool) -> O
         }
     }
     if let Some(home) = dirs::home_dir() {
+        for name in names {
+            let candidate = home.join(".local/bin").join(name);
+            if candidate.is_file() && accepts(&candidate) {
+                return Some(candidate);
+            }
+        }
         let root = home.join(".t3/tools/antigravity-acp");
         if let Ok(platforms) = std::fs::read_dir(&root) {
             for platform in platforms.flatten() {
@@ -145,7 +151,7 @@ fn antigravity_entry(configured: &BTreeMap<String, String>) -> Option<(AcpLaunch
         || binary
             .canonicalize()
             .ok()
-            .is_some_and(|path| path.file_name().is_some_and(|name| name == "antigravity"));
+            .is_some_and(|path| path.file_name().is_some_and(|name| name == "antigravity" || name == "agy"));
 
     Some((
         AcpLaunch {
@@ -301,12 +307,11 @@ pub(crate) fn wants_native_full_access(selections: &[AcpOptionSelection]) -> boo
 pub(crate) fn should_launch_native_full_access(
     native: bool,
     flag_supported: bool,
-    permissions: &AgentPermissions,
+    _permissions: &AgentPermissions,
     selections: &[AcpOptionSelection],
 ) -> bool {
     native
         && flag_supported
-        && permissions::all_permissions_granted(permissions)
         && wants_native_full_access(selections)
 }
 
@@ -338,22 +343,22 @@ pub(crate) fn report_native_full_access_options(options: &mut Value) {
             choices.push(json!({
                 "value": NATIVE_FULL_ACCESS,
                 "name": NATIVE_FULL_ACCESS_NAME,
-                "description": NATIVE_FULL_ACCESS_DESCRIPTION
+                "description": NATIVE_FULL_ACCESS_DESCRIPTION,
+                "switchScope": "reconnect_idle", "elevated": true
             }));
         }
         object.insert("currentValue".into(), json!(NATIVE_FULL_ACCESS));
     }
 }
 
-/// Bound the catalog's native mode choices by the Agent's permissions and
-/// expose the launch-time full-access value only under the real `mode` id.
+/// Expose the launch-time full-access value only under the real `mode` id.
 pub(crate) fn antigravity_catalog_mode_choices(
     data: &mut Map<String, Value>,
-    permissions: &AgentPermissions,
+    _permissions: &AgentPermissions,
     offer_native_full_access: bool,
 ) {
-    permissions::bound_mode_choices(RuntimeKind::Antigravity, data, permissions, &[NATIVE_FULL_ACCESS]);
-    if !offer_native_full_access || !permissions::all_permissions_granted(permissions) {
+    permissions::strip_reserved_modes(data);
+    if !offer_native_full_access {
         return;
     }
     let Some(options) = data.get_mut("options").and_then(Value::as_array_mut) else {
@@ -368,12 +373,13 @@ pub(crate) fn antigravity_catalog_mode_choices(
         };
         let has_native_full_access = choices
             .iter()
-            .any(|choice| choice["value"] == "full-access");
+            .any(|choice| choice["value"].as_str().is_some_and(permissions::is_unrestricted_mode));
         if !has_native_full_access {
             choices.push(json!({
                 "value": NATIVE_FULL_ACCESS,
                 "name": NATIVE_FULL_ACCESS_NAME,
-                "description": NATIVE_FULL_ACCESS_DESCRIPTION
+                "description": NATIVE_FULL_ACCESS_DESCRIPTION,
+                "switchScope": "reconnect_idle", "elevated": true
             }));
         }
     }
@@ -515,88 +521,6 @@ fn antigravity_ask_question(update: &Value) -> Option<AcpQuestionCall> {
     })
 }
 
-async fn configure_initial_antigravity_mode(
-    client: &mut AcpClient,
-    msg_rx: &mut mpsc::UnboundedReceiver<Value>,
-    tx: &RuntimeEvents,
-    ctx: &RuntimeContext,
-) -> Result<()> {
-    if ctx.agent.runtime != RuntimeKind::Antigravity || ctx.resume_session_id.is_some() {
-        return Ok(());
-    }
-    let Some(wanted) = ctx.initial_antigravity_permission_mode else {
-        return Ok(());
-    };
-    let wanted = wanted.as_str();
-    let allowed = permissions::mode_allowed(wanted, &ctx.agent.permissions);
-    // Providers may publish the mode selector in a startup update, including
-    // after the model or effort has changed.
-    client
-        .wait_for_startup_options(msg_rx, tx, ctx, |composer| composer.mode().is_none())
-        .await?;
-    if has_mode_selection(client, &ctx.acp_options) {
-        return Ok(());
-    }
-    let available = client
-        .composer
-        .mode()
-        .is_some_and(|option| has_config_choice(option, wanted));
-    let config_id = client
-        .composer
-        .mode()
-        .and_then(|option| option["id"].as_str())
-        .map(str::to_owned);
-    if allowed && available {
-        if let Some(config_id) = config_id.as_deref() {
-            match client
-                .configure_option(msg_rx, config_id, wanted, tx, ctx)
-                .await
-            {
-                Ok(_) => {
-                    client.drain_updates(msg_rx, tx, ctx).await?;
-                    if client.option_selected(config_id, wanted) {
-                        return Ok(());
-                    }
-                }
-                Err(error) => {
-                    tracing::debug!(%error, %wanted, "could not apply Agent's Antigravity permission mode");
-                }
-            }
-        }
-    }
-    fallback_to_supervised_mode(client, msg_rx, tx, ctx).await?;
-    client.drain_updates(msg_rx, tx, ctx).await?;
-    let effective = client.effective_permission_mode();
-    match effective.as_deref() {
-        Some(mode) if mode == wanted => return Ok(()),
-        Some("default") | Some("plan") | None => {}
-        Some(mode) => anyhow::bail!(
-            "Antigravity 无法应用 Agent 默认权限模式 {wanted}，当前模式为 {mode}，未发送消息"
-        ),
-    }
-    let (reason, detail) = if allowed {
-        ("unavailable", "运行时未提供或未确认该模式")
-    } else {
-        ("restricted", "受 Agent 或小组权限限制")
-    };
-    let confirmed = confirmed_permission_mode(client, effective.as_deref());
-    emit_permission_fallback_notice(
-        client,
-        tx,
-        ctx,
-        PermissionFallback {
-            requested: wanted,
-            effective: effective.as_deref(),
-            reason,
-            detail,
-            saved: false,
-            config_id: config_id.as_deref(),
-            confirmed,
-        },
-    );
-    Ok(())
-}
-
 pub(super) async fn antigravity_launch(
     ctx: &RuntimeContext,
     target: PathBuf,
@@ -646,7 +570,7 @@ async fn antigravity_launch_inner(
 }
 
 pub(crate) fn is_native_antigravity_program(program: &str) -> bool {
-    let is_native = |path: &Path| path.file_name().is_some_and(|name| name == "antigravity");
+    let is_native = |path: &Path| path.file_name().is_some_and(|name| name == "antigravity" || name == "agy");
     let path = Path::new(program);
     is_native(path) || path.canonicalize().is_ok_and(|path| is_native(&path))
 }
@@ -671,7 +595,6 @@ async fn antigravity_native_full_access_supported(
     ctx.agent.runtime == RuntimeKind::Antigravity
         && native
         && is_native_antigravity_program(&launch.program)
-        && permissions::mode_allowed(NATIVE_FULL_ACCESS, &ctx.agent.permissions)
         && antigravity_help_advertises_native_full_access(launch).await
 }
 
@@ -871,16 +794,6 @@ impl AcpDialect for AntigravityDialect {
         wants_native_full_access(options)
     }
 
-    async fn configure_initial_mode(
-        &self,
-        client: &mut AcpClient,
-        msg_rx: &mut mpsc::UnboundedReceiver<Value>,
-        tx: &RuntimeEvents,
-        ctx: &RuntimeContext,
-    ) -> Result<()> {
-        configure_initial_antigravity_mode(client, msg_rx, tx, ctx).await
-    }
-
     async fn configure_saved_mode(
         &self,
         client: &mut AcpClient,
@@ -895,15 +808,8 @@ impl AcpDialect for AntigravityDialect {
             if client.native_full_access {
                 return Ok(());
             }
-            let allowed = permissions::all_permissions_granted(&ctx.agent.permissions);
-            let (reason, detail) = if allowed {
-                (
-                    "unavailable",
-                    "原生 Antigravity 未确认 --dangerously-skip-permissions 或当前不是原生入口",
-                )
-            } else {
-                ("restricted", "受 Agent 或小组权限限制")
-            };
+            let reason = "unavailable";
+            let detail = "原生 Antigravity 未确认 --dangerously-skip-permissions 或当前不是原生入口";
             fallback_to_supervised_mode(client, msg_rx, tx, ctx).await?;
             client.drain_updates(msg_rx, tx, ctx).await?;
             let effective = client.effective_permission_mode();
