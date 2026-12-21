@@ -85,9 +85,14 @@ export function todoRowContext({ agents, groups, sessions, pendingActions = [] }
   const requestById = new Map(pendingActions.map((action) => [action.id, action]));
   // A row's recency should include work done in any live session, not only
   // the Todo record update.
+  const asyncQuestions = new Map<string, number>();
   const latestSessionActivityByTodo = new Map<string, { at: string; time: number }>();
   for (const session of sessions) {
     if (!session.todoId || session.status === "archived") continue;
+    const count = session.pendingAsyncQuestionIds?.length ?? 0;
+    if (count && !session.assignment?.cancelledAt && !session.assignment?.acceptedAt) {
+      asyncQuestions.set(session.todoId, (asyncQuestions.get(session.todoId) ?? 0) + count);
+    }
     const at = sessionDisplayTime(session);
     if (!at) continue;
     const time = Date.parse(at);
@@ -126,6 +131,7 @@ export function todoRowContext({ agents, groups, sessions, pendingActions = [] }
       color: sessionAgent?.color ?? fallbackAgent?.color,
       requestedAt: request?.createdAt ?? session?.pendingApproval?.createdAt,
       activityAt,
+      pendingQuestions: asyncQuestions.get(todo.id) ?? 0,
       teamProgress: team && team.open > 0
         ? assignmentSummary(team.accepted, team.cancelled, team.total) : undefined,
       info: step ? todoStepInfo(step, todo.id, pendingActions) : undefined,

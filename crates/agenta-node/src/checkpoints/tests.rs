@@ -230,6 +230,7 @@ async fn file_rewind_prepares_a_new_worktree_from_the_exact_start() -> Result<()
         turn_id: None,
         pending_approval: None,
         unread: false,
+        pending_async_question_ids: None,
         event_count: 0,
         created_at: Utc::now(),
         updated_at: Utc::now(),

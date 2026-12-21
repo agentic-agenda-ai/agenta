@@ -419,7 +419,6 @@ async function run() {
     });
     await click('.transcript-question-card[data-question-id="async-3"]');
     await until(() => document.activeElement?.matches('form.conversation-interaction[data-question-id="async-3"]'));
-    await click(`${native}[data-question-id="async-3"] label`, "使用自定义答案");
     await fill(`${native}[data-question-id="async-3"] .conversation-interaction-custom`, "later-answer");
     const laterAnswers = (await calls("session.answerQuestion")).length;
     await click(`${native}[data-question-id="async-3"] button[type=submit]`, "提交并继续");

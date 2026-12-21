@@ -719,7 +719,7 @@ function SessionComposer(props: ConversationComposerProps) {
     [pendingQuestions],
   );
   const question = selectedQuestion;
-  const textOnlyQuestion = Boolean(selectedQuestion && isTextOnlyQuestion(selectedQuestion));
+  const textOnlyQuestion = pendingQuestions.some(isTextOnlyQuestion);
   const liveQuestionAttention = useRef<{ sessionId: string | undefined; requestIds: Set<string> }>({
     sessionId: undefined,
     requestIds: new Set(),

@@ -36,4 +36,4 @@ defaultApprovalReviewer: ApprovalReviewer, lastTurnOutcome?: SessionTurnOutcome 
  * reused for a new one. Kept on the session so a lead can see what the
  * same native conversation already worked on.
  */
-assignmentHistory?: Array<MemberAssignment>, nativeArtifactOrigins?: Array<[RuntimeKind, string, string]> | null, agentNameSnapshot?: string | null, agentColorSnapshot?: string | null, groupNameSnapshot?: string | null, };
+assignmentHistory?: Array<MemberAssignment>, nativeArtifactOrigins?: Array<[RuntimeKind, string, string]> | null, agentNameSnapshot?: string | null, agentColorSnapshot?: string | null, groupNameSnapshot?: string | null, pendingAsyncQuestionIds?: Array<string>, };

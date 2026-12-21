@@ -314,3 +314,9 @@ test("pending questions prefer blocking entries and expose delivery helpers", ()
   assert.equal(isDismissibleQuestion(asyncQuestion("closed", 3, { allowDismiss: false })), false);
   assert.equal(isDismissibleQuestion(blockingPrompt), false);
 });
+
+test("delayed delivery of an older queued message leaves newer questions open", () => {
+  const request = asyncQuestion("new", 1);
+  const replay = { sessionId: session.id, seq: 2, kind: "user_message", data: { queueId: "old" } };
+  assert.deepEqual(findPendingQuestions([request, replay], idleSession), [request]);
+});

@@ -6,8 +6,4 @@ import type { PermissionPreset } from "./PermissionPreset";
 import type { PermissionSwitchMode } from "./PermissionSwitchMode";
 import type { QuestionProtocol } from "./QuestionProtocol";
 
-export type RuntimeCapabilities = { streaming: boolean, approvals: boolean, interrupt: boolean, resume: boolean, plan: boolean, mcp: boolean, images: boolean, contextInjection: ContextInjectionMode, midTurnSteer: boolean, permissionSwitch: PermissionSwitchMode, permissionPreset: PermissionPreset, nativeBlockingQuestion: boolean, nativeAsyncQuestion: boolean, nativeSchedule: boolean, supportsLongMcpToolTimeout: boolean, supportsElicitation: boolean, 
-/**
- * Legacy wire compatibility only. Interaction routing uses the event.
- */
-questionProtocol: QuestionProtocol, resumeFromFailed: boolean, requiresNativeSessionId: boolean, supportsAsyncMidturnMessages: boolean, accountIsolation: AccountIsolationMode, modelCatalogSource: ModelCatalogMode, };
+export type RuntimeCapabilities = { streaming: boolean, approvals: boolean, interrupt: boolean, resume: boolean, plan: boolean, mcp: boolean, images: boolean, contextInjection: ContextInjectionMode, midTurnSteer: boolean, permissionSwitch: PermissionSwitchMode, permissionPreset: PermissionPreset, nativeBlockingQuestion: boolean, nativeAsyncQuestion: boolean, nativeSchedule: boolean, supportsLongMcpToolTimeout: boolean, supportsElicitation: boolean, questionProtocol: QuestionProtocol, resumeFromFailed: boolean, requiresNativeSessionId: boolean, supportsAsyncMidturnMessages: boolean, accountIsolation: AccountIsolationMode, modelCatalogSource: ModelCatalogMode, };

@@ -146,7 +146,7 @@ export function TodoRow({
   layout?: "list" | "board" | "quadrant";
 }) {
   const title = summarizeTodoTitle(todo.title);
-  const { info, name, groupLabel, requestedAt, activityAt, teamProgress } = context(todo, step);
+  const { info, name, groupLabel, requestedAt, activityAt, teamProgress, pendingQuestions } = context(todo, step);
   const time = entry ? new Date(entry.at).toISOString() : undefined;
   const upcomingLabel = entry?.bucket === "planned" ? "计划开始"
     : entry?.bucket === "followup" ? "下次跟进" : "截止";
@@ -280,6 +280,11 @@ export function TodoRow({
               {name}
             </span>
           ) : groupLabel ? <span className="todo-item-group" data-tooltip={groupLabel} data-tooltip-overflow="">{groupLabel}</span> : null}
+          {!closed && pendingQuestions > 0 ? (
+            <span className="todo-item-team" data-tooltip={t("有 {0} 个待答复问题", pendingQuestions)}>
+              <MessageCircleQuestion size={12} aria-hidden="true" /> {t("{0} 个待答", pendingQuestions)}
+            </span>
+          ) : null}
           {teamProgress ? <span className="todo-item-team">{teamProgress}</span> : null}
           <TodoTagChips tags={todo.tags} limit={layout === "list" ? 2 : 1} />
           {!needsMe && upcoming && time ? <span>{t(upcomingLabel)} {dateTime(time)}</span>

@@ -2145,6 +2145,7 @@ async fn startup_reconciliation_heals_historical_ungrouped_lead_session_without_
         turn_id: None,
         pending_approval: None,
         unread: false,
+        pending_async_question_ids: None,
         event_count: 0,
         created_at: now,
         updated_at: now,

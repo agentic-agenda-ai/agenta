@@ -360,6 +360,7 @@ async fn persist_locked(
             }
             _ => {}
         }
+        crate::conversation_interaction::questions::refresh_sidebar(&mut session, event);
         let mut schedule = None;
         if let Some(turn) = failed_turn {
             match network_recovery::prepare_failure(state, &session, &turn, event).await {

@@ -76,7 +76,32 @@ impl Question {
     }
 }
 
-fn project(events: &[SessionEvent]) -> Vec<Question> {
+pub(crate) fn refresh_sidebar(session: &mut Session, event: &SessionEvent) {
+    match event.kind {
+        Kind::QuestionRequested => {
+            if let Some(q) = Question::parse(event).filter(Question::asynchronous) {
+                let ids = session
+                    .pending_async_question_ids
+                    .get_or_insert_with(Vec::new);
+                if !ids.contains(&q.id) {
+                    ids.push(q.id);
+                }
+            }
+        }
+        Kind::QuestionResolved => {
+            if let (Some(ids), Some(data)) = (&mut session.pending_async_question_ids, &event.data)
+            {
+                ids.retain(|id| data["requestId"].as_str() != Some(id.as_str()));
+                if ids.is_empty() {
+                    session.pending_async_question_ids = None;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn project(events: &[SessionEvent]) -> Vec<Question> {
     let mut open: Vec<Question> = Vec::new();
     for event in crate::conversation_history::visible_events(events) {
         let data = event.data.as_ref().unwrap_or(&Value::Null);
@@ -156,7 +181,10 @@ async fn resolve_locked(
     Box::pin(crate::events::record_locked(state, &mut event, true))
         .await
         .map_err(crate::rpc::internal)?;
-    state.runtime_manager.observe_question_resolution(event).await;
+    state
+        .runtime_manager
+        .observe_question_resolution(event)
+        .await;
     Ok(())
 }
 

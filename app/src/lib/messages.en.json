@@ -3036,6 +3036,8 @@
   "提交并继续": "Submit and continue",
   "发送给当前回合": "Send to current turn",
   "待答复 {0} / {1}": "Awaiting answer {0} / {1}",
+  "有 {0} 个待答复问题": "Questions awaiting a reply: {0}",
+  "{0} 个待答": "{0} awaiting reply",
   "待答复问题": "Questions awaiting answers",
   "上一条待答问题": "Previous pending question",
   "下一条待答问题": "Next pending question",

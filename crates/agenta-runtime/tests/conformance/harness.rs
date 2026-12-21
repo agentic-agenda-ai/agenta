@@ -651,6 +651,7 @@ pub fn session(kind: RuntimeKind, status: SessionStatus, native: Option<&str>) -
         turn_id: None,
         pending_approval: None,
         unread: false,
+        pending_async_question_ids: None,
         event_count: 0,
         created_at: now,
         updated_at: now,

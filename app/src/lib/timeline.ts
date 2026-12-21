@@ -1589,7 +1589,7 @@ function questionAnswerFromResolution(data: Record<string, unknown>): string | u
             entry.status = "answered";
             if (answer) entry.answer = answer;
           }
-        } else if (!notice) {
+        } else if (!notice && !data.queueId) {
           for (const entry of questionEntries.values()) {
             if (entry.status === "pending" && entry.delivery === "steer_or_message") {
               entry.status = "superseded";

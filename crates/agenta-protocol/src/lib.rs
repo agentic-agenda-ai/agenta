@@ -233,7 +233,7 @@ pub struct RuntimeCapabilities {
     pub supports_long_mcp_tool_timeout: bool,
     #[serde(default)]
     pub supports_elicitation: bool,
-    /// Legacy wire compatibility only. Interaction routing uses the event.
+    // Legacy wire compatibility only. Interaction routing uses the event.
     #[serde(default)]
     pub question_protocol: QuestionProtocol,
     #[serde(default)]
@@ -1790,6 +1790,10 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub group_name_snapshot: Option<String>,
+    // A small sidebar projection. Full questions and answers stay in the event log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pending_async_question_ids: Option<Vec<Id>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

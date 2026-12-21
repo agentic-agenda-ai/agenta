@@ -39,6 +39,7 @@ export function steerableTurnId(
 
 type QuestionEventData = {
   requestId?: unknown;
+  queueId?: unknown;
   turnId?: unknown;
   waitingQuestion?: unknown;
   mediaRejected?: unknown;
@@ -86,7 +87,9 @@ export function findPendingQuestions(
       if (carriesQuestionAnswer(event.data)) {
         // Answer metadata targets exactly one request; it must not close sibling questions.
         for (const actionId of readQuestionAnswerActionIds(event.data)) resolved.add(actionId);
-      } else if (!automaticMessage(event.data)) {
+      } else if (!data?.queueId && !automaticMessage(event.data)) {
+        // Enqueue already superseded questions that existed when the user typed.
+        // A later queue replay must not retire questions asked since then.
         laterOrdinaryUserMessage = true;
       }
       continue;

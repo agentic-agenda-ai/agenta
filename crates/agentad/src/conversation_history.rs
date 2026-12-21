@@ -149,6 +149,10 @@ where
     session.native_session_id = None;
     session.acp_options = crate::conversation_provider::strip_launch_mode_options(session.acp_options);
     agenta_core::session_decider::SessionDecider::apply(&mut session, agenta_core::session_decider::SessionCommand::RestoreIdle).map_err(crate::rpc::internal)?;
+    session.pending_async_question_ids = None;
+    for event in visible.iter().take_while(|e| e.seq <= after_seq) {
+        crate::conversation_interaction::questions::refresh_sidebar(&mut session, event);
+    }
     session.event_count = marker_seq;
     session.last_event_at = Some(marker.created_at);
     session.updated_at = Utc::now();
@@ -247,6 +251,7 @@ pub(crate) async fn fork_locked(
         turn_id: None,
         pending_approval: None,
         unread: false,
+        pending_async_question_ids: None,
         event_count: events.len() as i64,
         created_at: now,
         updated_at: now,

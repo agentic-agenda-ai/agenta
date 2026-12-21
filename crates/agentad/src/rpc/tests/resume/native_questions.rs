@@ -125,17 +125,16 @@ async fn native_steer_preserves_peer_and_explicit_text_supersedes_it() {
 async fn durable_questions_survive_paging_and_only_idle_questions_hold_todo() {
     let (state, events) = fixture_with_events().await;
     let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
-    let (group, _) = team(&state, "test", vec![]).await;
-    let mut todo = Todo::new("test");
-    todo.group_id = Some(group.id.clone());
+    let mut session = codex_worktree_before_turn(&state).await;
+    let id = &session.id;
+    let mut todo = state
+        .store
+        .get_todo(session.todo_id.as_ref().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
     todo.status = TodoStatus::InProgress;
     state.store.save_todo(&todo).await.unwrap();
-    let mut updates = state.broadcast_tx.subscribe();
-    let s = launch(&state, json!({"todoId":todo.id,"temporaryWorkspace":true}))
-        .await
-        .unwrap();
-    let id = &s.id;
-    let mut session = wait_for_input(&mut updates, id).await;
     session.status = SessionStatus::Running;
     session.turn_id = Some("current".into());
     state.store.save_session(&session).await.unwrap();
@@ -168,6 +167,10 @@ async fn durable_questions_survive_paging_and_only_idle_questions_hold_todo() {
     )
     .await
     .unwrap();
+    assert_eq!(
+        page["session"]["pendingAsyncQuestionIds"],
+        json!(["a", "b"])
+    );
     assert_eq!(page["pendingQuestions"].as_array().unwrap().len(), 2);
     let dismiss = || {
         dispatch(
