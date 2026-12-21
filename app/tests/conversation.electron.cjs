@@ -2494,6 +2494,13 @@ async function run() {
     await value(sessionDraft, "second session draft");
     log("CONV-MULTI");
 
+    await page(() => {
+      window.fixture.acpModeChoices = [
+        ...window.fixture.acpModeChoices,
+        { value: "full-access", name: "Full access", switchScope: "hot", elevated: true },
+        { value: "native-full-access", name: "完全访问（Turbo / 跳过确认）", switchScope: "reconnect_idle", elevated: true },
+      ];
+    });
     await click("nav button", "antigravity-agent");
     await shows(".modal", "默认权限模式");
     {
@@ -2504,9 +2511,20 @@ async function run() {
           label: option.textContent?.trim() ?? "",
         }));
       });
-      assert.deepEqual(modes.map((mode) => mode.value).sort(), ["accept-edits", "auto", "default"]);
-      assert.equal(modes.some((mode) => mode.value === "full-access" || mode.value === "native-full-access"), false);
-      assert.equal(modes.some((mode) => mode.label.includes("完全访问")), false);
+      assert.deepEqual(modes.map((mode) => mode.value).sort(), [
+        "accept-edits", "auto", "default", "full-access", "native-full-access",
+      ]);
+      assert.equal(modes.some((mode) => mode.value === "native-full-access" && mode.label.includes("完全访问")), true);
+      assert.equal(modes.some((mode) => mode.value === "full-access" && mode.label.includes("完全访问")), true);
+      const modalState = await page(() => ({
+        text: document.querySelector(".modal")?.innerText ?? "",
+        switches: [...document.querySelectorAll(".modal label.skill-row")].map((entry) => entry.innerText),
+      }));
+      assert.equal(modalState.switches.some((text) => /允许写文件|允许执行命令|允许访问网络/.test(text)), false,
+        "Agent form must not show the legacy write/command/network switches");
+      for (const removed of ["默认审批模式", "命令审批方式", "原生完全访问可在空闲会话底栏切换"]) {
+        assert.equal(modalState.text.includes(removed), false, `Agent form must not show ${removed}`);
+      }
     }
     await page(() => {
       const select = document.querySelector('select[aria-labelledby="antigravity-permission-label"]');
@@ -3003,8 +3021,8 @@ async function run() {
     log("CONV-DSH-PERMISSIONS");
 
     // CONV-DSH-LAUNCH-DRAFT: native DSH launch presets keep Agent defaults,
-    // explicit draft selections and workspace defaults distinct, enforce
-    // permission ceilings, and do not leak full access across runtimes.
+    // explicit draft selections and workspace defaults distinct, ignore the
+    // retired legacy permission switches, and do not leak across runtimes.
     const originalAgModes = await page(() => window.fixture.acpModeChoices);
     await page(() => {
       window.fixture.dshLaunchPermission = { currentValue: "workspace-write" };
@@ -3268,6 +3286,28 @@ async function run() {
     });
     await shows(".composer-model-trigger", "Alternative model");
     await shows('.composer-footer-permission[data-mode="approve-for-me"]:enabled', "自动");
+    // The Codex Agent default must not leak when the draft targets another runtime.
+    await click(".composer-model-trigger");
+    await until(() => Boolean(document.querySelector(".composer-model-picker:popover-open")));
+    await click('.composer-model-picker [role="tab"][aria-label="Antigravity"]');
+    await click(".picker-model-row [role=option] .picker-model-name", "Gemini 4 Neon");
+    await until(() => {
+      const trigger = document.querySelector('.composer-model-picker__footer [data-composer-permissions-trigger]');
+      return Boolean(trigger && trigger.getAttribute("data-mode") !== "approve-for-me");
+    });
+    await closeModelPicker();
+    await until(() => {
+      const el = document.querySelector(".composer-footer-permission");
+      return Boolean(el && !el.disabled && el.getAttribute("data-mode") !== "approve-for-me");
+    });
+    assert.notEqual(await page(() => document.querySelector(".composer-footer-permission")?.textContent?.trim()), "自动",
+      "a Codex Agent default must not become the default of another runtime draft");
+    await click(".composer-model-trigger");
+    await until(() => Boolean(document.querySelector(".composer-model-picker:popover-open")));
+    await click('.composer-model-picker [role="tab"][aria-label="Codex"]');
+    await click(".picker-model-row [role=option] .picker-model-name", "Fixture model");
+    await closeModelPicker();
+    await shows('.composer-footer-permission[data-mode="approve-for-me"]:enabled', "自动");
     await click(".composer-footer-permission");
     await exists("[data-composer-permissions] [role=menuitemradio]");
     assert.deepEqual(await page(() => [...document.querySelectorAll("[data-composer-permissions] [role=menuitemradio]")]
@@ -3384,6 +3424,15 @@ async function run() {
     assert.deepEqual(initialDshMode.options.map((option) => option.label), ["跟随运行时默认", "只读模式", "工作区访问", "完全访问"]);
     assert.equal(initialDshMode.value, "");
     assert.equal(initialDshMode.options.some((option) => option.disabled), false);
+    const dshModalState = await page(() => ({
+      text: document.querySelector(".modal")?.innerText ?? "",
+      switches: [...document.querySelectorAll(".modal label.skill-row")].map((entry) => entry.innerText),
+    }));
+    assert.equal(dshModalState.switches.some((text) => /允许写文件|允许执行命令|允许访问网络/.test(text)), false,
+      "Agent form must not show the legacy write/command/network switches");
+    for (const removed of ["默认审批模式", "命令审批方式", "原生完全访问可在空闲会话底栏切换"]) {
+      assert.equal(dshModalState.text.includes(removed), false, `Agent form must not show ${removed}`);
+    }
     await page(() => {
       const select = document.querySelector('select[aria-labelledby="dsh-permission-label"]');
       select.value = "danger-full-access";
@@ -3779,6 +3828,30 @@ async function run() {
     await shows('.composer-footer-permission[data-mode="full-access"]:enabled', "完全访问");
     assert.equal(await count("session.send"), existingSwitchBefore.send);
     assert.equal(await count("session.create"), existingSwitchBefore.create);
+
+    for (const nativeMode of [
+      { value: "turbo", name: "Turbo", switchScope: "hot", elevated: true },
+      { value: "bypassPermissions", name: "Bypass permissions", switchScope: "hot", elevated: true },
+    ]) {
+      const nativeModes = [...existingAgModes, nativeMode];
+      await setAcpModeChoices([...nativeModes, nativeFullAccessChoice]);
+      await setExistingAgSession({ status: "interrupted", nativeSessionId: "native-ag-dormant" }, nativeModes);
+      await mountExistingAgSession();
+      await click(".composer-footer-permission");
+      await exists("[data-composer-permissions] [role=menuitemradio]");
+      const labels = await page(() => [...document.querySelectorAll("[data-composer-permissions] [role=menuitemradio]")]
+        .map((item) => item.getAttribute("aria-label")));
+      assert.equal(labels.length, 4,
+        `native ${nativeMode.value} must not be joined by a synthesized native-full-access choice`);
+      if (nativeMode.value === "turbo") assert.equal(labels.includes("Turbo"), true);
+      await press("Escape");
+      await until(() => !document.querySelector("[data-composer-permissions]"));
+      const beforeNative = await count("session.configureAcpOption");
+      await choosePermission(nativeMode.value === "turbo" ? "Turbo" : "完全访问", beforeNative);
+      assert.deepEqual(await lastCall("session.configureAcpOption"), {
+        sessionId: "project", configId: "mode", value: nativeMode.value,
+      });
+    }
     log("CONV-ANTIGRAVITY-EXISTING-FULL-ACCESS");
 
     // CONV-TURN-NAVIGATOR: markers map to turns; previews, jumps, reading position and isolation.

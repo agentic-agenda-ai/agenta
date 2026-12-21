@@ -9,6 +9,7 @@ import {
   type NativeModeChoice,
 } from "../lib/antigravityPermissions";
 import { effectiveDefaultPermissionMode } from "../lib/permissionDefaults";
+import { isProviderUnrestrictedMode } from "../lib/permissionModes";
 import {
   runtimeCapabilities,
   usesAcpConfigOptions,
@@ -160,6 +161,9 @@ export function useAcpConversation(
       if (dshPreset && isDshLaunchPermissionOption(option)) return option;
       let choices = option.choices.map((choice) => ({ ...choice }));
       if (!session) {
+        if (antigravityRuntime && choices.some((choice) => isProviderUnrestrictedMode(choice.value))) {
+          choices = choices.filter((choice) => choice.value !== NATIVE_FULL_ACCESS);
+        }
         const previewMode = agentDefaultMode
           && choices.some((choice) => choice.value === agentDefaultMode && !choice.disabled)
           ? agentDefaultMode : undefined;
@@ -175,10 +179,12 @@ export function useAcpConversation(
       const launched = antigravityRuntime && (sessionLaunchFullAccess
         || reportedPermissionMode === NATIVE_FULL_ACCESS
         || (!reportedPermissionMode && hasReportedOptions && option.currentValue === NATIVE_FULL_ACCESS));
+      const providerUnrestricted = [...choices, ...(catalogMode?.choices ?? [])]
+        .some((choice) => isProviderUnrestrictedMode(choice.value));
       const launchAvailable = antigravityRuntime
         && option.id === "mode" && catalogMode?.id === "mode"
         && Boolean(catalogMode.choices.some((choice) => choice.value === NATIVE_FULL_ACCESS))
-        && ![...choices, ...catalogMode.choices].some((choice) => choice.value === "full-access");
+        && !providerUnrestricted;
       if (antigravityRuntime) {
         const reportedNativeChoice = choices.find((choice) => choice.value === NATIVE_FULL_ACCESS);
         const catalogNativeChoice = catalogMode?.choices.find((choice) => choice.value === NATIVE_FULL_ACCESS);

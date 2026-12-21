@@ -1,8 +1,8 @@
-import type { AgentPermissions, GroupPermissions, ModeSwitchScope, Session } from "../protocol";
+import type { ModeSwitchScope, Session } from "../protocol";
 import { t } from "./i18n";
 import { permissionChoiceElevated } from "./permissionModes";
 
-export { acpModeAllowedByPermissions, isElevatedMode } from "./permissionModes";
+export { isElevatedMode } from "./permissionModes";
 
 // Launch-time Antigravity flag reported by the catalog. It is never a per-session
 // hot switch; idle sessions toggle it by reconnecting the original native
@@ -125,32 +125,4 @@ export function nativeReconnectBlockedReason(
   if (session.id.endsWith("-space-worker")) return t("共享会话不能重连原会话");
   if (!session.nativeSessionId?.trim()) return t("原会话缺少可恢复的运行时标识");
   if (!["waiting_input", "interrupted", "failed"].includes(session.status)) return t("会话状态不支持重连原会话");
-}
-
-export function effectivePermissions(
-  agent: { permissions?: AgentPermissions } | undefined,
-  group: { permissions?: GroupPermissions } | undefined,
-): AgentPermissions | undefined {
-  // Missing permission data stays unknown instead of becoming a permissive
-  // ceiling; when the Agent reports permissions, missing fields never grant.
-  const agentPermissions = agent?.permissions;
-  if (!agentPermissions) return undefined;
-  const groupPermissions = group?.permissions;
-  return {
-    canWrite: agentPermissions.canWrite === true && groupPermissions?.canWrite !== false,
-    canRunCommands: agentPermissions.canRunCommands === true && groupPermissions?.canRunCommands !== false,
-    canNetwork: agentPermissions.canNetwork === true && groupPermissions?.canNetwork !== false,
-    allowedMachines: Array.isArray(agentPermissions.allowedMachines) ? agentPermissions.allowedMachines : [],
-  };
-}
-
-export function permissionRestrictionSummary(permissions: AgentPermissions | undefined): string | undefined {
-  if (!permissions) return undefined;
-  const restrictions: string[] = [];
-  if (!permissions.canWrite) restrictions.push(t("只读"));
-  if (!permissions.canRunCommands) restrictions.push(t("禁止执行命令"));
-  if (!permissions.canNetwork) restrictions.push(t("禁止访问网络"));
-  return restrictions.length
-    ? t("受 Agent 或小组权限限制：{0}", restrictions.join("、"))
-    : undefined;
 }

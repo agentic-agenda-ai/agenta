@@ -1,6 +1,4 @@
-import type { AgentPermissions, ModeSwitchScope, RuntimeKind } from "../protocol";
-// @ts-expect-error This module is loaded directly by Node tests, which require the .ts extension.
-import { acceptEditsRequiresCommands } from "./runtimeRegistry.ts";
+import type { ModeSwitchScope } from "../protocol";
 
 // @ts-expect-error This module is loaded directly by Node tests, which require the .ts extension.
 export { effectiveDefaultPermissionMode } from "./permissionDefaults.ts";
@@ -19,6 +17,12 @@ export function isElevatedMode(value: string | undefined): boolean {
     || normalized === "alwaysproceed";
 }
 
+// Native unrestricted modes already offered by a provider. The reserved
+// launch-only value must never be synthesized alongside any of them.
+export function isProviderUnrestrictedMode(value: string | undefined): boolean {
+  return value !== "native-full-access" && isElevatedMode(value);
+}
+
 export function permissionSwitchScope(
   choice: { switchScope?: unknown } | undefined,
   fallback: PermissionSwitchScope = "hot",
@@ -35,37 +39,4 @@ export function permissionChoiceElevated(
   if (!choice) return false;
   if (typeof choice.elevated === "boolean") return choice.elevated;
   return isElevatedMode(choice.value);
-}
-
-// Mirrors the runtime's permission intersection for ACP modes that auto-approve.
-// Legacy form compatibility only: conversations consume each native choice's
-// switchScope/elevated metadata instead of cropping modes by these switches.
-export function acpModeAllowedByPermissions(
-  value: string,
-  permissions: AgentPermissions | undefined,
-  runtime?: RuntimeKind,
-): boolean {
-  const normalized = value.replace(/[^a-z0-9]/gi, "").toLowerCase();
-  if (!permissions) return true;
-  const all = permissions.canWrite === true
-    && permissions.canRunCommands === true
-    && permissions.canNetwork === true;
-  switch (normalized) {
-    case "acceptedits":
-    case "autoacceptedits":
-      return permissions.canWrite === true
-        && (!acceptEditsRequiresCommands(runtime) || permissions.canRunCommands === true);
-    case "workspacewrite":
-      return permissions.canWrite === true;
-    case "auto":
-    case "approveforme":
-    case "fullaccess":
-    case "dangerfullaccess":
-    case "nativefullaccess":
-    case "dangerouslyskippermissions":
-    case "bypasspermissions":
-      return all;
-    default:
-      return true;
-  }
 }
