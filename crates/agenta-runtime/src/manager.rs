@@ -114,8 +114,9 @@ pub struct RuntimeContext {
     /// An explicit ACP model override must be accepted before the first prompt.
     pub require_acp_model: bool,
     pub acp_options: Vec<AcpOptionSelection>,
-    /// Only applied on creation, after explicit draft selections.
+    /// Internal one-shot review must not inherit interactive privileges.
     pub internal_review: bool,
+    /// Only applied on creation, after explicit draft selections.
     pub initial_permission_mode: Option<String>,
     pub effort_override: Option<String>,
     pub history_context: Option<String>,

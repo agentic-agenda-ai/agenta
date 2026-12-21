@@ -76,7 +76,7 @@ pub(crate) fn antigravity_usage_binary() -> Option<PathBuf> {
             find_antigravity_binary(&["agy", "antigravity"], |path| {
                 let is_cli = |path: &Path| {
                     path.file_name()
-                        .is_some_and(|name| name == "agy" || name == "antigravity" || name == "agy")
+                        .is_some_and(|name| name == "agy" || name == "antigravity")
                 };
                 is_cli(path) || path.canonicalize().is_ok_and(|path| is_cli(&path))
             })
@@ -128,6 +128,8 @@ fn find_antigravity_binary(names: &[&str], accepts: impl Fn(&Path) -> bool) -> O
     }
     [
         "/Applications/Antigravity.app/Contents/Resources/bin/language_server",
+        "/opt/homebrew/bin/agy",
+        "/usr/local/bin/agy",
         "/opt/homebrew/bin/antigravity",
     ]
     .into_iter()
@@ -640,6 +642,7 @@ pub(crate) async fn apply_antigravity_native_full_access(
     ctx: &RuntimeContext,
 ) -> bool {
     if !allow
+        || ctx.internal_review
         || !wants_native_full_access(&ctx.acp_options)
         || !antigravity_native_full_access_supported(launch, native, ctx).await
     {

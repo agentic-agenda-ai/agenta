@@ -701,7 +701,7 @@ pub(crate) fn strip_launch_mode_options(
         .unwrap_or_default()
         .into_iter()
         .filter(|selection| selection.value != NATIVE_FULL_ACCESS
-            && !(selection.config_id == acp::DSH_LAUNCH_PERMISSION && selection.value == "danger-full-access"))
+            && !(selection.config_id == acp::DSH_LAUNCH_PERMISSION && !matches!(selection.value.as_str(), "read-only" | "workspace-write")))
         .collect();
     (!filtered.is_empty()).then_some(filtered)
 }

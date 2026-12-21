@@ -240,10 +240,11 @@ fn profile_presets(config: &str) -> Option<Value> {
     // Other sections contain JS expressions. Read only the native permission
     // plugin, and reuse its table verbatim because --patch replaces config.
     let section = config
+        .trim_start_matches("- id: ")
         .split("\n- id: ")
         .find_map(|part| part.strip_prefix("permission\n"))?;
     let plugin: Value = serde_yaml::from_str(section).ok()?;
-    if plugin["name"] != "@deepseek-ai/dsh-permission-presets" || plugin.get("disabled").is_some() {
+    if plugin["name"] != "@deepseek-ai/dsh-permission-presets" || plugin["disabled"] == true {
         return None;
     }
     // New presets are reported by the runtime itself. Keep every non-empty
@@ -351,16 +352,11 @@ fn preset_elevated(value: &str, config: &Value) -> bool {
 }
 
 fn review_preset(presets: &Map<String, Value>) -> Option<String> {
-    if presets.contains_key("read-only") {
+    if presets.get("read-only").is_some_and(|entry| entry["sandbox"] == "read-only") {
         return Some("read-only".into());
     }
     for (value, config) in presets {
         if !preset_elevated(value, config) && config["sandbox"].as_str() == Some("read-only") {
-            return Some(value.clone());
-        }
-    }
-    for (value, config) in presets {
-        if !preset_elevated(value, config) {
             return Some(value.clone());
         }
     }
@@ -439,7 +435,9 @@ pub(crate) async fn prepare(
     }
 
     let initial = ctx.initial_permission_mode.take();
-    let requested_initial = initial.clone();
+    if !ctx.internal_review && initial.is_none() && selected.is_none() {
+        return Ok(None);
+    }
     let presets = profile(launch).await;
     let presets_obj = presets.as_ref().and_then(Value::as_object);
     let value = if ctx.internal_review {
@@ -461,7 +459,7 @@ pub(crate) async fn prepare(
             "DeepSeek Harness 不存在启动权限预设 {value}，未发送消息"
         );
         value
-    } else if let Some(requested) = requested_initial.as_deref() {
+    } else if let Some(requested) = initial.as_deref() {
         if presets_obj.is_some_and(|presets| presets.contains_key(requested)) {
             // An Agent default stores only the native id. If both mechanisms
             // advertise the same id, prefer the session's hot selector.

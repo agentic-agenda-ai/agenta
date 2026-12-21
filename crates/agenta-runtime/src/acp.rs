@@ -1484,10 +1484,9 @@ done
         let mut model = launch.clone();
         assert!(!apply_antigravity_native_full_access(&mut model, true, true, &model_value).await);
 
-        let mut restricted = ctx.clone();
-        restricted.agent.permissions.can_network = false;
-        let mut denied = launch.clone();
-        assert!(apply_antigravity_native_full_access(&mut denied, true, true, &restricted).await);
+        // The empty executable does not advertise the flag, regardless of Agent metadata.
+        let mut unsupported = launch.clone();
+        assert!(!apply_antigravity_native_full_access(&mut unsupported, true, true, &ctx).await);
 
         let mut wrong_program = launch.clone();
         wrong_program.program = bridge.to_string_lossy().into_owned();
