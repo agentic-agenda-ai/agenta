@@ -1,11 +1,12 @@
-import type { ConversationArtifact } from "../protocol/index.ts";
+import type { ConversationArtifact, ExternalFileView } from "../protocol/index.ts";
 
 export type DraftConversationTab = { kind: "draft"; draftId: string; title?: string };
 type SessionTab = { kind: "session" | "artifacts" | "changes"; sessionId: string };
 export type ConversationTab =
   | SessionTab
   | DraftConversationTab
-  | { kind: "artifact"; sessionId: string; artifact: ConversationArtifact };
+  | { kind: "artifact"; sessionId: string; artifact: ConversationArtifact }
+  | { kind: "file"; sessionId: string; file: ExternalFileView };
 
 export type ConversationTabsState = { tabs: ConversationTab[]; activeKey?: string };
 
@@ -115,6 +116,8 @@ export function isConversationUtilityTab(tab: ConversationTab): tab is Conversat
 
 // Window-scoped only: remember utility tabs (artifact, directory, changes) and
 // their active selection without persisting session/draft tabs or file contents.
+// Read-only file tabs are deliberately excluded so they never reopen by
+// themselves when the user returns to a Todo.
 const windowUtilityTabs = new Map<string, CachedConversationUtilityTabs>();
 
 export function readWindowConversationUtilityTabs(todoId: string): CachedConversationUtilityTabs | undefined {
@@ -187,10 +190,52 @@ export function conversationTabKey(tab: ConversationTab): string {
   if (tab.kind === "artifact") {
     return JSON.stringify([tab.kind, tab.sessionId, tab.artifact.source, tab.artifact.path]);
   }
+  if (tab.kind === "file") {
+    // One read-only tab per absolute path, shared across sessions.
+    return JSON.stringify([tab.kind, tab.file.path]);
+  }
   if (tab.kind === "draft") {
     return JSON.stringify([tab.kind, tab.draftId]);
   }
   return JSON.stringify([tab.kind, tab.sessionId]);
+}
+
+export function externalFileTabTitle(file: Pick<ExternalFileView, "path" | "title">) {
+  return file.title || file.path.split("/").at(-1) || file.path;
+}
+
+// External files all share the `file` tab kind, so disambiguate equal basenames
+// by their shortest unique parent suffix, mirroring artifact tabs.
+export function disambiguateExternalFileLabels(files: readonly Pick<ExternalFileView, "path" | "title">[]) {
+  const labels = new Map<string, string>();
+  const grouped = new Map<string, Pick<ExternalFileView, "path" | "title">[]>();
+  for (const file of files) {
+    const name = externalFileTabTitle(file);
+    const group = grouped.get(name) ?? [];
+    group.push(file);
+    grouped.set(name, group);
+  }
+  for (const group of grouped.values()) {
+    if (group.length < 2) continue;
+    const counts = new Map<string, number>();
+    const directories = new Set<string>();
+    const paths = group.map(({ path }) => {
+      const parts = path.split("/").slice(0, -1).filter(Boolean);
+      const suffixes = parts.map((_, i) => parts.slice(-i - 1).join("/"));
+      const dir = parts.join("/") || ".";
+      if (!directories.has(dir)) {
+        directories.add(dir);
+        for (const suffix of suffixes) counts.set(suffix, (counts.get(suffix) ?? 0) + 1);
+      }
+      return { suffixes, dir };
+    });
+    for (const [i, file] of group.entries()) {
+      const { suffixes, dir } = paths[i];
+      const unique = suffixes.find((suffix) => counts.get(suffix) === 1);
+      labels.set(file.path, unique ?? (dir === "." ? "./" : "./" + dir));
+    }
+  }
+  return labels;
 }
 
 export function isHtmlArtifact(artifact: ConversationArtifact) {
@@ -208,6 +253,20 @@ export function openConversationTab(state: ConversationTabsState, tab: Conversat
     const tabs = state.tabs.slice();
     tabs[index] = tab;
     return { tabs, activeKey: key };
+  }
+  if (tab.kind === "file" && previous.kind === "file") {
+    const refreshed = previous.sessionId !== tab.sessionId ||
+      previous.file.line !== tab.file.line ||
+      previous.file.column !== tab.file.column ||
+      previous.file.updatedAt !== tab.file.updatedAt ||
+      previous.file.format !== tab.file.format ||
+      previous.file.title !== tab.file.title ||
+      previous.file.displayPath !== tab.file.displayPath;
+    if (refreshed) {
+      const tabs = state.tabs.slice();
+      tabs[index] = tab;
+      return { tabs, activeKey: key };
+    }
   }
   return state.activeKey === key ? state : { ...state, activeKey: key };
 }

@@ -23,7 +23,12 @@ import {
   type RefObject,
 } from "react";
 import { conversationDraftKey, useDraftKeys } from "../../lib/conversation-drafts";
-import { conversationTabKey, type ConversationTab } from "../../lib/conversation-tabs";
+import {
+  conversationTabKey,
+  disambiguateExternalFileLabels,
+  externalFileTabTitle,
+  type ConversationTab,
+} from "../../lib/conversation-tabs";
 import { followupLabel, sessionStatusLabel } from "../../lib/format";
 import { t } from "../../lib/i18n";
 import { cn } from "../../lib/cn";
@@ -177,8 +182,13 @@ export function ChatTabStrip({
   const hasDraftTabs = tabs.some((tab) => tab.kind === "draft");
 
   const hints = disambiguateArtifactLabels(tabs.flatMap(tab => tab.kind === "artifact" ? [tab.artifact] : []));
+  const fileHints = disambiguateExternalFileLabels(tabs.flatMap(tab => tab.kind === "file" ? [tab.file] : []));
   const labelFor = (tab: ConversationTab) => {
     if (tab.kind === "artifact") return artifactLabel(tab.artifact, hints);
+    if (tab.kind === "file") {
+      return [externalFileTabTitle(tab.file), fileHints.get(tab.file.path), t("外部文件")]
+        .filter(Boolean).join(" · ");
+    }
     if (tab.kind === "draft") return tab.title || t("新会话");
     if (tab.kind === "session") {
       const matched = sessions.find((entry) => entry.id === tab.sessionId);
@@ -232,7 +242,11 @@ export function ChatTabStrip({
             const key = keys[position];
             const selected = key === selectedKey;
             const label = labelFor(tab);
-            const hint = tab.kind === "artifact" ? hints.get(artifactKey(tab.artifact)) : undefined;
+            const hint = tab.kind === "artifact"
+              ? hints.get(artifactKey(tab.artifact))
+              : tab.kind === "file"
+                ? [fileHints.get(tab.file.path), t("外部文件")].filter(Boolean).join(" · ")
+                : undefined;
             const closable = canCloseTab(tab);
             const tabSession =
               tab.kind === "session" ? sessions.find((entry) => entry.id === tab.sessionId) : undefined;
@@ -372,7 +386,9 @@ export function ChatTabStrip({
                       }
                     }}
                   >
-                    <span className="conversation-tab-label" data-tooltip-text="">{tab.kind === "artifact" ? artifactFileName(tab.artifact) : label}</span>
+                    <span className="conversation-tab-label" data-tooltip-text="">{tab.kind === "artifact"
+                      ? artifactFileName(tab.artifact)
+                      : tab.kind === "file" ? externalFileTabTitle(tab.file) : label}</span>
                     {hint && <small className="artifact-tab-hint">
                       {hint.length <= 24 ? hint : hint.slice(0, 11) + "…" + hint.slice(-12)}
                     </small>}
@@ -392,6 +408,8 @@ export function ChatTabStrip({
                         <span className="conversation-tab-unread-dot" />
                       ) : VisibleOutcomeIcon ? (
                         <VisibleOutcomeIcon className="conversation-tab-icon conversation-turn-outcome-icon" />
+                      ) : tab.kind === "file" ? (
+                        <ArtifactFileIcon artifact={tab.file} className="conversation-tab-icon" size={13} />
                       ) : tab.kind === "artifact" ? (
                         <ArtifactFileIcon artifact={tab.artifact} className="conversation-tab-icon" size={13} />
                       ) : tab.kind === "artifacts" ? (

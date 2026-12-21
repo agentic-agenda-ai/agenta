@@ -1,13 +1,20 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { copyTextWithFeedback } from "../lib/clipboard";
 import { artifactFileName, artifactKey, disambiguateArtifactLabels } from "../lib/conversation-artifacts";
 import { t } from "../lib/i18n";
-import { hasNativeArtifacts } from "../lib/runtimeRegistry";
-import type { ConversationArtifact, FileResolutionOutcome, ResolveSessionLinkParams, Session } from "../protocol";
+import type {
+  ConversationArtifact,
+  ExternalFileView,
+  FileResolutionOutcome,
+  ResolveSessionLinkParams,
+  Session,
+} from "../protocol";
 import { useApp } from "../state";
 import { ConversationFilesDialog } from "./ConversationFiles";
 import "./artifact-link-choices.css";
 
-type Panel = Extract<FileResolutionOutcome, { status: "ambiguous" | "directory" }>;
+type Panel = Extract<FileResolutionOutcome, { status: "ambiguous" | "directory" | "external_directory" }>;
+type ExternalDirectoryResult = Extract<FileResolutionOutcome, { status: "external_directory" }>;
 type AppRpc = ReturnType<typeof useApp>["rpc"];
 
 async function resolveLink(rpc: AppRpc, params: ResolveSessionLinkParams): Promise<FileResolutionOutcome> {
@@ -69,10 +76,51 @@ function LinkChoices({ candidates, anchor, select, close }: {
   </div>;
 }
 
+function ExternalDirectoryPanel({ directory, anchor, close }: {
+  directory: ExternalDirectoryResult;
+  anchor?: DOMRect;
+  close: () => void;
+}) {
+  const { toast } = useApp();
+  const panel = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const el = panel.current!;
+    el.showPopover();
+    if (anchor) {
+      const left = Math.max(8, Math.min(anchor.left, window.innerWidth - el.offsetWidth - 8));
+      const top = anchor.bottom + el.offsetHeight + 12 <= window.innerHeight
+        ? anchor.bottom + 5 : Math.max(8, anchor.top - el.offsetHeight - 5);
+      Object.assign(el.style, { inset: `${top}px auto auto ${left}px`, margin: "0" });
+    }
+    el.querySelector("button")?.focus({ preventScroll: true });
+    return () => el.hidePopover();
+  }, [anchor]);
+  const bridge = window.agenta;
+  const openLocalFile = bridge?.remoteId ? undefined : bridge?.openLocalFile;
+  return <div ref={panel} popover="auto" className="artifact-link-choices" role="dialog"
+    aria-label={t("外部目录")} onToggle={event => { if (event.newState === "closed") close(); }}>
+    <strong>{t("外部目录")}</strong>
+    <button type="button" data-tooltip={directory.path} onClick={() => {
+      void copyTextWithFeedback(directory.path, toast, "已复制路径");
+      close();
+    }}>
+      <span><b>{directory.displayPath}</b><small>{t("复制路径")}</small></span>
+      <span className="artifact-choice-dir">{t("位于当前会话目录之外")}</span>
+    </button>
+    {openLocalFile ? <button type="button" onClick={() => {
+      void openLocalFile(directory.path, "reveal").catch(() => toast(t("无法打开路径"), "error"));
+      close();
+    }}>
+      <span><b>{t("在 Finder 中显示")}</b></span>
+    </button> : null}
+  </div>;
+}
+
 export function useOpenConversationFile(
   session: Session | undefined,
   activeTab: string | undefined,
   openArtifact: (artifact: ConversationArtifact) => void,
+  openExternal: (file: ExternalFileView, sessionId: string) => void,
 ) {
   const { bootstrap, rpc, toast } = useApp();
   const [panel, setPanel] = useState<{ result: Panel; anchor?: DOMRect }>();
@@ -84,11 +132,17 @@ export function useOpenConversationFile(
     return () => { requests.current = { pending: new Set() }; };
   }, [activeTab, sessionId]);
 
-  const openFile = useCallback(async (path: string, base?: ConversationArtifact, owner = base?.sessionId ?? sessionId) => {
+  const openFile = useCallback(async (
+    path: string,
+    base?: ConversationArtifact,
+    owner = base?.sessionId ?? sessionId,
+    baseExternalPath?: string,
+  ) => {
     if (!owner) return;
     const scope = requests.current;
     const params: ResolveSessionLinkParams = { sessionId: owner, path,
-      ...(base && { basePath: base.path, baseSource: base.source }) };
+      ...(base && { basePath: base.path, baseSource: base.source }),
+      ...(baseExternalPath && { baseExternalPath }) };
     const key = JSON.stringify(params);
     scope.latest = key;
     if (scope.pending.has(key)) return;
@@ -110,8 +164,10 @@ export function useOpenConversationFile(
       if (!current()) return;
       switch (result.status) {
         case "resolved": return openArtifact(result.artifact);
+        case "external_file": return openExternal(result.file, owner);
         case "ambiguous":
-        case "directory": return setPanel({ result, anchor });
+        case "directory":
+        case "external_directory": return setPanel({ result, anchor });
         case "outside_scope": return fail(t("链接指向会话目录外的文件：{0}。请让 Agent 将文件保存到当前会话目录。", shortConversationFilePath(result.requested)));
         case "not_found": return fail(t("未找到文件：{0}。请确认文件在当前会话目录中。", shortConversationFilePath(result.requested)));
         default: result satisfies never;
@@ -121,7 +177,7 @@ export function useOpenConversationFile(
     } finally {
       scope.pending.delete(key);
     }
-  }, [openArtifact, rpc, sessionId, toast]);
+  }, [openArtifact, openExternal, rpc, sessionId, toast]);
 
   const result = panel?.result;
   const directoryOwner = result?.status === "directory"
@@ -133,7 +189,8 @@ export function useOpenConversationFile(
     : result?.status === "directory" && directoryOwner
       ? <ConversationFilesDialog key={JSON.stringify(result)} session={directoryOwner} initialPath={result.path}
           close={close} onOpenFile={file => void openFile("./" + file, undefined, result.sessionId)} />
-      : null;
-  const native = hasNativeArtifacts(session?.runtime);
-  return { openFile: session?.worktreePath || (native && session?.nativeSessionId) ? openFile : undefined, linkPanel };
+      : result?.status === "external_directory"
+        ? <ExternalDirectoryPanel key={result.path} directory={result} anchor={panel?.anchor} close={close} />
+        : null;
+  return { openFile: session?.id ? openFile : undefined, linkPanel };
 }

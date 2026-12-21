@@ -1617,7 +1617,7 @@ export function TodoDetail({
                 }
                 // A Todo-wide result may belong to a previously closed member. Allow
                 // its preview through tab reconciliation without expanding the member.
-                if (entry.kind === "artifact") reopenSessionTab(entry.sessionId);
+                if (entry.kind === "artifact" || entry.kind === "file") reopenSessionTab(entry.sessionId);
                 if (entry.kind !== "session") return;
                 forgetRememberedDraft();
                 reopenSessionTab(entry.sessionId, true);

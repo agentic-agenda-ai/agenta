@@ -1,9 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check, ChevronDown, CircleCheck, ClipboardCheck, History, MessageCircle, MessageCircleQuestion,
   RotateCcw, ShieldCheck, X,
 } from "lucide-react";
-import type { AssignmentReceipt, ChiefReview, ConversationArtifact, PendingAction, ResolveActionParams, Session, Todo } from "../protocol";
+import type {
+  AssignmentReceipt, ChiefReview, ConversationArtifact, ExternalFileView, PendingAction,
+  ResolveActionParams, Session, Todo,
+} from "../protocol";
 import { useApp } from "../state";
 import { artifactFileName } from "../lib/conversation-artifacts";
 import { useConversationDraft } from "../lib/conversation-drafts";
@@ -15,7 +18,7 @@ import { executionLabel } from "../lib/teamRuntime";
 import { compareTodoRequests, isChiefReviewActive } from "../lib/todoLifecycle";
 import { echoesTodoTitle } from "../lib/todoPresentation";
 import { useOpenConversationFile } from "./useOpenConversationFile";
-import { ArtifactPreview } from "./ConversationArtifacts";
+import { ArtifactPreview, ExternalFilePreview } from "./ConversationArtifacts";
 import { Markdown } from "./Markdown";
 import { MarkdownField } from "./MarkdownField";
 import { QuestionAnswer } from "./QuestionAnswer";
@@ -114,6 +117,10 @@ function ChiefReviewSummary({ review }: { review?: ChiefReview | null }) {
   );
 }
 
+type ReviewPreview =
+  | { kind: "artifact"; artifact: ConversationArtifact }
+  | { kind: "external"; file: ExternalFileView; sessionId: string };
+
 function ReviewDetails({ action, session, sessions, currentCriteria, onOpenLink, onOpenSession }: {
   action: PendingAction;
   session?: Session;
@@ -123,9 +130,17 @@ function ReviewDetails({ action, session, sessions, currentCriteria, onOpenLink,
   onOpenLink: (url: string) => void;
 }) {
   const { bootstrap } = useApp();
-  const [artifact, setArtifact] = useState<ConversationArtifact>();
+  const [preview, setPreview] = useState<ReviewPreview>();
   const fileLink = useRef<HTMLElement>(null);
-  const { openFile, linkPanel } = useOpenConversationFile(session, undefined, setArtifact);
+  const openArtifact = useCallback(
+    (artifact: ConversationArtifact) => setPreview({ kind: "artifact", artifact }),
+    [],
+  );
+  const openExternal = useCallback(
+    (file: ExternalFileView, sessionId: string) => setPreview({ kind: "external", file, sessionId }),
+    [],
+  );
+  const { openFile, linkPanel } = useOpenConversationFile(session, undefined, openArtifact, openExternal);
   const snapshot = action.completionSnapshot;
   const checks = action.chiefReview?.checks ?? [];
   // Legacy reviews can predate the last adoption. Identify those late
@@ -258,9 +273,28 @@ function ReviewDetails({ action, session, sessions, currentCriteria, onOpenLink,
         </dl>
       </details>
       {linkPanel}
-      {artifact && session ? (
-        <Modal title={artifactFileName(artifact)} width={800} onClose={() => setArtifact(undefined)} returnFocus={fileLink}>
-          <ArtifactPreview artifact={artifact} sessionId={artifact.sessionId ?? session.id} onOpenFile={openFile} active />
+      {preview && (preview.kind === "external" || session) ? (
+        <Modal
+          title={preview.kind === "external" ? preview.file.title : artifactFileName(preview.artifact)}
+          width={800}
+          onClose={() => setPreview(undefined)}
+          returnFocus={fileLink}
+        >
+          {preview.kind === "external" ? (
+            <ExternalFilePreview
+              file={preview.file}
+              sessionId={preview.sessionId}
+              onOpenFile={openFile}
+              active
+            />
+          ) : session ? (
+            <ArtifactPreview
+              artifact={preview.artifact}
+              sessionId={preview.artifact.sessionId ?? session.id}
+              onOpenFile={openFile}
+              active
+            />
+          ) : null}
         </Modal>
       ) : null}
     </>
