@@ -686,17 +686,25 @@ impl CodexClient {
                 return Ok(());
             }
             let is_initial_turn = self.initial_turn_request == Some(id);
-            let rejection = message.get("error").map(|error| {
-                error["message"].as_str().unwrap_or("Codex 拒绝启动回合")
-            }).or_else(|| message.pointer("/result/turn/id").and_then(Value::as_str)
-                .is_none_or(str::is_empty).then_some("Codex 未确认回合 ID，请检查会话后再决定是否重试"));
-            self.confirm_queued(Some(id), rejection, tx);
             if is_initial_turn {
                 self.initial_turn_request = None;
             }
             let mut pending_prompt = self.pending_turn_starts.remove(&id);
             let turn_id = message.pointer("/result/turn/id").and_then(Value::as_str);
             let error = message.get("error");
+            // thread/compact/start acknowledges with {}, unlike turn/start
+            // and review/start. Match the request before consuming its queue ID.
+            let compact_ack = self.native_turn.as_ref().is_some_and(|turn| {
+                turn.request_id == id && turn.command == SlashCommand::Compact
+            }) && message["result"].is_object();
+            let rejection = match error {
+                Some(error) => Some(error["message"].as_str().unwrap_or("Codex 拒绝启动回合")),
+                None if !compact_ack && turn_id.is_none_or(str::is_empty) => {
+                    Some("Codex 未确认回合 ID，请检查会话后再决定是否重试")
+                }
+                None => None,
+            };
+            self.confirm_queued(Some(id), rejection, tx);
             if let Some(continuation) = pending_prompt
                 .as_mut()
                 .and_then(|pending| pending.continuation.as_mut())
@@ -6172,6 +6180,18 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
                 "params": {"threadId": "thread"},
             })
         );
+        client.queued_message = Some((
+            request_id,
+            user_message_event_with_data(&ctx.session_id, "/compact", &[], Some("queue-compact"), None),
+        ));
+        client
+            .handle_message(json!({"id": request_id, "result": {}}), &tx, &ctx)
+            .await
+            .unwrap();
+        let delivered = events.try_recv().unwrap();
+        assert_eq!(delivered.kind, SessionEventKind::UserMessage);
+        assert_eq!(delivered.data.unwrap()["queueId"], "queue-compact");
+        assert!(client.queued_message.is_none());
         tokio::fs::remove_dir_all(cwd).await.unwrap();
     }
 
