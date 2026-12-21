@@ -170,7 +170,7 @@ async fn lead_context_and_hints_show_only_in_group_member_defaults() {
     state.store.save_session(&leader).await.unwrap();
     let current = context(&state, &leader.id).await;
     let notes =
-        build_session_context_notes(&state, &leader, &agent, Some(&todo), false, true, true)
+        build_session_context_notes(&state, &leader, &agent, Some(&todo), true, true)
             .await
             .unwrap()
             .unwrap();

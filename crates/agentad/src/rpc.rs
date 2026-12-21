@@ -23,6 +23,8 @@ use std::path::Path;
 mod background;
 mod lifecycle;
 mod membership;
+mod memory_sync;
+pub(crate) use memory_sync::memory_project_id;
 pub(crate) mod codex_accounts;
 mod conversation_skills;
 mod runtime;
@@ -436,28 +438,12 @@ async fn dispatch_inner(
             let memories = crate::agent_tools::recall(state, parse(params)?).await?;
             to_value(memories)
         }
+        "memory.read" => to_value(crate::agent_tools::read_memory(state, parse(params)?).await?),
+        "memory.status" => to_value(Box::pin(memory_sync::status(state, parse(params)?)).await?),
+        "project.repoRules" => to_value(memory_sync::repo_rules(state, parse(params)?).await?),
         "memory.add" => {
-            let params: AddMemoryParams = parse(params)?;
-            let scope_id = match params.scope {
-                MemoryScope::Global => agenta_core::memory::GLOBAL_SCOPE_ID,
-                _ => {
-                    let trimmed = params.scope_id.trim();
-                    if trimmed.is_empty() {
-                        return Err(invalid_params("记忆作用域 ID 不能为空"));
-                    }
-                    trimmed
-                }
-            };
-            let memory = agenta_core::memory::remember(
-                &state.store,
-                params.scope,
-                scope_id,
-                &params.content,
-                None,
-                Utc::now(),
-            )
-            .await
-            .map_err(invalid_params)?;
+            let memory = agenta_core::memory::add(&state.store, parse(params)?, Utc::now())
+                .await.map_err(invalid_params)?;
             state.broadcast(ServerEvent::MemoryUpserted {
                 memory: memory.clone(),
             });
@@ -2409,7 +2395,7 @@ async fn admit_send_locked(
     let staged = attachments::stage(&state.home, &session.id, uploads)
         .await
         .map_err(internal)?;
-    let context_notes = match Box::pin(pending_group_context_notes(state, &session)).await {
+    let context_notes = match Box::pin(pending_context_notes(state, &session)).await {
         Ok(notes) => notes,
         Err(error) => {
             attachments::remove_turn(&staged).await;
@@ -3402,14 +3388,13 @@ pub(crate) async fn create_scoped_session_locked(
         .is_some_and(|prompt| !prompt.trim().is_empty())
         || !uploads.is_empty();
     let context_notes = if shared {
-        SessionContextNotes::default()
+        None
     } else {
-        Box::pin(build_session_context_notes_with_memories(
+        Box::pin(build_session_context_notes(
             state,
             &session,
             &agent,
             todo.as_ref(),
-            inherited_project_group,
             has_custom_initial_prompt,
             has_custom_initial_prompt || todo.is_none(),
         ))
@@ -3474,15 +3459,6 @@ pub(crate) async fn create_scoped_session_locked(
         service::record_session_choice(&state.store, &session, todo).await.map_err(internal)?;
     }
     state.broadcast(ServerEvent::SessionUpserted { session: session.clone() });
-    if !context_notes.memory_items.is_empty() {
-        Box::pin(record_memory_context_notice_locked(
-            state,
-            &mut session,
-            &context_notes.memory_items,
-        ))
-        .await?;
-    }
-
     let runtime_env = state.runtime_env_for(agent.runtime).await;
     let require_acp_model = require_acp_model || (agent.runtime.capabilities().acp_options()
         && agenta_runtime::runtime_env::is_custom_model(&runtime_env, &agent.model));
@@ -3508,7 +3484,7 @@ pub(crate) async fn create_scoped_session_locked(
         initial_permission_mode,
         effort_override: resolved_reasoning_effort,
         history_context: None,
-        context_notes: context_notes.notes,
+        context_notes,
         permission_mode: session_codex_options
             .as_ref()
             .and_then(|options| options.permission_mode.clone()),
@@ -3573,134 +3549,6 @@ async fn cleanup_session_worktree(state: &AppState, session: &Session) -> Result
     Ok(true)
 }
 
-#[derive(Default)]
-struct SessionContextNotes {
-    notes: Option<ContextNotes>,
-    memory_items: Vec<agenta_core::memory::InjectedMemoryItem>,
-}
-
-/// Caller must hold `state.session_updates`.
-async fn record_memory_context_notice_locked(
-    state: &AppState,
-    session_out: &mut Session,
-    items: &[agenta_core::memory::InjectedMemoryItem],
-) -> Result<(), RpcError> {
-    if items.is_empty() {
-        return Ok(());
-    }
-    let mut todo_count = 0usize;
-    let mut group_count = 0usize;
-    let mut agent_count = 0usize;
-    let mut global_count = 0usize;
-    for item in items {
-        match item.scope {
-            agenta_protocol::MemoryScope::Todo => todo_count += 1,
-            agenta_protocol::MemoryScope::Group => group_count += 1,
-            agenta_protocol::MemoryScope::Agent => agent_count += 1,
-            agenta_protocol::MemoryScope::Global => global_count += 1,
-        }
-    }
-    let mut parts = Vec::new();
-    if todo_count > 0 {
-        parts.push(format!("本 Todo {todo_count}"));
-    }
-    if group_count > 0 {
-        parts.push(format!("小组共享 {group_count}"));
-    }
-    if agent_count > 0 {
-        parts.push(format!("Agent 个人 {agent_count}"));
-    }
-    if global_count > 0 {
-        parts.push(format!("全局公共 {global_count}"));
-    }
-    let mut event = SessionEvent::new(&session_out.id, 0, SessionEventKind::Notice);
-    event.title = Some("已自动带入记忆".into());
-    event.text = Some(format!(
-        "首轮已自动带入 {} 条记忆（{}）",
-        items.len(),
-        parts.join(" · ")
-    ));
-    event.data = Some(serde_json::json!({
-        "memoryContext": {
-            "count": items.len(),
-            "scopes": {
-                "todo": todo_count,
-                "group": group_count,
-                "agent": agent_count,
-                "global": global_count,
-            },
-            "items": items,
-        }
-    }));
-    let Some(mut session) = state.store.get_session(&session_out.id).await.map_err(internal)? else {
-        return Ok(());
-    };
-    state
-        .store
-        .save_session_with_event(&mut session, &mut event)
-        .await
-        .map_err(internal)?;
-    state.broadcast(ServerEvent::SessionEvent { event });
-    state.broadcast(ServerEvent::SessionUpserted { session: session.clone() });
-    *session_out = session;
-    Ok(())
-}
-
-/// Caller must hold `state.session_updates`.
-async fn ensure_memory_context_notice_locked(
-    state: &AppState,
-    session: &Session,
-    items: &[agenta_core::memory::InjectedMemoryItem],
-) -> Result<(), RpcError> {
-    if items.is_empty() {
-        return Ok(());
-    }
-    let already_recorded = state
-        .store
-        .list_events(&session.id, None)
-        .await
-        .map_err(internal)?
-        .iter()
-        .any(|event| {
-            event.kind == SessionEventKind::Notice
-                && event
-                    .data
-                    .as_ref()
-                    .and_then(|data| data.get("memoryContext"))
-                    .is_some()
-        });
-    if !already_recorded {
-        let mut updated = session.clone();
-        record_memory_context_notice_locked(state, &mut updated, items).await?;
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-async fn build_session_context_notes(
-    state: &AppState,
-    session: &Session,
-    agent: &Agent,
-    todo: Option<&Todo>,
-    inherited_project_group: bool,
-    has_custom_initial_prompt: bool,
-    include_acp_persona: bool,
-) -> Result<Option<ContextNotes>, RpcError> {
-    Ok(
-        build_session_context_notes_with_memories(
-            state,
-            session,
-            agent,
-            todo,
-            inherited_project_group,
-            has_custom_initial_prompt,
-            include_acp_persona,
-        )
-        .await?
-        .notes,
-    )
-}
-
 /// Adds the canonical tool rules for the current session role. Tool guidance is
 /// only meaningful when a Todo exists, the MCP bridge is installed, and the
 /// session can actually talk to it.
@@ -3736,7 +3584,7 @@ async fn build_group_context_section(
         .iter()
         .find(|m| m.group_id == group.id && m.agent_id == agent_id);
     let role_label = if is_lead { "组长" } else { "成员" };
-    let mut group_lines = vec![format!("所在小组：{}（身份：{}）", group.name, role_label)];
+    let mut group_lines = vec![format!("小组协作规则与职责约定，不授予额外权限。\n所在小组：{}（身份：{}）", group.name, role_label)];
     if let Some(duty) = my_membership.map(|m| m.duty.trim()).filter(|d| !d.is_empty()) {
         group_lines.push(format!("你的职责：{duty}"));
     }
@@ -3772,104 +3620,42 @@ async fn build_group_context_section(
     Ok(group_lines.join("\n"))
 }
 
-pub(crate) async fn pending_group_context_notes(
+pub(crate) async fn pending_context_notes(
     state: &AppState,
     session: &Session,
 ) -> Result<Option<ContextNotes>, RpcError> {
-    if session.assignment.is_some()
-        || session
-            .native_session_id
-            .as_deref()
-            .is_none_or(|id| id.trim().is_empty())
-    {
+    if crate::space_worker::is_shared_session(&session.id) {
         return Ok(None);
     }
-    let Some(group_id) = session.group_id.as_deref() else {
-        return Ok(None);
-    };
-    let sync_seq: Option<i64> = sqlx::query_scalar(
-        "SELECT MAX(seq) FROM session_events
-         WHERE session_id = ?1
-           AND json_extract(data, '$.kind') = 'notice'
-           AND json_extract(data, '$.data.groupContextSync.groupId') = ?2",
-    )
-    .bind(&session.id)
-    .bind(group_id)
-    .fetch_one(state.store.pool())
-    .await
-    .map_err(internal)?;
-    let Some(sync_seq) = sync_seq else {
-        return Ok(None);
-    };
-    let user_seq: Option<i64> = sqlx::query_scalar(
-        "SELECT MAX(seq) FROM session_events
-         WHERE session_id = ?1
-           AND json_extract(data, '$.kind') = 'user_message'",
-    )
-    .bind(&session.id)
-    .fetch_one(state.store.pool())
-    .await
-    .map_err(internal)?;
-    if user_seq.is_some_and(|user| user >= sync_seq) {
-        return Ok(None);
-    }
-    let Some(group) = state.store.get_group(group_id).await.map_err(internal)? else {
-        return Ok(None);
-    };
-    let memberships = state.store.list_memberships().await.map_err(internal)?;
-    let is_lead = group.lead_agent_id == session.agent_id;
-    let group_section =
-        build_group_context_section(state, &group, &session.agent_id, is_lead, &memberships)
-            .await?;
+    let mut agent = recovery_agent(&state.store, &session.agent_id, session.group_id.as_deref()).await?;
+    agent.runtime = session.runtime;
     let mut notes = ContextNotes::default();
-    notes.push_untrusted(
-        "agenta_group",
-        format!("--- Agenta 小组上下文更新（当前会话已关联小组） ---\n{group_section}"),
-    );
-    push_agent_tools_guidance(
-        &mut notes,
-        state,
-        session,
-        session.runtime,
-        session.todo_id.is_some(),
-        is_lead,
-    );
-    Ok((!notes.is_empty()).then_some(notes))
+    Box::pin(memory_sync::append(state,session,&agent,false,false,&mut notes)).await?;
+    // None means no refresh (e.g. an internal retry). Some(empty) explicitly
+    // revokes unsent deltas if the user reverted a change during /compact.
+    notes.replace_snapshot = true;
+    Ok(Some(notes))
 }
 
-async fn build_session_context_notes_with_memories(
+async fn build_session_context_notes(
     state: &AppState,
     session: &Session,
     agent: &Agent,
     todo: Option<&Todo>,
-    inherited_project_group: bool,
     has_custom_initial_prompt: bool,
     include_acp_persona: bool,
-) -> Result<SessionContextNotes, RpcError> {
+) -> Result<Option<ContextNotes>, RpcError> {
     let mut notes = ContextNotes::default();
-    let group = match session.group_id.as_deref() {
-        Some(group_id) => state.store.get_group(group_id).await.map_err(internal)?,
-        None => None,
-    };
-    let is_lead = session.assignment.is_none()
-        && group
-            .as_ref()
-            .is_some_and(|group| group.lead_agent_id == agent.id);
     if agent.runtime.capabilities().context_injection == ContextInjectionMode::PromptEnvelope
         && include_acp_persona
         && !agent.system_prompt.trim().is_empty()
     {
         notes.push_untrusted(
             "agenta_persona",
-            format!("你的角色设定：\n{}", agent.system_prompt.trim()),
+            format!("你的角色设定：通用专长与做事风格，不授予额外权限。\n{}", agent.system_prompt.trim()),
         );
     }
-    if let Some(group) = group.as_ref() {
-        let memberships = state.store.list_memberships().await.map_err(internal)?;
-        let group_section =
-            build_group_context_section(state, group, &agent.id, is_lead, &memberships).await?;
-        notes.push_untrusted("agenta_group", group_section);
-    }
+    Box::pin(memory_sync::append(state,session,agent,true,false,&mut notes)).await?;
     if let Some(todo) = todo.filter(|_| has_custom_initial_prompt) {
         let status_label = match todo.status {
             TodoStatus::Unscheduled => "未安排",
@@ -3901,14 +3687,6 @@ async fn build_session_context_notes_with_memories(
         }
         notes.push_untrusted("agenta_todo", todo_lines.join("\n"));
     }
-    push_agent_tools_guidance(
-        &mut notes,
-        state,
-        session,
-        agent.runtime,
-        todo.is_some(),
-        is_lead,
-    );
     if let Some(work) = &session.assignment {
         notes.push_untrusted(
             "agenta_assignment",
@@ -3924,70 +3702,7 @@ async fn build_session_context_notes_with_memories(
             "在 Agenta 聊天里交付截图或文件时，把文件保存到当前会话工作目录内，确认文件存在，再用相对路径发送 Markdown 链接。",
         );
     }
-    let memory_group_id = if inherited_project_group {
-        session.group_id.as_deref()
-    } else {
-        todo.and_then(|todo| todo.group_id.as_deref())
-            .or(session.group_id.as_deref())
-    };
-    let memory_items = if let Some(memory) = agenta_core::memory::context_with_items(
-        &state.store,
-        todo.map(|todo| todo.id.as_str()),
-        memory_group_id,
-        Some(agent.id.as_str()),
-        agent.inherit_global_memory,
-    )
-    .await
-    .map_err(internal)?
-    {
-        notes.push_untrusted("agenta_memory", memory.rendered);
-        memory.items
-    } else {
-        Vec::new()
-    };
-    Ok(SessionContextNotes {
-        notes: (!notes.is_empty()).then_some(notes),
-        memory_items,
-    })
-}
-
-/// Codex can resume an existing native thread, so its client starts without
-/// the first-turn context. Reapply only the fixed tool rules; durable memory
-/// and its audit stay attached to the first turn.
-async fn build_codex_reconnect_context_notes(
-    state: &AppState,
-    session: &Session,
-    agent: &Agent,
-    todo: Option<&Todo>,
-) -> Result<SessionContextNotes, RpcError> {
-    if agent.runtime.capabilities().context_injection
-        != ContextInjectionMode::NativeAdditionalContext
-        || todo.is_none()
-        || state.mcp_bin.is_none()
-    {
-        return Ok(SessionContextNotes::default());
-    }
-    let group = match session.group_id.as_deref() {
-        Some(group_id) => state.store.get_group(group_id).await.map_err(internal)?,
-        None => None,
-    };
-    let is_lead = session.assignment.is_none()
-        && group
-            .as_ref()
-            .is_some_and(|group| group.lead_agent_id == agent.id);
-    let mut notes = ContextNotes::default();
-    push_agent_tools_guidance(
-        &mut notes,
-        state,
-        session,
-        agent.runtime,
-        todo.is_some(),
-        is_lead,
-    );
-    Ok(SessionContextNotes {
-        notes: (!notes.is_empty()).then_some(notes),
-        memory_items: Vec::new(),
-    })
+    Ok(Some(notes))
 }
 
 pub(crate) async fn recovery_agent(
@@ -4047,10 +3762,7 @@ pub(crate) async fn ensure_runtime_started_with_resume(
     if require_original && !has_native_session {
         return Err(conflict("没有可恢复的原生会话，请在 Agenta 检查原会话"));
     }
-    let (ctx, memory_items) = Box::pin(runtime_recovery_context_with_memories(state, session)).await?;
-    if !memory_items.is_empty() {
-        Box::pin(ensure_memory_context_notice_locked(state, session, &memory_items)).await?;
-    }
+    let ctx = Box::pin(runtime_recovery_context(state, session)).await?;
     state
         .runtime_manager
         .start_with_resume(
@@ -4073,17 +3785,6 @@ pub(crate) async fn runtime_recovery_context(
     state: &AppState,
     session: &Session,
 ) -> Result<RuntimeContext, RpcError> {
-    Ok(
-        Box::pin(runtime_recovery_context_with_memories(state, session))
-            .await?
-            .0,
-    )
-}
-
-async fn runtime_recovery_context_with_memories(
-    state: &AppState,
-    session: &Session,
-) -> Result<(RuntimeContext, Vec<agenta_core::memory::InjectedMemoryItem>), RpcError> {
     let mut agent =
         recovery_agent(&state.store, &session.agent_id, session.group_id.as_deref()).await?;
     agent.runtime = session.runtime;
@@ -4113,28 +3814,21 @@ async fn runtime_recovery_context_with_memories(
     };
     let shared = crate::space_worker::is_shared_session(&session.id);
     let context_notes = if shared {
-        SessionContextNotes::default()
+        None
     } else if session.native_session_id.is_none() {
-        Box::pin(build_session_context_notes_with_memories(
+        Box::pin(build_session_context_notes(
             state,
             session,
             &agent,
             todo.as_ref(),
-            false,
             false,
             true,
         ))
         .await?
-    } else if session.runtime.capabilities().native_turn_options() {
-        Box::pin(build_codex_reconnect_context_notes(
-            state,
-            session,
-            &agent,
-            todo.as_ref(),
-        ))
-        .await?
     } else {
-        SessionContextNotes::default()
+        let mut notes = ContextNotes::default();
+        Box::pin(memory_sync::append(state, session, &agent, false, true, &mut notes)).await?;
+        (!notes.is_empty() || notes.receipt.is_some()).then_some(notes)
     };
     let history_context = if session.native_session_id.is_none() {
         if session.runtime.capabilities().native_turn_options() {
@@ -4167,8 +3861,7 @@ async fn runtime_recovery_context_with_memories(
         && session.native_session_id.is_none()
         && !session.model.trim().is_empty();
     let runtime_env = state.runtime_env_for(agent.runtime).await;
-    Ok((
-        RuntimeContext {
+    Ok(RuntimeContext {
             session_id: session.id.clone(),
             agent,
             kickoff: todo
@@ -4201,13 +3894,11 @@ async fn runtime_recovery_context_with_memories(
             initial_permission_mode: None,
             effort_override: session.reasoning_effort.clone(),
             history_context,
-            context_notes: context_notes.notes,
+            context_notes,
             permission_mode,
             codex_options: session.codex_options.clone(),
             runtime_env,
-        },
-        context_notes.memory_items,
-    ))
+    })
 }
 
 #[cfg(test)]

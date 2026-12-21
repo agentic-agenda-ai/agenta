@@ -1160,6 +1160,14 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
         }
+        // The old thread's receipt is audit history, not proof of delivery
+        // to the new provider. Invalidate it atomically with the handoff.
+        if session.native_session_id.is_none() {
+            sqlx::query("DELETE FROM meta WHERE key=?")
+                .bind(format!("memory_snapshot:{}", session.id))
+                .execute(&mut *tx)
+                .await?;
+        }
         Self::save_session_with_event_on(&mut tx, session, status).await?;
         Self::save_session_with_event_on(&mut tx, session, notice).await?;
         tx.commit().await?;

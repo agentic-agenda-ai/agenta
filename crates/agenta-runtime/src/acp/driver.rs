@@ -1252,6 +1252,7 @@ struct PendingAcpWarning {
 }
 
 struct ActiveAcpPrompt {
+    delivers_context: bool,
     turn_id: String,
     // Replay the exact enriched prompt only until the provider starts producing output.
     retry_params: Option<Value>,
@@ -1782,6 +1783,9 @@ impl AcpClient {
                         .and_then(Value::as_str)
                         .unwrap_or("unknown");
                     let normal_end = matches!(stop, "end_turn" | "completed");
+                    if normal_end {
+                        self.confirm_context(tx, &ctx.session_id);
+                    }
                     let pending_network_warning = if normal_end
                         && self.pending_question.is_none()
                         && next_steer.is_none()
@@ -1996,6 +2000,7 @@ impl AcpClient {
                         | "tool_call_update"
                         | "plan"
                 ) {
+                    self.confirm_context(tx, session_id);
                     if let Some(active) = self.active_prompt.as_mut() {
                         active.retry_params = None;
                     }
@@ -2338,6 +2343,7 @@ impl AcpClient {
                     return Ok(());
                 }
                 if params["sessionId"].as_str() == self.session_id.as_deref() {
+                    self.confirm_context(tx, session_id);
                     self.accept_queued_prompt(tx, session_id);
                     self.finish_thought(tx, session_id);
                 }
@@ -2665,14 +2671,12 @@ impl AcpClient {
         )
         .await;
         let id = self.send_request("session/prompt", params.clone()).await?;
-        if deliver_context {
-            self.pending_context.entries.clear();
-        }
         // JSON-RPC request numbers restart when a hibernated session is reattached.
         let turn_id = format!("acp-{}", uuid::Uuid::new_v4());
         self.pending_prompt_id = Some(id);
         self.pending_retry_deadline = None;
         self.active_prompt = Some(ActiveAcpPrompt {
+            delivers_context: deliver_context,
             turn_id: turn_id.clone(),
             retry_params: Some(params),
             retry_count: 0,
@@ -2705,6 +2709,15 @@ impl AcpClient {
             }
         }
         Ok(())
+    }
+
+    // Writing stdin or publishing a queued message on timeout is not proof
+    // the provider accepted the prompt. On early failure keep it for retry.
+    fn confirm_context(&mut self, tx: &RuntimeEvents, session_id: &str) {
+        if self.active_prompt.as_mut().is_some_and(|p| std::mem::take(&mut p.delivers_context)) {
+            self.pending_context.entries.clear();
+            crate::manager::acknowledge_context(tx, session_id, self.pending_context.receipt.take());
+        }
     }
 
     fn accept_queued_prompt(&mut self, tx: &RuntimeEvents, session_id: &str) {
@@ -3643,7 +3656,7 @@ pub(super) async fn run_inner(
             }
             notes
         } else {
-            ContextNotes::default()
+            ctx.context_notes.take().unwrap_or_default()
         },
         pending_permissions: VecDeque::new(),
         native_full_access,

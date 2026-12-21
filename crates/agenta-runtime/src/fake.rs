@@ -135,6 +135,7 @@ pub async fn run(
         ),
     );
 
+    let mut pending_context = ctx.context_notes.unwrap_or_default();
     let mut pending_approval: Option<String> = None;
     let first_text = ctx.initial_prompt.unwrap_or_default();
     let mut initial = (ctx.send_initial_prompt
@@ -154,6 +155,7 @@ pub async fn run(
         .as_ref()
         .filter(|_| ctx.send_initial_prompt && initial.is_none())
     {
+        crate::manager::acknowledge_context(&tx, &session_id, pending_context.receipt.take());
         assistant(
             &tx,
             &session_id,
@@ -244,8 +246,13 @@ pub async fn run(
                 attachments,
                 queue_id,
                 event_data,
+                context_notes,
                 ..
             } => {
+                if let Some(notes) = context_notes {
+                    pending_context.merge_pending(notes);
+                }
+                crate::manager::acknowledge_context(&tx, &session_id, pending_context.receipt.take());
                 if record_user {
                     tx.begin_send();
                     emit(

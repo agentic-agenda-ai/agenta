@@ -646,6 +646,10 @@ async fn deliver_prompt(state: &AppState, session: &Session, queue: &mut Queue, 
     if let Some(reason) = crate::rpc::session_dependency_block(state, session).await? {
         return pause_with_error(state, &session.id, queue, reason).await;
     }
+    let context_notes = match Box::pin(crate::rpc::pending_context_notes(state, session)).await {
+        Ok(notes) => notes,
+        Err(error) => return pause_with_error(state, &session.id, queue, error.message).await,
+    };
     let entry = begin_delivery(state, session, queue, index, false).await?;
     let admission = async {
         ensure_runtime_started_with_resume(state, session, entry.require_original).await?;
@@ -689,9 +693,6 @@ async fn deliver_prompt(state: &AppState, session: &Session, queue: &mut Queue, 
         }
     };
 
-    let context_notes = crate::rpc::pending_group_context_notes(state, session)
-        .await
-        .unwrap_or(None);
     // The caller holds session_updates. Native resume can take tens of seconds,
     // so wait outside that lock with a reservation bound to this exact process.
     let state = state.clone();

@@ -31,6 +31,10 @@ pub struct ContextEntry {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ContextNotes {
     pub entries: Vec<ContextEntry>,
+    /// Daemon-supplied audit metadata. Never serialize this into the model input.
+    pub receipt: Option<serde_json::Value>,
+    /// Even an empty daemon delta invalidates updates deferred by slash commands.
+    pub replace_snapshot: bool,
 }
 
 impl ContextNotes {
@@ -53,8 +57,19 @@ impl ContextNotes {
         });
     }
 
+    pub(crate) fn snapshot_key(key: &str) -> bool {
+        matches!(key, "agenta_rules" | "agenta_memory_index" | "agenta_group")
+    }
+
     /// An update may arrive while the first turn is deferred by a native command.
     pub(crate) fn merge_pending(&mut self, update: Self) {
+        if update.replace_snapshot {
+            self.entries.retain(|entry| !Self::snapshot_key(entry.key));
+            self.receipt = None;
+        }
+        if update.receipt.is_some() {
+            self.receipt = update.receipt;
+        }
         for entry in update.entries {
             if let Some(current) = self.entries.iter_mut().find(|old| old.key == entry.key) {
                 *current = entry;
@@ -67,6 +82,25 @@ impl ContextNotes {
     pub fn is_empty(&self) -> bool {
         self.entries.iter().all(|entry| entry.text.trim().is_empty())
     }
+}
+
+/// Only acknowledge at the provider delivery boundary. Preparing a runtime,
+/// waiting for its first message, or handling a native command is not delivery.
+pub(crate) fn acknowledge_context(
+    tx: &RuntimeEvents,
+    session_id: &str,
+    receipt: Option<serde_json::Value>,
+) {
+    let Some(data) = receipt else { return };
+    let mut event = SessionEvent::new(session_id, 0, SessionEventKind::Notice);
+    event.title = Some("已同步会话上下文".into());
+    event.text = Some(format!(
+        "已同步 {} 条常驻规则、{} 条参考资料索引",
+        data["memoryContext"]["rulesCount"].as_u64().unwrap_or_default(),
+        data["memoryContext"]["indexCount"].as_u64().unwrap_or_default(),
+    ));
+    event.data = Some(data);
+    tx.send(event);
 }
 
 /// The daemon prepares the user-visible first turn. Display metadata lets
@@ -1578,7 +1612,7 @@ mod tests {
 
         notes.push_untrusted("agenta_todo", "  Fix reconnect  ");
         notes.push_application("agenta_tools", "Follow the group workflow");
-        notes.push_untrusted("agenta_memory", "   ");
+        notes.push_untrusted("agenta_memory_index", "   ");
         notes.push_application("agenta_permissions", "Read only");
 
         assert!(!notes.is_empty());
@@ -1874,7 +1908,7 @@ done
             history_context: None,
             context_notes: Some({
                 let mut notes = ContextNotes::default();
-                notes.push_untrusted("agenta_memory", "Agenta 记忆：\n- 历史结论");
+                notes.push_untrusted("agenta_memory_index", "Agenta 记忆：\n- 历史结论");
                 notes.push_application("agenta_tools", "隐藏工具说明");
                 notes
             }),

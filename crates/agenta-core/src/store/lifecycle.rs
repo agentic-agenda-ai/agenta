@@ -236,12 +236,7 @@ async fn lifecycle_on(
             .filter(|a| a.bot.as_ref().and_then(|b| b.group_id.as_deref()) == Some(id))
             .count() as u32;
     }
-    impact.memories_count =
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM memories WHERE scope=? AND scope_id=?")
-            .bind(kind)
-            .bind(id)
-            .fetch_one(&mut *conn)
-            .await? as u32;
+    // Agent and group memories are read-only archives, outside entity lifecycle.
     impact.linked_routines_count =
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM routines WHERE json_extract(data,?)=?")
             .bind(routine_key)
@@ -384,11 +379,6 @@ async fn lifecycle_on(
     sqlx::query(detach).bind(id).execute(&mut *conn).await?;
     sqlx::query("UPDATE routines SET data=json_remove(data,?1) WHERE json_extract(data,?1)=?2")
         .bind(routine_key)
-        .bind(id)
-        .execute(&mut *conn)
-        .await?;
-    sqlx::query("DELETE FROM memories WHERE scope=? AND scope_id=?")
-        .bind(kind)
         .bind(id)
         .execute(&mut *conn)
         .await?;

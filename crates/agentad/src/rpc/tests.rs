@@ -1874,7 +1874,6 @@ async fn group_context_preserves_explicit_rules_without_legacy_permission_prompt
             .await
             .unwrap(),
         Some(&todo),
-        false,
         true,
         false,
     )
@@ -2024,27 +2023,6 @@ async fn group_and_agent_delete_clean_router_bots_routines_and_memories() {
     )
     .await
     .unwrap();
-    agenta_core::memory::remember(
-        &state.store,
-        MemoryScope::Group,
-        &created_group.id,
-        "Group memory",
-        None,
-        Utc::now(),
-    )
-    .await
-    .unwrap();
-    agenta_core::memory::remember(
-        &state.store,
-        MemoryScope::Agent,
-        &member_agent.id,
-        "Agent memory",
-        None,
-        Utc::now(),
-    )
-    .await
-    .unwrap();
-
     dispatch(&state, "group.delete", Some(json!({ "groupId": created_group.id })))
         .await
         .unwrap();
@@ -2061,10 +2039,6 @@ async fn group_and_agent_delete_clean_router_bots_routines_and_memories() {
             .group_id,
         None
     );
-    assert!(agenta_core::memory::list(&state.store, MemoryScope::Group, &created_group.id)
-        .await
-        .unwrap()
-        .is_empty());
 
     let renamed: Agent = serde_json::from_value(
         dispatch(
@@ -2081,10 +2055,6 @@ async fn group_and_agent_delete_clean_router_bots_routines_and_memories() {
     dispatch(&state, "agent.delete", Some(json!({ "agentId": member_agent.id })))
         .await
         .unwrap();
-    assert!(agenta_core::memory::list(&state.store, MemoryScope::Agent, &member_agent.id)
-        .await
-        .unwrap()
-        .is_empty());
     let router_after = state.store.router().await.unwrap().unwrap();
     assert_ne!(router_after.agent_id, member_agent.id);
     let _ = (backup_group, backup_lead);

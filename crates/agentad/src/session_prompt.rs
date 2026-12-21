@@ -81,7 +81,7 @@ pub fn agent_tools_hint(is_lead: bool, capabilities: RuntimeCapabilities) -> Str
     };
     let mut hint = format!(
         "MCP 规则：\n\
-         - 首轮注入上下文；仅变更/恢复/成员查 get_todo_context，记忆查 recall。\n\
+         - 仅变更/恢复/成员查 get_todo_context；资料按路径读，受限用 read_memory，检索用 recall。\n\
          {wait_rule}\n\
          - 需用户决定用 ask_user 存「需要我」，禁止用普通文本提问替代；原生提问优先，可并行 mode=continue，否则 mode=await。\n\
          - 外部写入用 request_approval：PR 评论/主会话 todoComplete/larkReply 飞书；建 PR 用 link_pull_request，其余 create_todo。\n\

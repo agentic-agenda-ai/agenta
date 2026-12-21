@@ -247,6 +247,10 @@ fn notice_key(state: &IngestionState, event: &SessionEvent) -> Option<NoticeKey>
         return None;
     }
     let data = event.data.as_ref().and_then(Value::as_object);
+    // A -> B -> A is three real state transitions, even for one model.
+    if data.is_some_and(|data| data.contains_key("memoryContext")) {
+        return None;
+    }
     let explicit_model = data
         .and_then(|data| data.get("model"))
         .and_then(Value::as_str)
@@ -916,6 +920,16 @@ mod tests {
             })
         );
         assert_eq!(ingestion.pending_count(), 0);
+    }
+
+    #[test]
+    fn repeated_memory_receipts_are_not_noise() {
+        let ingestion = ProviderRuntimeIngestion::new();
+        for hash in ["A","B","A"] {
+            let mut event = SessionEvent::new("s", 0, SessionEventKind::Notice);
+            event.data = Some(json!({"memoryContext":{"rulesHash":hash}}));
+            assert_eq!(ingestion.ingest(event).len(),1);
+        }
     }
 
     #[test]

@@ -195,6 +195,7 @@ pub async fn snapshot(
         inbox: store.list_inbox().await?,
         routines: crate::routines::list(store).await?,
         memories: crate::memory::all(store).await?,
+        memory_legacy_count: crate::memory::legacy_count(store).await? as u32,
         pending_actions: crate::actions::list(store).await?,
         runtimes: runtimes.to_vec(),
         machines: machines.to_vec(),

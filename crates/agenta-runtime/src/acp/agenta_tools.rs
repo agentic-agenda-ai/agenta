@@ -50,6 +50,7 @@ pub(super) fn approval(name: &str, args: &Value) -> (String, String) {
             "读取 Todo 上下文",
             "查看当前任务、执行环境和小组成员。".into(),
         ),
+        "read_memory" => ("读取资料", "按 ID 读取当前会话有权访问的资料。".into()),
         "recall" => ("检索记忆", "读取当前会话有权访问的历史记忆。".into()),
         "check_delegations" if target.is_empty() => {
             ("检查分工", "查看本 Todo 的成员进度和交付摘要。".into())

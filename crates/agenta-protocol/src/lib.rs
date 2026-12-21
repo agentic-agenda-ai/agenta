@@ -2056,17 +2056,23 @@ pub struct TodoBackground {
 // Memory
 // ---------------------------------------------------------------------------
 
-/// Where a remembered conclusion is visible. A Todo keeps its own progress
-/// across sessions, a group shares reusable lessons, an Agent keeps personal
-/// preferences.
+/// User-maintained documents. Legacy group and agent files are archived offline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum MemoryMode {
+    Always,
+    #[default]
+    OnDemand,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export, rename_all = "snake_case")]
 pub enum MemoryScope {
     Global,
     Todo,
-    Group,
-    Agent,
+    Project,
 }
 
 impl MemoryScope {
@@ -2074,8 +2080,7 @@ impl MemoryScope {
         match self {
             Self::Global => "global",
             Self::Todo => "todo",
-            Self::Group => "group",
-            Self::Agent => "agent",
+            Self::Project => "project",
         }
     }
 
@@ -2083,8 +2088,7 @@ impl MemoryScope {
         Some(match value {
             "global" => Self::Global,
             "todo" => Self::Todo,
-            "group" => Self::Group,
-            "agent" => Self::Agent,
+            "project" => Self::Project,
             _ => return None,
         })
     }
@@ -2097,8 +2101,14 @@ pub struct Memory {
     pub id: Id,
     pub scope: MemoryScope,
     pub scope_id: Id,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub mode: MemoryMode,
+    #[serde(default)]
+    pub file_path: String,
     pub content: String,
-    /// The session that wrote this entry, for the audit trail.
+    // Preserve provenance for migrated entries.
     #[serde(default)]
     #[ts(optional = nullable)]
     pub source_session_id: Option<Id>,
@@ -2133,6 +2143,37 @@ pub struct RecallParams {
     pub limit: Option<u32>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ReadMemoryParams {
+    pub session_id: Id,
+    pub id: Id,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct MemorySyncStatus {
+    pub synced: bool,
+    pub omitted_ids: Vec<Id>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RepoRules {
+    pub files: Vec<String>,
+    pub workspace_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RepoRulesParams {
+    pub project_id: Id,
+}
+
 /// A person writing memory from the UI. Agent writes go through
 /// `RememberParams`, which is bound to a session.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -2141,6 +2182,12 @@ pub struct RecallParams {
 pub struct AddMemoryParams {
     pub scope: MemoryScope,
     pub scope_id: Id,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub title: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub mode: Option<MemoryMode>,
     pub content: String,
 }
 
@@ -2149,6 +2196,12 @@ pub struct AddMemoryParams {
 #[ts(export, rename_all = "camelCase")]
 pub struct UpdateMemoryParams {
     pub id: Id,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub title: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub mode: Option<MemoryMode>,
     pub content: String,
     #[serde(default)]
     #[ts(optional = nullable)]
@@ -2927,6 +2980,8 @@ pub struct Bootstrap {
     pub routines: Vec<Routine>,
     #[serde(default)]
     pub memories: Vec<Memory>,
+    #[serde(default)]
+    pub memory_legacy_count: u32,
     #[serde(default)]
     pub pending_actions: Vec<PendingAction>,
     pub runtimes: Vec<RuntimeInfo>,

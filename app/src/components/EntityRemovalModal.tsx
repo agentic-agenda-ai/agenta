@@ -279,7 +279,7 @@ export function EntityRemovalModal({
                 <span>{t("归档（保留所有历史，随时恢复）")}</span>
               </div>
               <p className="settings-row-meta">
-                {t("归档后将从新建 Todo、会话和派工选择器中隐藏，并清除默认 Agent/小组及路由配置；历史会话、活跃 Todo 关联和作用域记忆保留，随时可以恢复。")}
+                {t("归档后将从新建 Todo、会话和派工选择器中隐藏，并清除默认 Agent/小组及路由配置；历史会话与活跃 Todo 关联保留，随时可以恢复。")}
               </p>
             </div>
           ) : null}
@@ -362,8 +362,6 @@ export function EntityRemovalModal({
                   <dd>{t("{0} 个", value.linkedRoutinesCount)}</dd>
                   <dt>{t("关联 Bot")}</dt>
                   <dd>{t("{0} 个", value.linkedBotsCount)}</dd>
-                  <dt>{t("记忆")}</dt>
-                  <dd>{t("{0} 条", value.memoriesCount)}</dd>
                 </>
               ) : (
                 <>
@@ -387,8 +385,6 @@ export function EntityRemovalModal({
                   <dd>{t(value.activeWorker
                     ? "正在执行任务（需先等待结束）"
                     : value.hasSpaceWorker ? "已绑定（仅提示，克隆不会复制）" : "未绑定")}</dd>
-                  <dt>{t("记忆")}</dt>
-                  <dd>{t("{0} 条", value.memoriesCount)}</dd>
                 </>
               )}
             </dl>
@@ -435,7 +431,7 @@ export function EntityRemovalModal({
               <span>{t("永久删除不可恢复")}</span>
             </div>
             <p className="settings-row-meta">
-              {t("永久删除会清理配置、成员关系、默认及路由配置、定时任务、作用域记忆和 Bot 路由；活跃 Todo 会解除关联但不会删除，历史会话会保留并记录原名快照。")}
+              {t("永久删除会清理配置、成员关系、默认及路由配置、定时任务和 Bot 路由；活跃 Todo 会解除关联但不会删除，历史会话会保留并记录原名快照。")}
             </p>
           </div>
         </>
