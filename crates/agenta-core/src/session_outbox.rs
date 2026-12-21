@@ -54,16 +54,26 @@ impl Store {
                 return Ok(Admission::Replay);
             }
         }
-        let previous: Option<String> = sqlx::query_scalar(
-            "SELECT json_extract(data,'$.status') FROM entities WHERE kind='session' AND id=?",
+        let previous: Option<(String, i64, Option<chrono::DateTime<Utc>>)> = sqlx::query_as(
+            "SELECT json_extract(data,'$.status'), json_extract(data,'$.eventCount'),
+                    json_extract(data,'$.lastEventAt')
+             FROM entities WHERE kind='session' AND id=?",
         )
         .bind(&session.id)
         .fetch_optional(&mut *tx)
         .await?;
         ensure!(
-            previous.as_deref() == effect.payload["previous"].as_str(),
+            previous.as_ref().map(|row| row.0.as_str()) == effect.payload["previous"].as_str(),
             "会话状态已变化，请重新发送"
         );
+        // Runtime setup can persist a notice after the queue took its snapshot
+        // without changing status. Carry that event forward before any marker.
+        if let Some((_, count, last_event_at)) = previous {
+            if count > session.event_count {
+                session.event_count = count;
+                session.last_event_at = last_event_at;
+            }
+        }
         let updated = if pin_group {
             let id = session.todo_id.as_deref().context("会话缺少 Todo")?;
             let mut todo = Self::get_todo_on(&mut *tx, id)

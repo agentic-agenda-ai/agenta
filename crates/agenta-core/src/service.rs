@@ -2450,6 +2450,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_turn_preserves_notice_persisted_during_runtime_setup() {
+        use crate::session_decider::{SessionCommand, SessionDecider};
+        use agenta_protocol::{SessionEvent, SessionEventKind};
+        let dir = temp_dir("turn-setup-notice");
+        let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+        let mut current = recovery_session("one", "todo", SessionStatus::WaitingInput);
+        store.save_session(&current).await.unwrap();
+        let mut queued = current.clone();
+        let mut notice = SessionEvent::new("one", 0, SessionEventKind::Notice);
+        store
+            .save_session_with_event(&mut current, &mut notice)
+            .await
+            .unwrap();
+        let effect = SessionDecider::admit(
+            &mut queued,
+            SessionCommand::StartOrSendTurn {
+                at: Utc::now(),
+                automatic: true,
+            },
+        )
+        .unwrap();
+        store
+            .commit_turn(&mut queued, &effect, None, false, None)
+            .await
+            .unwrap();
+        let saved = store.get_session("one").await.unwrap().unwrap();
+        for session in [&queued, &saved] {
+            assert_eq!(session.event_count, current.event_count);
+            assert_eq!(session.last_event_at, Some(notice.created_at));
+        }
+    }
+
+    #[tokio::test]
     async fn turn_intent_is_atomic_exclusive_and_cancel_safe() {
         use crate::session_decider::{SessionCommand, SessionDecider};
         use crate::session_outbox::Admission;
