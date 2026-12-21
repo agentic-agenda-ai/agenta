@@ -648,10 +648,10 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
                       onClick={() => openMessage(item)}
                     >
                       <span className="inbox-origin">
-                        <span className={`source-chip inbox-source ${sourceClass(item.source)}`} title={sourceLabel(item.source)}>
+                        <span className={`source-chip inbox-source ${sourceClass(item.source)}`} data-tooltip={sourceLabel(item.source)}>
                           {platform}
                         </span>
-                        {sender ? <span className="inbox-sender" title={sender}>{sender}</span> : null}
+                        {sender ? <span className="inbox-sender" data-tooltip={sender} data-tooltip-overflow="">{sender}</span> : null}
                       </span>
                       <span className="inbox-summary">
                         <span className="inbox-subject">{item.title}</span>
@@ -659,7 +659,7 @@ export function InboxView({ onOpenTodo }: { onOpenTodo: (todo: Todo) => void }) 
                       </span>
                       <span className={`inbox-row-meta${snoozeUntil ? " snooze-time" : ""}`}>
                         <span className="inbox-outcome">{t(outcome)}</span>
-                        <time className="inbox-row-time" dateTime={shownTime} title={dateTime(shownTime)}>
+                        <time className="inbox-row-time" dateTime={shownTime} data-tooltip={dateTime(shownTime)}>
                           {snoozeUntil ? dateTime(snoozeUntil) : relativeTime(item.receivedAt)}
                         </time>
                       </span>

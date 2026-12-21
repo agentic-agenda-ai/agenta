@@ -100,9 +100,10 @@ function SideLink({
       aria-controls={contextMenu?.id}
       aria-expanded={contextMenu?.expanded}
       aria-keyshortcuts={contextMenu ? "Shift+F10 ContextMenu" : undefined}
-      title={rail ? undefined : description ? `${label} · ${description}` : label}
-      data-tooltip={rail ? label : undefined}
-      data-tooltip-detail={rail ? detail : undefined}
+      data-tooltip={label}
+      data-tooltip-side={rail ? "right" : undefined}
+      data-tooltip-overflow={!rail && !description ? "" : undefined}
+      data-tooltip-detail={rail ? detail : description}
       onClick={onClick}
       onContextMenu={contextMenu && ((event) => {
         event.preventDefault();
@@ -116,7 +117,7 @@ function SideLink({
       })}
     >
       <span className="side-icon" data-icon={icon} aria-hidden="true" />
-      <span className="side-label">{label}</span>
+      <span className="side-label" data-tooltip-text="">{label}</span>
       {pinned ? <Pin className="side-pin" size={11} aria-hidden="true" /> : null}
       {count > 0 ? <span className="side-count" aria-hidden="true">{count}</span> : null}
       {results || running || followup || draft ? (
@@ -409,7 +410,7 @@ export function Sidebar({
               {archivedProjects.length ? (
                 <details className="side-archived-projects"
                   open={selectedArchivedId ? true : undefined}>
-                  <summary title={t("已归档项目")} aria-label={t("已归档项目")}>
+                  <summary data-tooltip={t("已归档项目")} aria-label={t("已归档项目")}>
                     <span className="side-label">{t("已归档项目")}</span>
                   </summary>
                   {archivedProjects.map((project) => (
@@ -473,12 +474,13 @@ export function Sidebar({
               return (
                 <div className="side-space" key={space.id}>
                   <div className="side-space-heading">
-                    <button type="button" className="side-item side-space-toggle" title={space.name} aria-label={space.name}
+                    <button type="button" className="side-item side-space-toggle" aria-label={space.name}
+                      data-tooltip={space.name} data-tooltip-overflow={rail ? undefined : ""} data-tooltip-side={rail ? "right" : undefined}
                       data-current={current && (!expanded || !currentProject) ? true : undefined}
                       aria-description={!expanded && currentProject ? currentProject.name : undefined}
                       aria-expanded={expanded} aria-controls={projectListId} onClick={() => toggleSpace(space.id)}>
                       <span className="side-space-chevron" aria-hidden="true" />
-                      <span className="side-label">{space.name}</span>
+                      <span className="side-label" data-tooltip-text="">{space.name}</span>
                     </button>
                     <button type="button" className="side-manage side-space-manage"
                       aria-label={`${space.name} · ${t("成员与设置")}`} data-tooltip={t("成员与设置")}
@@ -519,7 +521,7 @@ export function Sidebar({
             </button>
           ) : null}
           {!connected ? (
-            <div className="side-offline" role="status" title={t("Agenta 后台服务未连接")} aria-label={t("Agenta 后台服务未连接")}>
+            <div className="side-offline" role="status" data-tooltip={t("Agenta 后台服务未连接")} aria-label={t("Agenta 后台服务未连接")}>
               <WifiOff size={14} aria-hidden="true" />
               <span className="side-label">{t("未连接")}</span>
             </div>
@@ -531,7 +533,7 @@ export function Sidebar({
                 const description = machine.name + " · " + status;
                 const label = online ? machine.name : description;
                 return (
-                  <div className="machine-row" key={machine.id} title={description}>
+                  <div className="machine-row" key={machine.id} data-tooltip={description}>
                     <span className={online ? "dot" : "dot offline"} aria-hidden="true" />
                     <span className="side-label">{label}</span>
                   </div>

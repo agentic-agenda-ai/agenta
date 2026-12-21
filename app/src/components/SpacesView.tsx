@@ -661,11 +661,11 @@ function SpaceBoard({ spaceId, name, online, todoId, projectId, onSelectProject,
                     selectTodo(item.id);
                     setCreating(false);
                   }}>
-                  <strong className="todo-title" title={item.title}>{item.title}</strong>
+                  <strong className="todo-title" data-tooltip={item.title} data-tooltip-overflow="">{item.title}</strong>
                   <span className="todo-meta"><span className={`chip ${item.status === "in_review" ? "orange" : "dim"}`}>{t(space.runs.some((run) =>
                     run.todoId === item.id && (!project || run.todoVersion === item.version) && run.awaitingStart && run.status === "running") ? "待接单" : stages[item.status])}</span>
                     <span>{space.members.find((member) => member.id === item.assigneeId)?.name ?? t("未指派")}</span>
-                    <time className="space-todo-time" dateTime={activityAt} title={dateTime(activityAt)}>{relativeTime(activityAt)}</time>
+                    <time className="space-todo-time" dateTime={activityAt} data-tooltip={dateTime(activityAt)}>{relativeTime(activityAt)}</time>
                   </span>
                 </button>
               );

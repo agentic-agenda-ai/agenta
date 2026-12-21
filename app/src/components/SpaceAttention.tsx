@@ -69,7 +69,7 @@ export function SpaceAttention({ spaces, onOpenTodo, onOpenWorker }: {
         return (
           <button type="button" className="todo-row" key={`review/${space.id}/${todo.id}`}
             onClick={() => onOpenTodo(space.id, projectId, todo.id)}>
-            <strong className="todo-title" title={todo.title}>{todo.title}</strong>
+            <strong className="todo-title" data-tooltip={todo.title} data-tooltip-overflow="">{todo.title}</strong>
             <span className="todo-meta"><span className="chip orange">{t("待验收")}</span>{projectLabel(space, projectId)}</span>
           </button>
         );
@@ -90,7 +90,7 @@ export function SpaceAttention({ spaces, onOpenTodo, onOpenWorker }: {
               if (linked && space && todo) onOpenTodo(space.id, projectId, todo.id);
               else onOpenWorker(worker.agentId);
             }}>
-            <strong className="todo-title" title={run.title}>{run.title}</strong>
+            <strong className="todo-title" data-tooltip={run.title} data-tooltip-overflow="">{run.title}</strong>
             <span className="todo-meta">
               <span className="chip orange">{t(run.status === "pending" ? "等你确认开工" : "等你确认结果")}</span>
               {space ? projectLabel(space, projectId) : agentName}

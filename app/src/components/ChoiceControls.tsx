@@ -57,13 +57,13 @@ export function ChoiceSelect<Value extends string>({
   const hasInteractiveChoices = options.length > 0 || visibleActions.some((action) => !action.disabled);
 
   const renderOption = (option: ChoiceOption<Value>) => (
-    <option key={option.value} value={option.value} disabled={option.disabled} title={option.detail}>
+    <option key={option.value} value={option.value} disabled={option.disabled} data-tooltip={option.detail} data-tooltip-overflow="">
       <span className="choice-option-row">
         {option.icon ? <span className="choice-option-icon" aria-hidden="true">{option.icon}</span> : null}
         {option.detail ? (
           <span className="choice-option-content">
             <span className="choice-option-label">{option.label}</span>
-            <span className="choice-option-detail" dir="ltr">{option.detail}</span>
+            <span className="choice-option-detail" data-tooltip-text="" dir="ltr">{option.detail}</span>
           </span>
         ) : (
           <span className="choice-option-label">{option.label}</span>
@@ -90,7 +90,7 @@ export function ChoiceSelect<Value extends string>({
     <select
       {...props}
       className={`choice-select ${className}`.trim()}
-      title={emptyLabel === undefined ? undefined : label}
+      data-tooltip={emptyLabel === undefined ? undefined : label}
       value={value}
       disabled={disabled || !hasInteractiveChoices}
       onChange={(event) => {

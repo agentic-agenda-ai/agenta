@@ -317,7 +317,7 @@ export function ChangeSourcePicker({
             aria-label={t("变更来源")}
             aria-haspopup="dialog"
             aria-expanded={open}
-            title={formatTitle(source)}
+            data-tooltip={formatTitle(source)}
           />
         }
       >
@@ -466,7 +466,7 @@ export function ChangeSourcePicker({
                           isSelected && "is-selected",
                           isHighlighted && "is-highlighted",
                         )}
-                        title={formatTitle(entry)}
+                        data-tooltip={formatTitle(entry)}
                         onMouseEnter={() => {
                           if (optionIndex >= 0) setHighlightedIndex(optionIndex);
                         }}

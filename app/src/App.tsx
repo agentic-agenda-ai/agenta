@@ -7,7 +7,6 @@ import { Onboarding } from "./components/Onboarding";
 import { QuickCapture } from "./components/QuickCapture";
 import { Splash, Toasts } from "./components/ui";
 import { ActionTooltips } from "./components/ActionTooltips";
-import { TooltipProvider } from "./components/t3-ui/tooltip";
 import { applyLegacyTheme, usePreferences } from "./lib/preferences";
 
 function AppContent() {
@@ -48,10 +47,8 @@ export default function App() {
   usePreferences();
   return (
     <AppProvider>
-      <TooltipProvider delay={350}>
-        <AppContent />
-        <ActionTooltips />
-      </TooltipProvider>
+      <AppContent />
+      <ActionTooltips />
     </AppProvider>
   );
 }

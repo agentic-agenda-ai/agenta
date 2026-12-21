@@ -203,7 +203,7 @@ function TodoConversationStatus({ session, events, connected, submitting, stoppi
   }
   if (!label && tone !== "followup") return null;
   const statusNode = (
-    <div className="todo-conversation-status" data-tone={tone} role="status" title={connected ? recovery?.detail : undefined}>
+    <div className="todo-conversation-status" data-tone={tone} role="status" data-tooltip={connected ? recovery?.detail : undefined}>
       {tone === "followup" && followupAt ? (
         <><ClockIcon className="followup-clock" aria-hidden="true" />{followupLabel(followupAt)}</>
       ) : label ? <><span className="todo-status-dot" aria-hidden="true" />{t(label)}</> : null}
@@ -391,7 +391,7 @@ function ConversationIdentityLabel({ runtime, model, provider, effort }: ReturnT
     `${t("模型提供方")} ${providerName}`,
     effortName && `${t("思考强度")} ${effortName}`,
   ].filter(Boolean).join(" · ");
-  return <span className="conversation-identity" title={description}>{details}</span>;
+  return <span className="conversation-identity" data-tooltip={description}>{details}</span>;
 }
 
 export function ConversationIdentity(props: ConversationIdentityProps) {
@@ -522,7 +522,7 @@ function FollowupWaitingBanner({
           <ComposerBanner.Content className="composer-followup-content">
             <span className="composer-followup-title">{formatFollowupCountdown(followup.nextRunAt, nowMs)}</span>
             {followup.prompt?.trim() ? (
-              <span className="composer-followup-prompt" title={followup.prompt}>
+              <span className="composer-followup-prompt" data-tooltip={followup.prompt}>
                 {followup.prompt.trim().replace(/\s+/g, " ")}
               </span>
             ) : null}
@@ -2671,7 +2671,7 @@ function SessionComposer(props: ConversationComposerProps) {
             <ComposerBanner.Attachment>
               <ComposerBanner.Root density="comfortable" className="composer-stash-banner border-0" role="region" aria-label={t("已暂存草稿")}>
                 <span className="composer-stash-badge">{t("已暂存草稿")}</span>
-                <span className="composer-stash-preview" title={stashSummary}>{stashSummary}</span>
+                <span className="composer-stash-preview" data-tooltip={stashSummary}>{stashSummary}</span>
                 <div className="composer-stash-actions">
                   <button type="button" className="ghost-button" disabled={busy} onClick={() => {
                     restoreStashedDraft();
@@ -2907,12 +2907,11 @@ function SessionComposer(props: ConversationComposerProps) {
           {effectiveAgent && availableAgents.length > 0 ? (
             <button type="button" className="composer-setting composer-agent-trigger"
               disabled={busy || (Boolean(session) && runtimeBusy) || !connected}
-              title={session && runtimeBusy ? waitForTurn : t("切换承担此对话的 Agent")}
-              data-tooltip={session && runtimeBusy ? undefined : t("切换 Agent")}
+              data-tooltip={session && runtimeBusy ? waitForTurn : t("切换 Agent")} data-tooltip-side="top"
               aria-haspopup="dialog" aria-expanded={pickerOpen === "agent"}
               onClick={(event) => pickerOpen === "agent" ? closePicker() : openPicker("agent", event.currentTarget)}>
               <span className="composer-agent-dot" style={{ background: effectiveAgent.color || "#0a84ff" }} aria-hidden="true" />
-              <span title={effectiveAgent.name}>{effectiveAgent.name}{nativeTurnOptions && account ? ` · ${account.name}` : ""}</span>
+              <span data-tooltip={effectiveAgent.name} data-tooltip-overflow="">{effectiveAgent.name}{nativeTurnOptions && account ? ` · ${account.name}` : ""}</span>
               <ChevronDownIcon className="size-3 opacity-60 shrink-0" aria-hidden="true" />
             </button>
           ) : null}
@@ -2946,15 +2945,14 @@ function SessionComposer(props: ConversationComposerProps) {
           {canChooseModel ? (
             <button ref={modelTrigger} type="button" className="composer-setting composer-model-trigger"
               disabled={submitting || sending || !connected}
-              title={offline}
-              data-tooltip={offline ? undefined : t("切换模型、思考强度与速度")}
+              data-tooltip={offline || t("切换模型、思考强度与速度")} data-tooltip-side="top"
               data-tooltip-detail={offline ? undefined : shortcuts.model
                 ? t("仅应用于此会话 · {0}", shortcutLabel(shortcuts.model)) : t("仅应用于此会话")}
               onClick={() => pickerOpen === "model" ? closePicker() : openPicker("model")}
               aria-haspopup="dialog" aria-expanded={pickerOpen === "model"}
               aria-label={t("模型") + " " + (activeModelName || t("选择模型"))}>
               <RuntimeIcon runtime={effectiveRuntime} size={15} className="composer-model-trigger-icon" />
-              <span className="composer-model-trigger-name" title={activeModelName || t("选择模型")}>
+              <span className="composer-model-trigger-name" data-tooltip={activeModelName || t("选择模型")} data-tooltip-overflow="">
                 {activeModelName || t("选择模型")}
               </span>
               {effortName || (nativeTurnOptions && selectedFast) ? (
@@ -2965,9 +2963,9 @@ function SessionComposer(props: ConversationComposerProps) {
               ) : null}
             </button>
           ) : activeModelName ? (
-            <span className="composer-setting composer-setting-static" title={activeModelName}>
+            <span className="composer-setting composer-setting-static">
               <RuntimeIcon runtime={effectiveRuntime} size={15} className="composer-model-trigger-icon" />
-              <span className="composer-model-trigger-name" title={activeModelName}>{activeModelName}</span>
+              <span className="composer-model-trigger-name" data-tooltip={activeModelName} data-tooltip-overflow="">{activeModelName}</span>
             </span>
           ) : null}
           {contextPct !== undefined || usedTokens !== undefined ? (
@@ -3041,7 +3039,7 @@ function SessionComposer(props: ConversationComposerProps) {
                 <span>{footerWorkspaceLabel}</span>
               </button>
             ) : standalone && contextControl ? null : (
-              <span className="composer-footer-pill is-static" title={footerWorkspacePath ?? footerWorkspaceLabel}>
+              <span className="composer-footer-pill is-static" data-tooltip={footerWorkspacePath ?? footerWorkspaceLabel}>
                 <FolderIcon className="size-3" aria-hidden="true" />
                 <span>{footerWorkspaceLabel}</span>
               </span>
@@ -3124,12 +3122,12 @@ function DraftAttachmentCard({ file, disabled, onPreview, onRemove }: {
     return (
       <li className="composer-attachment-card is-image">
         <button type="button" className="composer-attachment-thumb"
-          title={t("查看附件 {0}", file.name)} aria-label={t("查看附件 {0}", file.name)}
+          data-tooltip={t("查看附件 {0}", file.name)} aria-label={t("查看附件 {0}", file.name)}
           onClick={onPreview}>
           <img src={src} alt={file.name} />
         </button>
         <button type="button" className="composer-attachment-remove" disabled={disabled}
-          title={t("移除 {0}", file.name)} aria-label={t("移除 {0}", file.name)} onClick={onRemove}>
+          data-tooltip={t("移除 {0}", file.name)} aria-label={t("移除 {0}", file.name)} onClick={onRemove}>
           <span aria-hidden="true">×</span>
         </button>
       </li>
@@ -3139,10 +3137,10 @@ function DraftAttachmentCard({ file, disabled, onPreview, onRemove }: {
   return (
     <li className="composer-attachment-card">
       <span className="composer-attachment-kind" aria-hidden="true">📄</span>
-      <span className="composer-attachment-name" title={file.name}>{file.name}</span>
+      <span className="composer-attachment-name" data-tooltip={file.name} data-tooltip-overflow="">{file.name}</span>
       <span className="composer-attachment-size">{formatAttachmentBytes(file.size)}</span>
       <button type="button" className="composer-icon-button" disabled={disabled}
-        title={t("移除 {0}", file.name)} aria-label={t("移除 {0}", file.name)} onClick={onRemove}>
+        data-tooltip={t("移除 {0}", file.name)} aria-label={t("移除 {0}", file.name)} onClick={onRemove}>
         <span aria-hidden="true">×</span>
       </button>
     </li>
@@ -3163,7 +3161,7 @@ function DraftImageLightbox({ file, onClose }: { file: File; onClose: () => void
       <div className="t3-portal composer-image-lightbox" role="dialog" aria-modal="true" aria-label={file.name}
         tabIndex={-1}>
         <header>
-          <span className="composer-image-lightbox-title" title={file.name}>
+          <span className="composer-image-lightbox-title" data-tooltip={file.name} data-tooltip-overflow="">
             {file.name} <small>{formatAttachmentBytes(file.size)}</small>
           </span>
           <button type="button" className="ghost-button" onClick={onClose}>{t("关闭")}</button>

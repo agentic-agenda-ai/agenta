@@ -260,7 +260,7 @@ export function SessionTranscriptAttachment({ sessionId, seq, attachment }: {
         </>
       ) : (
         <>
-          <span className="transcript-attachment-name" title={name}>{name}</span>
+          <span className="transcript-attachment-name" data-tooltip={name} data-tooltip-overflow="">{name}</span>
           <button
             type="button"
             className="transcript-action"

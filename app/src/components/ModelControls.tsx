@@ -59,7 +59,7 @@ export function ModelSelect({ runtime, accountId, labelId, value, onChange, disa
             isItemEqualToValue={(a, b) => a.id === b.id}
             onValueChange={(model) => { if (model) onChange(model.id); }}
             autoHighlight disabled={disabled}>
-            <Combobox.Trigger className="catalog-trigger" aria-labelledby={labelId} title={value}>
+            <Combobox.Trigger className="catalog-trigger" aria-labelledby={labelId} data-tooltip={value}>
               <span>{selected?.name ?? (value || t("选择模型"))}</span>
               <ChevronsUpDownIcon size={14} aria-hidden="true" />
             </Combobox.Trigger>

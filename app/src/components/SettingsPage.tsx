@@ -56,8 +56,8 @@ export function SettingsEntityPanel({
             >
               <span className="settings-entity-icon" aria-hidden="true">{item.icon}</span>
               <span className="settings-entity-label">
-                <strong title={item.name}>{item.name}</strong>
-                <span className="settings-row-meta" title={item.subtitle}>{item.subtitle}</span>
+                <strong data-tooltip={item.name} data-tooltip-overflow="">{item.name}</strong>
+                <span className="settings-row-meta" data-tooltip={item.subtitle} data-tooltip-overflow="">{item.subtitle}</span>
               </span>
               {item.badge ? <span className="settings-entity-badge">{item.badge}</span> : null}
             </button>

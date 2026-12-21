@@ -125,7 +125,7 @@ export function MultiChoicePicker({
           aria-label={t(add ? "添加 {0}" : "移除 {0}", option.label)}
           aria-description={option.description ?? undefined}
           onClick={(event) => move(event.currentTarget, option, add)}
-          title={option.description ? `${option.label} · ${option.description}` : option.label}
+          data-tooltip={option.description ? `${option.label} · ${option.description}` : option.label}
         >
           <span className="multi-choice-option-main">
             {option.icon ? <span className="choice-option-icon" aria-hidden="true">{option.icon}</span> : null}

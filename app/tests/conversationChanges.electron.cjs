@@ -107,15 +107,15 @@ async function run() {
     const waitText = (selector, expected) => until((selector, expected) =>
       document.querySelector(selector)?.textContent.includes(expected), selector, expected);
     const attr = (selector, name) => page((selector, name) => document.querySelector(selector)?.getAttribute(name), selector, name);
-    const focusTitle = () => page(() => document.activeElement.title);
-    const file = (path) => `.diff-file:has(.diff-file-header[title="${path}"])`;
+    const focusTitle = () => page(() => document.activeElement.dataset.tooltip);
+    const file = (path) => `.diff-file:has(.diff-file-header[data-tooltip="${path}"])`;
     const gutter = (path, side, line) => `${file(path)} [data-side="${side}"][aria-label^="${path}:${line} ·"]`;
     const feedbackInput = ".diff-review-feedback textarea";
     const waitFeedback = (location, comment) => until((location, comment) => {
       const form = document.querySelector(".diff-review-feedback");
       return form?.querySelector("code").textContent === location && form.querySelector("textarea").value === comment;
     }, location, comment);
-    const treeItem = (title) => `[role=treeitem][title="${title}"]`;
+    const treeItem = (title) => `[role=treeitem][data-tooltip="${title}"]`;
     const search = ".diff-file-search input";
     const featureFile = file(featurePath);
     const expand = (path) => `${file(path)} .diff-file-header`;

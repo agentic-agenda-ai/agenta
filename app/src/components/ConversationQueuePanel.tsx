@@ -835,7 +835,7 @@ function QueuedSummaryMedia({
         type="button"
         className="conversation-queue-thumb"
         aria-label={t("查看队列图片 {0}", attachment.name)}
-        title={attachment.name}
+        data-tooltip={attachment.name}
         onClick={(event) => {
           event.stopPropagation();
           onPreview({ name: attachment.name, size, src: url });
@@ -846,9 +846,9 @@ function QueuedSummaryMedia({
     );
   }
   return (
-    <span className="conversation-queue-attachment" title={attachment.name}>
+    <span className="conversation-queue-attachment" data-tooltip={attachment.name} data-tooltip-overflow="">
       <ImageIcon className="size-3 shrink-0" aria-hidden="true" />
-      <span className="conversation-queue-attachment-name">{attachment.name}</span>
+      <span className="conversation-queue-attachment-name" data-tooltip-text="">{attachment.name}</span>
     </span>
   );
 }
@@ -873,19 +873,19 @@ function QueuedDetailAttachment({
         type="button"
         className="conversation-queue-detail-image"
         aria-label={t("查看队列图片 {0}", attachment.name)}
-        title={attachment.name}
+        data-tooltip={attachment.name} data-tooltip-overflow=""
         onClick={() => onPreview({ name: attachment.name, size, src: url })}
       >
         <img src={url} alt={attachment.name} />
-        <span className="conversation-queue-attachment-name">{attachment.name}</span>
+        <span className="conversation-queue-attachment-name" data-tooltip-text="">{attachment.name}</span>
       </button>
     );
   }
   const Icon = imageCandidate ? ImageIcon : PaperclipIcon;
   return (
-    <span className="conversation-queue-attachment" title={attachment.name}>
+    <span className="conversation-queue-attachment" data-tooltip={attachment.name} data-tooltip-overflow="">
       <Icon className="size-3 shrink-0" aria-hidden="true" />
-      <span className="conversation-queue-attachment-name">{attachment.name}</span>
+      <span className="conversation-queue-attachment-name" data-tooltip-text="">{attachment.name}</span>
     </span>
   );
 }
@@ -915,7 +915,7 @@ function QueuedEditableAttachment({
           type="button"
           className="conversation-queue-edit-thumb"
           aria-label={t("查看队列图片 {0}", attachment.name)}
-          title={attachment.name}
+          data-tooltip={attachment.name}
           onClick={() => onPreview({ name: attachment.name, size, src: url })}
         >
           <img src={url} alt={attachment.name} />
@@ -925,7 +925,7 @@ function QueuedEditableAttachment({
           className="conversation-queue-edit-remove"
           disabled={disabled}
           aria-label={t("移除 {0}", attachment.name)}
-          title={t("移除 {0}", attachment.name)}
+          data-tooltip={t("移除 {0}", attachment.name)}
           onClick={onRemove}
         >
           <span aria-hidden="true">×</span>
@@ -937,13 +937,13 @@ function QueuedEditableAttachment({
   return (
     <li className="conversation-queue-edit-card">
       <Icon className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
-      <span className="conversation-queue-attachment-name" title={attachment.name}>{attachment.name}</span>
+      <span className="conversation-queue-attachment-name" data-tooltip={attachment.name} data-tooltip-overflow="">{attachment.name}</span>
       <button
         type="button"
         className="conversation-queue-edit-file-remove"
         disabled={disabled}
         aria-label={t("移除 {0}", attachment.name)}
-        title={t("移除 {0}", attachment.name)}
+        data-tooltip={t("移除 {0}", attachment.name)}
         onClick={onRemove}
       >
         <span aria-hidden="true">×</span>
@@ -979,7 +979,7 @@ function AddedQueueAttachment({
           type="button"
           className="conversation-queue-edit-thumb"
           aria-label={t("查看队列图片 {0}", file.name)}
-          title={file.name}
+          data-tooltip={file.name}
           onClick={onPreview}
         >
           <img src={src} alt={file.name} />
@@ -989,7 +989,7 @@ function AddedQueueAttachment({
           className="conversation-queue-edit-remove"
           disabled={disabled}
           aria-label={t("移除 {0}", file.name)}
-          title={t("移除 {0}", file.name)}
+          data-tooltip={t("移除 {0}", file.name)}
           onClick={onRemove}
         >
           <span aria-hidden="true">×</span>
@@ -1001,14 +1001,14 @@ function AddedQueueAttachment({
   return (
     <li className="conversation-queue-edit-card">
       <PaperclipIcon className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
-      <span className="conversation-queue-attachment-name" title={file.name}>{file.name}</span>
+      <span className="conversation-queue-attachment-name" data-tooltip={file.name} data-tooltip-overflow="">{file.name}</span>
       <span className="text-[11px] text-muted-foreground">{formatAttachmentBytes(file.size)}</span>
       <button
         type="button"
         className="conversation-queue-edit-file-remove"
         disabled={disabled}
         aria-label={t("移除 {0}", file.name)}
-        title={t("移除 {0}", file.name)}
+        data-tooltip={t("移除 {0}", file.name)}
         onClick={onRemove}
       >
         <span aria-hidden="true">×</span>
@@ -1035,7 +1035,7 @@ function QueueImageLightbox({ preview, onClose }: { preview: LightboxPreview; on
       <div className="t3-portal composer-image-lightbox conversation-queue-lightbox" role="dialog" aria-modal="true"
         aria-label={preview.name} tabIndex={-1}>
         <header>
-          <span className="composer-image-lightbox-title" title={preview.name}>
+          <span className="composer-image-lightbox-title" data-tooltip={preview.name} data-tooltip-overflow="">
             {preview.name}
             {preview.size !== undefined ? <small>{formatAttachmentBytes(preview.size)}</small> : null}
           </span>
@@ -1077,7 +1077,7 @@ function QueueMessageRow({
       {text ? (
         <span
           className="conversation-queue-preview min-w-0 text-xs text-foreground"
-          title={attachmentNames.length ? `${text}\n(${attachmentNames.join(", ")})` : text}
+          data-tooltip={attachmentNames.length ? `${text}\n(${attachmentNames.join(", ")})` : text}
         >
           {text}
         </span>
@@ -1085,9 +1085,9 @@ function QueueMessageRow({
       {fileAttachments.length ? (
         <span className="conversation-queue-attachments" aria-label={t("附件")}>
           {fileAttachments.map((attachment) => (
-            <span className="conversation-queue-attachment" key={`${attachment.index}-${attachment.name}`} title={attachment.name}>
+            <span className="conversation-queue-attachment" key={`${attachment.index}-${attachment.name}`} data-tooltip={attachment.name} data-tooltip-overflow="">
               <PaperclipIcon className="size-3 shrink-0" aria-hidden="true" />
-              <span className="conversation-queue-attachment-name">{attachment.name}</span>
+              <span className="conversation-queue-attachment-name" data-tooltip-text="">{attachment.name}</span>
             </span>
           ))}
         </span>

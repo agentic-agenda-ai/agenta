@@ -277,7 +277,7 @@ export function MemoryRichEditor({
           <button
             type="button"
             className="memory-rich-tool"
-            title={t("二级标题")}
+            data-tooltip={t("二级标题")}
             aria-label={t("二级标题")}
             aria-pressed={richActive && Boolean(editor?.isActive("heading", { level: 2 }))}
             disabled={formatDisabled}
@@ -289,7 +289,7 @@ export function MemoryRichEditor({
           <button
             type="button"
             className="memory-rich-tool"
-            title={t("三级标题")}
+            data-tooltip={t("三级标题")}
             aria-label={t("三级标题")}
             aria-pressed={richActive && Boolean(editor?.isActive("heading", { level: 3 }))}
             disabled={formatDisabled}
@@ -302,7 +302,7 @@ export function MemoryRichEditor({
           <button
             type="button"
             className="memory-rich-tool"
-            title={t("加粗")}
+            data-tooltip={t("加粗")}
             aria-label={t("加粗")}
             aria-pressed={richActive && Boolean(editor?.isActive("bold"))}
             disabled={formatDisabled}
@@ -314,7 +314,7 @@ export function MemoryRichEditor({
           <button
             type="button"
             className="memory-rich-tool"
-            title={t("行内代码")}
+            data-tooltip={t("行内代码")}
             aria-label={t("行内代码")}
             aria-pressed={richActive && Boolean(editor?.isActive("code"))}
             disabled={formatDisabled}
@@ -327,7 +327,7 @@ export function MemoryRichEditor({
           <button
             type="button"
             className="memory-rich-tool"
-            title={t("无序列表")}
+            data-tooltip={t("无序列表")}
             aria-label={t("无序列表")}
             aria-pressed={richActive && Boolean(editor?.isActive("bulletList"))}
             disabled={formatDisabled}
@@ -339,7 +339,7 @@ export function MemoryRichEditor({
           <button
             type="button"
             className="memory-rich-tool"
-            title={t("代码块")}
+            data-tooltip={t("代码块")}
             aria-label={t("代码块")}
             aria-pressed={richActive && Boolean(editor?.isActive("codeBlock"))}
             disabled={formatDisabled}
@@ -351,7 +351,7 @@ export function MemoryRichEditor({
           <button
             type="button"
             className="memory-rich-tool"
-            title={t("引用")}
+            data-tooltip={t("引用")}
             aria-label={t("引用")}
             aria-pressed={richActive && Boolean(editor?.isActive("blockquote"))}
             disabled={formatDisabled}

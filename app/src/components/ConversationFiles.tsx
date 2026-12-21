@@ -57,7 +57,7 @@ export function ConversationFilesDialog({ session, close, onReference, onOpenFil
             {t("上一级")}
           </button>
         ) : null}
-        <span title={directory}>{directory || t("当前对话目录")}</span>
+        <span data-tooltip={directory} data-tooltip-overflow="">{directory || t("当前对话目录")}</span>
         {!onReference && bridge?.openSessionFile ? <button type="button" className="ghost-button" onClick={() => openPath(directory)}>
           {t("在 Finder 中打开")}
         </button> : null}

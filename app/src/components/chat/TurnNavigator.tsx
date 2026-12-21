@@ -262,7 +262,7 @@ export function TurnNavigator({ turns, activeSeq, onJump }: TurnNavigatorProps) 
               <time
                 className="turn-navigator-preview-time"
                 dateTime={previewTurn.at}
-                title={fullTurnTime(previewTurn.at)}
+                data-tooltip={fullTurnTime(previewTurn.at)}
               >
                 {turnTime(previewTurn.at)}
               </time>

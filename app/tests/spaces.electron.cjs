@@ -167,7 +167,7 @@ async function run() {
   const ownerTodo = (text) => click(owner, ".space-list .todo-row", text);
   const manage = () => ownerButton("管理空间");
   const ownerTodos = () => click(owner, ".space-header button", "返回 Todo");
-  const spaceToggle = (name) => `button.side-space-toggle[title="${name}"]`;
+  const spaceToggle = (name) => `button.side-space-toggle[data-tooltip="${name}"]`;
   const spaceProjects = (name) => `.side-space:has(${spaceToggle(name)}) .side-space-projects .side-item`;
   const spaceActions = '.side-collection[aria-busy=false] .space-sidebar-actions button[aria-haspopup=menu]';
   async function spaceAction(label) {
@@ -331,8 +331,8 @@ async function run() {
   await openDefaultProject(otherSnapshot);
   await ownerTodo("Other space fixture");
   await assertScope("Other", "Shared fixture");
-  const personalEntry = await page(owner, () => document.querySelector('.side-item[title="个人待办"]') ? "个人待办" : "临时工作区");
-  await click(owner, `.side-item[title="${personalEntry}"]`);
+  const personalEntry = await page(owner, () => document.querySelector('.side-item[data-tooltip="个人待办"]') ? "个人待办" : "临时工作区");
+  await click(owner, `.side-item[data-tooltip="${personalEntry}"]`);
   await find(owner, ".todo-main .todo-row", "Personal fixture");
   assert.equal(await page(owner, () => document.querySelector(".spaces-view")), null);
   await openDefaultProject(design);

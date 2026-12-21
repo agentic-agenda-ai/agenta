@@ -418,8 +418,7 @@ export function RuntimesView() {
                   onChange={(id) => { setAccountId(id); setSearch(""); }} />
                 {account ? (
                   <button type="button" className="catalog-refresh" disabled={removing || offline || linked || signingIn}
-                    title={linked ? t("仍有关联的 Agent 或会话") : t("移除账号")}
-                    aria-label={t("移除账号")} data-tooltip={t("移除账号")} onClick={() => void removeAccount()}>
+                    aria-label={t("移除账号")} data-tooltip={linked ? t("仍有关联的 Agent 或会话") : t("移除账号")} onClick={() => void removeAccount()}>
                     <Trash2Icon size={14} aria-hidden="true" />
                   </button>
                 ) : null}
@@ -474,7 +473,7 @@ export function RuntimesView() {
                       {model.codexFast ? <ZapIcon size={13} aria-label={t("支持快速模式")} /> : null}
                     </div>
                     {model.efforts.length > 0 ? (
-                      <span className="runtime-model-meta" title={model.efforts.map(formatEffortLabel).join(" / ")}>
+                      <span className="runtime-model-meta" data-tooltip={model.efforts.map(formatEffortLabel).join(" / ")}>
                         {model.efforts.map(formatEffortLabel).join(" · ")}
                       </span>
                     ) : null}

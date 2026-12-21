@@ -20,7 +20,7 @@ export function ArtifactPin({ item, pin }: { item: ConversationArtifact; pin: Re
   const Icon = item.pinned ? PinOffIcon : PinIcon;
   const label = t(item.pinned ? "取消置顶" : "置顶");
   return <button type="button" className="conversation-artifact-index-copy artifact-pin"
-    title={label} aria-label={label} aria-pressed={!!item.pinned} onClick={() => void pin(item)}>
+    data-tooltip={label} aria-label={label} aria-pressed={!!item.pinned} onClick={() => void pin(item)}>
     <Icon size={14} aria-hidden="true" />
   </button>;
 }
@@ -78,20 +78,20 @@ export function ArtifactRegistryList({ registry, sessions, compact, onOpen, onCo
       <Row key={group.key} className={compact ? "conversation-nav-artifact-row"
         : hasOthers ? "artifact-registry-group" : undefined}>
         <button type="button" className={compact ? "conversation-nav-artifact-main" : undefined}
-          title={item.path} disabled={missing || !id} onClick={() => onOpen(item)}>
+          data-tooltip={item.path} data-tooltip-overflow="" disabled={missing || !id} onClick={() => onOpen(item)}>
           <ArtifactFileIcon artifact={item} className="conversation-nav-icon" size={compact ? 15 : 16} />
           <span className="artifact-row-text">
-            <strong title={compact ? description : undefined}>{name}</strong>
-            {!compact && description && <small title={description}>{description}</small>}
-            {hint && <small className="artifact-dir" title={hint}>{hint}</small>}
-            {owner && <small title={owner}>{owner}</small>}
+            <strong data-tooltip-text="" data-tooltip={compact ? description : undefined}>{name}</strong>
+            {!compact && description && <small data-tooltip={description} data-tooltip-overflow="">{description}</small>}
+            {hint && <small className="artifact-dir" data-tooltip={hint} data-tooltip-overflow="">{hint}</small>}
+            {owner && <small data-tooltip={owner} data-tooltip-overflow="">{owner}</small>}
             {missing ? <small className="artifact-missing">{t("文件已移动或删除")}</small>
               : !compact && !hint && item.path !== name ? <small>{item.path}</small> : null}
           </span>
         </button>
         {hasOthers && (
           <button type="button" className="artifact-source-toggle" aria-expanded={open}
-            aria-label={toggleLabel} title={toggleLabel} onClick={() => toggleSources(group.key)}>
+            aria-label={toggleLabel} data-tooltip={toggleLabel} onClick={() => toggleSources(group.key)}>
             {open ? <ChevronDownIcon size={12} aria-hidden="true" />
               : <ChevronRightIcon size={12} aria-hidden="true" />}
             <span>{toggleLabel}</span>
@@ -100,7 +100,7 @@ export function ArtifactRegistryList({ registry, sessions, compact, onOpen, onCo
         <ArtifactPin item={item} pin={pin} />
         <button type="button" disabled={missing || !id} data-action="copy-path"
           className={compact ? "conversation-nav-action-btn" : "conversation-artifact-index-copy"}
-          aria-label={t("复制路径")} title={t("复制路径")} onClick={() => id && onCopy(item, id)}>
+          aria-label={t("复制路径")} data-tooltip={t("复制路径")} onClick={() => id && onCopy(item, id)}>
           <CopyIcon size={14} aria-hidden="true" />
         </button>
         {!compact && open && (
@@ -111,15 +111,15 @@ export function ArtifactRegistryList({ registry, sessions, compact, onOpen, onCo
               const label = sourceLabel(other) || otherId || t("来源会话");
               return (
                 <div key={artifactKey(other)} className="artifact-source-row">
-                  <button type="button" className="artifact-source-main" title={other.path}
+                  <button type="button" className="artifact-source-main" data-tooltip={other.path} data-tooltip-overflow=""
                     disabled={otherMissing || !otherId} onClick={() => onOpen(other)}>
-                    <span className="artifact-source-owner">{label}</span>
+                    <span className="artifact-source-owner" data-tooltip-text="">{label}</span>
                     {otherMissing && <small className="artifact-missing">{t("文件已移动或删除")}</small>}
                   </button>
                   <ArtifactPin item={other} pin={pin} />
                   <button type="button" disabled={otherMissing || !otherId} data-action="copy-path"
                     className="conversation-artifact-index-copy"
-                    aria-label={t("复制路径")} title={t("复制路径")}
+                    aria-label={t("复制路径")} data-tooltip={t("复制路径")}
                     onClick={() => otherId && onCopy(other, otherId)}>
                     <CopyIcon size={14} aria-hidden="true" />
                   </button>

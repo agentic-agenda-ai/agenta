@@ -91,7 +91,7 @@ function CopyButton({ value, label, caption }: { value: string; label: string; c
   const result = feedback?.value === value ? t(feedback.copied ? "已复制" : "复制失败") : undefined;
   return (
     <>
-      <button type="button" onClick={() => void copy()} aria-label={label} title={label}>
+      <button type="button" onClick={() => void copy()} aria-label={label} data-tooltip={label}>
         {result && feedback?.copied
           ? <CheckIcon className="size-3" aria-hidden="true" />
           : <CopyIcon className="size-3" aria-hidden="true" />}
@@ -106,7 +106,7 @@ function FileLink({ target, open, children }: { target: string; open: OpenFile; 
   // Chromium lays out buttons as atomic inline blocks even with display:inline,
   // which breaks ordered-list wrapping around long paths.
   return <span role="button" tabIndex={0} className="conversation-file-link chat-markdown-file-link"
-    title={target} onClick={() => open(target)}
+    data-tooltip={target} onClick={() => open(target)}
     onKeyDown={(event) => {
       if (event.key !== "Enter" && event.key !== " ") return;
       event.preventDefault();
@@ -146,7 +146,7 @@ const CodeBlock = memo(function CodeBlock({
             : title || language || (english ? "Code" : "代码")}
         </span>
         <div className="md-actions" data-thread-find-ignore="true">
-          <button type="button" aria-label={wrapLabel} title={wrapLabel} aria-pressed={wrapped}
+          <button type="button" aria-label={wrapLabel} data-tooltip={wrapLabel} aria-pressed={wrapped}
             onClick={() => setWrapped((value) => !value)}>
             <WrapTextIcon className="size-3" aria-hidden="true" />
           </button>
@@ -312,7 +312,7 @@ function renderMarkdown(blocks: MarkdownBlock[], scope: string, doc: MarkdownDoc
         }
         if (slug && slugs.has(slug)) return <FragmentLink key={key} target={headingId(slug)}>{children()}</FragmentLink>;
         const href = externalConversationUrl(target);
-        if (href) return <a key={key} title={props.title?.toString()} href={href} target="_blank" rel="noreferrer noopener">{children()}</a>;
+        if (href) return <a key={key} data-tooltip={props.title?.toString()} href={href} target="_blank" rel="noreferrer noopener">{children()}</a>;
         return <Fragment key={key}>{linkedFile(conversationFileTarget(target, true), children())}</Fragment>;
       }
       case "section": return <section key={key} className="md-footnotes" aria-label={english ? "Footnotes" : "脚注"}>

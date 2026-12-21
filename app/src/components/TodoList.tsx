@@ -122,8 +122,8 @@ export function navigateRows(event: KeyboardEvent<HTMLDivElement>) {
 function TodoTagChips({ tags, limit }: { tags: string[]; limit: number }) {
   const hidden = tags.slice(limit);
   return <>
-    {tags.slice(0, limit).map((tag) => <span className="chip" key={tag} title={tag}>{tag}</span>)}
-    {hidden.length > 0 ? <span className="chip dim" title={t("其他标签 · {0}", hidden.join(" · "))}>
+    {tags.slice(0, limit).map((tag) => <span className="chip" key={tag} data-tooltip={tag} data-tooltip-overflow="">{tag}</span>)}
+    {hidden.length > 0 ? <span className="chip dim" data-tooltip={t("其他标签 · {0}", hidden.join(" · "))}>
       +{hidden.length}
     </span> : null}
   </>;
@@ -181,7 +181,7 @@ export function TodoRow({
     <span className={`todo-item-next ${stepClass}`} data-step={step.kind} data-due={info.due}
       data-queued={queuedChiefReview ? "" : undefined}
       data-concurrent-running={hasConcurrentRunning ? "" : undefined}
-      title={[info.label, hasConcurrentRunning ? t("Agent 执行中") : undefined, info.hint].filter(Boolean).join(" · ")}>
+      data-tooltip={[info.label, hasConcurrentRunning ? t("Agent 执行中") : undefined, info.hint].filter(Boolean).join(" · ")}>
       {hasConcurrentRunning ? (
         <span ref={syncElementAnimations} className="running-spinner" aria-hidden="true" />
       ) : !decision && step.kind !== "unread" ? (
@@ -198,25 +198,25 @@ export function TodoRow({
   ) : null;
   const headingStatus = resultStatusNode ?? statusNode;
   const draftBadge = hasDraft ? (
-    <span className="todo-draft-badge" title={t("有未发送的草稿")} aria-label={t("有未发送的草稿")}>
+    <span className="todo-draft-badge" data-tooltip={t("有未发送的草稿")} aria-label={t("有未发送的草稿")}>
       <Pencil size={12} strokeWidth={1.9} aria-hidden="true" />
     </span>
   ) : null;
   const priorityBadge = priority ? (
     <span className="todo-item-priority" data-priority={todo.priority}
-      title={`${t("优先级")}：${t(priorityLabel[todo.priority])}`}
+      data-tooltip={`${t("优先级")}：${t(priorityLabel[todo.priority])}`}
       aria-label={`${t("优先级")}：${t(priorityLabel[todo.priority])}`}>
       <Flag size={12} strokeWidth={2} aria-hidden="true" />
     </span>
   ) : null;
 
   const rightTimeNode = needsMe && requestedAt ? (
-    <time className="todo-item-time" dateTime={requestedAt} title={dateTime(requestedAt)}>{relativeTime(requestedAt)}</time>
+    <time className="todo-item-time" dateTime={requestedAt} data-tooltip={dateTime(requestedAt)}>{relativeTime(requestedAt)}</time>
   ) : activityAt ? (
-    <time className="todo-item-time" dateTime={activityAt} title={dateTime(activityAt)}>{relativeTime(activityAt)}</time>
+    <time className="todo-item-time" dateTime={activityAt} data-tooltip={dateTime(activityAt)}>{relativeTime(activityAt)}</time>
   ) : null;
   const dueNode = !needsMe && !upcoming && (!time || entry?.bucket === "overdue") && todo.dueAt && due ? (
-    <time dateTime={todo.dueAt} className="todo-item-due" data-overdue={!!overdue} title={due}>
+    <time dateTime={todo.dueAt} className="todo-item-due" data-overdue={!!overdue} data-tooltip={due}>
       <Clock3 size={11} aria-hidden="true" />
       {overdue && entry?.bucket !== "overdue" ? t("已逾期") + " " : `${t("截止")} `}{dueLabel(todo.dueAt)}
     </time>
@@ -261,14 +261,14 @@ export function TodoRow({
         }}
       >
       <span className="todo-item-heading">
-        <span className="todo-title" title={title}>{title}</span>
+        <span className="todo-title" data-tooltip={title} data-tooltip-overflow="">{title}</span>
         {headingStatus}
       </span>
       <span className="todo-item-subline">
         <span className="todo-meta">
           {/* Self-entered Todos are the default; only external provenance earns a chip. */}
           {todo.source && todo.source.kind !== "manual" && todo.source.kind !== "capture" ? (
-            <span className={`source-chip ${sourceClass(todo.source)}`} title={sourceLabel(todo.source)}>
+            <span className={`source-chip ${sourceClass(todo.source)}`} data-tooltip={sourceLabel(todo.source)}>
               {sourceLabel(todo.source).split(" · ")[0]}
             </span>
           ) : null}
@@ -276,10 +276,10 @@ export function TodoRow({
             <span className="todo-item-stage"><TodoStageIcon status={todo.status} />{t(todoStatusLabel[todo.status])}</span>
           ) : null}
           {name ? (
-            <span className="todo-item-owner" title={[group?.name, name].filter(Boolean).join(" · ")}>
+            <span className="todo-item-owner" data-tooltip={[group?.name, name].filter(Boolean).join(" · ")}>
               {name}
             </span>
-          ) : group ? <span className="todo-item-group" title={group.name}>{group.name}</span> : null}
+          ) : group ? <span className="todo-item-group" data-tooltip={group.name} data-tooltip-overflow="">{group.name}</span> : null}
           {teamProgress ? <span className="todo-item-team">{teamProgress}</span> : null}
           <TodoTagChips tags={todo.tags} limit={layout === "list" ? 2 : 1} />
           {!needsMe && upcoming && time ? <span>{t(upcomingLabel)} {dateTime(time)}</span>
@@ -290,7 +290,7 @@ export function TodoRow({
           {!needsMe && upcoming && entry && !closed && todo.dueAt && Date.parse(todo.dueAt) > entry.at
             ? <span>{t("截止")} {due}</span> : null}
           {!needsMe && !closed && todo.plannedStartAt && entry?.bucket !== "planned" && entry?.bucket !== "missed_start"
-            ? <time dateTime={todo.plannedStartAt} className={entry?.missedStart ? "chip orange" : undefined} title={dateTime(todo.plannedStartAt)}>
+            ? <time dateTime={todo.plannedStartAt} className={entry?.missedStart ? "chip orange" : undefined} data-tooltip={dateTime(todo.plannedStartAt)}>
                 {t(entry?.missedStart ? "错过计划开始" : "计划开始")} {dateTime(todo.plannedStartAt)}
               </time>
             : null}

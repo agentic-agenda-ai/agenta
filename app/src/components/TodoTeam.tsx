@@ -343,7 +343,7 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
                 ? <span className="team-counts is-compact" data-alert="true">{attentionCount}</span>
                 : null
             ) : (
-              <span className="team-counts" data-alert={attentionCount > 0} title={summary}>{summary}</span>
+              <span className="team-counts" data-alert={attentionCount > 0} data-tooltip={summary}>{summary}</span>
             )}
             {compact ? null : <ChevronRight size={13} />}
           </> : <><UserRoundPlus size={compact ? 14 : 15} />{t("分派给成员")}</>}
@@ -351,7 +351,7 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
       ) : null}
       {pinnedNonLead && !canAssign && !compact ? (
         <>
-          <span className="team-pinned-notice" title={pinnedNoticeText}>
+          <span className="team-pinned-notice" data-tooltip={pinnedNoticeText}>
             <UsersRound size={14} aria-hidden="true" />
             <span>{pinnedNoticeText}</span>
           </span>
@@ -375,8 +375,8 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
         <ModalBackdrop onClose={close} returnFocus={trigger} initialFocus={panel === "new" ? ".team-form select" : ".team-entry[aria-pressed=true]"}>
           <ResizableDialog className="modal team-dialog" width={920} role="dialog" aria-modal="true" aria-label={t("小组协作")}>
             <div className="modal-head">
-              <UsersRound size={17} /><h2>{t("小组协作")}</h2><span title={todo.title}>{todo.title}</span>
-              {leader ? <small className="team-lead" title={runtime(leader)}>
+              <UsersRound size={17} /><h2>{t("小组协作")}</h2><span data-tooltip={todo.title} data-tooltip-overflow="">{todo.title}</span>
+              {leader ? <small className="team-lead" data-tooltip={runtime(leader)} data-tooltip-overflow="">
                 {t("组长")} {name(agent(leader.agentId))} · {runtime(leader)}
               </small> : null}
               <button type="button" className="close" aria-label={t("关闭")} onClick={close} disabled={busy}><X size={16} /></button>
@@ -408,30 +408,30 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
                         setCancellingId(undefined); setCancelReason(""); setCancelTakenOver(false);
                       }}>
                       <Avatar name={name(a)} color={a?.color} />
-                      <span className="team-person" title={name(a)}>{name(a)}</span>
+                      <span className="team-person" data-tooltip={name(a)} data-tooltip-overflow="">{name(a)}</span>
                       <span className="team-state" data-state={followupAt ? "followup" : state}>
                         {stateLabel}
                       </span>
-                      <small className="team-runtime" title={runtime(session)}>{runtime(session)}</small>
-                      <strong title={work.title}>{work.title}</strong>
+                      <small className="team-runtime" data-tooltip={runtime(session)} data-tooltip-overflow="">{runtime(session)}</small>
+                      <strong data-tooltip={work.title} data-tooltip-overflow="">{work.title}</strong>
                       <small className="team-progress">
                         <span className="team-percent">{progress ? t("已上报 {0}%", progress.percent) : t("未上报进展")}</span>
-                        {progress?.summary ? <span title={progress.summary}>{progress.summary}</span> : null}
+                        {progress?.summary ? <span data-tooltip={progress.summary} data-tooltip-overflow="">{progress.summary}</span> : null}
                       </small>
                       <small className="team-activity">
                         {lastActivityAt && absolute ? <time dateTime={lastActivityAt}>
                           {activity}<span className="sr-only">{t("（本地时间 {0}）", absolute)}</span>
                         </time> : activity}
-                        <code title={session.id}>#{shortIdentity(session.id, taskIds)}</code>
+                        <code data-tooltip={session.id}>#{shortIdentity(session.id, taskIds)}</code>
                       </small>
                       {followupAt ? <time className="team-followup" dateTime={followupAt}>{t("下次跟进 · {0}", dateTime(followupAt))}</time> : null}
-                      {detail && detail !== progress?.summary ? <small title={detail}>{detail}</small> : null}
+                      {detail && detail !== progress?.summary ? <small data-tooltip={detail} data-tooltip-overflow="">{detail}</small> : null}
                     </button>
                     {isLead && open && (state === "failed" || state === "interrupted") ? (
                       <div className="team-entry-actions">
                         <button type="button" className="team-entry-retry"
                           disabled={busy || (state === "failed" && !online)}
-                          title={state === "interrupted" ? t("打开原会话，由你手动恢复") : t("发送重试指令并恢复成员会话")}
+                          data-tooltip={state === "interrupted" ? t("打开原会话，由你手动恢复") : t("发送重试指令并恢复成员会话")}
                           aria-description={state === "interrupted" ? t("已中断的会话不会自动恢复，将打开原会话供你手动继续。") : undefined}
                           onClick={() => void retry(session, state)}>
                           {t("重试")}
@@ -498,8 +498,8 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
                 ) : active ? <>
                   <div className="team-task-head">
                     <strong>{active.work.title}</strong>
-                    <span title={runtime(active.session)}>{[name(contributor), runtime(active.session), active.session.branch].filter(Boolean).join(" · ")}</span>
-                    <span className="team-identity" title={active.session.id}>{t("分工 ID")} · {active.session.id}</span>
+                    <span data-tooltip={runtime(active.session)} data-tooltip-overflow="">{[name(contributor), runtime(active.session), active.session.branch].filter(Boolean).join(" · ")}</span>
+                    <span className="team-identity" data-tooltip={active.session.id}>{t("分工 ID")} · {active.session.id}</span>
                     {active.state === "failed" ? (
                       <p className="team-task-notice" data-kind="failed" role="status">
                         {failureDetail ? t("失败摘要 · {0}", failureDetail) : t("上一轮执行失败，可重试或取消分工。")}
@@ -618,7 +618,7 @@ export function TodoTeam({ todo, sessions, current, actions, followups, assignme
                       ? <button type="button" className="ghost-button team-quote" disabled={busy}
                         onClick={() => quote(latest.text!, latest.seq)}><Quote size={14} />{t("引用到组长会话")}</button> : null}
                     {isLead && ready ? <button type="button" className="primary-button team-accept"
-                      title={t("将成员结论记入共享 Todo，整体任务仍需单独验收")}
+                      data-tooltip={t("将成员结论记入共享 Todo，整体任务仍需单独验收")}
                       disabled={!online || busy || !!instruction.trim()} onClick={() => void submit("accept")}>
                       <Check size={14} />{t("采纳结果")}</button> : null}
                   </footer>

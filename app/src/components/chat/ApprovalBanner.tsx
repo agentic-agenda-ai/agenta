@@ -390,7 +390,7 @@ export function ApprovalBanner({
                 {safeUrl ? (
                   <>
                     <code className="block max-w-full overflow-x-auto whitespace-pre-wrap break-all rounded-md border border-border bg-code px-2.5 py-1.5 font-mono text-xs text-foreground"
-                      title={safeUrl}>{safeUrl}</code>
+                      data-tooltip={safeUrl}>{safeUrl}</code>
                     {window.agenta?.openExternal ? (
                       <Button size="sm" variant="outline" className="justify-self-start"
                         onClick={() => {

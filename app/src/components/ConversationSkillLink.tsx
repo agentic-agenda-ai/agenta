@@ -15,7 +15,7 @@ export function ConversationSkillLink({ links, name, children }: {
   const title = t("查看技能 {0}", name);
   return (
     <button type="button" className="conversation-skill-token" data-skill-name={name}
-      aria-label={title} title={title} aria-haspopup="dialog"
+      aria-label={title} data-tooltip={title} aria-haspopup="dialog"
       onClick={(event) => {
         const selection = window.getSelection();
         if (event.detail && selection && !selection.isCollapsed && selection.containsNode(event.currentTarget, true)) return;

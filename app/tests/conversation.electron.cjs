@@ -2243,7 +2243,7 @@ async function run() {
     await fill(field, "@draftfile");
     await shows(".composer-palette:popover-open", "draftfile.md");
     await press("Enter");
-    await click(".conversation-context-source[title='notes/draftfile.md']");
+    await click(".conversation-context-source[data-tooltip='notes/draftfile.md']");
     assert.deepEqual(await page(() => window.fixture.opens.at(-1)), { workspaceId: "repo", path: "notes/draftfile.md" });
     await click(".conversation-context-remove");
     log("COMPOSER-SKILL-INSPECT");
@@ -2445,13 +2445,13 @@ async function run() {
     await shows(activeArtifact, "Report contents");
     assert.equal((await lastCall("session.artifactPreview")).sessionId, "other");
     const titles = await page(selector => [...document.querySelectorAll(selector)]
-      .map(button => button.title).filter(title => title.startsWith("report.md")), openedTabs);
+      .map(button => button.dataset.tooltip).filter(title => title.startsWith("report.md")), openedTabs);
     assert.equal(titles.length, 2);
     assert.equal(new Set(titles).size, 2, "Identical report paths must identify their own sessions");
     assert.ok(titles.every(title => title.startsWith("report.md · ")),
       `Duplicate filenames should show a distinguishing session hint, got ${JSON.stringify(titles)}`);
     const visibleArtifacts = await page(selector => [...document.querySelectorAll(selector)]
-      .filter(button => button.title.startsWith("report.md"))
+      .filter(button => button.dataset.tooltip.startsWith("report.md"))
       .map(button => ({
         name: button.querySelector(".conversation-tab-label")?.textContent?.trim(),
         hint: button.querySelector(".artifact-tab-hint")?.textContent?.trim(),
@@ -2827,14 +2827,14 @@ async function run() {
       "上下文交接 · gpt-before → gpt-after",
     ];
     assert.deepEqual(await page(() => [...document.querySelectorAll("[data-model-handoff]")].map(
-      (row) => [row.textContent, row.querySelector("span[title]")?.title],
+      (row) => [row.textContent, row.querySelector("span[data-tooltip]")?.dataset.tooltip],
     )), labels.map((label) => [label, label]));
     assert.deepEqual(await page((prefix) => [...document.querySelectorAll('[data-tone="notice"] .transcript-milestone-label')]
       .map((label) => label.textContent).filter((text) => text.startsWith(prefix)), legacyHandoff), [warning]);
     assert.ok(await page(() => {
       const rows = [...document.querySelectorAll("[data-model-handoff]")];
       const reply = rows[0].previousElementSibling;
-      const longLabel = rows[1].querySelector("span[title]");
+      const longLabel = rows[1].querySelector("span[data-tooltip]");
       return reply.textContent.includes("Reply from the previous model") &&
         reply.previousElementSibling.matches("details.transcript-finished-work:not([open])") &&
         rows.every((row) => !row.closest("details") && !row.querySelector("details, button, summary")) &&
@@ -2877,7 +2877,7 @@ async function run() {
     await until(() => !document.querySelector(".transcript-jump"));
     log("CONV-LONG-WORK-READING-POSITION");
 
-    const liveTool = '.transcript-live-status .work-tool:has([title="verify validate"])';
+    const liveTool = '.transcript-live-status .work-tool:has([data-tooltip="verify validate"])';
     const command = "verify\nvalidate\n";
     const output = "Start of output\n" + "line\n".repeat(70) + "Fixture mismatch <expected>\n";
     await page((command) => {
@@ -2900,7 +2900,7 @@ async function run() {
     await page((text) => window.fixture.event("tool_completed",
       { itemId: "verify", turnId: "inspect-tools", exitCode: 2, durationMs: 560 },
       { tool: "bash", text, status: "failed" }), output);
-    await shows('.work-tool-issues .work-tool[open]:has([title="verify validate"])', "Fixture mismatch <expected>");
+    await shows('.work-tool-issues .work-tool[open]:has([data-tooltip="verify validate"])', "Fixture mismatch <expected>");
     await page(() => {
       const fixture = window.fixture;
       const turnId = "inspect-tools";
@@ -2909,11 +2909,11 @@ async function run() {
       fixture.event("turn_completed", { turnId }, { status: "interrupted" });
       fixture.update({ status: "interrupted", turnId: null, eventCount: fixture.lastSequence });
     });
-    const issues = '.work-tool-issues:has([title="Earlier check"])';
+    const issues = '.work-tool-issues:has([data-tooltip="Earlier check"])';
     await shows(issues, "已打断");
     await shows(issues, "另有 1 项异常");
     await click(issues + " .work-tool-issues-toggle");
-    const failedTool = issues + ' .work-tool:has([title="verify validate"])';
+    const failedTool = issues + ' .work-tool:has([data-tooltip="verify validate"])';
     await shows(failedTool, "失败 · 退出码 2 · 560");
     await click(failedTool + " > summary");
     await shows(failedTool, "Fixture mismatch <expected>");
@@ -2927,10 +2927,10 @@ async function run() {
     await click(failedTool + " .work-tool-expand");
     await shows(failedTool, "Start of output");
     await click(issues + " .work-tool-issues-toggle");
-    const history = '.transcript-turn-work:has([title="Earlier check"]) > .transcript-turn-rollup';
+    const history = '.transcript-turn-work:has([data-tooltip="Earlier check"]) > .transcript-turn-rollup';
     await click(history + " > summary");
-    await until(() => !document.querySelector('.work-tool-issues:has([title="Earlier check"])'));
-    await exists(history + '[open] .work-tool:has([title="verify validate"])');
+    await until(() => !document.querySelector('.work-tool-issues:has([data-tooltip="Earlier check"])'));
+    await exists(history + '[open] .work-tool:has([data-tooltip="verify validate"])');
     assert.equal(await page((history) => document.querySelector(history).querySelectorAll(".work-tool").length, history), 3);
     log("CONV-TOOL-LIVE-FAILURE-COPY");
 

@@ -744,7 +744,7 @@ function TabbedConversationWorkspace({
       type="button"
       className="conversation-return-to-chat"
       aria-label={t("返回对话")}
-      title={t("返回对话")}
+      data-tooltip={t("返回对话")}
       onClick={() => selectTab({ kind: "session", sessionId: activeSessionId })}
     >
       <ArrowLeftIcon size={14} strokeWidth={1.7} aria-hidden="true" />
@@ -884,14 +884,14 @@ function TabbedConversationWorkspace({
         <button
           type="button"
           key={entry.id}
-          title={title}
+          data-tooltip={title} data-tooltip-overflow=""
           aria-label={indicator ? title : undefined}
           aria-current={entry.id === owner?.id ? "true" : undefined}
           data-session-state={indicator?.state}
           onClick={() => selectFromOverview({ kind: "session", sessionId: entry.id })}
         >
           {renderStatusIcon(indicator)}
-          <span>{label}</span>
+          <span data-tooltip-text="">{label}</span>
         </button>
       );
     }
@@ -945,13 +945,13 @@ function TabbedConversationWorkspace({
             <button
               type="button"
               className="conversation-nav-session-main"
-              title={title}
+              data-tooltip={title} data-tooltip-overflow=""
               aria-current={entry.id === owner?.id ? "true" : undefined}
               onClick={() => selectFromOverview({ kind: "session", sessionId: entry.id })}
             >
               {renderStatusIcon(indicator)}
               <span className="conversation-nav-session-info">
-                <span className="conversation-nav-session-title">{label}</span>
+                <span className="conversation-nav-session-title" data-tooltip-text="">{label}</span>
                 <span className="conversation-nav-session-meta">{metaText}</span>
               </span>
             </button>
@@ -966,7 +966,7 @@ function TabbedConversationWorkspace({
                   className="conversation-nav-action-btn"
                   data-action="rename"
                   aria-label={t("重命名会话")}
-                  title={t("重命名会话")}
+                  data-tooltip={t("重命名会话")}
                   onClick={() => startPopoverRename(entry)}
                 >
                   <PencilIcon className="size-3.5" aria-hidden="true" />
@@ -978,7 +978,7 @@ function TabbedConversationWorkspace({
                   className="conversation-nav-action-btn"
                   data-action="copy-id"
                   aria-label={t("复制会话 ID")}
-                  title={t("复制会话 ID")}
+                  data-tooltip={t("复制会话 ID")}
                   onClick={() => management.onCopyId?.(entry)}
                 >
                   <CopyIcon className="size-3.5" aria-hidden="true" />
@@ -990,7 +990,7 @@ function TabbedConversationWorkspace({
                   className="conversation-nav-action-btn"
                   data-action="project"
                   aria-label={t("转为项目…")}
-                  title={t("转为项目…")}
+                  data-tooltip={t("转为项目…")}
                   onClick={() => {
                     overview.current?.hidePopover();
                     management.onPromote?.(entry);
@@ -1005,7 +1005,7 @@ function TabbedConversationWorkspace({
                   className="conversation-nav-action-btn"
                   data-action="archive"
                   aria-label={t("归档会话")}
-                  title={t("归档会话")}
+                  data-tooltip={t("归档会话")}
                   disabled={!management.canArchive?.(entry)}
                   onClick={() => {
                     overview.current?.hidePopover();
@@ -1021,7 +1021,7 @@ function TabbedConversationWorkspace({
                   className="conversation-nav-action-btn is-destructive"
                   data-action="delete"
                   aria-label={t("删除会话")}
-                  title={t("删除会话")}
+                  data-tooltip={t("删除会话")}
                   disabled={!management.canDelete?.(entry)}
                   onClick={() => {
                     overview.current?.hidePopover();
@@ -1181,7 +1181,7 @@ function TabbedConversationWorkspace({
                   <button
                     type="button"
                     className="conversation-nav-session-main"
-                    title={entry.title}
+                    data-tooltip={entry.title} data-tooltip-overflow=""
                     onClick={() => {
                       overview.current?.hidePopover();
                       sessionManagement.onOpenArchived?.(entry);
@@ -1194,7 +1194,7 @@ function TabbedConversationWorkspace({
                       aria-hidden="true"
                     />
                     <span className="conversation-nav-session-info">
-                      <span className="conversation-nav-session-title">
+                      <span className="conversation-nav-session-title" data-tooltip-text="">
                         {entry.title || t("未命名会话")}
                       </span>
                       <span className="conversation-nav-session-meta">{metaText}</span>
@@ -1211,7 +1211,7 @@ function TabbedConversationWorkspace({
                         className="conversation-nav-action-btn"
                         data-action="restore"
                         aria-label={t("恢复会话")}
-                        title={t("恢复会话")}
+                        data-tooltip={t("恢复会话")}
                         disabled={!sessionManagement.canRestore?.(entry)}
                         onClick={() => {
                           overview.current?.hidePopover();
@@ -1227,7 +1227,7 @@ function TabbedConversationWorkspace({
                         className="conversation-nav-action-btn"
                         data-action="copy-id"
                         aria-label={t("复制会话 ID")}
-                        title={t("复制会话 ID")}
+                        data-tooltip={t("复制会话 ID")}
                         onClick={() => sessionManagement.onCopyId?.(entry)}
                       >
                         <CopyIcon className="size-3.5" aria-hidden="true" />
@@ -1239,7 +1239,7 @@ function TabbedConversationWorkspace({
                         className="conversation-nav-action-btn is-destructive"
                         data-action="delete"
                         aria-label={t("删除会话")}
-                        title={t("删除会话")}
+                        data-tooltip={t("删除会话")}
                         disabled={!sessionManagement.canDelete?.(entry)}
                         onClick={() => {
                           overview.current?.hidePopover();
@@ -1581,7 +1581,7 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
               type="button"
               className="ghost-button conversation-message-tab"
               aria-pressed={!reading}
-              title={t("返回对话")}
+              data-tooltip={t("返回对话")}
               onClick={showMessages}
             >
               {t("对话消息")}
@@ -1598,7 +1598,7 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
                   >
                     <button
                       type="button"
-                      title={label}
+                      data-tooltip={label} data-tooltip-overflow=""
                       aria-pressed={key === activeArtifact}
                       onClick={() => updateReader((state) => ({ ...state, active: key }))}
                     >
@@ -1827,7 +1827,7 @@ export function ArtifactPreview({
             className={cn("conversation-artifact-path-button", pathCopied && "is-copied")}
             aria-label={t("复制路径")}
             data-tooltip={t("复制路径")}
-            title={location}
+            data-tooltip-detail={location}
             onClick={() => void copyPath()}
           >
             <span className="conversation-artifact-path-text">{location}</span>
@@ -1849,7 +1849,7 @@ export function ArtifactPreview({
             <>
               <div className="artifact-view-switch" role="group" aria-label={t("HTML 视图")}>
                 <button type="button" aria-label={t("预览")} aria-pressed={showPage} disabled={sourceOnly}
-                  title={framePath ? t("隔离预览可加载同目录资源") : t("隔离预览仅加载内嵌资源")} onClick={() => setSourceView(false)}>
+                  data-tooltip={framePath ? t("隔离预览可加载同目录资源") : t("隔离预览仅加载内嵌资源")} onClick={() => setSourceView(false)}>
                   <EyeIcon aria-hidden="true" className="size-3.5" />{t("预览")}
                 </button>
                 <button type="button" aria-label={t("源码")} aria-pressed={!showPage} onClick={() => setSourceView(true)}>

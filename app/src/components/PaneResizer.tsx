@@ -47,7 +47,7 @@ export function PaneResizer({
       aria-valuemin={min}
       aria-valuemax={max}
       aria-valuenow={Math.round(value)}
-      title={t("拖动或用方向键调整宽度，双击恢复默认")}
+      data-tooltip={t("拖动或用方向键调整宽度，双击恢复默认")}
       tabIndex={0}
       className={className ? `pane-resizer ${className}` : "pane-resizer"}
       data-dragging={dragging ? "true" : undefined}

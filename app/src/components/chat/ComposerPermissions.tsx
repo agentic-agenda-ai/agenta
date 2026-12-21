@@ -12,7 +12,6 @@ import { useEffect, useId, useState, type ComponentType, type SVGProps } from "r
 import { cn } from "../../lib/cn";
 import { t } from "../../lib/i18n";
 import { Menu, MenuPopup, MenuTrigger } from "../t3-ui/menu";
-import { Tooltip, TooltipPopup, TooltipTrigger } from "../t3-ui/tooltip";
 
 export interface PermissionOptionItem {
   value: string;
@@ -216,6 +215,8 @@ export function ComposerPermissionsMenu({
   const effectiveTooltip = disabled
     ? disabledTitle
     : tooltip ?? (details ? `${selectedLabel} · ${details}` : currentOption ? `${title}：${currentOption.label} — ${currentOption.description}` : title);
+  const triggerTooltip =
+    variant === "picker-footer" ? (locked ? hint : undefined) : effectiveTooltip;
 
   useEffect(() => {
     if (disabled) setOpen(false);
@@ -224,18 +225,19 @@ export function ComposerPermissionsMenu({
   const trigger = (
     <MenuTrigger
       disabled={disabled}
+      data-tooltip={triggerTooltip}
+      data-tooltip-side="top"
       render={
         <button
           type="button"
           data-composer-permissions-trigger=""
           data-mode={value}
           data-locked={locked ? "" : undefined}
-          title={locked && variant === "picker-footer" ? hint : undefined}
           aria-label={[title, selectedLabel !== title && selectedLabel, locked ? t("已锁定") : ""].filter(Boolean).join(" ")}
           className={cn(
             variant === "picker-footer"
-              ? "ms-auto flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground outline-none hover:bg-foreground/[0.09] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset data-popup-open:bg-foreground/[0.09] data-popup-open:text-foreground disabled:pointer-events-none disabled:opacity-50"
-              : "composer-footer-pill composer-footer-permission inline-flex h-6 items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground data-popup-open:bg-accent data-popup-open:text-foreground disabled:pointer-events-none disabled:opacity-50",
+              ? "ms-auto flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground outline-none enabled:hover:bg-foreground/[0.09] enabled:hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset data-popup-open:bg-foreground/[0.09] data-popup-open:text-foreground disabled:cursor-default disabled:opacity-50"
+              : "composer-footer-pill composer-footer-permission inline-flex h-6 items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground transition-colors enabled:hover:bg-accent enabled:hover:text-foreground data-popup-open:bg-accent data-popup-open:text-foreground disabled:opacity-50",
             className,
           )}
         />
@@ -252,14 +254,7 @@ export function ComposerPermissionsMenu({
 
   return (
     <Menu open={open} onOpenChange={(next) => !disabled && setOpen(next)}>
-      {effectiveTooltip && variant !== "picker-footer" ? (
-        <Tooltip>
-          <TooltipTrigger render={trigger} />
-          <TooltipPopup side="top">{effectiveTooltip}</TooltipPopup>
-        </Tooltip>
-      ) : (
-        trigger
-      )}
+      {trigger}
       <MenuPopup
         side="top"
         align={variant === "picker-footer" ? "end" : "start"}

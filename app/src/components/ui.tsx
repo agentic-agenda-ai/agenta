@@ -39,7 +39,7 @@ export function Avatar({
     <span
       className={`avatar${large ? " large" : ""}`}
       style={{ background: color }}
-      title={name}
+      data-tooltip={name}
     >
       {initials(name)}
     </span>
@@ -95,7 +95,7 @@ export function ResizableDialog({ className, width, children, ...props }: Pick<
         type="button"
         className="dialog-resize-handle"
         aria-label={t("调整弹窗大小")}
-        title={t("拖动或用方向键调整大小，双击或按回车恢复")}
+        data-tooltip={t("拖动或用方向键调整大小，双击或按回车恢复")}
         onPointerDown={(event) => {
           if (event.button !== 0 || !panel.current) return;
           const { width, height } = panel.current.getBoundingClientRect();

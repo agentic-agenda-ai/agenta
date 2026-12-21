@@ -375,10 +375,10 @@ async function run() {
       .map((entry) => entry.params), method);
     const key = (key, options = {}) => page((key, options) => document.activeElement.dispatchEvent(
       new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options })), key, options);
-    const row = (title) => `.list-pane .todo-row:has(.todo-title[title="${title}"])`;
+    const row = (title) => `.list-pane .todo-row:has(.todo-title[data-tooltip="${title}"])`;
     const chatTitle = "Independent fixture chat";
     const chatRow = row(chatTitle);
-    const chatWrap = `.list-pane .conversation-row-wrap:has(.todo-title[title="${chatTitle}"])`;
+    const chatWrap = `.list-pane .conversation-row-wrap:has(.todo-title[data-tooltip="${chatTitle}"])`;
     let hoverCdp;
     const hoverRow = async (selector) => {
       if (!hoverCdp) {
@@ -822,7 +822,7 @@ async function run() {
     await shows(overview, chatTitle);
     await navigatorIconName("paperclip");
     await until((pane) => Boolean(document.querySelector(
-      `${pane} .conversation-navigator:popover-open .conversation-nav-artifact-row button[title="report.md"] svg[data-artifact-icon="document"]`)), pane);
+      `${pane} .conversation-navigator:popover-open .conversation-nav-artifact-row button[data-tooltip="report.md"] svg[data-artifact-icon="document"]`)), pane);
     assert.equal(await page((pane) => Boolean(document.querySelector(
       `${pane} .conversation-navigator .side-icon[data-icon="tasks"]`)), pane), false);
     assert.deepEqual(await page((overview) => {
@@ -830,7 +830,7 @@ async function run() {
         .find((entry) => entry.querySelector("strong")?.textContent === "report.md");
       return row ? {
         name: row.querySelector("strong").textContent,
-        description: row.querySelector("strong").title,
+        description: row.querySelector("strong").dataset.tooltip,
       } : null;
     }, overview), { name: "report.md", description: "Fixture report" },
     "Overview should show the artifact filename with the registration title as description");
@@ -951,7 +951,7 @@ async function run() {
     assert.equal(await samePane(), true);
     await absent(`.modal[role="dialog"], ${overview}`);
     await click(`${tabs}[aria-label="关闭标签 变更"]`);
-    await absent(`${tabs}[title="变更"]`);
+    await absent(`${tabs}[role="tab"][aria-label="变更"]`);
     await click(tabs, "会话");
     await until((field, draft) => document.querySelector(field)?.getAttribute("data-markdown-value") === draft &&
       document.querySelector(field).checkVisibility({ visibilityProperty: true }), field, draft);
@@ -989,7 +989,7 @@ async function run() {
     await click(tabs, "report.md");
     await replyLink(4);
     await click(tabs, "会话");
-    await absent(`${tabs}[title="missing.md"]`);
+    await absent(`${tabs}[role="tab"][aria-label="missing.md"]`);
     await click(fileLink, "Missing report");
     await replyLink(5);
     await shows(`${tabs}[role="tab"][aria-selected="true"]`, "missing.md");
@@ -1004,15 +1004,15 @@ async function run() {
     await until(() => {
       const choices = document.querySelector(".artifact-link-choices");
       if (!choices?.checkVisibility({ visibilityProperty: true })) return false;
-      const titles = [...choices.querySelectorAll('button[title$="/business-main.md"]')].map((button) => button.title);
+      const titles = [...choices.querySelectorAll('button[data-tooltip$="/business-main.md"]')].map((button) => button.dataset.tooltip);
       return titles.length === 4 && ["pa3", "pa4", "pa5", "pa6"]
         .every((dir) => titles.includes(`${dir}/business-main.md`));
     });
-    assert.equal(await page(() => document.querySelector('.artifact-link-choices button[title="pa4/business-main.md"]')?.title),
+    assert.equal(await page(() => document.querySelector('.artifact-link-choices button[data-tooltip="pa4/business-main.md"]')?.dataset.tooltip),
       "pa4/business-main.md");
-    assert.equal(await page(() => document.querySelector('.artifact-link-choices button[title="pa4/business-main.md"]')
+    assert.equal(await page(() => document.querySelector('.artifact-link-choices button[data-tooltip="pa4/business-main.md"]')
       ?.textContent.includes("pa4")), true, "Ambiguous choices should show their distinguishing folder hint");
-    await click('.artifact-link-choices button[title="pa4/business-main.md"]');
+    await click('.artifact-link-choices button[data-tooltip="pa4/business-main.md"]');
     await shows(`${pane} .conversation-artifact-content`, "Business report preview for pa4/business-main.md");
     assert.equal(await page(() => window.fixture.calls.some((call) => call.method === "session.artifactPreview" &&
       call.params?.sessionId === "standalone" && call.params?.source === "workspace" &&
@@ -1329,7 +1329,7 @@ async function run() {
     await until((selector) => Boolean(document.querySelector(selector)), `${runningRow} .todo-item-heading .todo-running-line .running-spinner`);
     await shows(`${failedRow} .todo-item-heading .todo-turn-result[data-outcome="failed"]`, "执行失败");
     await shows(`${approvalRow} .todo-item-heading .need-line[data-step="approval"]`, "待审批");
-    assert.match(await page((selector) => document.querySelector(selector)?.getAttribute("title") ?? "",
+    assert.match(await page((selector) => document.querySelector(selector)?.getAttribute("data-tooltip") ?? "",
       `${approvalRow} .todo-item-heading .need-line[data-step="approval"]`), /Confirm fixture approval/);
     assert.deepEqual(await page((selector) => {
       const btn = document.querySelector(selector);
@@ -1349,7 +1349,7 @@ async function run() {
     await page(() => window.fixture.search.question("question_resolved", 3));
     await shows(`${question} .todo-item-heading .todo-running-line[data-step="running"]`, "运行中");
     const alignment = await page((titles) => {
-      const findRow = (title) => document.querySelector(`.list-pane .todo-row:has(.todo-title[title="${title}"])`);
+      const findRow = (title) => document.querySelector(`.list-pane .todo-row:has(.todo-title[data-tooltip="${title}"])`);
       const owners = titles.slice(0, 4).map((t) => findRow(t)?.querySelector(".todo-item-owner")?.getBoundingClientRect().left ?? null);
       const statusRights = titles.slice(1).map((t) =>
         findRow(t)?.querySelector(".todo-item-heading > :is(.todo-item-next, .todo-turn-result)")?.getBoundingClientRect().right ?? null);

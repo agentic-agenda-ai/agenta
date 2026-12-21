@@ -36,17 +36,17 @@ export function ConversationContextStrip({ context, onOpen, onRemove, disabled }
         return (
           <li key={conversationContextKey(reference)}>
             {onOpen && (reference.kind !== "pr" || href) ? (
-              <button type="button" className="conversation-context-source" title={title}
+              <button type="button" className="conversation-context-source" data-tooltip={title}
                 disabled={disabled} onClick={() => onOpen(reference)}>{content}</button>
             ) : href && !disabled ? (
               <a className="conversation-context-source" href={href} target="_blank" rel="noreferrer noopener"
-                title={title}>{content}</a>
+                data-tooltip={title}>{content}</a>
             ) : (
-              <span className="conversation-context-source" title={title}>{content}</span>
+              <span className="conversation-context-source" data-tooltip={title}>{content}</span>
             )}
             {onRemove ? (
               <button type="button" className="conversation-context-remove" disabled={disabled}
-                title={t("移除 {0}", label)} aria-label={t("移除 {0}", label)} onClick={() => onRemove(reference)}>
+                data-tooltip={t("移除 {0}", label)} aria-label={t("移除 {0}", label)} onClick={() => onRemove(reference)}>
                 <span aria-hidden="true">×</span>
               </button>
             ) : null}

@@ -397,7 +397,7 @@ export function MemoriesView({ onOpenTodo }: { onOpenTodo?: (todo: Todo) => void
                     onClick={() => selectTreeNode(key)}
                   >
                     <UsersIcon size={14} className="memory-tree-icon" aria-hidden="true" />
-                    <span className="memory-tree-label" title={group.name}>{group.name}</span>
+                    <span className="memory-tree-label" data-tooltip={group.name} data-tooltip-overflow="">{group.name}</span>
                     <span className="memory-tree-count">{countsByKey.get(key) ?? 0}</span>
                   </button>
                 );
@@ -417,11 +417,11 @@ export function MemoriesView({ onOpenTodo }: { onOpenTodo?: (todo: Todo) => void
                     type="button"
                     className="memory-tree-item"
                     data-active={selectedTreeKey === key || undefined}
-                    title={inherits ? t("已继承全局公共记忆") : t("已关闭继承全局公共记忆")}
+                    data-tooltip={inherits ? t("已继承全局公共记忆") : t("已关闭继承全局公共记忆")}
                     onClick={() => selectTreeNode(key)}
                   >
                     <BotIcon size={14} className="memory-tree-icon" aria-hidden="true" />
-                    <span className="memory-tree-label" title={agent.name}>{agent.name}</span>
+                    <span className="memory-tree-label" data-tooltip={agent.name} data-tooltip-overflow="">{agent.name}</span>
                     {!inherits ? <span className="memory-tree-muted-tag">{t("未继承")}</span> : null}
                     <span className="memory-tree-count">{countsByKey.get(key) ?? 0}</span>
                   </button>
@@ -647,7 +647,7 @@ export function MemoriesView({ onOpenTodo }: { onOpenTodo?: (todo: Todo) => void
                     type="button"
                     className="memory-action-button danger"
                     disabled={busy || offline}
-                    title={offline ? t("连接恢复后可用") : undefined}
+                    data-tooltip={offline ? t("连接恢复后可用") : undefined}
                     onClick={() => void removeCurrent()}
                   >
                     {t("删除")}
@@ -686,7 +686,7 @@ export function MemoriesView({ onOpenTodo }: { onOpenTodo?: (todo: Todo) => void
                 type="button"
                 className="primary-button"
                 disabled={!canSave}
-                title={offline ? t("连接恢复后可用") : undefined}
+                data-tooltip={offline ? t("连接恢复后可用") : undefined}
                 onClick={() => void saveCurrent()}
               >
                 {activeMemory ? t(busy ? "处理中…" : "保存") : t(busy ? "处理中…" : "记下")}

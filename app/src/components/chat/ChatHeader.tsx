@@ -20,7 +20,6 @@ import {
   MenuSeparator,
   MenuTrigger,
 } from "../t3-ui/menu";
-import { Tooltip, TooltipPopup, TooltipTrigger } from "../t3-ui/tooltip";
 
 export interface ChatHeaderMenuAction {
   id: string;
@@ -57,7 +56,7 @@ export function ChatHeaderMenu({
           <button
             type="button"
             aria-label={t("会话操作菜单")}
-            title={t("更多操作")}
+            data-tooltip={t("更多操作")}
             className="header-icon-tool"
           />
         }
@@ -227,7 +226,8 @@ export function ChatHeader({
             {/* Keep h1.todo-heading flush at left gutter to preserve alignment with conversation tabs */}
             <h1
               className="todo-heading m-0 min-w-0 truncate text-sm leading-6 font-medium text-foreground"
-              title={title}
+              data-tooltip={title}
+              data-tooltip-overflow=""
             >
               {title}
             </h1>
@@ -241,24 +241,18 @@ export function ChatHeader({
       {hasInlineRight ? (
         <div className="flex shrink-0 items-center gap-1">
           {showFindButton && handleFindInThread ? (
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <Button
-                    size="icon-xs"
-                    variant="ghost-muted"
-                    aria-label={t("在会话中查找")}
-                    aria-keyshortcuts={shortcutAria(find)}
-                    onClick={handleFindInThread}
-                  />
-                }
-              >
-                <SearchIcon />
-              </TooltipTrigger>
-              <TooltipPopup side="bottom">
-                {find ? t("在会话中查找 ({0})", shortcutLabel(find)) : t("在会话中查找")}
-              </TooltipPopup>
-            </Tooltip>
+            <Button
+              size="icon-xs"
+              variant="ghost-muted"
+              aria-label={t("在会话中查找")}
+              aria-keyshortcuts={shortcutAria(find)}
+              data-tooltip={t("在会话中查找")}
+              data-tooltip-detail={find ? shortcutLabel(find) : undefined}
+              data-tooltip-side="bottom"
+              onClick={handleFindInThread}
+            >
+              <SearchIcon />
+            </Button>
           ) : null}
           {showInlineMenu ? (
             <ChatHeaderMenu

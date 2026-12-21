@@ -120,8 +120,8 @@ function renderFilePath(file: DiffFile) {
     const { dir, name } = splitFilePath(file.newPath);
     return (
       <span className="diff-file-path">
-        <span className="diff-file-path-dir">{file.oldPath} → {dir}</span>
-        <span className="diff-file-path-name">{name}</span>
+        <span className="diff-file-path-dir" data-tooltip-text="">{file.oldPath} → {dir}</span>
+        <span className="diff-file-path-name" data-tooltip-text="">{name}</span>
       </span>
     );
   }
@@ -129,8 +129,8 @@ function renderFilePath(file: DiffFile) {
   const { dir, name } = splitFilePath(title);
   return (
     <span className="diff-file-path">
-      {dir ? <span className="diff-file-path-dir">{dir}</span> : null}
-      <span className="diff-file-path-name">{name}</span>
+      {dir ? <span className="diff-file-path-dir" data-tooltip-text="">{dir}</span> : null}
+      <span className="diff-file-path-name" data-tooltip-text="">{name}</span>
     </span>
   );
 }
@@ -271,7 +271,7 @@ function DiffFileNavigator({
             type="button"
             className="diff-summary-btn diff-icon-btn"
             aria-label={t("清除搜索")}
-            title={t("清除搜索")}
+            data-tooltip={t("清除搜索")}
             onClick={() => {
               onQuery("");
               searchRef.current?.focus({ preventScroll: true });
@@ -301,7 +301,7 @@ function DiffFileNavigator({
                 role="treeitem"
                 className="diff-file-jump-item"
                 style={{ paddingInlineStart: 8 + 14 * Math.min(level - 1, 8) }}
-                title={isDirectory ? node.path : fileTitle(node.entry.file)}
+                data-tooltip={isDirectory ? node.path : fileTitle(node.entry.file)}
                 aria-expanded={isDirectory ? expanded : undefined}
                 aria-selected={isDirectory ? undefined : node.key === activeFile}
                 aria-level={level}
@@ -681,7 +681,8 @@ export function DiffView({ diff, scope, onFeedback }: {
               type="button"
               className="diff-summary-btn"
               ref={fileListButton}
-              title={reviewLabel("搜索变更文件（/）", "Search changed files (/)")}
+              data-tooltip={reviewLabel("搜索变更文件（/）", "Search changed files (/)")}
+              aria-label={reviewLabel("搜索变更文件（/）", "Search changed files (/)")}
               aria-keyshortcuts="/"
               aria-expanded={settings.showFileList}
               aria-controls={settings.showFileList ? navigatorId : undefined}
@@ -707,7 +708,7 @@ export function DiffView({ diff, scope, onFeedback }: {
               className="diff-summary-btn diff-icon-btn"
               aria-pressed={settings.split}
               aria-label={reviewLabel("并排差异视图", "Side-by-side diff")}
-              title={reviewLabel("并排差异视图", "Side-by-side diff")}
+              data-tooltip={reviewLabel("并排差异视图", "Side-by-side diff")}
               onClick={() => setSettings((prev) => ({ ...prev, split: !prev.split }))}
             >
               <Columns2Icon className="size-3.5" aria-hidden="true" />
@@ -717,7 +718,7 @@ export function DiffView({ diff, scope, onFeedback }: {
               className="diff-summary-btn diff-icon-btn"
               aria-pressed={settings.wrap}
               aria-label={reviewLabel("代码行自动换行", "Wrap diff lines")}
-              title={reviewLabel("代码行自动换行", "Wrap diff lines")}
+              data-tooltip={reviewLabel("代码行自动换行", "Wrap diff lines")}
               onClick={() => setSettings((prev) => ({ ...prev, wrap: !prev.wrap }))}
             >
               <TextWrapIcon className="size-3.5" aria-hidden="true" />
@@ -790,7 +791,7 @@ export function DiffView({ diff, scope, onFeedback }: {
                 }}
               >
                 <label>
-                  <code title={location}>{location}</code>
+                  <code data-tooltip={location} data-tooltip-overflow="">{location}</code>
                   <textarea
                     rows={2}
                     value={comment}
@@ -822,7 +823,7 @@ export function DiffView({ diff, scope, onFeedback }: {
                 <button
                   type="button"
                   className="diff-file-header"
-                  title={fileTitle(file)}
+                  data-tooltip={fileTitle(file)} data-tooltip-overflow=""
                   aria-expanded={isOpen}
                   aria-controls={isOpen ? `${fileId}-body` : undefined}
                   onClick={() => setSettings((prev) => ({ ...prev, foldedFiles: toggleFold(prev.foldedFiles, key) }))}

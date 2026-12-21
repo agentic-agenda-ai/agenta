@@ -556,7 +556,7 @@ export function QuickCapture({
   const projectField = projectTodo ? (
     <div className="capture-project">
       <span className={manualTodo ? "field-label" : undefined}>{t("所属项目")}</span>
-      <strong title={manualTodo ? projectDisplayName : undefined}>{projectDisplayName}</strong>
+      <strong data-tooltip={manualTodo ? projectDisplayName : undefined} data-tooltip-overflow="">{projectDisplayName}</strong>
     </div>
   ) : null;
   const suggestedCriteria = draft.doneWhen === null ? suggestedDoneWhen : "";
@@ -928,7 +928,7 @@ export function QuickCapture({
                   >
                     <span id={`${optionsId}-label`}>{t("更多选项")}</span>
                     {optionsSummary ? (
-                      <span className="capture-options-summary" id={`${optionsId}-summary`} title={optionsSummary}>
+                      <span className="capture-options-summary" id={`${optionsId}-summary`} data-tooltip={optionsSummary}>
                         {optionsSummary}
                       </span>
                     ) : null}

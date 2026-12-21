@@ -347,14 +347,14 @@ export function TodoDelegations({ todo, sessions, onOpenTodo, onOpenConversation
             const description = [activity.action.label, label, activity.status, progressLabel, activityLabel, execution, session.id].join(" · ");
             return (
               <button type="button" key={session.id} data-session-id={session.id}
-                aria-label={description} title={description} onClick={activity.action.onOpen}>
+                aria-label={description} data-tooltip={description} onClick={activity.action.onOpen}>
                 <span>{label}</span>
                 <span className="collaboration-status" data-tone={activity.tone}>{activity.status}</span>
                 <ArrowRightIcon aria-hidden="true" />
                 <span className="collaboration-assignment-runtime">{execution} · #{suffix}</span>
                 <span className="collaboration-assignment-progress">{progressLabel}</span>
                 {lastActivityAt
-                  ? <time dateTime={lastActivityAt} title={activityLabel}>{t("最近活动 · {0}", relativeTime(lastActivityAt))}</time>
+                  ? <time dateTime={lastActivityAt} data-tooltip={activityLabel}>{t("最近活动 · {0}", relativeTime(lastActivityAt))}</time>
                   : <span className="collaboration-assignment-time">{activityLabel}</span>}
               </button>
             );

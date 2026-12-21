@@ -4,7 +4,7 @@ import {
   Handle, MarkerType, Position, ReactFlow, useReactFlow, useViewportStore,
   type Edge, type EdgeProps, type Node, type NodeProps, type Rect,
 } from "@xyflow/react";
-import { ArrowRightIcon, ExternalLinkIcon, ListTodoIcon, ScanIcon, XIcon } from "lucide-react";
+import { ArrowRightIcon, ExternalLinkIcon, ListTodoIcon, MinusIcon, PlusIcon, ScanIcon, XIcon } from "lucide-react";
 import type { ElkNode } from "elkjs/lib/elk-api";
 import { t } from "../lib/i18n";
 import type { CollaborationEdge, CollaborationNode, CollaborationTask } from "./CollaborationGraph";
@@ -16,6 +16,7 @@ const nodeHeight = 110;
 const edgeLabelWidth = 92;
 const edgeLabelHeight = 25;
 const minZoom = 0.15;
+const maxZoom = 1.8;
 const relationLabel = { delegation: "委派", dispatch: "派工", assignment: "分配" } as const;
 
 type Point = { x: number; y: number };
@@ -110,16 +111,16 @@ function Participant({ data }: NodeProps<ParticipantNode>) {
               : <Avatar name={participant.name} color={participant.color} />}
           </span>
           <span className="collaboration-participant-identity">
-            <strong title={participant.name}>{participant.name}</strong>
+            <strong data-tooltip={participant.name} data-tooltip-overflow="">{participant.name}</strong>
             {meta.length ? <span className="collaboration-meta">{meta.join(" · ")}</span> : null}
           </span>
         </span>
         {current && status ? (
           <span className="collaboration-participant-work">
             {participant.kind !== "task" ? (
-              <span className="collaboration-participant-task" title={current.title}>{current.title}</span>
+              <span className="collaboration-participant-task" data-tooltip={current.title} data-tooltip-overflow="">{current.title}</span>
             ) : null}
-            <span className="collaboration-status" data-tone={status.tone} title={status.status}>{status.status}</span>
+            <span className="collaboration-status" data-tone={status.tone} data-tooltip={status.status}>{status.status}</span>
           </span>
         ) : null}
       </button>
@@ -156,7 +157,7 @@ function Relationship({ id, sourceX, sourceY, targetX, targetY, markerEnd, data 
         <button type="button" className="collaboration-edge-label nodrag nopan"
           data-edge-id={id} data-edge-source={relation.source} data-edge-target={relation.target}
           data-kind={relation.kind} data-dimmed={dimmed || undefined}
-          aria-label={description} title={description} aria-pressed={highlighted}
+          aria-label={description} data-tooltip={description} aria-pressed={highlighted}
           style={{ transform: `translate(-50%, -50%) translate(${route?.label?.x ?? labelX}px, ${route?.label?.y ?? labelY}px)` }}
           onClick={(event) => {
             event.stopPropagation();
@@ -176,7 +177,8 @@ const edgeTypes = { relationship: Relationship };
 function CanvasControls({ bounds }: { bounds: Rect }) {
   const width = useViewportStore((viewport) => viewport.width);
   const height = useViewportStore((viewport) => viewport.height);
-  const { setViewport, viewportInitialized } = useReactFlow();
+  const zoom = useViewportStore((viewport) => viewport.transform[2]);
+  const { zoomIn, zoomOut, setViewport, viewportInitialized } = useReactFlow();
   const viewport = getViewportForBounds(bounds, width, height, minZoom, 1.06, { x: 22, top: 22, bottom: 50 });
   const fitOnResize = useEffectEvent(() => { void setViewport(viewport); });
 
@@ -185,9 +187,18 @@ function CanvasControls({ bounds }: { bounds: Rect }) {
   }, [bounds, viewportInitialized, width, height]);
 
   return (
-    <Controls position="bottom-left" orientation="horizontal" showInteractive={false} showFitView={false}
+    <Controls position="bottom-left" orientation="horizontal" showZoom={false} showInteractive={false} showFitView={false}
       aria-label={t("画布缩放")}>
-      <ControlButton title={t("适应画布")} aria-label={t("适应画布")} onClick={() => { void setViewport(viewport); }}>
+      {/* The built-in zoom buttons always add native title attributes. */}
+      <ControlButton data-tooltip={t("放大")} aria-label={t("放大")} disabled={zoom >= maxZoom}
+        onClick={() => { void zoomIn(); }}>
+        <PlusIcon aria-hidden="true" />
+      </ControlButton>
+      <ControlButton data-tooltip={t("缩小")} aria-label={t("缩小")} disabled={zoom <= minZoom}
+        onClick={() => { void zoomOut(); }}>
+        <MinusIcon aria-hidden="true" />
+      </ControlButton>
+      <ControlButton data-tooltip={t("适应画布")} aria-label={t("适应画布")} onClick={() => { void setViewport(viewport); }}>
         <ScanIcon aria-hidden="true" />
       </ControlButton>
     </Controls>
@@ -316,11 +327,7 @@ export default function CollaborationCanvas({ nodes, edges }: {
           nodes={flowNodes} edges={flowEdges} nodeTypes={nodeTypes} edgeTypes={edgeTypes}
           nodesDraggable={false} nodesConnectable={false} nodesFocusable={false} edgesFocusable={false}
           elementsSelectable={false} deleteKeyCode={null}
-          minZoom={minZoom} maxZoom={1.8} zoomOnDoubleClick={false} panOnScroll
-          ariaLabelConfig={{
-            "controls.zoomIn.ariaLabel": t("放大"),
-            "controls.zoomOut.ariaLabel": t("缩小"),
-          }}
+          minZoom={minZoom} maxZoom={maxZoom} zoomOnDoubleClick={false} panOnScroll
           onPaneClick={() => setSelection(null)}
           onEdgeClick={(_, edge) => toggle("edge", edge.id)}
           aria-label={t("协作关系画布")}

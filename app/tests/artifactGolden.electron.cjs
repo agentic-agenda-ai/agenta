@@ -486,15 +486,15 @@ async function run() {
     await until((needle) => [...document.querySelectorAll(".conversation-artifact-preview .md-image-notice")]
       .some((node) => node.checkVisibility({ visibilityProperty: true }) &&
         ((node.textContent || "").includes(needle) ||
-          (node.getAttribute("title") || "").includes(needle))), needle);
+          (node.getAttribute("data-tooltip") || "").includes(needle))), needle);
     return page((needle) => {
       const node = [...document.querySelectorAll(".conversation-artifact-preview .md-image-notice")]
         .find((entry) => entry.checkVisibility({ visibilityProperty: true }) &&
           ((entry.textContent || "").includes(needle) ||
-            (entry.getAttribute("title") || "").includes(needle)));
+            (entry.getAttribute("data-tooltip") || "").includes(needle)));
       return {
         text: node.textContent || "",
-        title: node.getAttribute("title"),
+        title: node.getAttribute("data-tooltip"),
         role: node.getAttribute("role"),
         buttons: [...node.querySelectorAll("button")]
           .map((button) => (button.textContent || button.getAttribute("aria-label") || "").trim()),
@@ -680,7 +680,7 @@ async function run() {
 
       await page(() => {
         const notice = [...document.querySelectorAll(".conversation-artifact-preview .md-image-notice")]
-          .find((node) => node.getAttribute("title") === "https://example.com/remote.png");
+          .find((node) => node.getAttribute("data-tooltip") === "https://example.com/remote.png");
         notice.scrollIntoView({ block: "center" });
         const button = [...notice.querySelectorAll("button")]
           .find((node) => (node.textContent || "").includes("加载外部图片"));
@@ -880,9 +880,9 @@ async function run() {
         assert.equal(safety.unsafe, undefined);
         const clicked = await page(() => {
           const links = [...document.querySelectorAll(".conversation-artifact-preview .md .conversation-file-link")]
-            .filter(node => node.title.startsWith("file://"));
+            .filter(node => node.dataset.tooltip.startsWith("file://"));
           for (const link of links) link.click();
-          return links.map(node => node.title);
+          return links.map(node => node.dataset.tooltip);
         });
         assert.ok(clicked.length >= (optionalReport.content.match(/\]\(file:\/\//g) ?? []).length);
         const calls = (await resolveCalls()).filter(params => params.basePath === OPTIONAL_REPORT_PATH &&

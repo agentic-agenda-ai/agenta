@@ -438,7 +438,7 @@ export function TodoApprovals({ todo, visible, sessions, actions: recentActions,
     );
     return session ? (
       <>
-        <span className="approval-session-badge" title={sessionTitle}>
+        <span className="approval-session-badge" data-tooltip={sessionTitle} data-tooltip-overflow="">
           {source}
         </span>
         {action.status === "pending" &&

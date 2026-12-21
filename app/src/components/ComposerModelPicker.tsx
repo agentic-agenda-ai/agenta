@@ -462,8 +462,7 @@ export function ComposerModelPicker({
                 disabled={!usable}
                 aria-selected={selected}
                 className={`picker-rail-btn${selected ? " is-active" : ""}`}
-                title={!usable ? info?.detail || t("运行时当前不可用") : undefined}
-                data-tooltip={usable ? runtimeLabel[kind] : undefined}
+                data-tooltip={usable ? runtimeLabel[kind] : info?.detail || t("运行时当前不可用")}
                 aria-label={runtimeLabel[kind]}
                 onClick={() => selectRailTab(kind)}
               >
@@ -559,7 +558,7 @@ export function ComposerModelPicker({
                       aria-disabled={Boolean(blocked) || undefined}
                       disabled={Boolean(blocked)}
                       className="picker-model-main"
-                      title={
+                      data-tooltip={
                         blocked ??
                         (entry.name !== entry.rawName
                           ? `${entry.name} (${entry.rawName})`
@@ -572,7 +571,7 @@ export function ComposerModelPicker({
                         <span className="picker-model-name">{entry.name}</span>
                         {blocked ? <span className="picker-model-reason" id={`${id}-reason`}>{blocked}</span> : null}
                       </span>
-                      {source ? <span className="picker-model-runtime-tag" title={source}>{source}</span> : null}
+                      {source ? <span className="picker-model-runtime-tag" data-tooltip={source}>{source}</span> : null}
                       {isActive ? (
                         <CheckIcon className="picker-model-check size-3.5 shrink-0" aria-hidden="true" />
                       ) : null}
@@ -581,7 +580,7 @@ export function ComposerModelPicker({
                       type="button"
                       className={`picker-star-btn${starred ? " is-starred" : ""}`}
                       aria-label={starred ? t("取消收藏") : t("收藏到常用")}
-                      title={starred ? t("取消收藏") : t("收藏到常用")}
+                      data-tooltip={starred ? t("取消收藏") : t("收藏到常用")}
                       onClick={(event) => {
                         event.stopPropagation();
                         handleToggleFavorite({ runtime: entry.runtime, modelId: entry.id });
@@ -608,7 +607,7 @@ export function ComposerModelPicker({
           <div className="picker-effort-head">
             <span className="picker-effort-title">{t("推理强度")}</span>
             {activeModel ? (
-              <span className="picker-effort-model" title={activeModel.name}>
+              <span className="picker-effort-model" data-tooltip={activeModel.name} data-tooltip-overflow="">
                 {activeModel.name}
               </span>
             ) : null}
@@ -631,7 +630,7 @@ export function ComposerModelPicker({
                   data-effort-level={effort}
                   tabIndex={selected ? 0 : -1}
                   disabled={Boolean(activeBlocked)}
-                  title={activeBlocked}
+                  data-tooltip={activeBlocked}
                   className={`picker-effort-option${selected ? " is-selected" : ""}`}
                   onClick={() => handleSelectModel(activeModel, effort)}
                 >
@@ -682,7 +681,7 @@ export function ComposerModelPicker({
                 aria-checked={effectiveFast}
                 data-checked={effectiveFast || undefined}
                 disabled={Boolean(activeBlocked) || !catalogSelection.codexFast}
-                title={activeBlocked ?? (!catalogSelection.codexFast ? t("当前不可用") : undefined)}
+                data-tooltip={activeBlocked ?? (!catalogSelection.codexFast ? t("当前不可用") : undefined)}
                 className="picker-speed-segment"
                 onClick={() => handleSelectFast(true)}
               >
@@ -696,7 +695,7 @@ export function ComposerModelPicker({
               type="button"
               className="picker-footer-action"
               disabled={Boolean(activeUnavailable)}
-              title={activeUnavailable ?? t("将当前模型设为当前工作区下此 Agent 的默认模型")}
+              data-tooltip={activeUnavailable ?? t("将当前模型设为当前工作区下此 Agent 的默认模型")}
               onClick={() => {
                 if (activeUnavailable) return;
                 onSaveWorkspaceDefault(activeModel.runtime, activeModel.id, selectedOrDefaultEffort);
@@ -710,7 +709,7 @@ export function ComposerModelPicker({
               type="button"
               className="picker-footer-action"
               disabled={!connected}
-              title={agentDefaultLabel
+              data-tooltip={agentDefaultLabel
                 ? t("清除此工作区覆盖，恢复使用 Agent 默认配置（{0}）", agentDefaultLabel)
                 : t("清除此工作区覆盖，恢复使用 Agent 默认配置")}
               onClick={onResetWorkspaceDefault}
@@ -808,7 +807,7 @@ export function ComposerAgentPicker({
               role="option"
               aria-selected={active}
               disabled={disabled && !active}
-              title={disabled && !active ? disabledReason : agent.description || agent.name}
+              data-tooltip={disabled && !active ? disabledReason : agent.description || agent.name}
               className={`composer-agent-picker__item${active ? " is-selected" : ""}`}
               onClick={() => {
                 if (disabled) return;

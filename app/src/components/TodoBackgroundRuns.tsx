@@ -152,11 +152,11 @@ export function TodoBackgroundRuns({ todoId, sessions, onOpenSession }: {
                     {run.status === "unconfirmed" ?
                       <div className="settings-row-meta">{t("请核对原会话确认交付结果。")}</div> : null}
                     {run.sessionId && !session ?
-                      <div className="settings-row-meta" title={run.sessionId}>{t("原会话不可用")}</div> : null}
+                      <div className="settings-row-meta" data-tooltip={run.sessionId}>{t("原会话不可用")}</div> : null}
                   </div>
                   <div className="settings-actions">
                     {session ? <button type="button" className="ghost-button" id={originId} onClick={() => onOpenSession(session, originId)}
-                      title={session.title}>{t("打开原会话")}</button> : null}
+                      data-tooltip={session.title} data-tooltip-overflow="">{t("打开原会话")}</button> : null}
                     {run.canRetry ? <button type="button" className="ghost-button" disabled={!online || Boolean(loadError) || busy}
                       onClick={() => void change(run.key)}>{t("重试")}</button> : null}
                   </div>

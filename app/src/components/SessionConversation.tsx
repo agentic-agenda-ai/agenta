@@ -516,7 +516,7 @@ const ConversationLog = memo(function ConversationLog({
             <span className="transcript-milestone-icon">
               <ArrowRightLeftIcon className="size-3.5" aria-hidden="true" />
             </span>
-            <span className="transcript-milestone-label" title={label}>{label}</span>
+            <span className="transcript-milestone-label" data-tooltip={label}>{label}</span>
           </div>
         );
       }
@@ -801,7 +801,7 @@ const MessageRow = memo(function MessageRow({
       )}
       <footer className="transcript-message-footer" data-thread-find-ignore="true">
         {entry.kind === "assistant" && entry.interrupted ? (
-          <span className="transcript-interrupted-badge" title={t("上轮输出在后台重启或中断时被截断")}>
+          <span className="transcript-interrupted-badge" data-tooltip={t("上轮输出在后台重启或中断时被截断")}>
             {t("输出已中断")}
           </span>
         ) : null}
@@ -888,7 +888,7 @@ const OptimisticMessageRow = memo(function OptimisticMessageRow({
                   />
                 </div>
               ) : (
-                <span className="transcript-attachment-name" title={attachment.name}>
+                <span className="transcript-attachment-name" data-tooltip={attachment.name} data-tooltip-overflow="">
                   {attachment.name}
                 </span>
               )}
@@ -1078,7 +1078,7 @@ const TurnWorkRow = memo(function TurnWorkRow({
         >
           <summary>
             <span className="transcript-milestone-icon">{workToolIcon("rollup")}</span>
-            <span className="transcript-milestone-label" title={summaryText}>{summaryText || t("执行过程")}</span>
+            <span className="transcript-milestone-label" data-tooltip={summaryText}>{summaryText || t("执行过程")}</span>
             {rollupRunningCommand ? (
               <span className="transcript-group-states">
                 {showRunningCount ? (
@@ -1210,12 +1210,12 @@ function Milestone({
       {icon ? <span className="transcript-milestone-icon">{icon}</span> : null}
       <span
         className={live ? "transcript-milestone-label live-tool-shine" : "transcript-milestone-label"}
-        title={inline ? label : undefined}
+        data-tooltip={inline ? label : undefined}
       >
         {label}
       </span>
       {subject ? (
-        <span className="transcript-milestone-subject" title={subject}>
+        <span className="transcript-milestone-subject" data-tooltip={subject} data-tooltip-overflow="">
           {subject}
         </span>
       ) : null}
@@ -1232,12 +1232,12 @@ function Milestone({
         data-notice-tone={noticeTone}
       >
         {icon ? <span className="transcript-milestone-icon">{icon}</span> : null}
-        <span className="transcript-milestone-label" title={label}
+        <span className="transcript-milestone-label" data-tooltip={label}
           style={tone === "error" ? { whiteSpace: "normal", overflowWrap: "anywhere" } : undefined}>
           {label}
         </span>
         {subject ? (
-          <span className="transcript-milestone-subject" title={subject}>
+          <span className="transcript-milestone-subject" data-tooltip={subject} data-tooltip-overflow="">
             {subject}
           </span>
         ) : null}

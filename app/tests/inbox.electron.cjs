@@ -216,7 +216,7 @@ async function run() {
       await window.loadFile(join(buildDir, "index.html"), {
         query: { inboxFixture: JSON.stringify([items, rejectRefresh]) },
       });
-      await until(() => matches('.sidebar button[title="收件箱"]'), "Inbox navigation is available")
+      await until(() => matches('.sidebar button[data-tooltip="收件箱"]'), "Inbox navigation is available")
         .catch(async (error) => {
           const state = await page(() => ({
             text: document.body.innerText.slice(0, 200),
@@ -224,7 +224,7 @@ async function run() {
           }));
           throw new Error(`${error.message} ${JSON.stringify(state)}`);
         });
-      await click('.sidebar button[title="收件箱"]');
+      await click('.sidebar button[data-tooltip="收件箱"]');
       await until(() => matches(".inbox-list"), "Inbox list is available");
     };
     const requests = (name) => page((actionName) => window.inboxFixture.requests
@@ -330,7 +330,7 @@ async function run() {
           }
           await until(() => matches(".todo-row.selected"), "Archived Todo is selected");
           assert.match(await text(".todo-row.selected"), /Message converted/);
-          assert.equal(await page(() => document.querySelector('.sidebar button[aria-current="page"]')?.title), "已归档 Todo");
+          assert.equal(await page(() => document.querySelector('.sidebar button[aria-current="page"]')?.dataset.tooltip), "已归档 Todo");
         }
       }],
       ["INBOX-08 marking unread in detail returns to the same message without immediately rereading", async () => {
@@ -389,7 +389,7 @@ async function run() {
         await load([item("first", "read"), item("second", "read", -1000)]);
         await click(action("first", "archive"));
         await until(() => matches(undo), "Undo is available");
-        await page(() => document.querySelector('.sidebar button[title="收件箱"]').focus());
+        await page(() => document.querySelector('.sidebar button[data-tooltip="收件箱"]').focus());
         await key("z");
         assert.equal((await requests("restore")).length, 0);
         await page((selector) => document.querySelector(selector).focus(), row("second"));
@@ -648,7 +648,7 @@ async function run() {
         await until(() => matches(action("convert", "openTodo")), "Processed message can open the linked Todo");
         assert.equal(await page(() => window.inboxFixture.requests.filter(({ method }) => method === "app.bootstrap").length), 1);
         await click(action("convert", "openTodo"));
-        await until(() => matches('.sidebar button[title="全部 Todo"][aria-current="page"]'), "View Todo navigates to Todos");
+        await until(() => matches('.sidebar button[data-tooltip="全部 Todo"][aria-current="page"]'), "View Todo navigates to Todos");
         assert.match(await text(".todo-row.selected"), /Message convert/);
       }],
       ["empty archive-only view and filtered search recovery", async () => {

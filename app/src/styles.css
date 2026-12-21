@@ -977,13 +977,24 @@ body[data-pane-resizing="col"] {
   color: var(--text-accent-strong);
 }
 
+/* Keep native disabled semantics while allowing hit tests for explanations. */
+:disabled[data-tooltip] {
+  pointer-events: auto;
+}
+
 .action-tooltip:popover-open {
+  pointer-events: none;
+  overflow-wrap: anywhere;
+  max-block-size: calc(100vh - 16px);
+  overflow: hidden;
+  align-items: center;
+  flex-wrap: wrap;
   position: fixed;
   inset: auto;
-  gap: 2px;
-  display: grid;
+  gap: 4px 8px;
+  display: flex;
   inline-size: max-content;
-  max-inline-size: min(230px, calc(100vw - 16px));
+  max-inline-size: min(360px, calc(100vw - 16px));
   margin: 0;
   padding: 5px 9px;
   border: 1px solid var(--border-strong);
@@ -993,6 +1004,28 @@ body[data-pane-resizing="col"] {
   box-shadow: 0 6px 16px rgb(0 0 0 / 20%);
   font-size: 0.92rem;
   line-height: 1.45;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .action-tooltip:popover-open:not([data-instant]) {
+    animation: tooltip-enter 90ms ease-out;
+  }
+}
+
+@keyframes tooltip-enter {
+  from { opacity: 0; transform: scale(0.98); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+.action-tooltip[data-instant] {
+  transition: none;
+}
+
+.action-tooltip span:not([hidden]) {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--panel-2);
+  font-size: 0.9em;
 }
 
 .action-tooltip strong {

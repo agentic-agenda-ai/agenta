@@ -633,7 +633,7 @@ async function run() {
     assert(bounds.left >= -1 && bounds.right >= -1, `PLAN-06 narrow window scrolls to the focused lane: ${JSON.stringify(bounds)}`);
     window.setContentSize(1200, 780);
     await settled();
-    assert.equal(await page(() => document.querySelector('[data-todo-id="alpha"] .chip[title*="候选"]').textContent.trim()),
+    assert.equal(await page(() => document.querySelector('[data-todo-id="alpha"] .chip[data-tooltip*="候选"]').textContent.trim()),
       "+2", "PLAN-13");
     await focus(".board-edit select");
     await press("ArrowDown");
@@ -651,11 +651,11 @@ async function run() {
     await choose("标签", "");
     assert.equal((await ids()).length, 6);
 
-    await click('.side-item[title="今日"]');
+    await click('.side-item[data-tooltip="今日"]');
     assert.deepEqual(await ids(), ["beta", "alpha"]);
     assert.equal(await page(() => document.querySelector('[data-todo-id="alpha"]').closest('[role="group"]:has(.list-group-title)')
       .querySelector(".list-group-title").textContent), "错过计划开始 · 1", "PLAN-10");
-    await click('.side-item[title="接下来"]');
+    await click('.side-item[data-tooltip="接下来"]');
     assert.deepEqual(await ids(), ["follow", "tomorrow"]);
     assert.equal(await page(() => {
       const deadline = new Date(window.agendaFixture.deadline).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" });
@@ -674,7 +674,7 @@ async function run() {
     await view("tasks");
     await find("、；，。");
     assert.equal((await ids()).length, 6);
-    await click('.side-item[title="已归档 Todo"]');
+    await click('.side-item[data-tooltip="已归档 Todo"]');
     assert.deepEqual(await ids(), ["archived"]);
     await find("does not exist");
     assert.equal(await page(() => document.querySelector(".list-scroll .empty-state").innerText.includes("没有匹配的 Todo")), true);
@@ -860,7 +860,7 @@ async function run() {
     assert.equal(await textOf(`${followupsPanel} .settings-status`), "已启用");
     assert.equal(await exists(`${followupsPanel} .routine-row-warning`), false);
 
-    await click('.side-item[title="接下来"]');
+    await click('.side-item[data-tooltip="接下来"]');
     assert((await ids()).includes("continued"));
     const continuedMeta = await textOf(`${row("continued")} .todo-meta`);
     assert.match(continuedMeta, /下次跟进/);
@@ -1229,7 +1229,7 @@ async function run() {
       const item = (id, child) => page((id, child) =>
         document.querySelector(`button[data-todo-id="${id}"] ${child}`)?.innerText, id, child);
       const itemTitle = (id, child) => page((id, child) =>
-        document.querySelector(`button[data-todo-id="${id}"] ${child}`)?.getAttribute("title") ?? "", id, child);
+        document.querySelector(`button[data-todo-id="${id}"] ${child}`)?.getAttribute("data-tooltip") ?? "", id, child);
       assert.equal(await item("wait", ".todo-item-next"), "前置 Todo");
       assert.match(await itemTitle("wait", ".todo-item-next"), /等待前置 Todo 完成：发布 ＳＤＫ/);
       assert.equal(await item("block", ".todo-item-next"), "待处理");
@@ -1254,7 +1254,7 @@ async function run() {
     await click('.side-item:has([data-icon="attention"])');
     assert.deepEqual(await ids(), ["long", "block", "paused"], "Needs Me includes the pending question and excludes ordinary prerequisite waits");
     assert.equal(await textOf(`${row("paused")} .todo-item-heading .need-line`), "待回答");
-    assert.match(await page((selector) => document.querySelector(selector)?.getAttribute("title") ?? "", `${row("paused")} .need-line`), /确认跟进范围/);
+    assert.match(await page((selector) => document.querySelector(selector)?.getAttribute("data-tooltip") ?? "", `${row("paused")} .need-line`), /确认跟进范围/);
     assert.equal(await page(() => [...document.querySelectorAll(".list-pane .todo-row.todo-item")].every((row) => {
       const subline = row.querySelector(".todo-item-subline");
       const subStyle = subline ? getComputedStyle(subline) : null;
@@ -1371,7 +1371,7 @@ async function run() {
         inMetaEnd: Boolean(priority),
         hasRunningOnHeading: Boolean(alphaRow.querySelector(".todo-item-heading .todo-running-line")),
         iconOnly: priority?.textContent.trim() === "",
-        title: priority?.getAttribute("title") ?? null,
+        title: priority?.getAttribute("data-tooltip") ?? null,
         beforeTime: Boolean(rect && timeRect) && rect.right <= timeRect.left,
         left: rect ? Math.round((rect.left - rowRect.left) * 10) / 10 : null,
         top: rect ? Math.round((rect.top - rowRect.top) * 10) / 10 : null,
@@ -1382,7 +1382,7 @@ async function run() {
     assert.equal(idlePriority.inHeading, false, "Urgent priority renders inside .todo-meta when idle");
     assert.equal(idlePriority.inMetaEnd, true, "Urgent priority renders inside .todo-meta-end");
     assert.equal(idlePriority.iconOnly, true, "Urgent priority renders as a pure icon");
-    assert.match(idlePriority.title ?? "", /紧急/, "Urgent priority exposes its label through the title");
+    assert.match(idlePriority.title ?? "", /紧急/, "Urgent priority exposes its label through the tooltip");
     assert.equal(idlePriority.beforeTime, true, "Urgent priority sits left of the relative time");
     assert.equal(idlePriority.hasRunningOnHeading, false);
     assert.ok(Number.isFinite(idlePriority.timeRightGap) && idlePriority.timeRightGap <= 18,
@@ -1403,7 +1403,7 @@ async function run() {
       return {
         hasSpinner: Boolean(indicator?.querySelector(".running-spinner")),
         text: indicator?.textContent?.trim() ?? null,
-        title: indicator?.getAttribute("title") ?? null,
+        title: indicator?.getAttribute("data-tooltip") ?? null,
       };
     }), { hasSpinner: true, text: "Agent 执行中", title: "Agent 执行中" });
     assert.ok(Number.isFinite(runningPriority.timeRightGap) && runningPriority.timeRightGap <= 18,
@@ -1634,7 +1634,7 @@ async function run() {
       "Quick archive targets the hovered non-selected Todo");
     assert.equal(await selectedAlpha(), true, "Archiving another Todo keeps the selected Todo unchanged");
 
-    await click('.side-item[title="已归档 Todo"]');
+    await click('.side-item[data-tooltip="已归档 Todo"]');
     await waitFor(`${todoWrap("tomorrow")} .todo-row-action[data-action="restore"]`);
     await hoverTodoRow("tomorrow");
     await click(`${todoWrap("tomorrow")} .todo-row-action[data-action="restore"]`);

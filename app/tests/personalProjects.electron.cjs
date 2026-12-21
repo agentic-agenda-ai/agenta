@@ -322,7 +322,7 @@ async function run() {
   const calls = (method) => page((method) => window.projectFixture.calls.filter((entry) => entry.method === method)
     .map((entry) => entry.params), method);
   const project = (label) => click(".side-item", label);
-  const teamToggle = 'button.side-space-toggle[title="客户端团队"]';
+  const teamToggle = 'button.side-space-toggle[data-tooltip="客户端团队"]';
   const teamProjects = `.side-space:has(${teamToggle}) .side-space-projects .side-item`;
   const spaceActions = ".space-sidebar-actions button[aria-haspopup=menu]";
   const spaceAction = ".space-sidebar-actions [role=menuitem]";
@@ -392,11 +392,11 @@ async function run() {
     await find(teamProjects, "共享待办");
     await find(teamProjects, "飞书接入");
     await key(".side-primary [aria-current=page]", { key: "ArrowDown" });
-    await focused('.side-item[title="今日"]:not([aria-current])');
+    await focused('.side-item[data-tooltip="今日"]:not([aria-current])');
     await press("End");
     await focused(`${teamProjects}:last-child`);
     await press("Home");
-    await focused('.side-item[title="对话"]');
+    await focused('.side-item[data-tooltip="对话"]');
     const personal = '.side-entry .side-item[aria-label="个人待办"]';
     await key(personal, { key: "F10", shiftKey: true });
     await click(".side-entry [role=menuitem]", "置顶");
@@ -1007,8 +1007,8 @@ async function run() {
       captureWindow.destroy();
     }
     const agenda = ".space-agenda";
-    const todayLink = '.side-item[title="今日"]';
-    const upcomingLink = '.side-item[title="接下来"]';
+    const todayLink = '.side-item[data-tooltip="今日"]';
+    const upcomingLink = '.side-item[data-tooltip="接下来"]';
     const agendaTitles = () => page(() => [...document.querySelectorAll(".space-agenda .todo-title")].map((row) => row.textContent));
     await click(todayLink);
     await find(".todo-row", "个人待处理事项");

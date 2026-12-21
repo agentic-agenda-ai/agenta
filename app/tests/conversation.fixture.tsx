@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import StandaloneChat from "../src/components/StandaloneChat";
 import { ConversationFilesDialog } from "../src/components/ConversationFiles";
 import { ConversationArtifactWorkspace, useConversationTabs } from "../src/components/ConversationArtifacts";
-import { TooltipProvider } from "../src/components/t3-ui/tooltip";
+import { ActionTooltips } from "../src/components/ActionTooltips";
 import { openMessage } from "../src/components/ConversationSearch";
 import { TodoConversation } from "../src/components/TodoConversation";
 import { AgentFormModal, AgentsView } from "../src/components/AgentsView";
@@ -83,8 +83,7 @@ function Fixture() {
 
 createRoot(document.getElementById("root")!).render(
   <AppProvider>
-    <TooltipProvider delay={350}>
-      <Fixture />
-    </TooltipProvider>
+    <Fixture />
+    <ActionTooltips />
   </AppProvider>,
 );

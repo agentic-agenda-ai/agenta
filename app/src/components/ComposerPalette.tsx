@@ -134,20 +134,20 @@ export function ComposerPalette({
             type="button"
             className="composer-palette__back"
             aria-label={t("返回")}
-            title={t("返回")}
+            data-tooltip={t("返回")}
             onMouseDown={(event) => event.preventDefault()}
             onClick={onBack}
           >
             <ChevronLeftIcon className="size-3.5" aria-hidden="true" />
           </button>
         ) : null}
-        <h2 id={titleId} className="composer-palette__heading" title={title}>
+        <h2 id={titleId} className="composer-palette__heading" data-tooltip={title} data-tooltip-overflow="">
           {title}
         </h2>
         {search}
         {activeSkill && onInspectSkill && (
           <button type="button" className="composer-palette__inspect" aria-haspopup="dialog"
-            title={t("查看技能 {0}", activeSkill)} aria-label={t("查看技能 {0}", activeSkill)}
+            data-tooltip={t("查看技能 {0}", activeSkill)} aria-label={t("查看技能 {0}", activeSkill)}
             aria-keyshortcuts="Alt+Enter" onMouseDown={(event) => event.preventDefault()} onClick={onInspectSkill}>
             <EyeIcon size={14} aria-hidden="true" />
             <span>{t("预览")}</span>
@@ -208,11 +208,11 @@ export function ComposerPalette({
                 ) : null}
                 <span className="composer-palette__copy">
                   <span id={`${optionId}-label`} className="composer-palette__label">
-                    <span className="composer-palette__title" title={item.tooltip || item.title}>
+                    <span className="composer-palette__title" data-tooltip={item.tooltip || item.title}>
                       {item.title}
                     </span>
                     {command ? (
-                      <code className="composer-palette__command" title={command}>
+                      <code className="composer-palette__command" data-tooltip={command} data-tooltip-overflow="">
                         {command}
                       </code>
                     ) : null}
@@ -221,14 +221,14 @@ export function ComposerPalette({
                     <span
                       id={`${optionId}-description`}
                       className="composer-palette__description"
-                      title={description}
+                      data-tooltip={description} data-tooltip-overflow=""
                     >
                       {description}
                     </span>
                   ) : null}
                 </span>
                 {item.detail ? (
-                  <span id={`${optionId}-detail`} className="composer-palette__detail" title={item.detail}>
+                  <span id={`${optionId}-detail`} className="composer-palette__detail" data-tooltip={item.detail} data-tooltip-overflow="">
                     {item.detail}
                   </span>
                 ) : null}

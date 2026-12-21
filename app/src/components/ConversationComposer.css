@@ -471,7 +471,7 @@
   transition: background-color 120ms ease, color 120ms ease;
 }
 
-.composer-setting > span[title] {
+.composer-setting > span[data-tooltip] {
   min-width: 0;
   max-width: min(24vw, 220px);
   overflow: hidden;

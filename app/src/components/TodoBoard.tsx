@@ -65,7 +65,7 @@ function Card({
     <div className="board-card">
       <TodoRow todo={todo} step={nextStep} context={context} result={result} hasDraft={hasDraft} layout={layout}
         selected={selected} onSelect={onSelect} rowActions={rowActions} />
-      <div className="board-edit" title={closeHint}>
+      <div className="board-edit" data-tooltip={closeHint}>
         {layout === "board" ? (
           <ChoiceSelect
             aria-label={t("{0}的阶段", title)}

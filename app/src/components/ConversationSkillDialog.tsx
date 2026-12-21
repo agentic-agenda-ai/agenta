@@ -108,10 +108,10 @@ function SkillDialog({ params, description, hasFile, trigger, onClose }: {
         )}
         {detail && (
           <footer>
-            <span title={detail.path} dir="ltr">{detail.path}</span>
-            <button type="button" aria-label={t("复制路径")} title={t("复制路径")}
+            <span data-tooltip={detail.path} data-tooltip-overflow="" dir="ltr">{detail.path}</span>
+            <button type="button" aria-label={t("复制路径")} data-tooltip={t("复制路径")}
               onClick={() => void copyTextWithFeedback(detail.path, toast)}><CopyIcon size={15} /></button>
-            {desktop && <button type="button" aria-label={t("在 Finder 中显示")} title={t("在 Finder 中显示")}
+            {desktop && <button type="button" aria-label={t("在 Finder 中显示")} data-tooltip={t("在 Finder 中显示")}
               onClick={() => open("reveal")} disabled={!online}><FolderOpenIcon size={16} /></button>}
           </footer>
         )}

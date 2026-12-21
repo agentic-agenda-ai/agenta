@@ -320,7 +320,7 @@ export function ChatTabStrip({
                     type="button"
                     role="tab"
                     tabIndex={key === tabStop ? 0 : -1}
-                    title={tabTitle}
+                    data-tooltip={tabTitle} data-tooltip-overflow={tabTitle === label ? "" : undefined}
                     aria-selected={selected}
                     aria-haspopup={hasMenu ? "menu" : undefined}
                     aria-keyshortcuts={shortcuts || undefined}
@@ -372,12 +372,12 @@ export function ChatTabStrip({
                       }
                     }}
                   >
-                    <span className="conversation-tab-label">{tab.kind === "artifact" ? artifactFileName(tab.artifact) : label}</span>
+                    <span className="conversation-tab-label" data-tooltip-text="">{tab.kind === "artifact" ? artifactFileName(tab.artifact) : label}</span>
                     {hint && <small className="artifact-tab-hint">
                       {hint.length <= 24 ? hint : hint.slice(0, 11) + "…" + hint.slice(-12)}
                     </small>}
                     {hasDraft ? (
-                      <span className="conversation-tab-draft-badge" title={t("有未发送的草稿")} aria-label={t("草稿")}>
+                      <span className="conversation-tab-draft-badge" data-tooltip={t("有未发送的草稿")} aria-label={t("草稿")}>
                         <PencilIcon className="size-2.5" aria-hidden="true" />
                       </span>
                     ) : null}
@@ -430,7 +430,6 @@ export function ChatTabStrip({
             "todo-new-session conversation-new-draft-tab inline-flex shrink-0 items-center justify-center rounded-md border border-dashed border-border text-xs font-medium text-muted-foreground transition-colors hover:border-foreground/25 hover:bg-accent hover:text-foreground",
           )}
           onClick={onNewDraft}
-          title={newDraftLabel ?? t("新会话")}
           aria-label={newDraftLabel ?? t("新会话")}
           data-tooltip={newDraftLabel ?? t("新会话")}
         >

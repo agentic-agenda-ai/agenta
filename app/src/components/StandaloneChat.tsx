@@ -317,11 +317,11 @@ export default function StandaloneChat({
   ) : (
     <header className="detail-header">
       <div className="todo-heading-row">
-        <h1 className="todo-heading" title={title}>{title}</h1>
+        <h1 className="todo-heading" data-tooltip={title} data-tooltip-overflow="">{title}</h1>
         <div className="todo-conversation-controls">
           {onReturnToSpaceTodo ? (
             <button type="button" className="ghost-button" onClick={onReturnToSpaceTodo} disabled={!online}
-              title={!online ? t("连接恢复后可用") : undefined}>{t("返回协作 Todo")}</button>
+              data-tooltip={!online ? t("连接恢复后可用") : undefined}>{t("返回协作 Todo")}</button>
           ) : linkedTodo ? (
             <button type="button" className="ghost-button" onClick={() => onOpenTodo(linkedTodo, session.id)}>
               {t("返回原 Todo")}

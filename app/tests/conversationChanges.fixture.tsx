@@ -1,7 +1,7 @@
 import { useLayoutEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { ConversationChanges, type DiffFeedback } from "../src/components/ConversationChanges";
-import { TooltipProvider } from "../src/components/t3-ui/tooltip";
+import { ActionTooltips } from "../src/components/ActionTooltips";
 import { sourceKey, type ConversationChangeSource } from "../src/lib/conversation-changes";
 import { updatePreferences } from "../src/lib/preferences";
 import "../src/styles.css";
@@ -54,4 +54,4 @@ function Fixture() {
 }
 
 updatePreferences({ language: "en" });
-createRoot(document.getElementById("root")!).render(<TooltipProvider><Fixture /></TooltipProvider>);
+createRoot(document.getElementById("root")!).render(<><Fixture /><ActionTooltips /></>);

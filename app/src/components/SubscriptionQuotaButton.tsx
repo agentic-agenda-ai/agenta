@@ -54,7 +54,7 @@ function QuotaWindow({ limit, provider }: { limit: SubscriptionQuotaLimit; provi
   return (
     <div className="subscription-quota-window">
       <div className="subscription-quota-values">
-        <span title={label}>{label}</span>
+        <span data-tooltip={label}>{label}</span>
         <strong>{t("剩余 {0}", amount ?? percentText ?? "—")}</strong>
       </div>
       {value !== undefined ? (
@@ -62,7 +62,7 @@ function QuotaWindow({ limit, provider }: { limit: SubscriptionQuotaLimit; provi
           data-low={value <= 15 || undefined} value={value} max={100} />
       ) : null}
       {limit.resetAt ? (
-        <time className="subscription-quota-reset" dateTime={limit.resetAt} title={t("{0} 重置", dateTime(limit.resetAt))}>
+        <time className="subscription-quota-reset" dateTime={limit.resetAt} data-tooltip={t("{0} 重置", dateTime(limit.resetAt))}>
           {t("{0} 重置", reset)}
         </time>
       ) : null}
@@ -91,7 +91,7 @@ function ProviderQuota({ runtime, reading, connected }: {
         <RuntimeIcon runtime={runtime} size={14} />
         <strong>{provider}</strong>
         {quota?.updatedAt ? (
-          <time dateTime={quota.updatedAt} title={t(timestamp, dateTime(quota.updatedAt))}>
+          <time dateTime={quota.updatedAt} data-tooltip={t(timestamp, dateTime(quota.updatedAt))}>
             {t(timestamp, clockTime(quota.updatedAt))}
           </time>
         ) : null}

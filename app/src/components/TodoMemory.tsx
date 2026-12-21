@@ -351,7 +351,7 @@ export function TodoMemory({ todo, onOpenSession, onManageMemories }: {
                 type="button"
                 className="ghost-button"
                 disabled={offline}
-                title={offline ? t("连接恢复后可用") : undefined}
+                data-tooltip={offline ? t("连接恢复后可用") : undefined}
                 onClick={() => openComposerFor(scopeOptions[0].key)}
               >
                 <PlusIcon size={13} aria-hidden="true" />

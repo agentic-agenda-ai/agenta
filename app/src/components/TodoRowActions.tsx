@@ -226,7 +226,6 @@ export function TodoRowInlineActions({ todo, actions }: {
             aria-label={action.ariaLabel}
             data-tooltip={tooltip}
             aria-description={action.disabled ? action.reason : undefined}
-            title={action.disabled ? action.reason : undefined}
             disabled={action.disabled}
             onClick={(event) => {
               event.stopPropagation();
@@ -322,7 +321,6 @@ function TodoRowMenu({
           data-separator={action.separatorBefore ? "" : undefined}
           data-destructive={action.destructive ? "" : undefined}
           disabled={action.disabled}
-          title={action.disabled ? action.reason : undefined}
           aria-description={action.disabled ? action.reason : undefined}
           data-tooltip={action.disabled ? action.reason : undefined}
           onClick={() => {

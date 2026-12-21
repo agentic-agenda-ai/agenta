@@ -48,7 +48,7 @@ function ImageContent({ doc, src, alt, title, local, url, width, height, linked,
   const external = /^https:\/\/[^/\s]/i.test(src);
   const target = external && consent ? src : url;
   if (external && !consent && !linked) {
-    return <span className="md-image-notice" title={src}>
+    return <span className="md-image-notice" data-tooltip={src}>
       {alt || t("外部图片")}
       <button type="button" onClick={() => setConsent(true)}>{t("加载外部图片")}</button>
     </span>;
@@ -69,7 +69,7 @@ function ImageContent({ doc, src, alt, title, local, url, width, height, linked,
   }
   const img = <img className={standalone ? "conversation-artifact-image" : "md-inline-image"}
     crossOrigin={external ? undefined : "anonymous"} referrerPolicy="no-referrer" loading="lazy"
-    alt={alt} title={title} width={width} height={height} onError={() => setFailed(true)} src={target} />;
+    alt={alt} data-tooltip={title} width={width} height={height} onError={() => setFailed(true)} src={target} />;
   if (linked) return img;
   return <span className="md-figure" role="figure" aria-label={alt || title}>
     <button type="button" className="md-image-view" onClick={() => {

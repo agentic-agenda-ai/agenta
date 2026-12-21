@@ -60,7 +60,7 @@ function LinkChoices({ candidates, anchor, select, close }: {
   return <div ref={panel} popover="auto" className="artifact-link-choices" role="dialog"
     aria-label={t("选择要打开的文件")} onToggle={e => { if (e.newState === "closed") close(); }}>
     <strong>{t("选择要打开的文件")}</strong>
-    {candidates.map(item => <button key={artifactKey(item)} type="button" title={item.path}
+    {candidates.map(item => <button key={artifactKey(item)} type="button" data-tooltip={item.path}
       onClick={() => { close(); select(item); }}>
       <span><b>{artifactFileName(item)}</b><small>{role[item.role]}</small></span>
       <span className="artifact-choice-dir">{hints.get(artifactKey(item)) || item.path}</span>

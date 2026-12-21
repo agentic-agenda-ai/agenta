@@ -24,7 +24,7 @@ export function DraftMemoryHint({ memoryContext }: { memoryContext?: MemoryConte
     .map((item) => `[${t(memoryScopeLabels[item.scope])}] ${item.headline}`)
     .join("\n");
   return (
-    <span className="draft-memory-hint" data-draft-memory-count={memoryContext.count} title={title}>
+    <span className="draft-memory-hint" data-draft-memory-count={memoryContext.count} data-tooltip={title} data-tooltip-overflow="">
       <BookOpenIcon className="size-3 shrink-0" aria-hidden="true" />
       <span>
         {scopeSummary

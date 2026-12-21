@@ -167,11 +167,11 @@ function SpaceAgendaItems({ spaces, spaceListStatus, now, upcoming, onReloadSpac
                     return (
                       <button key={todo.id} type="button" className="todo-row"
                         onClick={() => onOpenTodo(space.id, project?.id ?? space.defaultProjectId, todo.id)}>
-                        <span className="todo-title" title={todo.title}>{todo.title}</span>
+                        <span className="todo-title" data-tooltip={todo.title} data-tooltip-overflow="">{todo.title}</span>
                         <span className="todo-meta">
                           {todo.status !== "done" ? <span className="chip dim">{t(stages[todo.status])}</span> : null}
                           {timestamp && at !== undefined ? (
-                            <time dateTime={timestamp} title={dateTime(timestamp)}>
+                            <time dateTime={timestamp} data-tooltip={dateTime(timestamp)}>
                               {at < now.getTime() || upcoming ? dateTime(timestamp) : clockTime(timestamp)}
                             </time>
                           ) : null}

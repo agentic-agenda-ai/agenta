@@ -1,4 +1,50 @@
 import { useEffect, useRef } from "react";
+import { tooltipTiming } from "../lib/tooltipTiming";
+
+function overflows(el: HTMLElement) {
+  return el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1;
+}
+
+function anchorAt(target: EventTarget | null): HTMLElement | null {
+  // A short label nested in an action should not swallow the action's hint.
+  if (!(target instanceof Element)) return null;
+  const disabled = target.closest<HTMLElement>(":disabled[data-tooltip]");
+  let el = disabled ?? target.closest<HTMLElement>("[data-tooltip]");
+  while (el) {
+    if (el.matches('[aria-expanded="true"]')) return null;
+    if (el.dataset.tooltip?.trim() && (!el.hasAttribute("data-tooltip-overflow") ||
+      overflows(el) || Array.from(el.querySelectorAll<HTMLElement>("[data-tooltip-text]")).some(overflows))) {
+      return el;
+    }
+    el = el.parentElement?.closest<HTMLElement>("[data-tooltip]") ?? null;
+  }
+  return null;
+}
+
+function position(bubble: HTMLElement, anchor: HTMLElement) {
+  const r = anchor.getBoundingClientRect();
+  const w = bubble.offsetWidth;
+  const h = bubble.offsetHeight;
+  const margin = 8;
+  const gap = 6;
+  const clamp = (x: number, max: number) => Math.max(margin, Math.min(x, max - margin));
+  let x = r.left + (r.width - w) / 2;
+  let y = r.top + (r.height - h) / 2;
+  const side = anchor.dataset.tooltipSide;
+  if (side === "left" || side === "right") {
+    const left = r.left - w - gap;
+    const right = r.right + gap;
+    const fitsRight = right + w <= innerWidth - margin;
+    x = (side === "left" ? left >= margin : !fitsRight) ? left : right;
+  } else {
+    const above = r.top - h - gap;
+    const below = r.bottom + gap;
+    const fitsBelow = below + h <= innerHeight - margin;
+    y = (side === "top" ? above >= margin : !fitsBelow) ? above : below;
+  }
+  bubble.style.left = clamp(x, innerWidth - w) + "px";
+  bubble.style.top = clamp(y, innerHeight - h) + "px";
+}
 
 export function ActionTooltips() {
   const bubbleRef = useRef<HTMLDivElement>(null);
@@ -9,101 +55,158 @@ export function ActionTooltips() {
     const bubble = bubbleRef.current!;
     const label = labelRef.current!;
     const detail = detailRef.current!;
-    let anchor: HTMLButtonElement | null = null;
+    const timing = tooltipTiming();
+    let anchor: HTMLElement | null = null;
+    let activePointerTarget: HTMLElement | null = null;
+    let host: Element | null = null;
     let showTimer: number | undefined;
     let hideTimer: number | undefined;
-    const observer = new MutationObserver(() => {
-      if (anchor && !anchor.isConnected) hide();
-    });
+    let stopProbe: (() => void) | undefined;
 
-    function hide() {
+    function hide(resetWarm = false) {
       window.clearTimeout(showTimer);
       window.clearTimeout(hideTimer);
+      stopProbe?.();
       observer.disconnect();
-      anchor = null;
+      resize.disconnect();
+      timing.close(performance.now(), resetWarm);
+      anchor = activePointerTarget = host = null;
       if (bubble.matches(":popover-open")) bubble.hidePopover();
     }
 
-    function show(button: HTMLButtonElement, delay: number) {
-      window.clearTimeout(hideTimer);
-      if (anchor === button && (delay || bubble.matches(":popover-open"))) return;
-      hide();
-      anchor = button;
+    function paint(el: HTMLElement, instant: boolean) {
+      const nextHost = el.closest("[popover], dialog");
+      if (host !== nextHost && bubble.matches(":popover-open")) bubble.hidePopover();
+      host = nextHost;
+      bubble.style.visibility = "hidden";
+      bubble.toggleAttribute("data-instant", instant);
+      label.textContent = el.dataset.tooltip!;
+      detail.textContent = el.dataset.tooltipDetail ?? "";
+      detail.hidden = !detail.textContent;
+      if (!bubble.matches(":popover-open")) bubble.showPopover();
+      position(bubble, el);
+      bubble.style.visibility = "";
+      timing.reveal();
+    }
 
+    // Watch just this control and its immediate parent. ResizeObserver also
+    // reports when a whole dialog or row containing the anchor disappears.
+    const resize = new ResizeObserver(() => {
+      if (anchor && (!anchor.isConnected || !anchor.getClientRects().length)) hide();
+    });
+    const observer = new MutationObserver(() => {
+      if (!anchor) return;
+      if (!anchor.isConnected || anchorAt(anchor) !== anchor) hide();
+      else if (bubble.matches(":popover-open")) paint(anchor, true);
+    });
+
+    function show(el: HTMLElement, keyboard = false) {
+      window.clearTimeout(hideTimer);
+      if (anchor === el && (!keyboard || bubble.matches(":popover-open"))) return;
+      window.clearTimeout(showTimer);
+      observer.disconnect();
+      resize.disconnect();
+      anchor = el;
+      const { delay, instant } = timing.enter(performance.now(), keyboard);
       function reveal() {
-        if (!button.isConnected || !button.dataset.tooltip || (delay && !button.matches(":hover"))) {
+        if (anchor !== el) return;
+        if (!el.isConnected || !el.getClientRects().length || anchorAt(el) !== el ||
+          (!keyboard && activePointerTarget !== el)) {
           hide();
           return;
         }
-        label.textContent = button.dataset.tooltip;
-        detail.textContent = button.dataset.tooltipDetail ?? "";
-        detail.hidden = !detail.textContent;
-        bubble.showPopover();
-
-        const target = button.getBoundingClientRect();
-        const { width, height } = bubble.getBoundingClientRect();
-        const margin = 8;
-        const left = Math.max(margin, Math.min(target.left + (target.width - width) / 2, innerWidth - width - margin));
-        const below = target.bottom + 6;
-        const top = below + height <= innerHeight - margin ? below : target.top - height - 6;
-        bubble.style.left = left + "px";
-        bubble.style.top = Math.max(margin, top) + "px";
-        observer.observe(document.body, { childList: true, subtree: true });
+        paint(el, instant);
+        resize.observe(el);
+        observer.observe(el, { attributeFilter: ["aria-expanded", "data-tooltip", "data-tooltip-detail", "data-tooltip-side"] });
+        if (el.parentElement) observer.observe(el.parentElement, { childList: true });
       }
-
       if (delay) showTimer = window.setTimeout(reveal, delay);
       else reveal();
     }
 
-    function buttonAt(target: EventTarget | null) {
-      return target instanceof Element
-        ? target.closest<HTMLButtonElement>('button[data-tooltip]:not([aria-expanded="true"], :disabled)')
-        : null;
-    }
-
-    function withinAnchorOrTooltip(target: EventTarget | null) {
-      return target instanceof Node && (anchor?.contains(target) || bubble.contains(target));
-    }
-
-    function pointerIn(event: PointerEvent) {
-      if (event.pointerType === "touch") return;
-      if (event.target instanceof Node && bubble.contains(event.target)) {
-        window.clearTimeout(hideTimer);
-        return;
+    function pointAt(el: HTMLElement | null) {
+      activePointerTarget = el;
+      if (el) show(el);
+      else if (anchor) {
+        const grace = timing.leave();
+        if (!grace) hide();
+        else {
+          window.clearTimeout(hideTimer);
+          hideTimer = window.setTimeout(() => hide(), grace);
+        }
       }
-      const button = buttonAt(event.target);
-      if (button) show(button, 200);
     }
 
-    function pointerOut(event: PointerEvent) {
-      if (!withinAnchorOrTooltip(event.target) || withinAnchorOrTooltip(event.relatedTarget)) return;
-      if (bubble.matches(":popover-open")) hideTimer = window.setTimeout(hide, 110);
-      else hide();
+    // Some platforms retarget events on disabled controls to their parent.
+    // Hit-test only in that container, at most once per animation frame.
+    function probe(container: HTMLElement, event: PointerEvent) {
+      let frame = 0;
+      let latest = event;
+      function hitTest() {
+        frame = 0;
+        const hit = document.elementsFromPoint(latest.clientX, latest.clientY)[0];
+        const disabled = hit?.closest<HTMLElement>(":disabled[data-tooltip]");
+        if (disabled && container.contains(disabled)) pointAt(anchorAt(disabled));
+        else if (activePointerTarget?.matches(":disabled")) pointAt(null);
+      }
+      function move(e: PointerEvent) {
+        if (e.pointerType === "touch") return;
+        latest = e;
+        if (!frame) frame = requestAnimationFrame(hitTest);
+      }
+      function leave() {
+        stopProbe?.();
+        if (activePointerTarget?.matches(":disabled")) pointAt(null);
+      }
+      stopProbe = () => {
+        cancelAnimationFrame(frame);
+        container.removeEventListener("pointermove", move);
+        container.removeEventListener("pointerleave", leave);
+        stopProbe = undefined;
+      };
+      container.addEventListener("pointermove", move);
+      container.addEventListener("pointerleave", leave);
+      move(event);
     }
 
     const controller = new AbortController();
     const options = { capture: true, signal: controller.signal };
-    document.addEventListener("pointerover", pointerIn, options);
-    document.addEventListener("pointerout", pointerOut, options);
-    document.addEventListener("pointerdown", hide, options);
+    const dismiss = () => hide(true);
+    document.addEventListener("pointerover", (event) => {
+      if (event.pointerType === "touch") return;
+      stopProbe?.();
+      const el = anchorAt(event.target);
+      if (el) pointAt(el);
+      else if (event.target instanceof HTMLElement && event.target !== document.body &&
+        event.target.querySelector(":disabled[data-tooltip]")) probe(event.target, event);
+    }, options);
+    document.addEventListener("pointerout", (event) => {
+      if (activePointerTarget && anchorAt(event.relatedTarget) !== activePointerTarget) pointAt(null);
+    }, options);
+    document.addEventListener("pointerdown", dismiss, options);
     document.addEventListener("focusin", (event) => {
-      const button = buttonAt(event.target);
-      if (button?.matches(":focus-visible")) show(button, 0);
+      const el = anchorAt(event.target);
+      if (el?.matches(":focus-visible")) show(el, true);
     }, options);
     document.addEventListener("focusout", (event) => {
       if (event.target === anchor) hide();
     }, options);
     document.addEventListener("keydown", (event) => {
-      if (event.key === "Escape" || event.key === "Enter" || event.key === " ") hide();
+      if (event.key === "Escape" || event.key === "Enter" || event.key === " ") dismiss();
     }, options);
     document.addEventListener("scroll", (event) => {
-      if (bubble.matches(":popover-open") && anchor && event.target instanceof Node && event.target.contains(anchor)) hide();
+      if (anchor && (!anchor.isConnected || (event.target instanceof Node && event.target.contains(anchor)))) dismiss();
     }, options);
-    window.addEventListener("resize", hide, { signal: controller.signal });
-    window.addEventListener("blur", hide, { signal: controller.signal });
+    document.addEventListener("toggle", (event) => {
+      const el = event.target;
+      if (el instanceof Element && el !== bubble && el.matches("[popover], dialog") &&
+        (el.matches(":popover-open, dialog[open]") || el.contains(anchor))) dismiss();
+    }, options);
+    window.addEventListener("resize", dismiss, { signal: controller.signal });
+    window.addEventListener("blur", dismiss, { signal: controller.signal });
     return () => {
       controller.abort();
-      hide();
+      dismiss();
     };
   }, []);
 

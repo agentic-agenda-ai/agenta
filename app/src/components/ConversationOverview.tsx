@@ -35,7 +35,7 @@ export function ConversationOverview({ session, onOpenChanges, actions }: {
     const key = artifactKey(artifact);
     return (
       <li key={key} className="conversation-nav-artifact-row">
-        <button type="button" title={artifact.path} disabled={artifact.exists === false} aria-current={key === activeArtifact ? "true" : undefined}
+        <button type="button" data-tooltip={artifact.path} disabled={artifact.exists === false} aria-current={key === activeArtifact ? "true" : undefined}
           onClick={() => {
             openArtifact(artifact);
             panel.current?.hidePopover();

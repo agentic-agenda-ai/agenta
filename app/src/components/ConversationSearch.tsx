@@ -171,7 +171,7 @@ export function ConversationSearch({ sessions, close, open }: {
               onCompositionEnd={() => setComposing(false)}
               onBlur={() => setComposing(false)} />
             {query ? <button type="button" className="conversation-search-clear" aria-label={t("清除搜索")}
-              title={t("清除搜索")} onClick={clearQuery}><XIcon aria-hidden="true" size={14} /></button> : null}
+              data-tooltip={t("清除搜索")} onClick={clearQuery}><XIcon aria-hidden="true" size={14} /></button> : null}
           </div>
           <div ref={list} className="conversation-search-results" id={listId} role="listbox" aria-labelledby={labelId} hidden={!results.length}>
             {groups.filter((group) => group.results.length).map(({ label, results }) => (
@@ -188,7 +188,7 @@ export function ConversationSearch({ sessions, close, open }: {
                     onMouseDown={(event) => event.preventDefault()} onClick={() => pick(result)}>
                     <div className="conversation-search-result-heading">
                       <strong dir="auto"><HighlightedMatch text={sessionTitle(session)} phrase={phrase} /></strong>
-                      {context ? <span dir="auto" title={context}>{context}</span> : null}
+                      {context ? <span dir="auto" data-tooltip={context}>{context}</span> : null}
                     </div>
                     {excerpt ? <span className="conversation-search-result-excerpt" dir="auto">
                       <HighlightedMatch text={excerpt} phrase={phrase} />

@@ -366,10 +366,10 @@ export function WorkLogToolRow({
   const heading = (
     <>
       <span className="transcript-milestone-icon">{workToolIcon(iconName, entry.status, tone)}</span>
-      <span className={cn("transcript-milestone-label", entry.status === "running" && "live-tool-shine")} title={label}>
+      <span className={cn("transcript-milestone-label", entry.status === "running" && "live-tool-shine")} data-tooltip={label}>
         {label}
       </span>
-      {compactSubject ? <span className="transcript-milestone-subject" title={compactSubject}>{compactSubject}</span> : null}
+      {compactSubject ? <span className="transcript-milestone-subject" data-tooltip={compactSubject} data-tooltip-overflow="">{compactSubject}</span> : null}
       <WorkLogToolOutcome entry={entry} liveStrip={liveStrip} showAction={false} />
     </>
   );

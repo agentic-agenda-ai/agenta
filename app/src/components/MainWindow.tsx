@@ -214,7 +214,7 @@ function renderConversationStatus(status: ConversationRowStatus | undefined) {
         <span
           className="todo-item-next need-line"
           data-step={status.kind}
-          title={[t(status.label), status.hint].filter(Boolean).join(" · ")}
+          data-tooltip={[t(status.label), status.hint].filter(Boolean).join(" · ")}
         >
           <span className="todo-item-status-text">
             <span className="todo-item-label">{t(status.label)}</span>
@@ -227,7 +227,7 @@ function renderConversationStatus(status: ConversationRowStatus | undefined) {
           className="todo-item-next todo-running-line"
           data-step="running"
           data-due={status.disconnected ? "true" : undefined}
-          title={t(status.label)}
+          data-tooltip={t(status.label)}
         >
           {status.disconnected
             ? <CircleAlert size={13} aria-hidden="true" />
@@ -244,7 +244,7 @@ function renderConversationStatus(status: ConversationRowStatus | undefined) {
           className="todo-item-next todo-followup-line"
           data-step="followup"
           data-due={status.due ? "true" : undefined}
-          title={[text, status.prompt].filter(Boolean).join(" · ")}
+          data-tooltip={[text, status.prompt].filter(Boolean).join(" · ")}
         >
           <Clock3 className="followup-clock" size={14} aria-hidden="true" />
           <span className="todo-item-status-text">
@@ -258,7 +258,7 @@ function renderConversationStatus(status: ConversationRowStatus | undefined) {
       return <TodoTurnResult outcome={status.kind} />;
     case "unread":
       return (
-        <span className="todo-item-next todo-unread-line" data-step="unread" title={t(status.label)}>
+        <span className="todo-item-next todo-unread-line" data-step="unread" data-tooltip={t(status.label)}>
           <span className="todo-item-status-text">
             <span className="todo-item-label">{t(status.label)}</span>
           </span>
@@ -368,21 +368,21 @@ function ConversationList({
           onClick={() => onSelect(session, linkSeq)}
         >
           <span className="todo-item-heading">
-            <span className="todo-title" title={title}>{title}</span>
+            <span className="todo-title" data-tooltip={title} data-tooltip-overflow="">{title}</span>
             {renderConversationStatus(status)}
           </span>
           <span className="todo-item-subline">
             <span className="todo-meta">
-              {workspace ? <span className="todo-item-owner" title={workspace}>{workspace}</span> : null}
+              {workspace ? <span className="todo-item-owner" data-tooltip={workspace} data-tooltip-overflow="">{workspace}</span> : null}
               {session.todoId ? <span className="todo-item-team">{workspace ? "· Todo" : "Todo"}</span> : null}
               <span className="todo-meta-end">
                 {draftSessionIds?.has(session.id) ? (
-                  <span className="todo-draft-badge" title={t("有未发送的草稿")} aria-label={t("有未发送的草稿")}>
+                  <span className="todo-draft-badge" data-tooltip={t("有未发送的草稿")} aria-label={t("有未发送的草稿")}>
                     <Pencil size={12} strokeWidth={1.9} aria-hidden="true" />
                   </span>
                 ) : null}
                 {displayTime ? (
-                  <time className="todo-item-due" dateTime={displayTime} title={dateTime(displayTime)}>
+                  <time className="todo-item-due" dateTime={displayTime} data-tooltip={dateTime(displayTime)}>
                     {relativeTime(displayTime)}
                   </time>
                 ) : null}
@@ -481,7 +481,7 @@ function ConversationList({
               <button type="button" className={`todo-row todo-item${selected ? " selected" : ""}`}
                 key={`${session.id}:${seq}`} data-conversation-nav aria-current={selected || undefined} onClick={() => onSelect(session, seq)}>
                 <span className="todo-item-heading">
-                  <span className="todo-title" title={title}>{title}</span>
+                  <span className="todo-title" data-tooltip={title} data-tooltip-overflow="">{title}</span>
                 </span>
                 <span className="conversation-search-excerpt">{excerpt}</span>
               </button>
@@ -1825,7 +1825,7 @@ export function MainWindow() {
                   <div className="list-identity">
                     <div className="list-title-line">
                       {recentConversationView || archivedConversationView ? (
-                        <h2 className="conversation-list-mode-heading" title={listTitle} aria-label={listTitle}>
+                        <h2 className="conversation-list-mode-heading" data-tooltip={listTitle} data-tooltip-overflow="" aria-label={listTitle}>
                           <ChoiceSelect className="conversation-list-mode" aria-label={t("对话列表")}
                             value={archivedConversationView ? "archived" : "standalone"}
                             options={[
@@ -1834,7 +1834,7 @@ export function MainWindow() {
                             ]}
                             onChange={(mode) => openStandaloneSessions(undefined, mode)} />
                         </h2>
-                      ) : <h2 title={listTitle}>{listTitle}</h2>}
+                      ) : <h2 data-tooltip={listTitle} data-tooltip-overflow="">{listTitle}</h2>}
                       <span className="list-count">{t("{0} 项", listCount)}</span>
                     </div>
                     {projectScope ? (
@@ -1847,7 +1847,7 @@ export function MainWindow() {
                         </button>
                         {projectWorkspace ? (
                           <button type="button" className="list-context-link project-directory-link"
-                            aria-label={t("管理执行目录 {0}", projectWorkspace.path)} title={projectWorkspace.path}
+                            aria-label={t("管理执行目录 {0}", projectWorkspace.path)} data-tooltip={projectWorkspace.path}
                             onClick={() => openSettings("workspaces", projectWorkspace.id)}>{projectWorkspace.path}</button>
                         ) : <span className="project-directory-label">
                           {t(projectScope.workspaceId ? "当前工作区不可用" : "未关联执行目录")}
@@ -2067,7 +2067,7 @@ export function MainWindow() {
               <button type="button" className="navigation-back" ref={narrowBack} onClick={backToList}>
                 <ChevronLeft size={15} aria-hidden="true" />{t("返回列表")}
               </button>
-              <span title={listTitle}>{listTitle}</span>
+              <span data-tooltip={listTitle} data-tooltip-overflow="">{listTitle}</span>
             </div> : null}
             {detailTodo ? (
               <TodoDetail

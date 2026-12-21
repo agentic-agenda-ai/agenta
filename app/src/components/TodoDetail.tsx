@@ -1413,7 +1413,7 @@ export function TodoDetail({
           {session?.nativeSessionId && !isAssignmentClosed(session.assignment) &&
             (session.status === "interrupted" || session.status === "failed") ? (
             <button type="button" className="primary-button" disabled={!online || detailBusy || !!startBlock}
-              title={startBlock} onClick={() => void resumeInterruptedSession(session)}>
+              data-tooltip={startBlock} onClick={() => void resumeInterruptedSession(session)}>
               <Play size={13} aria-hidden="true" />{t(hasUndeliveredAnswers ? "带未送达答复继续"
                 : phase === "restored" ? "继续执行上轮" : "恢复原会话")}
             </button>
@@ -1609,7 +1609,7 @@ export function TodoDetail({
           <div className="detail-header todo-detail-header">
         <div className="todo-heading-row">
           <div className="todo-heading-lead">
-          <h1 ref={headingRef} className="todo-heading" title={fullTitle}>{title}</h1>
+          <h1 ref={headingRef} className="todo-heading" data-tooltip={fullTitle} data-tooltip-overflow={title === fullTitle ? "" : undefined}>{title}</h1>
         <div className="detail-meta todo-detail-meta">
           {/* "需要我 + 待验收" or "进行中 + 执行中" say the same thing twice; the step chip is the more specific one. */}
           {hideDetailStage ? null : (
@@ -1619,7 +1619,7 @@ export function TodoDetail({
           )}
           {visibleHeaderOutcome ? <TodoTurnResult outcome={visibleHeaderOutcome} chip /> : visibleHeaderStepChip && nextStep && stepInfo ? (
             <span className={`todo-detail-step${nextStep.kind === "running" ? " chip-running" : nextStep.kind === "followup" ? " chip-followup" : ""}`}
-              data-step={nextStep.kind} data-due={stepInfo.due} title={nextStep.kind === "followup"
+              data-step={nextStep.kind} data-due={stepInfo.due} data-tooltip={nextStep.kind === "followup"
                 ? [stepInfo.label, stepInfo.hint].filter(Boolean).join(" · ") : visibleApproval?.pendingApproval?.title ?? stepInfo.hint}>
               <TodoStepIcon step={nextStep} />
               {nextStep.kind === "followup"
@@ -1632,13 +1632,13 @@ export function TodoDetail({
           ) : null}
           {ownerName ? (
             <span className="todo-detail-fact todo-detail-owner"
-              title={executor || reviewer ? ownerName : t("默认 · {0}", ownerName)}>
+              data-tooltip={executor || reviewer ? ownerName : t("默认 · {0}", ownerName)}>
               <span aria-hidden="true"><Avatar name={ownerName} color={owner?.color} /></span>
               <span>{ownerName}</span>
             </span>
           ) : null}
           {group ? (
-            <span className="todo-detail-fact todo-detail-group" title={group.name}>
+            <span className="todo-detail-fact todo-detail-group" data-tooltip={group.name} data-tooltip-overflow="">
               <span>{group.emoji} {group.name}</span>
             </span>
           ) : null}
@@ -1690,7 +1690,7 @@ export function TodoDetail({
                   </button>
                 ) : continueFromOverview || showStageLink ? (
                   <button type="button" className={closed || tab === "overview" ? "primary-button" : "ghost-button todo-stage-link"}
-                    title={approvalTarget?.pendingApproval ? `${targetRequester} · ${approvalTarget.pendingApproval.title}` : stepInfo?.hint}
+                    data-tooltip={approvalTarget?.pendingApproval ? `${targetRequester} · ${approvalTarget.pendingApproval.title}` : stepInfo?.hint}
                     onClick={continueFromOverview ? () => showCurrentConversation(activeSession.id, true)
                       : approvalTarget ? () => showCurrentConversation(approvalTarget.id) : openNextStep}>
                     <StageLinkIcon size={15} aria-hidden="true" />{t(stageLinkLabel)}
@@ -1860,7 +1860,7 @@ export function TodoDetail({
                     </span>
                   </button>
                   <span className="todo-history-divider" aria-hidden="true" />
-                  <span className="todo-history-title" title={displayedSession.title || t("未命名会话")}>
+                  <span className="todo-history-title" data-tooltip={displayedSession.title || t("未命名会话")} data-tooltip-overflow="">
                     {displayedSession.title || t("未命名会话")}
                   </span>
                   <span className="todo-history-badge" data-status={displayedSession.status}>
@@ -1991,12 +1991,12 @@ export function TodoDetail({
                   {prerequisites.map(({ id, task }) => task ? (
                     <button type="button" key={id} disabled={!onOpenTodo}
                       className={nextStep?.kind === "prerequisite" && id === nextStep.id && onOpenTodo ? "primary-button" : "ghost-button"}
-                      onClick={() => onOpenTodo?.(task)} title={task.title}>
+                      onClick={() => onOpenTodo?.(task)} data-tooltip={task.title} data-tooltip-overflow="">
                       <TodoStageIcon status={task.status} />
                       <span>{summarizeTodoTitle(task.title)} · {t(todoStatusLabel[task.status])}</span>
                     </button>
                   ) : !closed && blocker?.id === id ? null : (
-                    <span className="chip orange" key={id} title={id}>{t("前置 Todo 不可用")}</span>
+                    <span className="chip orange" key={id} data-tooltip={id}>{t("前置 Todo 不可用")}</span>
                   ))}
                 </div>
               </section>
@@ -2277,7 +2277,7 @@ export function TodoDetail({
                       <span className="k">{t("基线")}</span>
                       <span>{diff.baseBranch ?? "—"}</span>
                       <span className="k">{t("远端")}</span>
-                      <span title={diff.remote ?? undefined}>
+                      <span data-tooltip={diff.remote ?? undefined}>
                         {diff.remote
                           ? `${diff.github ? "GitHub" : t("其他远端")} · ${diff.ghAvailable ? t("gh 已安装") : t("gh 未安装")}`
                           : t("本地仓库")}
@@ -2290,7 +2290,7 @@ export function TodoDetail({
                         {diff.clean ? "" : t("，有未提交变更")}
                       </span>
                     </div>
-                    <div className="step-sub" title={diff.path} style={{ marginTop: 8 }}>
+                    <div className="step-sub" data-tooltip={diff.path} data-tooltip-overflow="" style={{ marginTop: 8 }}>
                       {diff.path}
                     </div>
                   </div>
@@ -2325,7 +2325,7 @@ export function TodoDetail({
                       onClick={() => setDiffNonce((value) => value + 1)}>{t("刷新")}</button>
                     {!readOnly && isManagedWorktree ? (
                       <button type="button" className="ghost-button" disabled={diff.hasChanges || !canChangeWorktree}
-                        title={diff.hasChanges ? t("先合并或清空改动，避免丢失工作") : t("删除 worktree 和已合并的 agenta 分支")}
+                        data-tooltip={diff.hasChanges ? t("先合并或清空改动，避免丢失工作") : t("删除 worktree 和已合并的 agenta 分支")}
                         aria-describedby={changesBusy || !online ? "todo-worktree-hint" : undefined}
                         onClick={() => void cleanup()}>{t(cleaning ? "清理中…" : "清理 worktree")}</button>
                     ) : null}
@@ -2896,7 +2896,7 @@ export function EditTodoModal({
                   type="button"
                   className="ghost-button todo-date-clear"
                   aria-label={t("清空")}
-                  title={t("清空")}
+                  data-tooltip={t("清空")}
                   onClick={() => setPlannedStart("")}
                 >
                   <X size={14} aria-hidden="true" />
@@ -2919,7 +2919,7 @@ export function EditTodoModal({
                   type="button"
                   className="ghost-button todo-date-clear"
                   aria-label={t("清空")}
-                  title={t("清空")}
+                  data-tooltip={t("清空")}
                   onClick={() => setDueAt("")}
                 >
                   <X size={14} aria-hidden="true" />

@@ -166,7 +166,7 @@ export function MemoryComposer({
               type="submit"
               className="primary-button"
               disabled={!canSubmit}
-              title={offline ? t("连接恢复后可用") : undefined}
+              data-tooltip={offline ? t("连接恢复后可用") : undefined}
             >
               {t(busy ? "处理中…" : "记下")}
             </button>
@@ -407,7 +407,7 @@ export function MemoryCard({
                   type="button"
                   className="memory-action-button"
                   disabled={busy || offline}
-                  title={offline ? t("连接恢复后可用") : undefined}
+                  data-tooltip={offline ? t("连接恢复后可用") : undefined}
                   onClick={startEdit}
                 >
                   {t("编辑")}
@@ -418,7 +418,7 @@ export function MemoryCard({
                   type="button"
                   className="memory-action-button danger"
                   disabled={busy || offline}
-                  title={offline ? t("连接恢复后可用") : undefined}
+                  data-tooltip={offline ? t("连接恢复后可用") : undefined}
                   onClick={() => void onDelete(memory)}
                 >
                   {t("删除")}

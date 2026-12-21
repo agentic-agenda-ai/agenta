@@ -4,7 +4,6 @@ import { cn } from "../../lib/cn";
 import { t } from "../../lib/i18n";
 import type { SessionCheckoutMode, WorkspaceBranchesResult } from "../../protocol";
 import { Menu, MenuPopup, MenuTrigger } from "../t3-ui/menu";
-import { Tooltip, TooltipPopup, TooltipTrigger } from "../t3-ui/tooltip";
 
 export type DraftCheckoutChoice = {
   mode: SessionCheckoutMode;
@@ -97,13 +96,15 @@ export function ComposerCheckoutMenu({
   const trigger = (
     <MenuTrigger
       disabled={disabled}
+      data-tooltip={tooltipText}
+      data-tooltip-side="top"
       render={
         <button
           type="button"
           data-composer-checkout-trigger=""
           data-checkout-mode={value.mode}
           aria-label={triggerLabel}
-          className="composer-footer-pill inline-flex h-6 items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground data-popup-open:bg-accent data-popup-open:text-foreground disabled:pointer-events-none disabled:opacity-50"
+          className="composer-footer-pill inline-flex h-6 items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground transition-colors enabled:hover:bg-accent enabled:hover:text-foreground data-popup-open:bg-accent data-popup-open:text-foreground disabled:opacity-50"
         />
       }
     >
@@ -127,10 +128,7 @@ export function ComposerCheckoutMenu({
         if (!disabled) setOpen(next);
       }}
     >
-      <Tooltip>
-        <TooltipTrigger render={trigger} />
-        <TooltipPopup side="top">{tooltipText}</TooltipPopup>
-      </Tooltip>
+      {trigger}
       <MenuPopup
         side="top"
         align="start"

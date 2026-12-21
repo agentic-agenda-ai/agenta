@@ -797,7 +797,7 @@ function installFixture() {
   };
 }
 
-async function run() {
+async function run(check) {
   app.dock?.hide();
   const { build } = await import("vite");
   const outDir = join(profile, "renderer");
@@ -845,6 +845,11 @@ async function run() {
     }, selector, label);
     const shows = (selector, label) => until((selector, label) =>
       document.querySelector(selector)?.innerText.includes(label), selector, label);
+    if (check) {
+      await check({ page, click, until, shows, window });
+      assert.deepEqual(errors, []);
+      return;
+    }
     const buttonIcon = (selector, label) => page((selector, label) => {
       const button = [...document.querySelectorAll(selector)]
         .find((entry) => entry.textContent.includes(label));
@@ -923,7 +928,7 @@ async function run() {
         const style = getComputedStyle(h);
         const mid = (item) => item.getBoundingClientRect().top + item.getBoundingClientRect().height / 2;
         return {
-          tooltip: h.title, clipped: h.clientWidth > 0 && h.scrollWidth > h.clientWidth,
+          tooltip: h.dataset.tooltip, clipped: h.clientWidth > 0 && h.scrollWidth > h.clientWidth,
           ellipsis: style.textOverflow, singleLine: h.clientHeight <= Math.ceil(parseFloat(style.lineHeight)),
           aligned: Math.abs(mid(h) - mid(meta)) < 1, wrap: getComputedStyle(meta).flexWrap,
         };
@@ -960,12 +965,12 @@ async function run() {
 
     const reviewMarkdown = `${action} .todo-review-markdown`;
     await click(`${reviewMarkdown} .conversation-file-link`, "同名交付");
-    await until(() => Boolean(document.querySelector('.artifact-link-choices button[title="pa4/business-main.md"]')));
-    assert.equal(await page(() => document.querySelector('.artifact-link-choices button[title="pa4/business-main.md"]')?.title),
+    await until(() => Boolean(document.querySelector('.artifact-link-choices button[data-tooltip="pa4/business-main.md"]')));
+    assert.equal(await page(() => document.querySelector('.artifact-link-choices button[data-tooltip="pa4/business-main.md"]')?.dataset.tooltip),
       "pa4/business-main.md");
-    assert.equal(await page(() => document.querySelector('.artifact-link-choices button[title="pa4/business-main.md"]')
+    assert.equal(await page(() => document.querySelector('.artifact-link-choices button[data-tooltip="pa4/business-main.md"]')
       ?.textContent.includes("pa4")), true);
-    await click('.artifact-link-choices button[title="pa4/business-main.md"]');
+    await click('.artifact-link-choices button[data-tooltip="pa4/business-main.md"]');
     await shows('[role="dialog"] .conversation-artifact-preview', "Business report pa4/business-main.md");
     assert.equal(await page(() => window.todoDetailFixture.calls.some((call) =>
       call.method === "session.artifactPreview" && call.params?.sessionId === "origin" &&
@@ -1099,7 +1104,7 @@ async function run() {
       });
     }, liveReviewTodo.id);
     await shows('.draft-memory-hint[data-draft-memory-count="3"]', "首轮将自动带入 3 条记忆");
-    assert.match(await page(() => document.querySelector(".draft-memory-hint").title), /甲.*\n.*乙.*\n.*仅生成草稿/);
+    assert.match(await page(() => document.querySelector(".draft-memory-hint").dataset.tooltip), /甲.*\n.*乙.*\n.*仅生成草稿/);
     await click('.conversation-reader-tab[data-session-id="live-submit-session"] .conversation-tab-close');
     await until(() => !document.querySelector('.conversation-reader-tab[data-session-id="live-submit-session"]'));
     const liveClosedKey = "agenta:closed-session-tabs:v1:live-review-e2e";
@@ -1626,7 +1631,7 @@ async function run() {
     await click(".side-item", "需要我");
     await shows(".list-pane [data-todo-id='question']", "Question for owner");
     await shows("[data-todo-id='question'] .need-line", "待回答");
-    await until(() => (document.querySelector("[data-todo-id='question'] .need-line")?.getAttribute("title") ?? "").includes("Should this be shipped?"));
+    await until(() => (document.querySelector("[data-todo-id='question'] .need-line")?.getAttribute("data-tooltip") ?? "").includes("Should this be shipped?"));
     await click(".todo-row", "Question for owner");
     await shows("#todo-action-waiting-question[open]", "回答并继续");
     assert.equal(await page(() => !!document.querySelector(".todo-heading-actions .primary-button")), false);
@@ -1692,7 +1697,7 @@ async function run() {
       { sessionId: "lead-session", assignmentId: "shared-review", message: "再核对所有样本" });
     await click(".team-quote");
     await shows(".conversation-context-strip", "核对回归测试结果");
-    assert.match(await page(() => document.querySelector(".conversation-context-source").title), /三个样本/);
+    assert.match(await page(() => document.querySelector(".conversation-context-source").dataset.tooltip), /三个样本/);
     await until(() => !document.querySelector(".team-dialog") &&
       document.querySelector(".conversation-reader-tab[data-active]")?.textContent.includes("Lead coordination"));
     assert.equal(await page(() => window.todoDetailFixture.calls.some(({ method }) =>
@@ -2037,7 +2042,7 @@ async function run() {
         rowHeight: rowRect?.height ?? 0,
         badgeBg: badge ? getComputedStyle(badge).backgroundColor : null,
         badgeIconOnly: badge?.textContent.trim() === "",
-        badgeTitle: badge?.getAttribute("title") ?? null,
+        badgeTitle: badge?.getAttribute("data-tooltip") ?? null,
         badgeBeforeTime: Boolean(badgeRect && timeRect) && badgeRect.right <= timeRect.left,
         hasWorkspaceRow: Boolean(workspaceRow),
         workspaceDescription: workspaceRow?.getAttribute("aria-description") ?? "",
@@ -3103,7 +3108,7 @@ async function run() {
       }
     });
     await shows('[data-todo-id="updates"] .todo-item-next', "待审批");
-    await until(() => (document.querySelector('[data-todo-id="updates"] .todo-item-next')?.getAttribute("title") ?? "").includes("Check larkReply"));
+    await until(() => (document.querySelector('[data-todo-id="updates"] .todo-item-next')?.getAttribute("data-tooltip") ?? "").includes("Check larkReply"));
     await shows(".conversation-reader-tab[data-active]", "Thread unread");
     // A live request must not take over the current tab. Selecting its row again is explicit.
     await click(".todo-row", "Check unread");
@@ -3643,8 +3648,8 @@ async function run() {
     await click(panel + " .artifact-scope button", "本 Todo 全部");
     await shows(panel + " .artifact-dir", "alpha");
     await shows(panel, "beta");
-    await shows(panel + ' button[title="eta/REPORT.md"] strong', "REPORT.md");
-    await shows(panel + ' button[title="eta/REPORT.md"] small', "交付报告（修正版）");
+    await shows(panel + ' button[data-tooltip="eta/REPORT.md"] strong', "REPORT.md");
+    await shows(panel + ' button[data-tooltip="eta/REPORT.md"] small', "交付报告（修正版）");
     assert.equal(await page(() => document.querySelector(".conversation-artifact-index details").open), false);
     await click(panel + " li:first-child .artifact-pin");
     await until(() => Boolean(document.querySelector('.conversation-artifact-index .artifact-pin[aria-pressed="true"]')));
@@ -3743,10 +3748,15 @@ async function run() {
   }
 }
 
-app.whenReady().then(run).then(() => exit(0), (error) => {
-  console.error(error);
-  exit(1);
-});
+function runTodoFixture(check) {
+  app.whenReady().then(() => run(check)).then(() => exit(0), (error) => {
+    console.error(error);
+    exit(1);
+  });
+}
+
+module.exports = runTodoFixture;
+if (require.main === module) runTodoFixture();
 
 function exit(code) {
   rmSync(profile, { recursive: true, force: true });

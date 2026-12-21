@@ -89,7 +89,7 @@ export function EnvironmentFrame({ children, capture = false, toolbar }: {
           {canSwitch && isRemote && (
             <span className="environment-status" role="status">
               <strong>{t("SSH 远端")}</strong>
-              {remote && <span className="environment-host" title={remote.host}>{remote.host} · {remote.port}</span>}
+              {remote && <span className="environment-host" data-tooltip={remote.host}>{remote.host} · {remote.port}</span>}
               {remoteMessage && <span>{remoteMessage}</span>}
             </span>
           )}
@@ -106,11 +106,11 @@ export function EnvironmentFrame({ children, capture = false, toolbar }: {
               <>
                 {error && !editing && <span className="environment-error" role="alert">{t(error)}</span>}
                 {isRemote && <button className="ghost-button environment-connect-action" disabled={busy}
-                  aria-label={t("返回本机")} title={t("返回本机")} onClick={() => void switchTo(null)}>
+                  aria-label={t("返回本机")} data-tooltip={t("返回本机")} onClick={() => void switchTo(null)}>
                   <ArrowLeftIcon size={13.5} strokeWidth={1.85} aria-hidden="true" /><span>{t("返回本机")}</span>
                 </button>}
                 <button ref={settingsButton} className="ghost-button environment-connect-action" disabled={busy}
-                  aria-label={t("连接设置")} title={t("连接设置")} onClick={() => {
+                  aria-label={t("连接设置")} data-tooltip={t("连接设置")} onClick={() => {
                   setHost(remote?.host ?? "");
                   setPort(String(remote?.port ?? 4719));
                   setError("");

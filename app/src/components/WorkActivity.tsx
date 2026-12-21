@@ -132,7 +132,7 @@ export function WorkActivity({ entries, onSelect, replyLabel, onDismissReply }: 
           data-activity-followup={followupCount}
           data-activity-total={alertTotal}
           aria-label={ariaLabel}
-          title={tooltip}
+          data-tooltip={tooltip}
         >
           {replyLabel && resultsCount > 0 && (
             <span className="work-activity-reply" role="status" aria-atomic="true">
@@ -191,12 +191,12 @@ function WorkActivityRows({ items, kind, onSelect }: {
           <ActivityIndicator kind={kind} sync={kind === "running"} />
         </span>
         <span className="work-activity-row-copy">
-          <span className="work-activity-title" title={item.title}>{item.title}</span>
+          <span className="work-activity-title" data-tooltip={item.title} data-tooltip-overflow="">{item.title}</span>
           {item.context && (
-            <span className="work-activity-context" title={item.context}>{item.context}</span>
+            <span className="work-activity-context" data-tooltip={item.context} data-tooltip-overflow="">{item.context}</span>
           )}
         </span>
-        <time className="work-activity-time" dateTime={item.time} title={absoluteTime}>
+        <time className="work-activity-time" dateTime={item.time} data-tooltip={absoluteTime}>
           {kind === "followup" ? `${dueLabel(item.time)} ${clockTime(item.time)}` : relativeTime(item.time)}
         </time>
       </MenuItem>
