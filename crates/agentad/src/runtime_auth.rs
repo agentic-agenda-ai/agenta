@@ -695,6 +695,8 @@ mod tests {
         r#"#!/bin/sh
 LOG="__LOG__"
 echo "API_KEY:${ANTHROPIC_API_KEY:-}" >> "$LOG"
+echo "AUTH_TOKEN:${ANTHROPIC_AUTH_TOKEN:-}" >> "$LOG"
+echo "OAUTH_TOKEN:${CLAUDE_CODE_OAUTH_TOKEN:-}" >> "$LOG"
 echo "BASE_URL:${ANTHROPIC_BASE_URL:-}" >> "$LOG"
 echo "CONFIG_DIR:${CLAUDE_CONFIG_DIR:-}" >> "$LOG"
 while IFS= read -r req; do
@@ -850,7 +852,9 @@ done
             .await
             .unwrap();
         let mut api_settings = AppSettings::default();
-        api_settings.runtime_env.insert("claude".into(), stale_env());
+        api_settings
+            .runtime_env
+            .insert("claude".into(), stale_env());
         let mut api_cfg = RuntimeSettings::default();
         api_cfg.auth_method = Some("api-key".into());
         api_cfg.anthropic_base_url = Some("https://gateway.example.test".into());
@@ -1240,6 +1244,23 @@ done
 
         state.runtimes.write().await.push(claude_runtime_info());
         let mut settings = AppSettings::default();
+        settings.runtime_env.insert(
+            "claude".into(),
+            BTreeMap::from([
+                (
+                    "ANTHROPIC_AUTH_TOKEN".to_string(),
+                    "stale-auth-token".to_string(),
+                ),
+                (
+                    "CLAUDE_CODE_OAUTH_TOKEN".to_string(),
+                    "stale-oauth-token".to_string(),
+                ),
+                (
+                    "ANTHROPIC_BASE_URL".to_string(),
+                    "https://stale.example.test".to_string(),
+                ),
+            ]),
+        );
         let mut cfg = RuntimeSettings::default();
         cfg.binary_path = Some(bin.to_string_lossy().into_owned());
         cfg.anthropic_base_url = Some("https://old.example.test".into());
@@ -1284,11 +1305,16 @@ done
         );
         let log = tokio::fs::read_to_string(&log_file).await.unwrap();
         assert!(log.lines().any(|line| line == "API_KEY:sk-ant-good-key"));
+        assert!(log.lines().any(|line| line == "AUTH_TOKEN:"));
+        assert!(log.lines().any(|line| line == "OAUTH_TOKEN:"));
         assert!(log
             .lines()
             .any(|line| line == "BASE_URL:https://new.example.test"));
         let expected_dir = format!("CONFIG_DIR:{}", new_dir.display());
         assert!(log.lines().any(|line| line == expected_dir.as_str()));
+        assert!(!log.contains("stale-auth-token"));
+        assert!(!log.contains("stale-oauth-token"));
+        assert!(!log.contains("https://stale.example.test"));
         assert!(!log.contains("https://old.example.test"));
         {
             let runtimes = state.runtimes.read().await;
@@ -1375,6 +1401,9 @@ done
             claude.config_dir.as_deref(),
             Some(old_dir.to_string_lossy().as_ref())
         );
+        let saved_json = serde_json::to_string(&saved).unwrap();
+        assert!(!saved_json.contains("https://new.example.test"));
+        assert!(!saved_json.contains(new_dir.to_string_lossy().as_ref()));
         assert_eq!(
             claude_key(&root, None).await.unwrap().as_deref(),
             Some("sk-ant-old-key")

@@ -203,6 +203,7 @@ impl AcpLaunch {
 
     pub(super) fn shell(label: impl Into<String>, command: impl Into<String>) -> Self {
         Self {
+            unset_env: &[],
             program: "/bin/sh".to_string(),
             args: vec!["-c".to_string(), command.into()],
             env: Vec::new(),
