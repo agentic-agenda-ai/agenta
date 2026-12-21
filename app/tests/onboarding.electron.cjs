@@ -489,7 +489,11 @@ async function run(check) {
       inputs: [...document.querySelectorAll(times)].map((input) => input.value),
     }), times);
     await find(main, toggle);
-    assert.doesNotMatch(await page(main, () => document.body.textContent), /本地数据|载入演示数据|重置本地数据/);
+    // Storage help mentions local data. Only the retired panel and actions are forbidden.
+    assert.deepEqual(await page(main, () => [...document.querySelectorAll(
+      "h1, h2, h3, h4, summary, button, [role=heading], [role=button]",
+    )].map((element) => element.textContent.trim()).filter((label) =>
+      /^(本地数据|载入演示数据|重置本地数据)/.test(label))), []);
     assert.deepEqual(await quietState(), { saved: null, inputs: [] });
     await click(main, toggle);
     await find(main, times + ":enabled");
