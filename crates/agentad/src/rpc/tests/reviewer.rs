@@ -7,17 +7,224 @@ async fn append_composer(state: &AppState, session_id: &str, composer: Value) {
 }
 
 #[tokio::test]
-async fn an_antigravity_agent_can_save_and_change_its_default_permission_mode() {
+async fn agent_default_permission_mode_is_open_and_clears_on_null_and_runtime_switch() {
     use agenta_protocol::AntigravityPermissionMode;
 
     let state = fixture().await;
-    let agent: Agent = serde_json::from_value(
+    for (name, runtime, model, unknown, legacy_key, legacy_value) in [
+        (
+            "Antigravity open",
+            "antigravity",
+            "default",
+            "turbo",
+            "antigravityPermissionMode",
+            "accept-edits",
+        ),
+        (
+            "DSH open",
+            "dsh",
+            "deepseek-v4",
+            "custom-review",
+            "dshPermissionMode",
+            "accept-edits",
+        ),
+    ] {
+        let mut payload = json!({
+            "name": name,
+            "runtime": runtime,
+            "model": model,
+            "defaultPermissionMode": unknown,
+        });
+        payload[legacy_key] = json!(legacy_value);
+        let created: Agent = serde_json::from_value(
+            dispatch(&state, "agent.create", Some(payload))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(created.default_permission_mode.as_deref(), Some(unknown));
+        assert_eq!(
+            created.effective_default_permission_mode().as_deref(),
+            Some(unknown)
+        );
+        if runtime == "antigravity" {
+            assert_eq!(
+                created.antigravity_permission_mode,
+                Some(AntigravityPermissionMode::AcceptEdits)
+            );
+        } else {
+            assert!(created.dsh_permission_mode.is_some());
+        }
+        assert_eq!(
+            created.effective_default_permission_mode().as_deref(),
+            Some(unknown),
+            "new field wins over legacy provider field"
+        );
+
+        let updated: Agent = serde_json::from_value(
+            dispatch(
+                &state,
+                "agent.update",
+                Some(json!({
+                    "agentId": created.id,
+                    "defaultPermissionMode": "future-mode",
+                })),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            updated.default_permission_mode.as_deref(),
+            Some("future-mode")
+        );
+        assert!(updated.antigravity_permission_mode.is_none());
+        assert!(updated.dsh_permission_mode.is_none());
+        assert_eq!(
+            updated.effective_default_permission_mode().as_deref(),
+            Some("future-mode")
+        );
+
+        let cleared = dispatch(
+            &state,
+            "agent.update",
+            Some(json!({ "agentId": created.id, "defaultPermissionMode": null })),
+        )
+        .await
+        .unwrap();
+        assert!(cleared.get("defaultPermissionMode").is_none());
+        assert!(cleared.get(legacy_key).is_none());
+        let saved = state.store.get_agent(&created.id).await.unwrap().unwrap();
+        assert_eq!(saved.default_permission_mode, None);
+        assert_eq!(saved.antigravity_permission_mode, None);
+        assert_eq!(saved.dsh_permission_mode, None);
+        assert_eq!(saved.effective_default_permission_mode(), None);
+
         dispatch(
             &state,
-            "agent.create",
+            "agent.update",
             Some(json!({
-                "name": "Antigravity developer", "runtime": "antigravity", "model": "default",
-                "antigravityPermissionMode": "accept-edits",
+                "agentId": created.id,
+                "defaultPermissionMode": "accept-edits",
+            })),
+        )
+        .await
+        .unwrap();
+        let switched = dispatch(
+            &state,
+            "agent.update",
+            Some(json!({
+                "agentId": created.id,
+                "runtime": "codex",
+                "model": "gpt-5",
+            })),
+        )
+        .await
+        .unwrap();
+        assert!(switched.get("defaultPermissionMode").is_none());
+        assert!(switched.get("antigravityPermissionMode").is_none());
+        assert!(switched.get("dshPermissionMode").is_none());
+        let switched: Agent = serde_json::from_value(switched).unwrap();
+        assert_eq!(switched.runtime, RuntimeKind::Codex);
+        assert_eq!(switched.default_permission_mode, None);
+        assert_eq!(switched.antigravity_permission_mode, None);
+        assert_eq!(switched.dsh_permission_mode, None);
+        assert_eq!(switched.effective_default_permission_mode(), None);
+    }
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn legacy_default_permission_modes_recover_when_new_field_is_absent() {
+    use agenta_protocol::AntigravityPermissionMode;
+
+    let state = fixture().await;
+    let mut antigravity_payload = json!({
+        "name": "Antigravity legacy",
+        "runtime": "antigravity",
+        "model": "default",
+    });
+    antigravity_payload["antigravityPermissionMode"] = json!("accept-edits");
+    let antigravity: Agent = serde_json::from_value(
+        dispatch(&state, "agent.create", Some(antigravity_payload))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(antigravity.default_permission_mode, None);
+    assert_eq!(
+        antigravity.antigravity_permission_mode,
+        Some(AntigravityPermissionMode::AcceptEdits)
+    );
+    assert_eq!(
+        antigravity.effective_default_permission_mode().as_deref(),
+        Some("accept-edits")
+    );
+    let updated: Agent = serde_json::from_value(
+        dispatch(
+            &state,
+            "agent.update",
+            Some(json!({
+                "agentId": antigravity.id,
+                "antigravityPermissionMode": "full-access",
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(updated.default_permission_mode, None);
+    assert_eq!(
+        updated.antigravity_permission_mode,
+        Some(AntigravityPermissionMode::FullAccess)
+    );
+    assert_eq!(
+        updated.effective_default_permission_mode().as_deref(),
+        Some("full-access")
+    );
+
+    let mut dsh_payload = json!({
+        "name": "DSH legacy",
+        "runtime": "dsh",
+        "model": "deepseek-v4",
+    });
+    dsh_payload["dshPermissionMode"] = json!("workspace-write");
+    let dsh: Agent = serde_json::from_value(
+        dispatch(&state, "agent.create", Some(dsh_payload))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(dsh.default_permission_mode, None);
+    assert_eq!(
+        dsh.effective_default_permission_mode().as_deref(),
+        Some("workspace-write")
+    );
+    let updated: Agent = serde_json::from_value(
+        dispatch(
+            &state,
+            "agent.update",
+            Some(json!({
+                "agentId": dsh.id,
+                "dshPermissionMode": "danger-full-access",
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(updated.default_permission_mode, None);
+    assert_eq!(
+        updated.effective_default_permission_mode().as_deref(),
+        Some("danger-full-access")
+    );
+    let overridden: Agent = serde_json::from_value(
+        dispatch(
+            &state,
+            "agent.update",
+            Some(json!({
+                "agentId": dsh.id,
+                "defaultPermissionMode": "custom-mode",
             })),
         )
         .await
@@ -25,43 +232,62 @@ async fn an_antigravity_agent_can_save_and_change_its_default_permission_mode() 
     )
     .unwrap();
     assert_eq!(
-        agent.antigravity_permission_mode,
-        Some(AntigravityPermissionMode::AcceptEdits)
+        overridden.default_permission_mode.as_deref(),
+        Some("custom-mode")
     );
-    for (mode, expected) in [
-        ("full-access", AntigravityPermissionMode::FullAccess),
-        ("default", AntigravityPermissionMode::Default),
-    ] {
+    assert_eq!(overridden.dsh_permission_mode, None);
+    assert_eq!(
+        overridden.effective_default_permission_mode().as_deref(),
+        Some("custom-mode")
+    );
+
+    let codex_auto: Agent = serde_json::from_value(
         dispatch(
             &state,
-            "agent.update",
-            Some(json!({ "agentId": agent.id, "antigravityPermissionMode": mode })),
+            "agent.create",
+            Some(json!({
+                "name": "Codex legacy auto review",
+                "runtime": "codex",
+                "model": "gpt-5",
+                "approvalReviewer": "auto_review",
+            })),
         )
         .await
-        .unwrap();
-        let saved = state.store.get_agent(&agent.id).await.unwrap().unwrap();
-        assert_eq!(
-            saved.antigravity_permission_mode,
-            Some(expected),
-        );
-    }
-
-    let switched = dispatch(
-        &state,
-        "agent.update",
-        Some(json!({ "agentId": agent.id, "runtime": "codex", "model": "gpt-5" })),
+        .unwrap(),
     )
-    .await
     .unwrap();
-    assert!(switched.get("antigravityPermissionMode").is_none());
-    let rejected = dispatch(
-        &state,
-        "agent.update",
-        Some(json!({ "agentId": agent.id, "antigravityPermissionMode": "full-access" })),
+    assert_eq!(codex_auto.default_permission_mode, None);
+    assert_eq!(
+        codex_auto.effective_default_permission_mode().as_deref(),
+        Some("approve-for-me")
+    );
+    let codex_user: Agent = serde_json::from_value(
+        dispatch(
+            &state,
+            "agent.create",
+            Some(json!({
+                "name": "Codex legacy user review",
+                "runtime": "codex",
+                "model": "gpt-5",
+            })),
+        )
+        .await
+        .unwrap(),
     )
-    .await
-    .unwrap_err();
-    assert!(rejected.message.contains("仅适用于 Antigravity"));
+    .unwrap();
+    assert_eq!(codex_user.default_permission_mode, None);
+    assert_eq!(codex_user.effective_default_permission_mode(), None);
+
+    let mut invalid = json!({
+        "name": "Invalid legacy",
+        "runtime": "antigravity",
+        "model": "default",
+    });
+    invalid["antigravityPermissionMode"] = json!("not-a-mode");
+    let rejected = dispatch(&state, "agent.create", Some(invalid))
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.code, -32602);
     cleanup(state).await;
 }
 
@@ -250,16 +476,59 @@ async fn busy_codex_permission_changes_preserve_the_active_turn_and_approval() {
         session = saved;
     }
 
+    // Legacy Agent/group permission switches no longer act as a mode ceiling.
     group.permissions.can_write = false;
     state.store.save_group(&group).await.unwrap();
-    for mode in ["auto-accept-edits", "full-access", "ask-for-approval"] {
-        let rejected = dispatch(&state, "session.configurePermissions", Some(json!({
-            "sessionId": session.id, "mode": mode,
-        }))).await.unwrap_err();
-        assert_eq!(rejected.code, -32009);
+    for (mode, preset, policy) in [
+        ("auto-accept-edits", "auto-accept-edits", "on-request"),
+        ("full-access", "full-access", "never"),
+        ("approve-for-me", "approve-for-me", "on-request"),
+    ] {
+        let change = dispatch(
+            &state,
+            "session.configurePermissions",
+            Some(json!({ "sessionId": session.id, "mode": mode })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(change["ok"], true);
+        assert_eq!(change["session"]["codexOptions"]["permissionMode"], policy);
+        assert_eq!(
+            change["session"]["codexOptions"]["permissionPreset"],
+            preset
+        );
+        let saved: Session = serde_json::from_value(change["session"].clone()).unwrap();
+        assert_eq!(saved.native_session_id, session.native_session_id);
+        assert_eq!(saved.status, session.status);
+        assert_eq!(saved.turn_id, session.turn_id);
+        assert_eq!(saved.pending_approval, session.pending_approval);
+        session = saved;
     }
-    assert_eq!(state.store.list_events(&session.id, None).await.unwrap().len(), 1);
-    assert_eq!(state.store.session_approval_reviewer(&session).await.unwrap(), ApprovalReviewer::AutoReview);
+    let invalid = dispatch(
+        &state,
+        "session.configurePermissions",
+        Some(json!({ "sessionId": session.id, "mode": "not-a-mode" })),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(invalid.code, -32602);
+    assert_eq!(
+        state
+            .store
+            .list_events(&session.id, None)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        state
+            .store
+            .session_approval_reviewer(&session)
+            .await
+            .unwrap(),
+        ApprovalReviewer::AutoReview
+    );
     cleanup(state).await;
 }
 
@@ -307,7 +576,7 @@ async fn saved_legacy_permission_survives_composer_updates_and_a_failed_cold_sen
 }
 
 #[tokio::test]
-async fn stopped_antigravity_modes_use_reported_choices_and_latest_permissions() {
+async fn stopped_antigravity_modes_use_reported_choices_without_legacy_permission_switches() {
     let state = fixture().await;
     let (mut group, membership) = team(&state, "Antigravity", Vec::new()).await;
     let mut agent = state.store.get_agent(&membership.agent_id).await.unwrap().unwrap();
@@ -351,42 +620,114 @@ async fn stopped_antigravity_modes_use_reported_choices_and_latest_permissions()
         "sessionId": session.id, "configId": "tool-mode", "value": "unavailable",
     }))).await.unwrap_err();
     assert!(rejected.message.contains("不支持"));
-    let wrong_id = dispatch(&state, "session.configureAcpOption", Some(json!({
-        "sessionId": session.id, "configId": "mode", "value": "plan",
-    }))).await.unwrap_err();
+    let before_wrong_id = state
+        .store
+        .get_session(&session.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .acp_options;
+    let wrong_id = dispatch(
+        &state,
+        "session.configureAcpOption",
+        Some(json!({
+            "sessionId": session.id, "configId": "mode", "value": "plan",
+        })),
+    )
+    .await
+    .unwrap_err();
     assert!(wrong_id.message.contains("尚未报告"));
+    assert_eq!(
+        state
+            .store
+            .get_session(&session.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .acp_options,
+        before_wrong_id
+    );
     let non_mode = dispatch(&state, "session.configureAcpOption", Some(json!({
         "sessionId": session.id, "configId": "thought_level", "value": "low",
     }))).await.unwrap_err();
     assert!(non_mode.message.contains("未运行"));
 
+    // Legacy group/Agent permission switches no longer block native mode updates.
     group.permissions.can_write = false;
     state.store.save_group(&group).await.unwrap();
-    for value in ["accept-edits", "auto-accept-edits", "auto", "approve-for-me"] {
-        let denied = dispatch(&state, "session.configureAcpOption", Some(json!({
-            "sessionId": session.id, "configId": "tool-mode", "value": value,
-        }))).await.unwrap_err();
-        assert!(denied.message.contains("权限"));
+    for value in [
+        "accept-edits",
+        "auto-accept-edits",
+        "auto",
+        "approve-for-me",
+    ] {
+        let updated: Session = serde_json::from_value(
+            dispatch(
+                &state,
+                "session.configureAcpOption",
+                Some(json!({
+                    "sessionId": session.id, "configId": "tool-mode", "value": value,
+                })),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let selections = updated.acp_options.unwrap();
+        assert!(selections
+            .iter()
+            .any(|selection| selection.config_id == "tool-mode" && selection.value == value));
+        assert!(selections
+            .iter()
+            .any(|selection| selection.config_id == "thought_level" && selection.value == "high"));
     }
-    let updated: Session = serde_json::from_value(dispatch(&state, "session.configureAcpOption", Some(json!({
-        "sessionId": session.id, "configId": "tool-mode", "value": "plan",
-    }))).await.unwrap()).unwrap();
+    let updated: Session = serde_json::from_value(
+        dispatch(
+            &state,
+            "session.configureAcpOption",
+            Some(json!({
+                "sessionId": session.id, "configId": "tool-mode", "value": "plan",
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
     let selections = updated.acp_options.clone().unwrap();
-    assert!(selections.iter().any(|selection| selection.config_id == "tool-mode" && selection.value == "plan"));
-    assert!(selections.iter().any(|selection| selection.config_id == "thought_level" && selection.value == "high"));
+    assert!(selections
+        .iter()
+        .any(|selection| selection.config_id == "tool-mode" && selection.value == "plan"));
+    assert!(selections
+        .iter()
+        .any(|selection| selection.config_id == "thought_level" && selection.value == "high"));
     let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
-    assert!(saved.acp_options.as_ref().unwrap().iter().any(|selection| selection.config_id == "tool-mode" && selection.value == "plan"));
+    assert!(saved
+        .acp_options
+        .as_ref()
+        .unwrap()
+        .iter()
+        .any(|selection| selection.config_id == "tool-mode" && selection.value == "plan"));
     let mut pending = saved;
     pending.status = SessionStatus::WaitingApproval;
     pending.pending_approval = Some(Box::new(ApprovalRequest {
-        id: "question".into(), session_id: pending.id.clone(), kind: ApprovalKind::Other,
-        title: "Choose an option".into(), detail: String::new(), command: None, cwd: None,
-        options: vec![], elicitation: None, created_at: Utc::now(),
+        id: "question".into(),
+        session_id: pending.id.clone(),
+        kind: ApprovalKind::Other,
+        title: "Choose an option".into(),
+        detail: String::new(),
+        command: None,
+        cwd: None,
+        options: vec![],
+        elicitation: None,
+        created_at: Utc::now(),
     }));
     state.store.save_session(&pending).await.unwrap();
     let mut receipt = SessionEvent::new(&session.id, 0, SessionEventKind::ApprovalResolved);
-    receipt.data = Some(json!({"approvalId": "another-tool", "decision": "accept", "automatic": true}));
-    crate::events::record_locked(&state, &mut receipt, true).await.unwrap();
+    receipt.data =
+        Some(json!({"approvalId": "another-tool", "decision": "accept", "automatic": true}));
+    crate::events::record_locked(&state, &mut receipt, true)
+        .await
+        .unwrap();
     let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
     assert_eq!(saved.status, SessionStatus::WaitingApproval);
     assert_eq!(saved.pending_approval.unwrap().id, "question");
@@ -394,7 +735,7 @@ async fn stopped_antigravity_modes_use_reported_choices_and_latest_permissions()
 }
 
 #[tokio::test]
-async fn switched_stopped_antigravity_session_without_reported_mode_rejects_choices() {
+async fn stopped_antigravity_session_without_native_id_saves_modes_but_rejects_native_full_access() {
     let state = fixture().await;
     let (_, membership) = team(&state, "Antigravity", Vec::new()).await;
     let mut session = launch(
@@ -413,20 +754,32 @@ async fn switched_stopped_antigravity_session_without_reported_mode_rejects_choi
     session.acp_options = None;
     state.store.save_session(&session).await.unwrap();
 
+    let mut saved_options = None;
     for value in ["default", "accept-edits", "auto", "full-access"] {
-        let rejected = dispatch(
-            &state,
-            "session.configureAcpOption",
-            Some(json!({
-                "sessionId": session.id,
-                "configId": "mode",
-                "value": value,
-            })),
+        let updated: Session = serde_json::from_value(
+            dispatch(
+                &state,
+                "session.configureAcpOption",
+                Some(json!({
+                    "sessionId": session.id,
+                    "configId": "mode",
+                    "value": value,
+                })),
+            )
+            .await
+            .unwrap(),
         )
-        .await
-        .unwrap_err();
-        assert!(rejected.message.contains("尚未报告"));
+        .unwrap();
+        let selections = updated.acp_options.clone().expect("stopped mode should persist");
+        assert!(selections
+            .iter()
+            .any(|selection| selection.config_id == "mode" && selection.value == value));
+        assert!(selections
+            .iter()
+            .all(|selection| selection.value != "native-full-access"));
+        saved_options = updated.acp_options;
     }
+    let before_launch_only = saved_options.clone();
     let launch_only = dispatch(
         &state,
         "session.configureAcpOption",
@@ -440,7 +793,8 @@ async fn switched_stopped_antigravity_session_without_reported_mode_rejects_choi
     .unwrap_err();
     assert!(launch_only.message.contains("没有可恢复的原生会话"));
     let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
-    assert!(saved.acp_options.is_none());
+    assert_eq!(saved.acp_options, before_launch_only);
+    assert!(!state.runtime_manager.is_running(&session.id).await);
     cleanup(state).await;
 }
 
@@ -646,9 +1000,7 @@ for line in sys.stdin:
 }
 
 #[tokio::test]
-async fn a_dsh_agent_can_save_default_permission_mode_and_session_can_configure_it() {
-    use agenta_protocol::DshPermissionMode;
-
+async fn dsh_native_mode_choices_configure_session_without_legacy_permission_switches() {
     let state = fixture().await;
     let agent: Agent = serde_json::from_value(
         dispatch(
@@ -656,7 +1008,7 @@ async fn a_dsh_agent_can_save_default_permission_mode_and_session_can_configure_
             "agent.create",
             Some(json!({
                 "name": "DSH developer", "runtime": "dsh", "model": "deepseek-v4",
-                "dshPermissionMode": "accept-edits",
+                "defaultPermissionMode": "custom-review",
             })),
         )
         .await
@@ -664,27 +1016,17 @@ async fn a_dsh_agent_can_save_default_permission_mode_and_session_can_configure_
     )
     .unwrap();
     assert_eq!(
-        agent.dsh_permission_mode,
-        Some(DshPermissionMode::AcceptEdits)
+        agent.default_permission_mode.as_deref(),
+        Some("custom-review")
     );
-    for (mode, expected) in [
-        ("full-access", DshPermissionMode::FullAccess),
-        ("default", DshPermissionMode::Default),
-    ] {
-        dispatch(
-            &state,
-            "agent.update",
-            Some(json!({ "agentId": agent.id, "dshPermissionMode": mode })),
-        )
-        .await
-        .unwrap();
-        let saved = state.store.get_agent(&agent.id).await.unwrap().unwrap();
-        assert_eq!(saved.dsh_permission_mode, Some(expected));
-    }
+    assert_eq!(
+        agent.effective_default_permission_mode().as_deref(),
+        Some("custom-review")
+    );
     let mut configured = state.store.get_agent(&agent.id).await.unwrap().unwrap();
-    configured.permissions.can_write = true;
-    configured.permissions.can_run_commands = true;
-    configured.permissions.can_network = true;
+    configured.permissions.can_write = false;
+    configured.permissions.can_run_commands = false;
+    configured.permissions.can_network = false;
     state.store.save_agent(&configured).await.unwrap();
 
     let mut session = launch(
@@ -699,10 +1041,15 @@ async fn a_dsh_agent_can_save_default_permission_mode_and_session_can_configure_
     session.acp_options = None;
     state.store.save_session(&session).await.unwrap();
 
-    append_composer(&state, &session.id, json!({"options": [{
-        "id": "mode", "category": "mode", "currentValue": "default",
-        "choices": [{"value": "default"}, {"value": "accept-edits"}],
-    }]})).await;
+    append_composer(
+        &state,
+        &session.id,
+        json!({"options": [{
+            "id": "mode", "category": "mode", "currentValue": "default",
+            "choices": [{"value": "default"}, {"value": "accept-edits"}],
+        }]}),
+    )
+    .await;
     for value in ["full-access", "auto"] {
         let rejected = dispatch(
             &state,
@@ -717,10 +1064,15 @@ async fn a_dsh_agent_can_save_default_permission_mode_and_session_can_configure_
         .unwrap_err();
         assert!(rejected.message.contains("不支持"));
     }
-    append_composer(&state, &session.id, json!({"options": [{
-        "id": "mode", "category": "mode", "currentValue": "default",
-        "choices": [{"value": "default"}, {"value": "accept-edits"}, {"value": "full-access"}],
-    }]})).await;
+    append_composer(
+        &state,
+        &session.id,
+        json!({"options": [{
+            "id": "mode", "category": "mode", "currentValue": "default",
+            "choices": [{"value": "default"}, {"value": "accept-edits"}, {"value": "full-access"}],
+        }]}),
+    )
+    .await;
     for value in ["full-access", "accept-edits", "default"] {
         let updated: Session = serde_json::from_value(
             dispatch(
@@ -741,23 +1093,32 @@ async fn a_dsh_agent_can_save_default_permission_mode_and_session_can_configure_
             .iter()
             .any(|selection| selection.config_id == "mode" && selection.value == value));
     }
+    let launch_only = dispatch(
+        &state,
+        "session.configureAcpOption",
+        Some(json!({
+            "sessionId": session.id,
+            "configId": "dsh-launch-permission",
+            "value": "read-only",
+        })),
+    )
+    .await
+    .unwrap_err();
+    assert!(launch_only.message.contains("仅能在新建会话时选择"));
 
-    let switched = dispatch(
+    let switched_value = dispatch(
         &state,
         "agent.update",
         Some(json!({ "agentId": agent.id, "runtime": "codex", "model": "gpt-5" })),
     )
     .await
     .unwrap();
-    assert!(switched.get("dshPermissionMode").is_none());
-    let rejected_codex = dispatch(
-        &state,
-        "agent.update",
-        Some(json!({ "agentId": agent.id, "dshPermissionMode": "full-access" })),
-    )
-    .await
-    .unwrap_err();
-    assert!(rejected_codex.message.contains("仅适用于 DeepSeek Harness"));
+    assert!(switched_value.get("dshPermissionMode").is_none());
+    assert!(switched_value.get("defaultPermissionMode").is_none());
+    let switched: Agent = serde_json::from_value(switched_value).unwrap();
+    assert_eq!(switched.default_permission_mode, None);
+    assert_eq!(switched.dsh_permission_mode, None);
+    assert_eq!(switched.effective_default_permission_mode(), None);
     cleanup(state).await;
 }
 
@@ -797,14 +1158,17 @@ async fn native_full_access_is_launch_only_and_not_inherited() {
         Some(&legacy_full_access),
     )
     .is_ok());
+    // Legacy Agent/group permission switches no longer gate launch options.
     let mut restricted = agent.clone();
     restricted.permissions.can_network = false;
+    restricted.permissions.can_write = false;
+    restricted.permissions.can_run_commands = false;
     assert!(crate::conversation_provider::validate_initial_acp_options(
         &restricted,
         false,
         Some(&launch_options),
     )
-    .is_err());
+    .is_ok());
     assert!(crate::conversation_provider::validate_initial_acp_options(
         &agent,
         true,
@@ -1135,7 +1499,7 @@ async fn composer_reported_safe_mode_replaces_saved_legacy_full_access() {
 }
 
 #[tokio::test]
-async fn catalog_cache_key_tracks_group_permission_intersection() {
+async fn catalog_cache_key_tracks_agent_catalog_fields_not_group_permission_switches() {
     let state = fixture().await;
     let (mut group, membership) = team(&state, "Cache", vec![]).await;
     let scope = crate::conversation_provider::resolve_session_scope(
@@ -1149,12 +1513,9 @@ async fn catalog_cache_key_tracks_group_permission_intersection() {
     )
     .await
     .unwrap();
-    let before = crate::conversation_provider::catalog_cache_key(
-        &state,
-        &scope,
-        scope.agent.runtime,
-    )
-    .unwrap();
+    let before =
+        crate::conversation_provider::catalog_cache_key(&state, &scope, scope.agent.runtime)
+            .unwrap();
     group.permissions.can_write = false;
     state.store.save_group(&group).await.unwrap();
     let scope_after = crate::conversation_provider::resolve_session_scope(
@@ -1174,19 +1535,48 @@ async fn catalog_cache_key_tracks_group_permission_intersection() {
         scope_after.agent.runtime,
     )
     .unwrap();
-    assert_ne!(before, after);
+    assert_eq!(before, after);
+    assert!(scope_after.agent.permissions.can_write);
+
+    let mut agent = state
+        .store
+        .get_agent(&membership.agent_id)
+        .await
+        .unwrap()
+        .unwrap();
+    agent.default_permission_mode = Some("future-mode".into());
+    agent.updated_at = Utc::now();
+    state.store.save_agent(&agent).await.unwrap();
+    let scope_after_agent = crate::conversation_provider::resolve_session_scope(
+        &state,
+        crate::conversation_provider::SessionScopeParams {
+            agent_id: Some(&membership.agent_id),
+            group_id: Some(&group.id),
+            temporary_workspace: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let after_agent = crate::conversation_provider::catalog_cache_key(
+        &state,
+        &scope_after_agent,
+        scope_after_agent.agent.runtime,
+    )
+    .unwrap();
+    assert_ne!(before, after_agent);
     cleanup(state).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn active_acp_mode_updates_check_latest_permissions_and_confirmations() {
+async fn active_acp_mode_updates_confirm_choices_without_legacy_permission_switches() {
     exercise_active_permissions(RuntimeKind::Antigravity, None).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn tightened_claude_policy_applies_to_live_direct_and_queued_turns() {
+async fn legacy_permission_switches_do_not_reset_claude_mode_on_direct_or_queued_turns() {
     for queued in [false, true] {
         exercise_active_permissions(RuntimeKind::Claude, Some(queued)).await;
     }
@@ -1349,42 +1739,105 @@ for line in sys.stdin:
 
     if let Some(queued) = tighten_before_send {
         assert!(state.runtime_manager.is_running(&session.id).await);
-        let mut updates = state.broadcast_tx.subscribe();
         if queued {
-            // Hold the allowed turn open until both immediate-send paths reject
-            // the stale permission ceiling. Its natural end must drain the queue.
+            // Hold the current turn so the queued follow-up arrives while it is
+            // still running. Legacy permission switches must not block or reset
+            // the native mode when the queue drains.
             let gate = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let path = bin.with_extension("gate");
-            tokio::fs::write(&path, gate.local_addr().unwrap().port().to_string()).await.unwrap();
-            dispatch(&state, "session.send", Some(json!({"sessionId": session.id, "text": "hold"}))).await.unwrap();
-            let (stream, _) = tokio::time::timeout(std::time::Duration::from_secs(5), gate.accept()).await.unwrap().unwrap();
+            tokio::fs::write(&path, gate.local_addr().unwrap().port().to_string())
+                .await
+                .unwrap();
+            dispatch(
+                &state,
+                "session.send",
+                Some(json!({"sessionId": session.id, "text": "hold"})),
+            )
+            .await
+            .unwrap();
+            let (stream, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), gate.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
             tokio::fs::remove_file(path).await.unwrap();
-            let queued = dispatch(&state, "session.queueAdd", Some(json!({
-                "sessionId": session.id, "text": "queued",
-            }))).await.unwrap();
+            dispatch(
+                &state,
+                "session.queueAdd",
+                Some(json!({
+                    "sessionId": session.id, "text": "queued",
+                })),
+            )
+            .await
+            .unwrap();
             group.permissions.can_run_commands = false;
             state.store.save_group(&group).await.unwrap();
-            for method in ["session.steer", "session.queueSendNow"] {
-                let err = dispatch(&state, method, Some(json!({
-                    "sessionId": session.id, "text": "steer", "expectedTurnId": "",
-                    "id": queued["messages"][0]["id"],
-                }))).await.unwrap_err();
-                assert!(err.message.contains("权限已收紧"), "{method}: {}", err.message);
-            }
-            drop(stream);
-            wait_for_input(&mut updates, &session.id).await;
-        } else {
             agent.permissions.can_run_commands = false;
             state.store.save_agent(&agent).await.unwrap();
-            dispatch(&state, "session.send", Some(json!({"sessionId": session.id, "text": "direct"}))).await.unwrap();
+            drop(stream);
+            let resumed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let log = tokio::fs::read_to_string(bin.with_extension("modes"))
+                        .await
+                        .unwrap_or_default();
+                    let queue = crate::conversation_queue::list(&state, &session.id)
+                        .await
+                        .unwrap();
+                    let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
+                    if log.lines().count() >= 3
+                        && queue.messages.is_empty()
+                        && saved.status == SessionStatus::WaitingInput
+                    {
+                        break saved;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(resumed.native_session_id, session.native_session_id);
+            assert!(
+                resumed.acp_options.iter().flatten().any(|option| {
+                    option.config_id == "tool-mode" && option.value == "accept-edits"
+                }),
+                "saved mode after legacy permission switches: {:?}",
+                resumed.acp_options
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(bin.with_extension("modes"))
+                    .await
+                    .unwrap(),
+                "default\naccept-edits\naccept-edits\n"
+            );
+        } else {
+            let mut updates = state.broadcast_tx.subscribe();
+            agent.permissions.can_run_commands = false;
+            group.permissions.can_run_commands = false;
+            state.store.save_agent(&agent).await.unwrap();
+            state.store.save_group(&group).await.unwrap();
+            dispatch(
+                &state,
+                "session.send",
+                Some(json!({"sessionId": session.id, "text": "direct"})),
+            )
+            .await
+            .unwrap();
+            let resumed = wait_for_input(&mut updates, &session.id).await;
+            assert_eq!(resumed.native_session_id, session.native_session_id);
+            assert!(
+                resumed.acp_options.iter().flatten().any(|option| {
+                    option.config_id == "tool-mode" && option.value == "accept-edits"
+                }),
+                "saved mode after legacy permission switches: {:?}",
+                resumed.acp_options
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(bin.with_extension("modes"))
+                    .await
+                    .unwrap(),
+                "default\naccept-edits\n"
+            );
         }
-        let resumed = wait_for_input(&mut updates, &session.id).await;
-        assert_eq!(resumed.native_session_id, session.native_session_id);
-        assert!(resumed.acp_options.iter().flatten().any(|option| {
-            option.config_id == "tool-mode" && option.value == "default"
-        }), "saved mode after tightening: {:?}", resumed.acp_options);
-        let expected = if queued { "default\naccept-edits\ndefault\n" } else { "default\ndefault\n" };
-        assert_eq!(tokio::fs::read_to_string(bin.with_extension("modes")).await.unwrap(), expected);
         consumer.abort();
         cleanup(state).await;
         return;
@@ -1393,20 +1846,37 @@ for line in sys.stdin:
     let mut tight = state.store.get_group(&group.id).await.unwrap().unwrap();
     tight.permissions.can_write = false;
     state.store.save_group(&tight).await.unwrap();
-    for value in ["accept-edits", "auto"] {
-        let denied = dispatch(
-            &state,
-            "session.configureAcpOption",
-            Some(json!({
-                "sessionId": session.id,
-                "configId": "tool-mode",
-                "value": value,
-            })),
+    for value in ["auto", "accept-edits"] {
+        let updated: Session = serde_json::from_value(
+            dispatch(
+                &state,
+                "session.configureAcpOption",
+                Some(json!({
+                    "sessionId": session.id,
+                    "configId": "tool-mode",
+                    "value": value,
+                })),
+            )
+            .await
+            .unwrap(),
         )
-        .await
-        .unwrap_err();
-        assert!(denied.message.contains("权限"));
+        .unwrap();
+        assert!(
+            updated
+                .acp_options
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|selection| {
+                    selection.config_id == "tool-mode" && selection.value == value
+                }),
+            "mode {value} should persist despite legacy permission switches"
+        );
     }
+
+    tight.permissions.can_write = true;
+    tight.permissions.can_network = false;
+    state.store.save_group(&tight).await.unwrap();
     let updated: Session = serde_json::from_value(
         dispatch(
             &state,
@@ -1414,32 +1884,19 @@ for line in sys.stdin:
             Some(json!({
                 "sessionId": session.id,
                 "configId": "tool-mode",
-                "value": "plan",
+                "value": "auto",
             })),
         )
         .await
         .unwrap(),
     )
     .unwrap();
-    assert!(updated.acp_options.as_ref().unwrap().iter().any(|selection| {
-        selection.config_id == "tool-mode" && selection.value == "plan"
-    }));
-
-    tight.permissions.can_write = true;
-    tight.permissions.can_network = false;
-    state.store.save_group(&tight).await.unwrap();
-    let denied = dispatch(
-        &state,
-        "session.configureAcpOption",
-        Some(json!({
-            "sessionId": session.id,
-            "configId": "tool-mode",
-            "value": "auto",
-        })),
-    )
-    .await
-    .unwrap_err();
-    assert!(denied.message.contains("权限"));
+    assert!(updated
+        .acp_options
+        .as_ref()
+        .unwrap()
+        .iter()
+        .any(|selection| { selection.config_id == "tool-mode" && selection.value == "auto" }));
     tight.permissions.can_network = true;
     state.store.save_group(&tight).await.unwrap();
 
@@ -1456,9 +1913,18 @@ for line in sys.stdin:
     .unwrap_err();
     assert!(unconfirmed.message.contains("未确认") || unconfirmed.message.contains("未提供"));
     let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
-    assert!(saved.acp_options.as_ref().unwrap().iter().all(|selection| {
-        selection.value != "review"
-    }));
+    assert!(saved
+        .acp_options
+        .as_ref()
+        .unwrap()
+        .iter()
+        .all(|selection| { selection.value != "review" }));
+    assert!(saved
+        .acp_options
+        .as_ref()
+        .unwrap()
+        .iter()
+        .any(|selection| { selection.config_id == "tool-mode" && selection.value == "auto" }));
 
     let updated: Session = serde_json::from_value(
         dispatch(
@@ -1475,9 +1941,9 @@ for line in sys.stdin:
     )
     .unwrap();
     let selections = updated.acp_options.unwrap();
-    assert!(selections.iter().any(|selection| {
-        selection.config_id == "tool-mode" && selection.value == "plan"
-    }));
+    assert!(selections
+        .iter()
+        .any(|selection| { selection.config_id == "tool-mode" && selection.value == "auto" }));
     assert!(selections
         .iter()
         .any(|selection| selection.config_id == "thought_level" && selection.value == "low"));
@@ -1895,7 +2361,7 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
-    async fn antigravity_native_full_access_switch_rejects_unsupported_or_unrestricted() {
+    async fn antigravity_native_full_access_keeps_guards_without_permission_switches() {
         let (state, fixture, consumer) = setup().await;
         let mut updates = state.broadcast_tx.subscribe();
         let session = launch_native_session(&state, &fixture, false, &mut updates).await;
@@ -1905,38 +2371,170 @@ for line in sys.stdin:
         let mut missing = before.clone();
         missing.native_session_id = None;
         state.store.save_session(&missing).await.unwrap();
-        assert_rejected(&state, &fixture, &session.id, "native-full-access", "可恢复的原生会话", &before.acp_options, 1).await;
+        assert_rejected(
+            &state,
+            &fixture,
+            &session.id,
+            "native-full-access",
+            "可恢复的原生会话",
+            &before.acp_options,
+            1,
+        )
+        .await;
         state.store.save_session(&before).await.unwrap();
 
-        tokio::fs::write(fixture.marker("no-flag"), b"1").await.unwrap();
-        assert_rejected(&state, &fixture, &session.id, "native-full-access", "不支持", &before.acp_options, 1).await;
-        tokio::fs::remove_file(fixture.marker("no-flag")).await.unwrap();
+        tokio::fs::write(fixture.marker("no-flag"), b"1")
+            .await
+            .unwrap();
+        assert_rejected(
+            &state,
+            &fixture,
+            &session.id,
+            "native-full-access",
+            "不支持",
+            &before.acp_options,
+            1,
+        )
+        .await;
+        tokio::fs::remove_file(fixture.marker("no-flag"))
+            .await
+            .unwrap();
 
+        // Legacy group/Agent permission switches no longer block native full access.
         set_group_network(&state, &fixture.group_id, false).await;
-        assert_rejected(&state, &fixture, &session.id, "native-full-access", "权限", &before.acp_options, 1).await;
-        set_group_network(&state, &fixture.group_id, true).await;
         switch(&state, &mut switches, &session, "native-full-access").await;
-
         let launch = stored(&state, &session.id).await.acp_options;
-        set_group_network(&state, &fixture.group_id, false).await;
-        assert_rejected(&state, &fixture, &session.id, "auto", "权限", &launch, 2).await;
+        let rejected = reject(&state, &session.id, "unsupported-mode").await;
+        assert_eq!(rejected.code, -32009);
+        assert!(
+            rejected.message.contains("不支持所选权限模式"),
+            "{}",
+            rejected.message
+        );
+        assert!(state.runtime_manager.is_running(&session.id).await);
+        assert_eq!(stored(&state, &session.id).await.acp_options, launch);
+        assert_eq!(starts(&read_log(&fixture.log).await).len(), 2);
+        set_group_network(&state, &fixture.group_id, true).await;
         switch(&state, &mut switches, &session, "default").await;
         assert_reconnect(&read_log(&fixture.log).await, 2, false, Some("default"));
 
-        set_group_network(&state, &fixture.group_id, true).await;
-        tokio::fs::write(fixture.marker("no-resume"), b"1").await.unwrap();
+        tokio::fs::write(fixture.marker("no-resume"), b"1")
+            .await
+            .unwrap();
         let rejected = reject(&state, &session.id, "native-full-access").await;
         assert_eq!(rejected.code, -32009);
-        assert!(rejected.message.contains("恢复能力"), "{}", rejected.message);
+        assert!(
+            rejected.message.contains("恢复能力"),
+            "{}",
+            rejected.message
+        );
         let saved = stored(&state, &session.id).await;
-        assert_eq!((saved.acp_options, saved.status, saved.native_session_id),
-            (before.acp_options, before.status, before.native_session_id));
+        assert_eq!(
+            (saved.acp_options, saved.status, saved.native_session_id),
+            (before.acp_options, before.status, before.native_session_id)
+        );
         let log = read_log(&fixture.log).await;
         let starts = starts(&log);
         assert_eq!(starts.len(), 4);
         assert!(has_flag(starts[3]), "{}", starts[3]);
-        assert!(requests_for(&log, starts[3]).iter().all(|r| !matches!(r["method"].as_str(), Some("session/new" | "session/prompt"))));
+        assert!(requests_for(&log, starts[3])
+            .iter()
+            .all(|r| !matches!(r["method"].as_str(), Some("session/new" | "session/prompt"))));
         assert_eq!(prompt_count(&log), 1);
+        consumer.abort();
+        cleanup(state).await;
+    }
+
+    #[tokio::test]
+    async fn antigravity_hibernated_session_without_snapshot_can_save_native_full_access() {
+        let (state, fixture, consumer) = setup().await;
+        let (_, membership) = team(&state, "Hibernated", Vec::new()).await;
+        let mut session = launch(
+            &state,
+            json!({
+                "agentId": membership.agent_id,
+                "temporaryWorkspace": true,
+            }),
+        )
+        .await
+        .unwrap();
+        state.runtime_manager.stop(&session.id).await.unwrap();
+        sqlx::query("DELETE FROM session_events WHERE session_id = ?")
+            .bind(&session.id)
+            .execute(state.store.pool())
+            .await
+            .unwrap();
+        assert!(state
+            .store
+            .list_events(&session.id, None)
+            .await
+            .unwrap()
+            .is_empty());
+        session.agent_id = fixture.agent_id.clone();
+        session.group_id = Some(fixture.group_id.clone());
+        session.membership_id = None;
+        session.runtime = RuntimeKind::Antigravity;
+        session.native_session_id = Some(NATIVE_ID.into());
+        session.status = SessionStatus::Interrupted;
+        session.turn_id = None;
+        session.pending_approval = None;
+        session.event_count = 0;
+        session.last_event_at = None;
+        session.acp_options = Some(vec![AcpOptionSelection {
+            config_id: "thought_level".into(),
+            value: "high".into(),
+        }]);
+        state.store.save_session(&session).await.unwrap();
+
+        let entered = configure_mode(&state, &session.id, "mode", "native-full-access")
+            .await
+            .unwrap();
+        assert_eq!(entered.native_session_id.as_deref(), Some(NATIVE_ID));
+        assert_eq!(entered.status, SessionStatus::Interrupted);
+        assert_mode(&entered, "native-full-access");
+        assert!(!state.runtime_manager.is_running(&session.id).await);
+        assert_eq!(
+            stored(&state, &session.id).await.acp_options,
+            entered.acp_options
+        );
+        assert!(state
+            .store
+            .list_events(&session.id, None)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| event
+                .data
+                .as_ref()
+                .and_then(|data| data.pointer("/composer/permissionMode"))
+                .and_then(Value::as_str)
+                == Some("native-full-access")));
+        let log = read_log(&fixture.log).await;
+        assert!(starts(&log).is_empty());
+        assert_eq!(prompt_count(&log), 0);
+
+        let exited = configure_mode(&state, &session.id, "mode", "default")
+            .await
+            .unwrap();
+        assert_mode(&exited, "default");
+        assert!(!state.runtime_manager.is_running(&session.id).await);
+        let saved = stored(&state, &session.id).await;
+        assert_eq!(saved.acp_options, exited.acp_options);
+        assert!(state
+            .store
+            .list_events(&session.id, None)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| event
+                .data
+                .as_ref()
+                .and_then(|data| data.pointer("/composer/permissionMode"))
+                .and_then(Value::as_str)
+                == Some("default")));
+        let log = read_log(&fixture.log).await;
+        assert!(starts(&log).is_empty());
+        assert_eq!(prompt_count(&log), 0);
         consumer.abort();
         cleanup(state).await;
     }
