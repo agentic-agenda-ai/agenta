@@ -306,11 +306,11 @@ function installFixture() {
       },
     });
   };
-  fixture.emitMemoryContextNotice = () => {
+  fixture.emitMemoryContextNotice = (seq = 11) => {
     fixture.emitEvent({
       type: "sessionEvent",
       event: {
-        id: "live-memory-notice", sessionId: "session-alpha", seq: 11, kind: "notice",
+        id: "live-memory-notice-" + seq, sessionId: "session-alpha", seq, kind: "notice",
         title: "已自动带入记忆", text: "已自动带入 1 条记忆",
         createdAt: new Date().toISOString(),
         data: {
@@ -726,10 +726,7 @@ async function run() {
       await page((i) => {
         const fixture = window.memoryFixture;
         fixture.syncStatus = { synced: true, omittedIds: [] };
-        fixture.emitEvent({ type: "sessionEvent", event: {
-          id: "synced-" + i, sessionId: "session-alpha", seq: 13 + i * 2, kind: "notice",
-          createdAt: new Date().toISOString(), data: { memoryContext: { count: 0, items: [] } },
-        } });
+        fixture.emitMemoryContextNotice(13 + i * 2);
       }, i);
       await until(() => document.querySelector(".memory-section-header .memory-sync-badge")?.dataset.synced === "true");
     }
