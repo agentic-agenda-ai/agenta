@@ -543,6 +543,8 @@ pub(crate) async fn run_followup_now(
     Ok(true)
 }
 
+/// Global inheritance is opt-in for a known active Agent. A missing or
+/// archived Agent must not widen access to global memories.
 async fn inherit_global_memory(
     state: &AppState,
     scope: &SessionScope,
@@ -552,7 +554,7 @@ async fn inherit_global_memory(
         .active_agent(&scope.session.agent_id)
         .await
         .map_err(internal)?
-        .is_none_or(|agent| agent.inherit_global_memory))
+        .is_some_and(|agent| agent.inherit_global_memory))
 }
 
 /// Every memory scope this session may read, paired with the storage key of

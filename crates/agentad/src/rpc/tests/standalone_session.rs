@@ -637,7 +637,6 @@ async fn delete_refuses_todo_worker_turn_approval_and_evidence_dependencies() {
         None,
         false,
         false,
-        false,
     )
     .await
     .unwrap()
@@ -657,7 +656,6 @@ async fn delete_refuses_todo_worker_turn_approval_and_evidence_dependencies() {
         &source,
         &reenabled,
         None,
-        false,
         false,
         false,
     )
@@ -1590,5 +1588,111 @@ async fn read_memory_enforces_scope_and_returns_latest_external_edit() {
     )
     .await;
     assert_eq!(still_project.content, "PROJECT_A_RULE");
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn archived_or_missing_agent_cannot_read_global_memory() {
+    let state = fixture().await;
+    let source = temporary_session(&state).await;
+    let global_mem: Memory = call(
+        &state,
+        "memory.add",
+        json!({
+            "scope": "global",
+            "scopeId": "global",
+            "title": "全局资料",
+            "mode": "on_demand",
+            "content": "GLOBAL_ARCHIVED_SECRET",
+        }),
+    )
+    .await;
+    let opened: Memory = call(
+        &state,
+        "memory.read",
+        json!({"sessionId": source.id, "id": global_mem.id}),
+    )
+    .await;
+    assert_eq!(opened.id, global_mem.id);
+
+    let opted_out: Agent = call(
+        &state,
+        "agent.update",
+        json!({"agentId": source.agent_id, "inheritGlobalMemory": false}),
+    )
+    .await;
+    assert!(!opted_out.inherit_global_memory);
+    let denied = dispatch(
+        &state,
+        "memory.read",
+        Some(json!({"sessionId": source.id, "id": global_mem.id})),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(denied.code, -32004);
+
+    // Archiving removes the Agent from active_agent; the check must fail closed
+    // instead of treating a missing active Agent as allowed.
+    let mut archived = state
+        .store
+        .get_agent(&source.agent_id)
+        .await
+        .unwrap()
+        .unwrap();
+    archived.archived = true;
+    state.store.save_agent(&archived).await.unwrap();
+    assert!(state
+        .store
+        .active_agent(&source.agent_id)
+        .await
+        .unwrap()
+        .is_none());
+    let denied = dispatch(
+        &state,
+        "memory.read",
+        Some(json!({"sessionId": source.id, "id": global_mem.id})),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(denied.code, -32004);
+    let recalled: Vec<Memory> = call(
+        &state,
+        "memory.recall",
+        json!({"sessionId": source.id, "scope": "global"}),
+    )
+    .await;
+    assert!(recalled.is_empty());
+    let all: Vec<Memory> = call(
+        &state,
+        "memory.recall",
+        json!({"sessionId": source.id}),
+    )
+    .await;
+    assert!(all.is_empty());
+
+    // A session whose Agent row is gone must fail closed too.
+    let mut missing = state
+        .store
+        .get_session(&source.id)
+        .await
+        .unwrap()
+        .unwrap();
+    missing.agent_id = "missing-agent".into();
+    state.store.save_session(&missing).await.unwrap();
+    let denied = dispatch(
+        &state,
+        "memory.read",
+        Some(json!({"sessionId": source.id, "id": global_mem.id})),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(denied.code, -32004);
+    let recalled: Vec<Memory> = call(
+        &state,
+        "memory.recall",
+        json!({"sessionId": source.id, "scope": "global"}),
+    )
+    .await;
+    assert!(recalled.is_empty());
     cleanup(state).await;
 }
