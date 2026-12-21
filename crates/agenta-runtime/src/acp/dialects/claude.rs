@@ -155,6 +155,7 @@ impl AcpDialect for ClaudeDialect {
             enabled: true,
             install_source: None,
             update_capability: None,
+            permission_mode_option: None,
             probe_duration_ms: None,
             diagnostic_error: None,
             kind: self.runtime(),
@@ -187,6 +188,7 @@ impl AcpDialect for ClaudeDialect {
             Ok(probe) => {
                 info.adapter_ready = true;
                 info.auth_status = probe.auth_status;
+                info.permission_mode_option = probe.mode_option;
                 info.logged_in = info.auth_status == Some(RuntimeAuthStatus::Authenticated);
                 info.version = Some(probe.agent_version).filter(|v| !v.is_empty());
                 info.capabilities.images = probe.images;

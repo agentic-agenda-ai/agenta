@@ -12,8 +12,8 @@ use crate::manager::{
 use crate::RuntimeEvents;
 use agenta_protocol::{
     AcpOptionSelection, ApprovalElicitation, ApprovalKind, ApprovalOption, ApprovalRequest,
-    ElicitationMode, ModelInfo, RuntimeAuthStatus, RuntimeKind, SessionEvent, SessionEventKind,
-    SessionStatus,
+    ElicitationMode, ModelInfo, NativePermissionChoice, RuntimeAuthStatus, RuntimeKind,
+    RuntimeModeOption, SessionEvent, SessionEventKind, SessionStatus,
 };
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -235,6 +235,7 @@ pub struct AcpProbe {
     pub agent_version: String,
     pub models: Vec<ModelInfo>,
     pub efforts: Vec<String>,
+    pub mode_option: Option<RuntimeModeOption>,
     pub resume: bool,
     pub load_session: bool,
     pub images: bool,
@@ -339,6 +340,12 @@ pub(super) async fn probe_with_dialect(
         .map(|(option, _)| option.clone())
         .collect();
     let (models, efforts) = models_from_config(&options);
+    let mode_option = composer
+        .data
+        .get("options")
+        .and_then(Value::as_array)
+        .and_then(|options| options.iter().find(|option| option["category"] == "mode"))
+        .and_then(runtime_mode_option_from_json);
     Ok(AcpProbe {
         agent_name: init
             .pointer("/agentInfo/name")
@@ -352,6 +359,7 @@ pub(super) async fn probe_with_dialect(
             .to_string(),
         models,
         efforts,
+        mode_option,
         resume: capabilities.resume,
         load_session: capabilities.load_session,
         images: capabilities.images,
@@ -571,6 +579,30 @@ fn option_category(option: &Value) -> &str {
 fn is_select(option: &Value) -> bool {
     option["id"].as_str().is_some_and(|id| !id.is_empty())
         && option.get("type").is_none_or(|kind| kind == "select")
+}
+
+/// Convert the normalized catalog option shape into the lightweight snapshot
+/// carried on `RuntimeInfo` so new sessions can render before probing.
+pub(crate) fn runtime_mode_option_from_json(option: &Value) -> Option<RuntimeModeOption> {
+    if option["category"] != "mode" && option["id"] != "mode" {
+        return None;
+    }
+    let id = option["id"].as_str().filter(|id| !id.is_empty())?;
+    let name = option["name"]
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(id);
+    let choices =
+        serde_json::from_value::<Vec<NativePermissionChoice>>(option["choices"].clone()).ok()?;
+    Some(RuntimeModeOption {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        current_value: option["currentValue"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned),
+        choices,
+    })
 }
 
 pub(super) fn models_from_config(config_options: &[Value]) -> (Vec<ModelInfo>, Vec<String>) {

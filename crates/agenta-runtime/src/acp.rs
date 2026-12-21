@@ -17,15 +17,16 @@ mod tools;
 
 pub(crate) use auth::is_authentication_required;
 pub(crate) use dialects::antigravity::{
-    antigravity_account, antigravity_usage_binary, auth_launch, probe_antigravity,
+    antigravity_account, antigravity_catalog_mode_choices, antigravity_usage_binary, auth_launch,
+    probe_antigravity,
 };
 pub use dialects::antigravity::{
     antigravity_binary, antigravity_launch_access_supported, antigravity_question_prompts,
 };
 pub(crate) use dialects::claude::claude_auth_launch;
-pub use dialects::dsh::{
-    dsh_binary, dsh_descriptor, prepare_dsh_home, DSH_LAUNCH_PERMISSION,
-};
+pub(crate) use dialects::dsh::selector as dsh_permission_option;
+pub use dialects::dsh::{dsh_binary, dsh_descriptor, prepare_dsh_home, DSH_LAUNCH_PERMISSION};
+pub(crate) use driver::runtime_mode_option_from_json;
 pub use driver::{
     conversation_catalog, format_acp_question_answers, probe, run, AcpLaunch,
     AcpOptionConfirmation, AcpProbe,
@@ -932,6 +933,90 @@ done
         )
         .await;
         assert!(result.err().unwrap().to_string().contains("探测超时"));
+    }
+
+    #[tokio::test]
+    async fn probe_preserves_native_mode_option_and_strips_reserved_values() -> Result<()> {
+        let launch = AcpLaunch::shell(
+            "ACP mode probe fixture",
+            r#"
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+            ;;
+        *'"method":"session/new"'*)
+            printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"preview","configOptions":[{"id":"mode","category":"mode","name":"Mode","currentValue":"plan","options":[{"value":"default","name":"Default"},{"value":"plan","name":"Plan","description":"Plan first"},{"value":"bypassPermissions","name":"Bypass"},{"value":"native-full-access","name":"Reserved"}]}]}}'
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 1 ;;
+    esac
+done
+"#,
+        );
+        let probe = probe(
+            RuntimeKind::Antigravity,
+            &launch,
+            &std::env::temp_dir(),
+            Duration::from_secs(4),
+        )
+        .await?;
+        let mode = probe.mode_option.expect("mode option");
+        assert_eq!(mode.id, "mode");
+        assert_eq!(mode.name, "Mode");
+        assert_eq!(mode.current_value.as_deref(), Some("plan"));
+        assert_eq!(
+            mode.choices
+                .iter()
+                .map(|choice| choice.value.as_str())
+                .collect::<Vec<_>>(),
+            ["default", "plan", "bypassPermissions"]
+        );
+        assert_eq!(mode.choices[1].description.as_deref(), Some("Plan first"));
+        assert!(mode.choices[2].elevated);
+        assert!(mode
+            .choices
+            .iter()
+            .all(|choice| choice.switch_scope == agenta_protocol::ModeSwitchScope::Hot));
+
+        let legacy = AcpLaunch::shell(
+            "ACP legacy mode probe fixture",
+            r#"
+while IFS= read -r request; do
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+            ;;
+        *'"method":"session/new"'*)
+            printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"preview","modes":{"currentModeId":"ask","availableModes":[{"id":"ask","name":"Ask"},{"id":"plan","name":"Plan"}]}}}'
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 1 ;;
+    esac
+done
+"#,
+        );
+        let probe = probe(
+            RuntimeKind::Claude,
+            &legacy,
+            &std::env::temp_dir(),
+            Duration::from_secs(4),
+        )
+        .await?;
+        let mode = probe.mode_option.expect("legacy mode option");
+        assert_eq!(mode.id, "mode");
+        assert_eq!(mode.name, "Mode");
+        assert_eq!(mode.current_value.as_deref(), Some("ask"));
+        assert_eq!(
+            mode.choices
+                .iter()
+                .map(|choice| choice.value.as_str())
+                .collect::<Vec<_>>(),
+            ["ask", "plan"]
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -2688,4 +2773,12 @@ done
         .await??;
         Ok(())
     }
+}
+
+/// Reapply the requesting agent's model to a shared provider catalog.
+pub fn catalog_model(choices: &serde_json::Value, wanted: &str) -> Option<String> {
+    let options = choices.as_array()?.iter().map(|choice| {
+        serde_json::json!({ "value": choice["id"], "name": choice["name"] })
+    }).collect::<Vec<_>>();
+    driver::choose_option(&serde_json::json!({"options": options}), wanted)
 }

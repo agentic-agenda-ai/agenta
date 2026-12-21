@@ -1,8 +1,11 @@
+use crate::acp::runtime_mode_option_from_json;
+use crate::manager::RuntimeContext;
 use crate::runtime_env::{resolve_runtime_env, ResolvedRuntimeEnv};
 use crate::{acp, runtime_install};
 use agenta_protocol::RuntimeSettings;
 use agenta_protocol::{
-    ModelCatalogSource, ModelInfo, RuntimeAuthStatus, RuntimeCapabilities, RuntimeInfo, RuntimeKind,
+    Agent, CodexPermissionPreset, Effort, ModelCatalogSource, ModelInfo, RuntimeAuthStatus,
+    RuntimeCapabilities, RuntimeInfo, RuntimeKind, RuntimeModeOption,
 };
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
@@ -62,6 +65,7 @@ pub async fn detect_one(
             model_source: None,
             install_source: None,
             update_capability: None,
+            permission_mode_option: None,
             probe_duration_ms: None,
             diagnostic_error: None,
         };
@@ -115,7 +119,7 @@ fn fake_runtime_enabled_value(value: Option<&str>) -> bool {
     )
 }
 
-fn detected_kinds(include_fake: bool) -> impl Iterator<Item = RuntimeKind> {
+pub fn detected_kinds(include_fake: bool) -> impl Iterator<Item = RuntimeKind> {
     RuntimeKind::ALL
         .into_iter()
         .filter(move |kind| include_fake || *kind != RuntimeKind::Fake)
@@ -126,6 +130,7 @@ fn fake_runtime_info() -> RuntimeInfo {
         enabled: true,
         install_source: None,
         update_capability: None,
+        permission_mode_option: None,
         probe_duration_ms: None,
         diagnostic_error: None,
         account_label: None,
@@ -294,6 +299,7 @@ pub async fn detect_codex(
             enabled: true,
             install_source: None,
             update_capability: None,
+            permission_mode_option: None,
             probe_duration_ms: None,
             diagnostic_error: None,
             account_label: None,
@@ -325,10 +331,11 @@ pub async fn detect_codex(
         command
     };
     let mut initialized = false;
-    let (version, logged_in, result) = tokio::join!(
+    let (version, logged_in, result, permission_mode_option) = tokio::join!(
         probe_version(command()),
         check_codex_login(command()),
         query_codex_models(command(), &mut initialized),
+        detect_codex_permission_mode_option(configured, account_home),
     );
     // A cached catalog cannot prove a broken launcher is usable. Preserve
     // compatibility with wrappers implementing app-server but not --version.
@@ -387,6 +394,7 @@ pub async fn detect_codex(
         enabled: true,
         install_source: None,
         update_capability: None,
+        permission_mode_option,
         probe_duration_ms: None,
         diagnostic_error,
         account_label,
@@ -661,6 +669,7 @@ pub(crate) async fn detect_dsh(home: &Path, configured: &BTreeMap<String, String
             enabled: true,
             install_source: None,
             update_capability: None,
+            permission_mode_option: None,
             probe_duration_ms: None,
             diagnostic_error: None,
             account_label: None,
@@ -694,31 +703,38 @@ pub(crate) async fn detect_dsh(home: &Path, configured: &BTreeMap<String, String
         ..RuntimeKind::Dsh.capabilities()
     };
     let resolved = resolve_runtime_env(RuntimeKind::Dsh, configured);
+    let mut mode_option = None;
     let detail = match acp::dsh_descriptor(home, None, configured).await {
         Ok(launch) => {
-            match acp::probe(RuntimeKind::Dsh, &launch, home, Duration::from_secs(18)).await {
-                Ok(probe) => {
-                    adapter_ready = true;
-                    logged_in = true;
-                    if !probe.models.is_empty() {
-                        models = probe.models;
-                    }
-                    capabilities.resume = probe.resume || probe.load_session;
-                    capabilities.mcp = probe.mcp;
-                    capabilities.images = probe.images;
-                    format!(
-                        "已通过 ACP 验证（{} {}），支持流式输出、审批、打断{}。",
-                        probe.agent_name,
-                        probe.agent_version,
-                        if capabilities.resume {
-                            "、会话恢复"
-                        } else {
-                            ""
+            let detail =
+                match acp::probe(RuntimeKind::Dsh, &launch, home, Duration::from_secs(18)).await {
+                    Ok(probe) => {
+                        mode_option = probe.mode_option;
+                        adapter_ready = true;
+                        logged_in = true;
+                        if !probe.models.is_empty() {
+                            models = probe.models;
                         }
-                    )
-                }
-                Err(error) => format!("找到 dsh CLI，但 ACP 探测失败：{error:#}"),
+                        capabilities.resume = probe.resume || probe.load_session;
+                        capabilities.mcp = probe.mcp;
+                        capabilities.images = probe.images;
+                        format!(
+                            "已通过 ACP 验证（{} {}），支持流式输出、审批、打断{}。",
+                            probe.agent_name,
+                            probe.agent_version,
+                            if capabilities.resume {
+                                "、会话恢复"
+                            } else {
+                                ""
+                            }
+                        )
+                    }
+                    Err(error) => format!("找到 dsh CLI，但 ACP 探测失败：{error:#}"),
+                };
+            if mode_option.is_none() {
+                mode_option = dsh_fallback_mode_option(&launch, configured).await;
             }
+            detail
         }
         Err(error) => format!("找到 dsh CLI，但无法准备 ACP 运行环境：{error:#}"),
     };
@@ -728,6 +744,7 @@ pub(crate) async fn detect_dsh(home: &Path, configured: &BTreeMap<String, String
         enabled: true,
         install_source: None,
         update_capability: None,
+        permission_mode_option: mode_option,
         probe_duration_ms: None,
         diagnostic_error: None,
         account_label: None,
@@ -767,6 +784,7 @@ pub(crate) async fn detect_antigravity(
         enabled: true,
         install_source: None,
         update_capability: None,
+        permission_mode_option: None,
         probe_duration_ms: None,
         diagnostic_error: None,
         account_label: None,
@@ -787,11 +805,13 @@ pub(crate) async fn detect_antigravity(
         capabilities: RuntimeKind::Antigravity.capabilities(),
     };
 
+    let mut mode_option = None;
     let detail = match acp::probe_antigravity(home, configured, Duration::from_secs(18)).await {
         Ok(Some(probe)) => {
             info.available = true;
             info.adapter_ready = true;
             info.auth_status = probe.auth_status;
+            mode_option = probe.mode_option;
             let (signed_in, label) = acp::antigravity_account(configured).await;
             info.account_label = label;
             if info.auth_status == Some(RuntimeAuthStatus::Unverified) && signed_in {
@@ -846,7 +866,173 @@ pub(crate) async fn detect_antigravity(
         info.version = probe_version(command).await.ok();
     }
     info.detail = append_proxy_detail(detail, &resolved);
+    if let Some(option) = mode_option {
+        let ctx = detection_context(RuntimeKind::Antigravity, configured);
+        let offer_native_full_access = acp::antigravity_launch_access_supported(&ctx).await;
+        info.permission_mode_option = Some(merge_antigravity_mode_option(
+            option,
+            offer_native_full_access,
+        ));
+    }
     info
+}
+
+const CODEX_PERMISSION_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn detection_context(
+    runtime: RuntimeKind,
+    runtime_env: &BTreeMap<String, String>,
+) -> RuntimeContext {
+    let dir = std::env::temp_dir();
+    RuntimeContext {
+        session_id: "runtime-detect".into(),
+        agent: Agent {
+            archived: false,
+            id: "runtime-detect".into(),
+            name: "Runtime detect".into(),
+            title: String::new(),
+            description: String::new(),
+            avatar: String::new(),
+            color: String::new(),
+            codex_account_id: None,
+            runtime,
+            model: String::new(),
+            effort: Effort::Medium,
+            reasoning_effort: None,
+            approval_reviewer: Default::default(),
+            default_permission_mode: None,
+            antigravity_permission_mode: None,
+            dsh_permission_mode: None,
+            system_prompt: String::new(),
+            skills: Vec::new(),
+            skill_isolation: false,
+            inherit_global_memory: true,
+            permissions: Default::default(),
+            bot: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        },
+        kickoff: None,
+        workspace: None,
+        cwd: dir.to_string_lossy().into_owned(),
+        approval_reviewer: Default::default(),
+        codex_source_home: dir.clone(),
+        agenta_home: dir,
+        mcp: None,
+        resume_session_id: None,
+        send_initial_prompt: false,
+        initial_prompt: None,
+        initial_attachments: Vec::new(),
+        require_acp_model: false,
+        acp_options: Vec::new(),
+        internal_review: false,
+        initial_permission_mode: None,
+        effort_override: None,
+        history_context: None,
+        context_notes: None,
+        permission_mode: None,
+        codex_options: None,
+        runtime_env: runtime_env.clone(),
+    }
+}
+
+async fn detect_codex_permission_mode_option(
+    configured: &BTreeMap<String, String>,
+    account_home: Option<&Path>,
+) -> Option<RuntimeModeOption> {
+    let dir = std::env::temp_dir().join(format!("agenta-codex-presets-{}", uuid::Uuid::new_v4()));
+    let mut builder = tokio::fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.recursive(true).create(&dir).await.ok()?;
+    let result = probe_codex_permission_mode_option(
+        &dir,
+        configured,
+        account_home,
+        CODEX_PERMISSION_PROBE_TIMEOUT,
+    )
+    .await;
+    if let Err(error) = tokio::fs::remove_dir_all(&dir).await {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(%error, path = %dir.display(), "could not remove Codex permission probe directory");
+        }
+    }
+    result
+}
+
+async fn probe_codex_permission_mode_option(
+    dir: &Path,
+    configured: &BTreeMap<String, String>,
+    account_home: Option<&Path>,
+    timeout: Duration,
+) -> Option<RuntimeModeOption> {
+    let workspace = dir.join("workspace");
+    tokio::fs::create_dir_all(&workspace).await.ok()?;
+    let source_home = account_home
+        .map(Path::to_owned)
+        .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
+        .or_else(|| dirs::home_dir().map(|home| home.join(".codex")));
+    let mut ctx = detection_context(RuntimeKind::Codex, configured);
+    ctx.session_id = format!("codex-detect-{}", uuid::Uuid::new_v4());
+    ctx.cwd = workspace.to_string_lossy().into_owned();
+    ctx.agenta_home = dir.to_owned();
+    ctx.codex_source_home = source_home.unwrap_or_else(|| dir.join("codex-source"));
+    if account_home.is_some() {
+        ctx.agent.codex_account_id = Some("runtime-detect".to_string());
+    }
+    let result =
+        tokio::time::timeout(timeout, crate::codex::probe_permission_presets(&ctx, dir)).await;
+    match result {
+        Ok(Ok(presets)) => Some(codex_mode_option(&presets)),
+        Ok(Err(error)) => {
+            tracing::debug!(%error, "Codex permission presets unavailable during detect");
+            None
+        }
+        Err(_) => {
+            tracing::debug!("Codex permission presets detection timed out");
+            None
+        }
+    }
+}
+
+fn codex_mode_option(presets: &[CodexPermissionPreset]) -> RuntimeModeOption {
+    RuntimeModeOption {
+        id: "permission_preset".to_string(),
+        name: "权限模式".to_string(),
+        current_value: None,
+        choices: crate::codex::native_permission_choices(presets),
+    }
+}
+
+async fn dsh_fallback_mode_option(
+    launch: &acp::AcpLaunch,
+    configured: &BTreeMap<String, String>,
+) -> Option<RuntimeModeOption> {
+    let ctx = detection_context(RuntimeKind::Dsh, configured);
+    let selector = acp::dsh_permission_option(launch, &ctx).await?;
+    runtime_mode_option_from_json(&selector)
+}
+
+fn merge_antigravity_mode_option(
+    option: RuntimeModeOption,
+    offer_native_full_access: bool,
+) -> RuntimeModeOption {
+    let mut data = serde_json::Map::from_iter([(
+        "options".to_string(),
+        json!([{
+            "id": &option.id,
+            "category": "mode",
+            "name": &option.name,
+            "currentValue": &option.current_value,
+            "choices": &option.choices,
+        }]),
+    )]);
+    acp::antigravity_catalog_mode_choices(&mut data, &Default::default(), offer_native_full_access);
+    data.get("options")
+        .and_then(Value::as_array)
+        .and_then(|options| options.first())
+        .and_then(runtime_mode_option_from_json)
+        .unwrap_or(option)
 }
 
 #[cfg(test)]
@@ -969,5 +1155,303 @@ mod tests {
         assert_eq!(detected_kinds(true).collect::<Vec<_>>(), RuntimeKind::ALL);
         assert_eq!(detected_kinds(false).count(), RuntimeKind::ALL.len() - 1);
         assert!(!detected_kinds(false).any(|kind| kind == RuntimeKind::Fake));
+    }
+
+    #[test]
+    fn codex_mode_option_uses_native_presets_and_marks_full_access_elevated() {
+        use agenta_protocol::ModeSwitchScope;
+
+        let presets = [
+            CodexPermissionPreset::FullAccess,
+            CodexPermissionPreset::ReadOnly,
+        ];
+        let option = codex_mode_option(&presets);
+        assert_eq!(option.id, "permission_preset");
+        assert_eq!(option.name, "权限模式");
+        assert_eq!(option.current_value, None);
+        assert_eq!(
+            option
+                .choices
+                .iter()
+                .map(|choice| choice.value.as_str())
+                .collect::<Vec<_>>(),
+            ["full-access", "read-only"]
+        );
+        assert!(option.choices[0].elevated);
+        assert!(!option.choices[1].elevated);
+        assert!(option
+            .choices
+            .iter()
+            .all(|choice| choice.switch_scope == ModeSwitchScope::Hot));
+    }
+
+    #[test]
+    fn dsh_selector_json_maps_to_launch_permission_mode_option() {
+        use agenta_protocol::ModeSwitchScope;
+
+        let option = runtime_mode_option_from_json(&json!({
+            "id": "dsh-launch-permission",
+            "category": "mode",
+            "name": "权限",
+            "currentValue": "workspace-write",
+            "choices": [
+                {
+                    "value": "read-only",
+                    "name": "只读",
+                    "description": "只读沙箱",
+                    "switchScope": "launch_only",
+                    "elevated": false
+                },
+                {
+                    "value": "danger-full-access",
+                    "name": "完全访问",
+                    "switchScope": "launch_only",
+                    "elevated": true
+                }
+            ]
+        }))
+        .expect("dsh mode option");
+        assert_eq!(option.id, "dsh-launch-permission");
+        assert_eq!(option.name, "权限");
+        assert_eq!(option.current_value.as_deref(), Some("workspace-write"));
+        assert_eq!(option.choices.len(), 2);
+        assert_eq!(option.choices[0].name.as_deref(), Some("只读"));
+        assert_eq!(option.choices[0].description.as_deref(), Some("只读沙箱"));
+        assert_eq!(option.choices[0].switch_scope, ModeSwitchScope::LaunchOnly);
+        assert!(!option.choices[0].elevated);
+        assert!(option.choices[1].elevated);
+        assert!(runtime_mode_option_from_json(&json!({
+            "id": "model",
+            "category": "model",
+            "choices": [{"value": "fast", "name": "Fast"}]
+        }))
+        .is_none());
+    }
+
+    #[test]
+    fn antigravity_mode_option_merges_native_full_access_choice() {
+        use agenta_protocol::{ModeSwitchScope, NativePermissionChoice};
+
+        let choice = |value: &str, name: &str| NativePermissionChoice {
+            value: value.into(),
+            name: Some(name.into()),
+            description: None,
+            switch_scope: ModeSwitchScope::Hot,
+            elevated: false,
+        };
+        let option = RuntimeModeOption {
+            id: "mode".into(),
+            name: "Mode".into(),
+            current_value: Some("default".into()),
+            choices: vec![
+                choice("default", "Default"),
+                choice("plan", "Plan"),
+                choice("native-full-access", "Spoofed"),
+            ],
+        };
+        let merged = merge_antigravity_mode_option(option.clone(), true);
+        assert_eq!(
+            merged
+                .choices
+                .iter()
+                .map(|choice| choice.value.as_str())
+                .collect::<Vec<_>>(),
+            ["default", "plan", "native-full-access"]
+        );
+        let full = merged.choices.last().unwrap();
+        assert_eq!(full.name.as_deref(), Some("完全访问（Turbo / 跳过确认）"));
+        assert_eq!(full.switch_scope, ModeSwitchScope::ReconnectIdle);
+        assert!(full.elevated);
+        assert_eq!(merged.current_value.as_deref(), Some("default"));
+
+        let hidden = merge_antigravity_mode_option(option.clone(), false);
+        assert_eq!(
+            hidden
+                .choices
+                .iter()
+                .map(|choice| choice.value.as_str())
+                .collect::<Vec<_>>(),
+            ["default", "plan"]
+        );
+
+        let mut reserved = option;
+        reserved.current_value = Some("native-full-access".into());
+        let hidden = merge_antigravity_mode_option(reserved, false);
+        assert_eq!(hidden.current_value, None);
+    }
+
+    #[tokio::test]
+    async fn dsh_fallback_mode_option_uses_profile_presets_and_launch_env() {
+        use agenta_protocol::ModeSwitchScope;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("agenta-detect-dsh-{}", uuid::Uuid::new_v4()));
+        let script = root.join("dsh");
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        tokio::fs::write(
+            &script,
+            r#"#!/bin/sh
+cat <<'YAML'
+- id: permission
+  name: '@deepseek-ai/dsh-permission-presets'
+  config:
+    presets:
+      read-only: {sandbox: read-only, approval: ask}
+      workspace-write: {sandbox: workspace-write, approval: ask}
+      danger-full-access: {sandbox: danger-full-access, approval: never}
+- id: other
+YAML
+"#,
+        )
+        .await
+        .unwrap();
+        tokio::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .await
+            .unwrap();
+        let launch = acp::AcpLaunch {
+            program: script.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            env: vec![("DSH_PERMISSION_MODE".into(), "read-only".into())],
+            unset_env: &[],
+            label: "DSH detect fixture".into(),
+        };
+        let option = dsh_fallback_mode_option(&launch, &BTreeMap::new())
+            .await
+            .expect("dsh fallback mode option");
+        assert_eq!(option.id, "dsh-launch-permission");
+        assert_eq!(option.name, "权限");
+        assert_eq!(option.current_value.as_deref(), Some("read-only"));
+        let values: Vec<_> = option
+            .choices
+            .iter()
+            .map(|choice| choice.value.as_str())
+            .collect();
+        for expected in ["read-only", "workspace-write", "danger-full-access"] {
+            assert!(values.contains(&expected), "{values:?}");
+        }
+        let read_only = option
+            .choices
+            .iter()
+            .find(|choice| choice.value == "read-only")
+            .unwrap();
+        assert_eq!(read_only.name.as_deref(), Some("只读"));
+        assert!(!read_only.elevated);
+        let full = option
+            .choices
+            .iter()
+            .find(|choice| choice.value == "danger-full-access")
+            .unwrap();
+        assert_eq!(full.name.as_deref(), Some("完全访问"));
+        assert!(full.elevated);
+        assert_eq!(full.switch_scope, ModeSwitchScope::LaunchOnly);
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn codex_detect_reads_native_permission_presets_in_isolated_home() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root =
+            std::env::temp_dir().join(format!("agenta-detect-codex-{}", uuid::Uuid::new_v4()));
+        let script = root.join("codex");
+        let source_home = root.join("source");
+        let probe_dir = root.join("probe");
+        tokio::fs::create_dir_all(&source_home).await.unwrap();
+        tokio::fs::create_dir_all(&probe_dir).await.unwrap();
+        tokio::fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+        *'"method":"initialized"'*) ;;
+        *'"method":"permissionProfile/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"data":[{"id":":read-only","allowed":true},{"id":":workspace","allowed":true},{"id":":danger-full-access","allowed":true}]}}\n' "$id" ;;
+        *'"method":"configRequirements/read"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"requirements":null}}\n' "$id" ;;
+        *) exit 1 ;;
+    esac
+done
+"#,
+        )
+        .await
+        .unwrap();
+        tokio::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .await
+            .unwrap();
+        let configured = BTreeMap::from([(
+            "AGENTA_RUNTIME_BINARY".to_string(),
+            script.to_string_lossy().into_owned(),
+        )]);
+        let option = probe_codex_permission_mode_option(
+            &probe_dir,
+            &configured,
+            Some(&source_home),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("codex mode option");
+        assert_eq!(option.id, "permission_preset");
+        assert_eq!(option.name, "权限模式");
+        assert_eq!(option.current_value, None);
+        assert_eq!(
+            option
+                .choices
+                .iter()
+                .map(|choice| choice.value.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "ask-for-approval",
+                "auto-accept-edits",
+                "approve-for-me",
+                "full-access",
+                "read-only"
+            ]
+        );
+        assert_eq!(
+            option
+                .choices
+                .iter()
+                .filter(|choice| choice.elevated)
+                .map(|choice| choice.value.as_str())
+                .collect::<Vec<_>>(),
+            ["full-access"]
+        );
+        assert!(probe_dir.join("codex").is_dir());
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn codex_permission_probe_times_out_without_blocking_detect() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "agenta-detect-codex-timeout-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let script = root.join("codex");
+        let source_home = root.join("source");
+        let probe_dir = root.join("probe");
+        tokio::fs::create_dir_all(&source_home).await.unwrap();
+        tokio::fs::create_dir_all(&probe_dir).await.unwrap();
+        tokio::fs::write(&script, "#!/bin/sh\nread -r request\nexec sleep 5\n")
+            .await
+            .unwrap();
+        tokio::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .await
+            .unwrap();
+        let configured = BTreeMap::from([(
+            "AGENTA_RUNTIME_BINARY".to_string(),
+            script.to_string_lossy().into_owned(),
+        )]);
+        let option = probe_codex_permission_mode_option(
+            &probe_dir,
+            &configured,
+            Some(&source_home),
+            Duration::from_millis(200),
+        )
+        .await;
+        assert!(option.is_none());
+        let _ = tokio::fs::remove_dir_all(&root).await;
     }
 }
