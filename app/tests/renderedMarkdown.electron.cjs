@@ -107,11 +107,18 @@ async function run() {
         assert.match(await text(".katex-display .katex-html"), /平均接受长度/);
       }
       const multiline = ["C1", "", "\\[", "T", "=", "\\frac{1}{2}", "\\]"];
-      for (const line of multiline.keys()) {
-        await render(multiline.slice(0, line + 1).join("\n"), { streaming: true });
+      for (const eol of ["\n", "\r\n", "\r"]) {
+        for (const line of multiline.keys()) {
+          await render(multiline.slice(0, line + 1).join(eol), { streaming: true });
+        }
+        for (const suffix of ["", "  ", "  。", "  。" + eol + "下一段"]) {
+          await render(multiline.join(eol) + suffix, { streaming: true });
+          assert.equal(await page(() => document.querySelectorAll(".katex-display .mfrac").length), 1);
+          assert.equal(await page(() => document.querySelectorAll("#first h2").length), 0);
+          assert.equal((await text("#first")).split("C1").length, 2);
+          if (suffix.includes("。")) assert.match(await text("#first"), /。/);
+        }
       }
-      assert.equal(await page(() => document.querySelectorAll(".katex-display .mfrac").length), 1);
-      assert.equal(await page(() => document.querySelectorAll("#first h2").length), 0);
     });
 
     await check("fragments target the right Unicode or duplicate heading in the current message", async () => {

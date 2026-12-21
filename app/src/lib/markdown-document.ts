@@ -85,14 +85,20 @@ export function compileDocument(text: string, streaming: boolean, previous?: Doc
   // Before a closing \] arrives, TeX lines like "=" can temporarily parse as
   // multiple Markdown blocks. Keep that whole suffix open for the next chunk.
   const opener = source.lastIndexOf("\\[");
-  const unfinished = opener > source.lastIndexOf("\\]") && /^\\\[[ \t]*(?:\r?\n|$)/.test(source.slice(opener));
+  const unfinished = opener > source.lastIndexOf("\\]") && /^\\\[[ \t]*(?:[\r\n]|$)/.test(source.slice(opener));
   const pending = unfinished && root.children.find(child =>
     child.type !== "code" && (child.position?.start.offset ?? 0) <= opener &&
     (child.position?.end.offset ?? 0) > opener);
+  const last = root.children.at(-1);
+  const previousBlock = root.children.at(-2);
+  // Trailing punctuation and a display fence share a line. Reparse both.
+  const tail = previousBlock?.type === "math" && previousBlock.position?.end.line === last?.position?.start.line
+    ? previousBlock : last;
   for (const child of root.children) {
-    if (child === (pending || root.children.at(-1))) {
+    if (child === (pending || tail)) {
       const offset = child.position?.start.offset ?? 0;
-      resumeAt = start + source.slice(0, offset).lastIndexOf("\n") + 1;
+      const prefix = source.slice(0, offset);
+      resumeAt = start + Math.max(prefix.lastIndexOf("\n"), prefix.lastIndexOf("\r")) + 1;
       closed = blocks.length;
     }
     blocks.push(...render({ type: "root", children: [child] }, source));

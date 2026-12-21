@@ -283,7 +283,13 @@ function tokenizeTexMath(block: boolean): Tokenizer {
     }
 
     function afterClose(code: Code): State | undefined {
-      return code === null || code < 0 ? ok(code) : nok(code);
+      if (code === null || (code >= -5 && code <= -3)) return ok(code);
+      // Keep punctuation after a display fence as prose, outside KaTeX.
+      if (code !== 32 && code >= 0 && !"。，；：！？、.,;:!?".includes(String.fromCharCode(code))) return nok(code);
+      effects.enter("data");
+      effects.consume(code);
+      effects.exit("data");
+      return afterClose;
     }
   };
 }
@@ -347,7 +353,7 @@ function remarkAgenta(this: Processor): void {
 function buildLineStarts(source: string): number[] {
   const starts = [0];
   for (let i = 0; i < source.length; i++) {
-    if (source.charCodeAt(i) === 10) starts.push(i + 1);
+    if (source[i] === "\n" || (source[i] === "\r" && source[i + 1] !== "\n")) starts.push(i + 1);
   }
   return starts;
 }
