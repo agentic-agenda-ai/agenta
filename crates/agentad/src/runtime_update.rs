@@ -435,6 +435,7 @@ async fn execute(
     }
     publish(app, kind, |state| state.phase = Phase::Verifying).await;
     let candidate = install::Candidate::prepare(&app.home, kind, staging, &version)?;
+    candidate.preflight(&target.env).await?;
     let entry = candidate.binary();
     let path = entry.to_str().context("无效的安装路径")?;
     let mut env = app.runtime_env_for(kind).await;

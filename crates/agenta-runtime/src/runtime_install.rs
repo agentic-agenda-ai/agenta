@@ -8,20 +8,128 @@
 //! External binaries are discovery fallbacks, never installation targets.
 
 mod npm;
+mod preflight;
 pub use npm::platform_repair;
+pub use preflight::PREFLIGHT_TIMEOUT;
 
 use agenta_protocol::{
     RuntimeInstallSource, RuntimeKind, RuntimeSettings, RuntimeUpdateCapability,
 };
 use anyhow::{Context, Result};
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 const CLAUDE_PACKAGE: &str = "@agentclientprotocol/claude-agent-acp";
 const CODEX_PACKAGE: &str = "@openai/codex";
+const DSH_PACKAGE: &str = "@deepseek-ai/dsh";
 const VERSIONS_DIR: &str = "versions";
 const ACTIVE_FILE: &str = "active.json";
 const STAGING_PREFIX: &str = "staging-";
+
+const CODEX_SEQUENCE: &[&str] = &["node_modules", "@openai", "codex"];
+const CLAUDE_SEQUENCE: &[&str] = &["node_modules", "@agentclientprotocol", "claude-agent-acp"];
+const DSH_SEQUENCE: &[&str] = &["node_modules", "@deepseek-ai", "dsh"];
+const DSH_EXTRA_ENTRIES: &[&str] = &["node_modules/.bin/node", "node_modules/.bin/dsh"];
+const ANTIGRAVITY_OVERRIDE_ENVS: &[&str] = &["AGENTA_ANTIGRAVITY_ACP_CMD"];
+
+/// Protocol handshake performed before a staged candidate becomes active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreflightProtocol {
+    Codex,
+    Acp,
+}
+
+/// Launch configuration for the read-only activation preflight. Paths created
+/// by the setup function live under the temporary probe root.
+pub struct PreflightConfig {
+    pub protocol: PreflightProtocol,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+pub type PreflightSetup = fn(&Path) -> Result<PreflightConfig>;
+
+/// Single source of truth for every runtime that supports managed installs.
+/// Layout, npm packaging, validation and staged preflight all derive from this
+/// table; adding a managed runtime only needs one new entry.
+pub struct RuntimeInstallSpec {
+    pub kind: RuntimeKind,
+    pub root_rel: &'static str,
+    pub entry_rel: &'static str,
+    pub npm_package: Option<&'static str>,
+    pub package_sequence: Option<&'static [&'static str]>,
+    pub supports_native_download: bool,
+    pub requires_platform_package_check: bool,
+    pub synthesize_wrapper_launcher: Option<fn(&Path) -> Result<()>>,
+    pub extra_entry_checks: &'static [&'static str],
+    pub extra_override_envs: &'static [&'static str],
+    pub npm_private_node: bool,
+    pub preflight: Option<PreflightSetup>,
+}
+
+pub const INSTALL_SPECS: &[RuntimeInstallSpec] = &[
+    RuntimeInstallSpec {
+        kind: RuntimeKind::Codex,
+        root_rel: "tools/codex",
+        entry_rel: "node_modules/.bin/codex",
+        npm_package: Some(CODEX_PACKAGE),
+        package_sequence: Some(CODEX_SEQUENCE),
+        supports_native_download: false,
+        requires_platform_package_check: true,
+        synthesize_wrapper_launcher: None,
+        extra_entry_checks: &[],
+        extra_override_envs: &[],
+        npm_private_node: false,
+        preflight: Some(preflight::codex_setup),
+    },
+    RuntimeInstallSpec {
+        kind: RuntimeKind::Claude,
+        root_rel: "tools/claude-acp",
+        entry_rel: "node_modules/.bin/claude-agent-acp",
+        npm_package: Some(CLAUDE_PACKAGE),
+        package_sequence: Some(CLAUDE_SEQUENCE),
+        supports_native_download: false,
+        requires_platform_package_check: false,
+        synthesize_wrapper_launcher: None,
+        extra_entry_checks: &[],
+        extra_override_envs: &[],
+        npm_private_node: false,
+        preflight: Some(preflight::claude_setup),
+    },
+    RuntimeInstallSpec {
+        kind: RuntimeKind::Dsh,
+        root_rel: "tools/dsh",
+        entry_rel: "dsh",
+        npm_package: Some(DSH_PACKAGE),
+        package_sequence: Some(DSH_SEQUENCE),
+        supports_native_download: false,
+        requires_platform_package_check: false,
+        synthesize_wrapper_launcher: Some(write_dsh_launcher),
+        extra_entry_checks: DSH_EXTRA_ENTRIES,
+        extra_override_envs: &[],
+        npm_private_node: true,
+        preflight: Some(preflight::dsh_setup),
+    },
+    RuntimeInstallSpec {
+        kind: RuntimeKind::Antigravity,
+        root_rel: "tools/antigravity",
+        entry_rel: "antigravity",
+        npm_package: None,
+        package_sequence: None,
+        supports_native_download: true,
+        requires_platform_package_check: false,
+        synthesize_wrapper_launcher: None,
+        extra_entry_checks: &[],
+        extra_override_envs: ANTIGRAVITY_OVERRIDE_ENVS,
+        npm_private_node: false,
+        preflight: Some(preflight::antigravity_setup),
+    },
+];
+
+pub fn install_spec(kind: RuntimeKind) -> Option<&'static RuntimeInstallSpec> {
+    INSTALL_SPECS.iter().find(|spec| spec.kind == kind)
+}
 
 /// The source describes the *current* executable. The capability describes
 /// where the next install goes. Only an explicit manage action can change source.
@@ -53,7 +161,7 @@ fn classify_with_user_home(
             RuntimeUpdateCapability::Manual,
         );
     }
-    let Some(layout) = layout(kind) else {
+    let Some(spec) = install_spec(kind) else {
         return (RuntimeInstallSource::Path, RuntimeUpdateCapability::Manual);
     };
     let managed = (
@@ -62,7 +170,7 @@ fn classify_with_user_home(
     );
     let Some(raw) = raw else { return managed };
     let resolved = canonical_or_original(Path::new(raw));
-    if resolved.starts_with(canonical_dir_or_join(home, layout.root)) {
+    if resolved.starts_with(canonical_dir_or_join(home, spec.root_rel)) {
         return managed;
     }
 
@@ -89,7 +197,7 @@ fn classify_with_user_home(
     //      and npm packages require exact path segments. npm must precede
     //      Homebrew because `/opt/homebrew/bin/<tool>` usually symlinks into
     //      `node_modules`.
-    if let Some(sequence) = npm_package_sequence(kind) {
+    if let Some(sequence) = spec.package_sequence {
         if has_component_sequence(&resolved, sequence) {
             return (
                 RuntimeInstallSource::NpmGlobal,
@@ -108,15 +216,6 @@ fn classify_with_user_home(
 
     // Everything else is an unmanaged PATH binary.
     (RuntimeInstallSource::Path, RuntimeUpdateCapability::Manual)
-}
-
-fn npm_package_sequence(kind: RuntimeKind) -> Option<&'static [&'static str]> {
-    match kind {
-        RuntimeKind::Dsh => Some(&["node_modules", "@deepseek-ai", "dsh"]),
-        RuntimeKind::Codex => Some(&["node_modules", "@openai", "codex"]),
-        RuntimeKind::Claude => Some(&["node_modules", "@agentclientprotocol", "claude-agent-acp"]),
-        _ => None,
-    }
 }
 
 fn has_component_sequence(path: &Path, sequence: &[&str]) -> bool {
@@ -160,40 +259,12 @@ fn is_app_bundle(path: &Path) -> bool {
         })
 }
 
-struct Layout {
-    root: &'static str,
-    entry: &'static str,
-    package: Option<&'static str>,
-}
-
-fn layout(kind: RuntimeKind) -> Option<Layout> {
-    let (root, entry, package) = match kind {
-        RuntimeKind::Codex => (
-            "tools/codex",
-            "node_modules/.bin/codex",
-            Some(CODEX_PACKAGE),
-        ),
-        RuntimeKind::Claude => (
-            "tools/claude-acp",
-            "node_modules/.bin/claude-agent-acp",
-            Some(CLAUDE_PACKAGE),
-        ),
-        RuntimeKind::Dsh => ("tools/dsh", "dsh", Some("@deepseek-ai/dsh")),
-        RuntimeKind::Antigravity => ("tools/antigravity", "antigravity", None),
-        RuntimeKind::Fake => return None,
-    };
-    Some(Layout {
-        root,
-        entry,
-        package,
-    })
-}
-
 fn explicit_override(kind: RuntimeKind) -> bool {
     let name = format!("AGENTA_{}_BIN", kind.as_str().to_ascii_uppercase());
-    std::env::var_os(name).is_some_and(|v| !v.is_empty())
-        || (kind == RuntimeKind::Antigravity
-            && std::env::var_os("AGENTA_ANTIGRAVITY_ACP_CMD").is_some_and(|v| !v.is_empty()))
+    let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    set(&name)
+        || install_spec(kind)
+            .is_some_and(|spec| spec.extra_override_envs.iter().any(|name| set(name)))
 }
 
 pub fn managed_claude(home: &Path) -> Option<PathBuf> {
@@ -201,8 +272,8 @@ pub fn managed_claude(home: &Path) -> Option<PathBuf> {
 }
 
 pub fn managed_binary(home: &Path, kind: RuntimeKind) -> Option<PathBuf> {
-    let layout = layout(kind)?;
-    let root = home.join(layout.root);
+    let spec = install_spec(kind)?;
+    let root = home.join(spec.root_rel);
     let base = real_dir_canonical(&root)?;
     if !base.starts_with(home.canonicalize().ok()?) {
         return None;
@@ -210,7 +281,7 @@ pub fn managed_binary(home: &Path, kind: RuntimeKind) -> Option<PathBuf> {
     let versions = real_dir_canonical(&root.join(VERSIONS_DIR))?;
     let dir = root.join(VERSIONS_DIR).join(read_active_directory(&root)?);
     let real = real_dir_canonical(&dir)?;
-    let bin = dir.join(layout.entry);
+    let bin = dir.join(spec.entry_rel);
     (real.starts_with(versions) && bin.is_file() && bin.canonicalize().ok()?.starts_with(real))
         .then_some(bin)
 }
@@ -234,7 +305,7 @@ fn real_dir_canonical(path: &Path) -> Option<PathBuf> {
 }
 
 pub fn package(kind: RuntimeKind) -> Option<&'static str> {
-    layout(kind)?.package
+    install_spec(kind)?.npm_package
 }
 
 fn package_version(root: &Path, pkg: &str) -> Result<String> {
@@ -256,29 +327,32 @@ fn package_version(root: &Path, pkg: &str) -> Result<String> {
 // An unauthenticated ACP session may not return agentInfo. Only trust a
 // manifest alongside the exact managed adapter we probed, never a PATH binary.
 pub(crate) fn claude_adapter_version(home: &Path, binary: &Path) -> Option<String> {
-    let layout = layout(RuntimeKind::Claude)?;
-    let base = real_dir_canonical(&home.join(layout.root))?;
+    let spec = install_spec(RuntimeKind::Claude)?;
+    let base = real_dir_canonical(&home.join(spec.root_rel))?;
     let root = real_dir_canonical(binary.ancestors().nth(3)?)?;
     if !base.starts_with(home.canonicalize().ok()?)
         || !root.starts_with(&base)
-        || root.join(layout.entry).canonicalize().ok()? != binary.canonicalize().ok()?
+        || root.join(spec.entry_rel).canonicalize().ok()? != binary.canonicalize().ok()?
         || !binary.canonicalize().ok()?.starts_with(&root)
     {
         return None;
     }
-    package_version(&root, CLAUDE_PACKAGE).ok()
+    package_version(&root, spec.npm_package?).ok()
 }
 
 pub fn native_download(kind: RuntimeKind) -> bool {
-    kind == RuntimeKind::Antigravity
+    install_spec(kind).is_some_and(|spec| spec.supports_native_download)
 }
 
 pub fn platform_check(kind: RuntimeKind, stage: &Path, version: &str) -> Result<Option<PathBuf>> {
-    if kind != RuntimeKind::Codex {
+    let Some(spec) = install_spec(kind) else {
+        return Ok(None);
+    };
+    if !spec.requires_platform_package_check {
         return Ok(None);
     }
     validate_install(stage, kind, version)?;
-    Ok(Some(stage.join(layout(kind).unwrap().entry)))
+    Ok(Some(stage.join(spec.entry_rel)))
 }
 
 /// Validate a registry version before it is used in a command or directory name.
@@ -338,7 +412,8 @@ fn valid_identifiers(value: &str, allow_numeric_leading_zero: bool) -> bool {
 /// npm never receives -g or a user-provided package name. DSH needs a newer
 /// Node than many desktop installations. Keep its Node private to this version.
 pub fn npm_args(kind: RuntimeKind, version: &str, staging: &Path) -> Result<Vec<String>> {
-    let pkg = package(kind).context("此运行时不通过 npm 安装")?;
+    let spec = install_spec(kind).context("此运行时不通过 npm 安装")?;
+    let pkg = spec.npm_package.context("此运行时不通过 npm 安装")?;
     anyhow::ensure!(
         valid_version(version) && staging.is_absolute(),
         "无效的版本或安装目录"
@@ -355,13 +430,13 @@ pub fn npm_args(kind: RuntimeKind, version: &str, staging: &Path) -> Result<Vec<
         "--no-save".into(),
         format!("{pkg}@{version}"),
     ];
-    if kind == RuntimeKind::Dsh {
+    if spec.npm_private_node {
         let node = match (std::env::consts::OS, std::env::consts::ARCH) {
             ("macos", "aarch64") => "node-bin-darwin-arm64",
             ("macos", "x86_64") => "node-darwin-x64",
             ("linux", "aarch64") => "node-linux-arm64",
             ("linux", "x86_64") => "node-linux-x64",
-            _ => anyhow::bail!("当前平台不支持独立安装 DeepSeek Harness"),
+            _ => anyhow::bail!("当前平台不支持独立安装此运行时"),
         };
         args.push(format!("{node}@24"));
     }
@@ -391,16 +466,9 @@ impl Candidate {
         anyhow::ensure!(valid_version(version), "无效的目标版本");
         let (root, versions) = ensure_safe_managed_layout(home, kind)?;
         ensure_staging_location(&root, stage)?;
-        if kind == RuntimeKind::Dsh {
-            use std::io::Write;
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let mut launcher = std::fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o755)
-                .open(stage.join("dsh"))?;
-            launcher.write_all(b"#!/bin/sh\nbase=${0%/*}/node_modules/.bin\nexec \"$base/node\" \"$base/dsh\" \"$@\"\n")?;
-            launcher.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+        let spec = install_spec(kind).context("不支持托管的运行时")?;
+        if let Some(launcher) = spec.synthesize_wrapper_launcher {
+            launcher(stage)?;
         }
         validate_install(stage, kind, version)?;
         let key = if versions.join(version).symlink_metadata().is_ok() {
@@ -426,7 +494,15 @@ impl Candidate {
     }
 
     pub fn binary(&self) -> PathBuf {
-        self.dir.join(layout(self.kind).unwrap().entry)
+        let spec = install_spec(self.kind).expect("托管运行时缺少安装配置");
+        self.dir.join(spec.entry_rel)
+    }
+
+    /// Run the bounded read-only protocol handshake against the staged binary.
+    /// Callers must invoke this before [`Candidate::commit`]; a failure drops the
+    /// candidate without switching `active.json`.
+    pub async fn preflight(&self, env: &BTreeMap<String, String>) -> Result<()> {
+        preflight::run(self.kind, &self.binary(), env, PREFLIGHT_TIMEOUT).await
     }
 
     pub fn commit(mut self, preserve: bool) -> Result<()> {
@@ -447,6 +523,19 @@ impl Drop for Candidate {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
+}
+
+fn write_dsh_launcher(stage: &Path) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut launcher = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o755)
+        .open(stage.join("dsh"))?;
+    launcher.write_all(b"#!/bin/sh\nbase=${0%/*}/node_modules/.bin\nexec \"$base/node\" \"$base/dsh\" \"$@\"\n")?;
+    launcher.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    Ok(())
 }
 
 fn ensure_real_dir(path: &Path, label: &str) -> Result<()> {
@@ -482,7 +571,8 @@ fn ensure_safe_managed_layout(home: &Path, kind: RuntimeKind) -> Result<(PathBuf
         .with_context(|| format!("无法解析 Agenta 根目录：{}", home.display()))?;
     let tools = home.join("tools");
     ensure_real_dir(&tools, "Agenta 工具目录")?;
-    let root = home.join(layout(kind).context("不支持托管的运行时")?.root);
+    let spec = install_spec(kind).context("不支持托管的运行时")?;
+    let root = home.join(spec.root_rel);
     ensure_real_dir(&root, "托管运行时根目录")?;
     let versions = root.join(VERSIONS_DIR);
     ensure_real_dir(&versions, "托管运行时版本目录")?;
@@ -571,7 +661,7 @@ fn ensure_staging_location(root: &Path, staging: &Path) -> Result<()> {
 
 fn validate_install(dir: &Path, kind: RuntimeKind, version: &str) -> Result<()> {
     let root = real_dir_canonical(dir).context("托管目录无效")?;
-    let layout = layout(kind).context("未知运行时")?;
+    let spec = install_spec(kind).context("未知运行时")?;
     let check = |path: PathBuf| -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         anyhow::ensure!(
@@ -583,12 +673,11 @@ fn validate_install(dir: &Path, kind: RuntimeKind, version: &str) -> Result<()> 
         );
         Ok(())
     };
-    check(dir.join(layout.entry))?;
-    if kind == RuntimeKind::Dsh {
-        check(dir.join("node_modules/.bin/node"))?;
-        check(dir.join("node_modules/.bin/dsh"))?;
+    check(dir.join(spec.entry_rel))?;
+    for entry in spec.extra_entry_checks {
+        check(dir.join(entry))?;
     }
-    if let Some(pkg) = layout.package {
+    if let Some(pkg) = spec.npm_package {
         anyhow::ensure!(
             package_version(&root, pkg)? == version,
             "npm 包名或版本不匹配：{pkg}@{version}"
@@ -1317,5 +1406,71 @@ mod tests {
         assert!(!root.join("versions/1.0.0").exists());
         assert!(root.join("versions/1.2.0").is_dir());
         assert!(root.join("versions/2.0.0").is_dir());
+    }
+
+    #[test]
+    fn install_spec_table_drives_managed_runtimes() {
+        let mut kinds: Vec<_> = INSTALL_SPECS.iter().map(|spec| spec.kind).collect();
+        kinds.sort_by_key(|kind| kind.as_str());
+        let mut unique = kinds.clone();
+        unique.dedup();
+        assert_eq!(unique.len(), kinds.len());
+        for kind in [Kind::Codex, Kind::Claude, Kind::Dsh, Kind::Antigravity] {
+            let spec = install_spec(kind).expect("install spec");
+            assert_eq!(spec.kind, kind);
+            assert!(spec.preflight.is_some());
+            assert!(!spec.root_rel.is_empty());
+            assert!(!spec.entry_rel.is_empty());
+        }
+        assert!(install_spec(Kind::Fake).is_none());
+        let codex = install_spec(Kind::Codex).unwrap();
+        assert!(codex.requires_platform_package_check);
+        assert!(codex.synthesize_wrapper_launcher.is_none());
+        assert_eq!(codex.npm_package, Some("@openai/codex"));
+        let claude = install_spec(Kind::Claude).unwrap();
+        assert!(!claude.supports_native_download);
+        assert_eq!(
+            claude.npm_package,
+            Some("@agentclientprotocol/claude-agent-acp")
+        );
+        let dsh = install_spec(Kind::Dsh).unwrap();
+        assert!(dsh.synthesize_wrapper_launcher.is_some());
+        assert!(dsh.npm_private_node);
+        assert_eq!(dsh.extra_entry_checks.len(), 2);
+        let antigravity = install_spec(Kind::Antigravity).unwrap();
+        assert!(antigravity.supports_native_download);
+        assert!(antigravity.npm_package.is_none());
+        assert_eq!(antigravity.extra_override_envs, ANTIGRAVITY_OVERRIDE_ENVS);
+    }
+
+    #[tokio::test]
+    async fn failed_preflight_discards_candidate_and_preserves_active_version() {
+        let temp = TempDir::new("preflight-fail");
+        let home = temp.path().join("agenta-home");
+        let root = home.join("tools/claude-acp");
+        activate_claude(&home, &make_staging(&root, "1.0.0"), "1.0.0").unwrap();
+        let staging = make_staging(&root, "2.0.0");
+        let bin = staging.join("node_modules/.bin/claude-agent-acp");
+        write_exe(
+            &bin,
+            "#!/bin/sh\nread -r line\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":2,\"agentCapabilities\":{}}}'\n",
+        );
+        let candidate = Candidate::prepare(&home, Kind::Claude, &staging, "2.0.0").unwrap();
+        let active = root.join("active.json");
+        let before = fs::read(&active).unwrap();
+        let env = BTreeMap::new();
+        let error = candidate.preflight(&env).await.unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("protocolVersion"), "{text}");
+        assert!(text.contains("已自动保留原版本"), "{text}");
+        assert_eq!(fs::read(&active).unwrap(), before);
+        assert_eq!(active_version(&home).as_deref(), Some("1.0.0"));
+        assert!(root.join("versions/1.0.0").is_dir());
+        drop(candidate);
+        assert!(!root.join("versions/2.0.0").exists());
+        assert_eq!(
+            managed_claude(&home).unwrap(),
+            root.join("versions/1.0.0/node_modules/.bin/claude-agent-acp")
+        );
     }
 }
