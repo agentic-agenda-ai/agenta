@@ -5,36 +5,40 @@
 //! configuration, never session/set_config_option or approval replies.
 
 use crate::manager::RuntimeContext;
-use crate::{acp_skills, skill_catalog, RuntimeEvents};
-use agenta_protocol::{DshPermissionMode, RuntimeKind};
+use crate::{acp_skills, skill_catalog};
+use agenta_protocol::RuntimeKind;
 use anyhow::{anyhow, ensure, Context, Result};
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::sync::mpsc;
 
 use super::super::dialect::{AcpDialect, CatalogLaunch, DialectSession};
-use super::super::driver::{
-    apply_runtime_env, confirmed_permission_mode, emit_permission_fallback_notice,
-    fallback_to_supervised_mode, has_config_choice, has_mode_selection, AcpClient,
-    AcpComposerState, AcpLaunch, PermissionFallback,
-};
-use super::super::permissions;
+use super::super::driver::{apply_runtime_env, AcpComposerState, AcpLaunch};
 
 pub const DSH_LAUNCH_PERMISSION: &str = "dsh-launch-permission";
 const ENV: &str = "DSH_PERMISSION_MODE";
-const PRESETS: [(DshPermissionMode, &str); 3] = [
-    (DshPermissionMode::ReadOnly, "只读"),
-    (DshPermissionMode::WorkspaceWrite, "工作区访问"),
-    (DshPermissionMode::DangerFullAccess, "完全访问"),
+// Only labels/descriptions for the common presets are fixed here; the
+// available choices themselves always come from DSH's own profile dump.
+const PRESETS: [(&str, &str, &str); 3] = [
+    (
+        "read-only",
+        "只读",
+        "在只读沙箱中运行，不能修改工作区文件。",
+    ),
+    (
+        "workspace-write",
+        "工作区访问",
+        "可在工作区内读写文件，超出范围时询问。",
+    ),
+    (
+        "danger-full-access",
+        "完全访问",
+        "跳过工具审批，允许修改文件并执行命令。",
+    ),
 ];
-
-pub fn is_dsh_preset(value: &str) -> bool {
-    PRESETS.iter().any(|(mode, _)| mode.as_str() == value)
-}
 
 pub fn dsh_binary() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("AGENTA_DSH_BIN") {
@@ -242,19 +246,15 @@ fn profile_presets(config: &str) -> Option<Value> {
     if plugin["name"] != "@deepseek-ai/dsh-permission-presets" || plugin.get("disabled").is_some() {
         return None;
     }
-    let presets = &plugin["config"]["presets"];
-    for (mode, _) in PRESETS {
-        let value = mode.as_str();
-        let policy = if value == "danger-full-access" {
-            "never"
-        } else {
-            "ask"
-        };
-        if presets[value]["sandbox"] != value || presets[value]["approval"] != policy {
-            return None;
-        }
-    }
-    Some(presets.clone())
+    // New presets are reported by the runtime itself. Keep every non-empty
+    // mapping key instead of maintaining a closed list of names/policies.
+    let presets = plugin["config"]["presets"].as_object()?;
+    let valid: Map<String, Value> = presets
+        .iter()
+        .filter(|(key, value)| !key.trim().is_empty() && value.is_object())
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    (!valid.is_empty()).then_some(Value::Object(valid))
 }
 
 pub(super) async fn profile(launch: &AcpLaunch) -> Option<Value> {
@@ -272,65 +272,132 @@ pub(super) async fn profile(launch: &AcpLaunch) -> Option<Value> {
     profile_presets(&String::from_utf8_lossy(&output.stdout))
 }
 
-async fn default_preset(
-    launch: &AcpLaunch,
-    permissions: &agenta_protocol::AgentPermissions,
-    agent: Option<DshPermissionMode>,
-) -> String {
-    let env = |key: &str| {
-        launch
-            .env
-            .iter()
-            .rev()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.clone())
-    };
-    let mut requested = agent
-        .map(DshPermissionMode::as_str)
-        .filter(|value| is_dsh_preset(value))
-        .map(str::to_owned)
-        .or_else(|| env(ENV))
-        .or_else(|| std::env::var(ENV).ok());
-    if requested.is_none() {
-        if let Some(home) = env("DSH_HOME") {
-            if let Ok(bytes) = tokio::fs::read(Path::new(&home).join("settings.yaml")).await {
-                if let Ok(settings) = serde_yaml::from_slice::<Value>(&bytes) {
-                    requested = settings["permission"]["defaultPreset"]
-                        .as_str()
-                        .map(str::to_owned);
-                }
-            }
-        }
-    }
-    requested
-        .filter(|v| is_dsh_preset(v) && permissions::mode_allowed(v, permissions))
-        .unwrap_or_else(|| {
-            if permissions.can_write {
-                "workspace-write"
-            } else {
-                "read-only"
-            }
-            .into()
-        })
+fn launch_env<'a>(launch: &'a AcpLaunch, key: &str) -> Option<&'a str> {
+    launch
+        .env
+        .iter()
+        .rev()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.as_str())
 }
 
-pub(crate) async fn selector(launch: &AcpLaunch, ctx: &RuntimeContext) -> Value {
-    let current = default_preset(
-        launch,
-        &ctx.agent.permissions,
-        ctx.agent.dsh_permission_mode,
-    )
-    .await;
-    let choices: Vec<_> = PRESETS
+async fn settings_default_preset(launch: &AcpLaunch) -> Option<String> {
+    let home = launch_env(launch, "DSH_HOME")?;
+    let bytes = tokio::fs::read(Path::new(home).join("settings.yaml"))
+        .await
+        .ok()?;
+    let settings = serde_yaml::from_slice::<Value>(&bytes).ok()?;
+    settings["permission"]["defaultPreset"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn fallback_preset(presets: &Map<String, Value>) -> String {
+    for candidate in ["workspace-write", "read-only"] {
+        if presets.contains_key(candidate) {
+            return candidate.to_owned();
+        }
+    }
+    presets
+        .keys()
+        .next()
+        .cloned()
+        .unwrap_or_else(|| "workspace-write".into())
+}
+
+async fn current_preset(
+    launch: &AcpLaunch,
+    presets: &Map<String, Value>,
+    requested: Option<&str>,
+) -> String {
+    if let Some(value) = requested.filter(|value| presets.contains_key(*value)) {
+        return value.to_owned();
+    }
+    if let Some(value) = launch_env(launch, ENV)
+        .filter(|value| presets.contains_key(*value))
+        .map(str::to_owned)
+    {
+        return value;
+    }
+    if let Ok(value) = std::env::var(ENV) {
+        if presets.contains_key(&value) {
+            return value;
+        }
+    }
+    if let Some(value) = settings_default_preset(launch)
+        .await
+        .filter(|value| presets.contains_key(value.as_str()))
+    {
+        return value;
+    }
+    fallback_preset(presets)
+}
+
+fn preset_display(value: &str) -> (&str, Option<&'static str>) {
+    for &(preset, label, description) in &PRESETS {
+        if preset == value {
+            return (label, Some(description));
+        }
+    }
+    (value, None)
+}
+
+fn preset_elevated(value: &str, config: &Value) -> bool {
+    value == "danger-full-access"
+        || value == "full-access"
+        || config["sandbox"].as_str() == Some("danger-full-access")
+        || config["approval"].as_str() == Some("never")
+}
+
+fn review_preset(presets: &Map<String, Value>) -> Option<String> {
+    if presets.contains_key("read-only") {
+        return Some("read-only".into());
+    }
+    for (value, config) in presets {
+        if !preset_elevated(value, config) && config["sandbox"].as_str() == Some("read-only") {
+            return Some(value.clone());
+        }
+    }
+    for (value, config) in presets {
+        if !preset_elevated(value, config) {
+            return Some(value.clone());
+        }
+    }
+    None
+}
+
+pub(crate) async fn selector(launch: &AcpLaunch, ctx: &RuntimeContext) -> Option<Value> {
+    let presets = profile(launch).await?;
+    let presets = presets.as_object()?;
+    let configured = ctx
+        .initial_permission_mode
+        .clone()
+        .or_else(|| ctx.agent.effective_default_permission_mode());
+    let current = current_preset(launch, presets, configured.as_deref()).await;
+    let choices: Vec<_> = presets
         .iter()
-        .map(|(mode, name)| {
-            json!({
-                "value": mode.as_str(), "name": name,
-            })
+        .map(|(value, config)| {
+            let (name, description) = preset_display(value);
+            let mut choice = json!({
+                "value": value,
+                "name": name,
+                "switchScope": "launch_only",
+                "elevated": preset_elevated(value, config),
+            });
+            if let Some(description) = description {
+                choice["description"] = json!(description);
+            }
+            choice
         })
         .collect();
-    json!({"id": DSH_LAUNCH_PERMISSION, "category": "mode", "name": "权限",
-        "currentValue": current, "choices": choices})
+    Some(json!({
+        "id": DSH_LAUNCH_PERMISSION,
+        "category": "mode",
+        "name": "权限",
+        "currentValue": current,
+        "choices": choices,
+    }))
 }
 
 pub(crate) async fn prepare(
@@ -345,154 +412,88 @@ pub(crate) async fn prepare(
         .map(|item| item.value.clone());
     ctx.acp_options
         .retain(|item| item.config_id != DSH_LAUNCH_PERMISSION);
-    if let Some(value) = &selected {
-        ensure!(
-            is_dsh_preset(value) && permissions::mode_allowed(value, &ctx.agent.permissions),
-            "当前 Agent 或小组权限不允许此 DeepSeek Harness 权限模式，未发送消息"
-        );
+
+    // A native ACP mode selection takes precedence over the launch-only
+    // preset table, so do not inject a static --patch next to it.
+    if ctx.acp_options.iter().any(|item| item.config_id == "mode") {
+        ctx.initial_permission_mode = None;
+        return Ok(None);
     }
+
     // Never apply a changed Agent default to an existing native session.
     if ctx.resume_session_id.is_some() {
-        return Ok(selected);
-    }
-    let agent = ctx
-        .initial_dsh_permission_mode
-        .filter(|mode| is_dsh_preset(mode.as_str()));
-    if selected.is_none() && ctx.acp_options.iter().any(|item| item.config_id == "mode") {
-        ctx.initial_dsh_permission_mode = None;
-        return Ok(None);
-    }
-    let Some(presets) = profile(launch).await else {
+        ctx.initial_permission_mode = None;
+        let Some(value) = selected else {
+            return Ok(None);
+        };
+        let presets = profile(launch).await.ok_or_else(|| {
+            anyhow!(
+                "无法确认 DeepSeek Harness 支持所选启动权限，未发送消息。请刷新运行时或检查 ACP 配置"
+            )
+        })?;
         ensure!(
-            selected.is_none() && agent.is_none(),
-            "无法确认 DeepSeek Harness 支持所选启动权限，未发送消息。请刷新运行时或检查 ACP 配置"
+            presets.get(value.as_str()).is_some(),
+            "DeepSeek Harness 不存在启动权限预设 {value}，未发送消息"
         );
-        return Ok(None);
+        return Ok(Some(value));
+    }
+
+    let initial = ctx.initial_permission_mode.take();
+    let requested_initial = initial.clone();
+    let presets = profile(launch).await;
+    let presets_obj = presets.as_ref().and_then(Value::as_object);
+    let value = if ctx.internal_review {
+        let Some(presets) = presets_obj else {
+            return Ok(None);
+        };
+        // One-shot reviews never inherit an interactive privileged preset.
+        review_preset(presets).ok_or_else(|| {
+            anyhow!("DeepSeek Harness 没有可用于一次性审查的只读权限预设，未发送消息")
+        })?
+    } else if let Some(value) = selected {
+        let presets = presets_obj.ok_or_else(|| {
+            anyhow!(
+                "无法确认 DeepSeek Harness 支持所选启动权限，未发送消息。请刷新运行时或检查 ACP 配置"
+            )
+        })?;
+        ensure!(
+            presets.contains_key(value.as_str()),
+            "DeepSeek Harness 不存在启动权限预设 {value}，未发送消息"
+        );
+        value
+    } else if let Some(requested) = requested_initial.as_deref() {
+        if presets_obj.is_some_and(|presets| presets.contains_key(requested)) {
+            requested.to_owned()
+        } else {
+            // Native ACP mode values are applied by the shared driver after
+            // session/new. Leave the Agent default untouched for it.
+            ctx.initial_permission_mode = initial;
+            return Ok(None);
+        }
+    } else {
+        match presets_obj {
+            Some(presets) => current_preset(launch, presets, None).await,
+            None => return Ok(None),
+        }
     };
-    let value = match selected {
-        Some(value) => value,
-        None => default_preset(launch, &ctx.agent.permissions, agent).await,
+    let Some(presets) = presets else {
+        return Ok(None);
     };
     // DSH may prefer settings.yaml over the workspace-write environment
     // fallback. Pin the preset in this process without editing shared settings.
+    // Serialize as JSON (valid YAML) so preset keys cannot inject YAML fields.
     let patch = dir.join("agenta-permission.yml");
-    let config = json!([{"id":"permission","config":{"defaultPreset":value,"presets":presets}}]);
+    let config =
+        json!([{"id":"permission","config":{"defaultPreset":value.clone(),"presets":presets}}]);
     tokio::fs::create_dir_all(dir).await?;
     tokio::fs::write(&patch, serde_json::to_vec(&config)?).await?;
     launch
         .args
         .extend(["--patch".into(), patch.to_string_lossy().into_owned()]);
-    ctx.initial_dsh_permission_mode = None;
+    ctx.initial_permission_mode = None;
     launch.env.retain(|(key, _)| key != ENV);
     launch.env.push((ENV.into(), value.clone()));
     Ok(Some(value))
-}
-
-async fn configure_initial_dsh_mode(
-    client: &mut AcpClient,
-    msg_rx: &mut mpsc::UnboundedReceiver<Value>,
-    tx: &RuntimeEvents,
-    ctx: &RuntimeContext,
-) -> Result<()> {
-    if ctx.agent.runtime != RuntimeKind::Dsh || ctx.resume_session_id.is_some() {
-        return Ok(());
-    }
-    let Some(wanted) = ctx.initial_dsh_permission_mode else {
-        return Ok(());
-    };
-    let wanted = wanted.as_str();
-    if has_mode_selection(client, &ctx.acp_options) {
-        return Ok(());
-    }
-    if client.composer.mode().is_none() {
-        client
-            .wait_for_startup_options(msg_rx, tx, ctx, |composer| composer.mode().is_none())
-            .await?;
-    }
-    if client.composer.mode().is_none() {
-        if wanted != "default" {
-            let allowed = permissions::mode_allowed(wanted, &ctx.agent.permissions);
-            let (reason, detail) = if allowed {
-                ("unavailable", "运行时未提供或未确认该模式")
-            } else {
-                ("restricted", "受 Agent 或小组权限限制")
-            };
-            emit_permission_fallback_notice(
-                client,
-                tx,
-                ctx,
-                PermissionFallback {
-                    requested: wanted,
-                    effective: None,
-                    reason,
-                    detail,
-                    saved: false,
-                    config_id: None,
-                    confirmed: false,
-                },
-            );
-        }
-        return Ok(());
-    }
-    let allowed = permissions::mode_allowed(wanted, &ctx.agent.permissions);
-    let available = client
-        .composer
-        .mode()
-        .is_some_and(|option| has_config_choice(option, wanted));
-    let config_id = client
-        .composer
-        .mode()
-        .and_then(|option| option["id"].as_str())
-        .map(str::to_owned);
-    if allowed && available {
-        if let Some(config_id) = config_id.as_deref() {
-            match client
-                .configure_option(msg_rx, config_id, wanted, tx, ctx)
-                .await
-            {
-                Ok(_) => {
-                    client.drain_updates(msg_rx, tx, ctx).await?;
-                    if client.option_selected(config_id, wanted) {
-                        return Ok(());
-                    }
-                }
-                Err(error) => {
-                    tracing::debug!(%error, %wanted, "could not apply Agent's DSH permission mode");
-                }
-            }
-        }
-    }
-    fallback_to_supervised_mode(client, msg_rx, tx, ctx).await?;
-    client.drain_updates(msg_rx, tx, ctx).await?;
-    let effective = client.effective_permission_mode();
-    match effective.as_deref() {
-        Some(mode) if mode == wanted => return Ok(()),
-        Some("default") | Some("plan") | None => {}
-        Some(mode) => anyhow::bail!(
-            "DeepSeek Harness 无法应用 Agent 默认权限模式 {wanted}，当前模式为 {mode}，未发送消息"
-        ),
-    }
-    let (reason, detail) = if allowed {
-        ("unavailable", "运行时未提供或未确认该模式")
-    } else {
-        ("restricted", "受 Agent 或小组权限限制")
-    };
-    let confirmed = confirmed_permission_mode(client, effective.as_deref());
-    emit_permission_fallback_notice(
-        client,
-        tx,
-        ctx,
-        PermissionFallback {
-            requested: wanted,
-            effective: effective.as_deref(),
-            reason,
-            detail,
-            saved: false,
-            config_id: config_id.as_deref(),
-            confirmed,
-        },
-    );
-    Ok(())
 }
 
 pub(crate) struct DshDialect;
@@ -546,11 +547,10 @@ impl AcpDialect for DshDialect {
         ctx: &RuntimeContext,
         composer: &AcpComposerState,
     ) -> Option<Value> {
-        if composer.mode().is_none() && profile(launch).await.is_some() {
-            Some(selector(launch, ctx).await)
-        } else {
-            None
+        if composer.mode().is_some() {
+            return None;
         }
+        selector(launch, ctx).await
     }
 
     fn option_may_be_absent(&self, config_id: &str) -> bool {
@@ -568,16 +568,6 @@ impl AcpDialect for DshDialect {
         serde_json::from_str::<[String; 2]>(value)
             .ok()
             .map(|[provider, model]| (provider, model))
-    }
-
-    async fn configure_initial_mode(
-        &self,
-        client: &mut AcpClient,
-        msg_rx: &mut mpsc::UnboundedReceiver<Value>,
-        tx: &RuntimeEvents,
-        ctx: &RuntimeContext,
-    ) -> Result<()> {
-        configure_initial_dsh_mode(client, msg_rx, tx, ctx).await
     }
 
     async fn prepare_catalog(
