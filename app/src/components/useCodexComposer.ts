@@ -171,13 +171,19 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
     sessionId, agentKey, scope, groupId, session?.worktreePath, agent?.updatedAt,
     permissions.todoId ?? null, effectiveRuntime ?? null,
   ]);
-  const [catalogProbe, setCatalogProbe] = useState<{ key: string; choices?: NativeModeChoice[] }>();
+  const [catalogProbe, setCatalogProbe] = useState<{
+    key: string;
+    supported: boolean;
+    choices: NativeModeChoice[];
+  }>();
   const [rpcProbe, setRpcProbe] = useState<{ key: string; presets: CodexPermissionPreset[]; failed?: boolean }>();
 
-  // The unified catalog is the primary source: it carries per-choice metadata
-  // (description, switchScope, elevated) and open preset values.
+  // Drafts probe the unified catalog once: it carries per-choice metadata
+  // (description, switchScope, elevated) and open preset values. Existing
+  // sessions must not probe the catalog because it cannot target the session's
+  // bound Codex account; they use reported choices or the session-scoped RPC.
   useEffect(() => {
-    if (!needsProbe || !agentId || catalogProbe?.key === probeKey) return;
+    if (session || !needsProbe || !agentId || catalogProbe?.key === probeKey) return;
     let live = true;
     void rpc<NativeCatalog>("runtime.conversationCatalog", {
       agentId, todoId: permissions.todoId ?? null, groupId: groupId ?? null,
@@ -189,7 +195,13 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
       const mode = Array.isArray(value?.options)
         ? value.options.find((option) => option.category === "mode" && option.id === "permission_preset")
         : undefined;
-      const choices = mode?.choices?.flatMap((choice) => {
+      if (!mode) {
+        setCatalogProbe({ key: probeKey, supported: false, choices: [] });
+        return;
+      }
+      // An explicit empty choice list is a native answer and must not fall
+      // back to the legacy RPC.
+      const choices = (Array.isArray(mode.choices) ? mode.choices : []).flatMap((choice) => {
         if (typeof choice?.value !== "string" || !choice.value.trim()) return [];
         return [{
           value: choice.value,
@@ -200,43 +212,55 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
           elevated: permissionChoiceElevated(choice),
         }];
       });
-      setCatalogProbe({ key: probeKey, choices: choices?.length ? choices : undefined });
+      setCatalogProbe({ key: probeKey, supported: true, choices });
     }).catch(() => {
-      if (live) setCatalogProbe({ key: probeKey });
+      if (live) setCatalogProbe({ key: probeKey, supported: false, choices: [] });
     });
     return () => { live = false; };
-  }, [agent?.runtime, agentId, catalogProbe?.key, effectiveRuntime, groupId, needsProbe, permissions.todoId, permissions.temporaryWorkspace, probeKey, rpc, scope, sessionId]);
+  }, [agent?.runtime, agentId, catalogProbe?.key, effectiveRuntime, groupId, needsProbe, permissions.todoId, permissions.temporaryWorkspace, probeKey, rpc, scope, session, sessionId]);
 
-  // Older daemons do not report a Codex permission_preset catalog option; keep
-  // the legacy RPC as the fallback for them (and for restricted sessions).
+  const catalogSettled = !session && catalogProbe?.key === probeKey ? catalogProbe : undefined;
+  const legacyFallback = !session && catalogProbe?.key === probeKey && !catalogProbe.supported;
+  const shouldProbeLegacy = needsProbe && agentId && (session ? true : legacyFallback);
+
+  // Older daemons do not report a Codex permission_preset catalog option; the
+  // legacy RPC is also the session-scoped probe that honors the session's
+  // bound Codex account.
   useEffect(() => {
-    if (!needsProbe || !agentId || catalogProbe?.key !== probeKey || catalogProbe.choices?.length) return;
-    if (rpcProbe?.key === probeKey) return;
+    if (!shouldProbeLegacy || rpcProbe?.key === probeKey) return;
     let live = true;
-    void rpc<unknown>("runtime.codexPermissionPresets", {
-      sessionId, agentId, groupId, workspaceId: scope,
-      temporaryWorkspace: permissions.temporaryWorkspace ?? (!sessionId && !scope),
-    }, { quiet: true }).then((value) => {
+    // Existing sessions are session-scoped so the daemon honors the account
+    // bound at session creation instead of the Agent's current account.
+    const legacyParams = sessionId
+      ? { sessionId }
+      : {
+          agentId, groupId, workspaceId: scope,
+          temporaryWorkspace: permissions.temporaryWorkspace ?? (!scope),
+        };
+    void rpc<unknown>("runtime.codexPermissionPresets", legacyParams, { quiet: true }).then((value) => {
       if (live) setRpcProbe({ key: probeKey, presets: Array.isArray(value) ? value.filter(isCodexPermissionPreset) : [] });
     }).catch(() => {
       if (live) setRpcProbe({ key: probeKey, presets: [], failed: true });
     });
     return () => { live = false; };
-  }, [agentId, catalogProbe?.choices?.length, catalogProbe?.key, groupId, needsProbe, permissions.temporaryWorkspace, probeKey, rpc, rpcProbe?.key, scope, sessionId]);
+  }, [agentId, catalogProbe?.key, catalogProbe?.supported, groupId, needsProbe, permissions.temporaryWorkspace, probeKey, rpc, rpcProbe?.key, scope, sessionId, shouldProbeLegacy]);
 
-  const catalogReady = catalogProbe?.key === probeKey ? catalogProbe : undefined;
-  const catalogChoices = catalogReady?.choices;
   const rpcReady = rpcProbe?.key === probeKey ? rpcProbe : undefined;
   const permissionChoices = useMemo(() => {
     if (reportedChoices) return reportedChoices;
     if (permissions.reported !== undefined) return mergePermissionChoices(permissions.reported, undefined);
     if (session && (session.status === "archived" || session.id.endsWith("-space-worker"))) return [];
-    if (catalogChoices?.length) return catalogChoices;
-    if (!catalogReady) return undefined;
+    if (!session) {
+      if (!catalogSettled) return undefined;
+      if (catalogSettled.supported) return catalogSettled.choices;
+      if (!rpcReady) return undefined;
+      if (rpcReady.failed) return [];
+      return mergePermissionChoices(rpcReady.presets, undefined);
+    }
     if (!rpcReady) return undefined;
     if (rpcReady.failed) return [];
     return mergePermissionChoices(rpcReady.presets, undefined);
-  }, [reportedChoices, permissions.reported, session, catalogChoices, catalogReady, rpcReady]);
+  }, [reportedChoices, permissions.reported, session, catalogSettled, rpcReady]);
   const permissionPresets = permissionChoices?.map((choice) => choice.value);
   const defaultPermissionPreset = useMemo(() => {
     if (session || !agentDefaultPermission) return undefined;

@@ -239,11 +239,9 @@ function installFixture() {
           const requestedRuntime = params.runtimeOverride ?? requestedAgent?.runtime;
           if (requestedRuntime === "codex") {
             const presets = fixture.permissionPresets;
-            const choices = fixture.codexCatalogPermission
-              ? (fixture.codexPermissionChoices ?? presets.map((value) => ({
-                  value, switchScope: "hot", elevated: value === "full-access",
-                })))
-              : [];
+            const choices = fixture.codexPermissionChoices ?? presets.map((value) => ({
+              value, switchScope: "hot", elevated: value === "full-access",
+            }));
             return respond({
               status: "ready",
               modelChoices: (snapshot.runtimes.find((entry) => entry.kind === "codex")?.models ?? [])
@@ -254,7 +252,7 @@ function installFixture() {
               options: [
                 { id: "model", category: "model", name: "Model", currentValue: "fixture-model",
                   choices: [{ value: "fixture-model", name: "Fixture model" }] },
-                ...(choices.length ? [{
+                ...(fixture.codexCatalogPermission ? [{
                   id: "permission_preset", category: "mode", name: "权限模式",
                   currentValue: null, choices,
                 }] : []),
@@ -3275,6 +3273,18 @@ async function run() {
       ];
       window.fixture.updateAgent("secondary", { defaultPermissionMode: "approve-for-me" });
     });
+    // Existing sessions keep the session-scoped legacy RPC (bound account) and
+    // must not probe the runtime-wide catalog.
+    const catalogBeforeSession = await count("runtime.conversationCatalog");
+    const legacyBeforeSession = await count("runtime.codexPermissionPresets");
+    await click("nav button", "other");
+    await click("nav button", "project");
+    await until((n) => window.fixture.calls.slice(n).some((call) =>
+      call.method === "runtime.codexPermissionPresets" && call.params.sessionId === "project"), legacyBeforeSession);
+    await settleUi();
+    assert.equal(await count("runtime.conversationCatalog"), catalogBeforeSession,
+      "existing Codex sessions must not probe the runtime-wide catalog");
+    const legacyProbeBefore = await count("runtime.codexPermissionPresets");
     await click("nav button", "draft");
     await click(".composer-agent-trigger");
     await until(() => {
@@ -3286,6 +3296,8 @@ async function run() {
     });
     await shows(".composer-model-trigger", "Alternative model");
     await shows('.composer-footer-permission[data-mode="approve-for-me"]:enabled', "自动");
+    assert.equal(await count("runtime.codexPermissionPresets"), legacyProbeBefore,
+      "drafts with a permission_preset catalog must not also probe the legacy RPC");
     // The Codex Agent default must not leak when the draft targets another runtime.
     await click(".composer-model-trigger");
     await until(() => Boolean(document.querySelector(".composer-model-picker:popover-open")));
@@ -3380,6 +3392,21 @@ async function run() {
     assert.equal(codexExplicitCreate.agentId, "secondary");
     assert.equal(codexExplicitCreate.codexOptions.permissionPreset, "turbo");
     await until(() => !document.querySelector(".composer-shell--standalone > .todo-conversation-status")?.innerText.includes("发送中"));
+    // An explicit empty permission_preset choice list is a native answer: no
+    // legacy fallback and no permission menu.
+    await click("nav button", "agents");
+    await page(() => { window.fixture.codexPermissionChoices = []; });
+    const catalogBeforeEmpty = await count("runtime.conversationCatalog");
+    const legacyBeforeEmpty = await count("runtime.codexPermissionPresets");
+    await click("nav button", "draft");
+    await until((n) => window.fixture.calls.slice(n).some((call) =>
+      call.method === "runtime.conversationCatalog" && call.params.agentId === "member" &&
+      call.params.workspaceId === "repo"), catalogBeforeEmpty);
+    await settleUi();
+    assert.equal(await count("runtime.codexPermissionPresets"), legacyBeforeEmpty,
+      "an explicit empty permission_preset catalog must not fall back to the legacy RPC");
+    assert.equal(await page(() => Boolean(document.querySelector(".composer-footer-permission"))), false,
+      "an empty native permission_preset catalog hides the permission menu");
     await page(() => {
       window.fixture.codexCatalogPermission = false;
       window.fixture.codexPermissionChoices = null;
