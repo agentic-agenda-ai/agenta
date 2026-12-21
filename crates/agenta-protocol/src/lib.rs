@@ -562,7 +562,20 @@ pub enum RuntimeAuthStatus {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
+pub struct RuntimeModeOption {
+    pub id: String,
+    pub name: String,
+    pub current_value: Option<String>,
+    pub choices: Vec<NativePermissionChoice>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
 pub struct RuntimeInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub permission_mode_option: Option<RuntimeModeOption>,
     #[serde(default = "default_true")]
     #[ts(as = "Option<bool>", optional)]
     pub enabled: bool,
@@ -3273,6 +3286,9 @@ pub struct AcpOptionSelection {
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct ConversationCatalogParams {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub include_commands: Option<bool>,
     pub agent_id: Id,
     pub todo_id: Option<Id>,
     pub workspace_id: Option<Id>,

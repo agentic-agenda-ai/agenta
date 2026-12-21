@@ -142,6 +142,7 @@ async fn check_runtime_auth_rejection(kind: RuntimeKind, other: RuntimeKind) {
         enabled: true,
         install_source: None,
         update_capability: None,
+        permission_mode_option: None,
         probe_duration_ms: None,
         diagnostic_error: None,
         account_label: None,

@@ -5,6 +5,7 @@ import type { RuntimeAuthStatus } from "./RuntimeAuthStatus";
 import type { RuntimeCapabilities } from "./RuntimeCapabilities";
 import type { RuntimeInstallSource } from "./RuntimeInstallSource";
 import type { RuntimeKind } from "./RuntimeKind";
+import type { RuntimeModeOption } from "./RuntimeModeOption";
 import type { RuntimeUpdateCapability } from "./RuntimeUpdateCapability";
 
-export type RuntimeInfo = { enabled?: boolean, installSource?: RuntimeInstallSource | null, updateCapability?: RuntimeUpdateCapability | null, probeDurationMs?: number, diagnosticError?: string | null, accountLabel?: string | null, checkedAt?: string | null, modelSource?: ModelCatalogSource | null, kind: RuntimeKind, name: string, available: boolean, loggedIn: boolean, authStatus?: RuntimeAuthStatus, adapterReady: boolean, path: string | null, version: string | null, detail: string, models: Array<ModelInfo>, capabilities: RuntimeCapabilities, };
+export type RuntimeInfo = { permissionModeOption?: RuntimeModeOption | null, enabled?: boolean, installSource?: RuntimeInstallSource | null, updateCapability?: RuntimeUpdateCapability | null, probeDurationMs?: number, diagnosticError?: string | null, accountLabel?: string | null, checkedAt?: string | null, modelSource?: ModelCatalogSource | null, kind: RuntimeKind, name: string, available: boolean, loggedIn: boolean, authStatus?: RuntimeAuthStatus, adapterReady: boolean, path: string | null, version: string | null, detail: string, models: Array<ModelInfo>, capabilities: RuntimeCapabilities, };

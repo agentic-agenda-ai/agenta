@@ -119,6 +119,7 @@ async fn session_uses_its_pinned_account_runtime_and_worktree_until_archived() {
             enabled: true,
             install_source: None,
             update_capability: None,
+            permission_mode_option: None,
             probe_duration_ms: None,
             diagnostic_error: None,
             account_label: None,

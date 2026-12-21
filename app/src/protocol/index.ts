@@ -142,6 +142,7 @@ export type { RpcRequest } from "./RpcRequest";
 export type { RpcResponse } from "./RpcResponse";
 export type { RuntimeAuthStatus } from "./RuntimeAuthStatus";
 export type { RuntimeCapabilities } from "./RuntimeCapabilities";
+export type { RuntimeModeOption } from "./RuntimeModeOption";
 export type { RuntimeInfo } from "./RuntimeInfo";
 export type { RuntimeKind } from "./RuntimeKind";
 export type { RuntimeModelsParams } from "./RuntimeModelsParams";

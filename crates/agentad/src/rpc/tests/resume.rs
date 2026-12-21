@@ -177,6 +177,7 @@ async fn codex_worktree_before_turn(state: &AppState) -> Session {
             enabled: true,
             install_source: None,
             update_capability: None,
+            permission_mode_option: None,
             probe_duration_ms: None,
             diagnostic_error: None,
             account_label: None,
