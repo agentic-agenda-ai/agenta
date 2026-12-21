@@ -4360,6 +4360,12 @@ async function run() {
     await release("runtime.conversationCatalog");
     await settleUi();
     assert.equal((await triggerInfo()).mode, "plan", "a failed probe must preserve an explicit Plan selection");
+    const beforePlan = await count("session.create");
+    await fill(composerInput, "Keep Plan even if discovery failed");
+    await click(".composer-send-actions .send-button");
+    await until((n) => window.fixture.calls.filter((call) => call.method === "session.create").length > n, beforePlan);
+    assert.ok((await lastCall("session.create")).acpOptions?.some((option) =>
+      option.configId === "mode" && option.value === "plan"), "send must carry the selected Plan mode");
     log("CONV-PERMISSION-UNAVAILABLE");
   } finally {
     win.destroy();
