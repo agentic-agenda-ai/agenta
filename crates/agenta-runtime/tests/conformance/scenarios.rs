@@ -1782,7 +1782,7 @@ async fn scenario_10_claude_launch_contract() {
     let options = &requests[0]["params"]["_meta"]["claudeCode"]["options"];
     assert_eq!(options["settingSources"], serde_json::json!(["user"]));
     assert_eq!(options["strictMcpConfig"], true);
-    assert_eq!(options["allowDangerouslySkipPermissions"], false);
+    assert!(options.get("allowDangerouslySkipPermissions").is_none());
     let config_dir = env
         .lines()
         .find_map(|line| line.strip_prefix("CLAUDE_CONFIG_DIR="))

@@ -2246,7 +2246,7 @@ async fn startup_reconciliation_heals_historical_ungrouped_lead_session_without_
 }
 
 #[tokio::test]
-async fn attaching_tighter_group_stops_idle_runtime_and_skips_busy_session() {
+async fn legacy_group_flags_never_stop_or_orphan_live_sessions() {
     let (state, events) = fixture_with_events().await;
     let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
     let mut updates = state.broadcast_tx.subscribe();
@@ -2286,7 +2286,7 @@ async fn attaching_tighter_group_stops_idle_runtime_and_skips_busy_session() {
     )
     .await
     .unwrap();
-    assert!(!state.runtime_manager.is_running(&idle_session.id).await);
+    assert!(state.runtime_manager.is_running(&idle_session.id).await);
     assert_eq!(
         state
             .store
@@ -2356,7 +2356,7 @@ async fn attaching_tighter_group_stops_idle_runtime_and_skips_busy_session() {
         .unwrap()
         .unwrap()
         .group_id
-        .is_none());
+        .as_ref() == Some(&tight_group.id));
 
     consumer.abort();
     cleanup(state).await;

@@ -1076,7 +1076,7 @@ async fn validate_antigravity_switch_state(
     if crate::space_worker::is_shared_session(&session.id) {
         return Err(conflict("共享会话不支持切换原生完全访问"));
     }
-    if real_native_session_id(session) != Some(native_id) {
+    if real_native_session_id(session).unwrap_or_default() != native_id {
         return Err(conflict("原生会话已变更，请重试"));
     }
     if !matches!(
@@ -1136,7 +1136,11 @@ async fn validate_antigravity_switch_locked(
         return Err(conflict("请先回答当前提问后再切换权限模式"));
     }
     if !state.runtime_manager.is_running(&session.id).await {
-        // A stopped provider validates its saved selection on resume.
+        // A stopped provider may have no selector until the next wake-up.
+        let snapshot = latest_acp_composer_snapshot(state, &session.id).await?;
+        if snapshot.options.iter().any(|o| o["category"] == "mode" && o["id"] != "mode") {
+            return Err(conflict("会话尚未报告该 ACP 配置选项，无法校验所选值"));
+        }
         return Ok(());
     }
     let snapshot = latest_acp_composer_snapshot(state, &session.id).await?;
@@ -1164,6 +1168,8 @@ async fn configure_antigravity_permission_switch(
     // the provider attaches, then commit the saved mode and startup events.
     let native_id = match real_native_session_id(&previous) {
         Some(id) => id.to_owned(),
+        None if !entering && !has_any_launch_mode(previous.acp_options.as_deref())
+            && !state.runtime_manager.is_running(&previous.id).await => String::new(),
         None => return Err(conflict("当前会话没有可恢复的原生会话，无法切换原生完全访问")),
     };
     if entering {
@@ -1198,8 +1204,16 @@ async fn configure_antigravity_permission_switch(
     if !state.runtime_manager.is_running(&session.id).await {
         let mut session = session;
         session.acp_options = Some(options);
+        let mut event = SessionEvent::new(&session.id, 0, SessionEventKind::Status);
+        event.data = Some(json!({"composer": {
+            "permissionMode": target_mode, "permissionModeConfigId": "mode",
+        }}));
+        state.store.append_event(&mut event).await.map_err(internal)?;
+        session.event_count += 1;
+        session.last_event_at = Some(event.created_at);
         session.updated_at = Utc::now();
         state.store.save_session(&session).await.map_err(internal)?;
+        state.broadcast(ServerEvent::SessionEvent { event });
         state.broadcast(ServerEvent::SessionUpserted { session: session.clone() });
         return Ok(session);
     }
@@ -1454,7 +1468,7 @@ mod tests {
     use agenta_protocol::Effort;
 
     #[test]
-    fn dsh_launch_options_respect_runtime_scope_permissions_and_history() {
+    fn dsh_launch_options_accept_dynamic_presets_but_check_provider_and_shared_scope() {
         let mut agent = service::default_agent(RuntimeKind::Dsh, "base", Effort::Medium, "DSH");
         agent.permissions.can_network = true;
         agent.permissions.can_write = true;
@@ -1466,14 +1480,14 @@ mod tests {
         let full = [preset("danger-full-access")];
         assert!(validate_initial_acp_options(&agent, false, Some(&full)).is_ok());
         assert!(validate_initial_acp_options(&agent, true, Some(&full)).is_err());
-        assert!(validate_initial_acp_options(&agent, false, Some(&[preset("full-access")])).is_err());
+        assert!(validate_initial_acp_options(&agent, false, Some(&[preset("future-custom")])).is_ok());
         let duplicate = [preset("read-only"), preset("danger-full-access")];
         assert!(validate_initial_acp_options(&agent, false, Some(&duplicate)).is_err());
         assert!(strip_launch_mode_options(Some(full.to_vec())).is_none());
         agent.permissions.can_network = false;
-        assert!(validate_initial_acp_options(&agent, false, Some(&full)).is_err());
+        assert!(validate_initial_acp_options(&agent, false, Some(&full)).is_ok());
         agent.permissions.can_write = false;
-        assert!(validate_initial_acp_options(&agent, false, Some(&[preset("workspace-write")])).is_err());
+        assert!(validate_initial_acp_options(&agent, false, Some(&[preset("workspace-write")])).is_ok());
         assert!(validate_initial_acp_options(&agent, false, Some(&[preset("read-only")])).is_ok());
         agent.runtime = RuntimeKind::Antigravity;
         assert!(validate_initial_acp_options(&agent, false, Some(&[preset("read-only")])).is_err());

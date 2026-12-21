@@ -545,62 +545,26 @@ async fn explicit_mode_overrides_the_agent_preset() -> Result<()> {
 }
 
 #[tokio::test]
-async fn unavailable_or_restricted_agent_modes_fall_back_to_supervised() -> Result<()> {
-    use AntigravityPermissionMode::{AcceptEdits, Auto, FullAccess};
-    for (wanted, permissions, modes, reason) in [
-        (
-            Auto,
-            [true, true, true],
-            json!(["default", "accept-edits"]),
-            "unavailable",
-        ),
-        (
-            AcceptEdits,
-            [false, true, true],
-            json!(["default", "accept-edits"]),
-            "restricted",
-        ),
-        (
-            Auto,
-            [true, false, true],
-            json!(["default", "accept-edits", "auto"]),
-            "restricted",
-        ),
-        (
-            FullAccess,
-            [true, true, false],
-            json!(["default", "accept-edits"]),
-            "restricted",
-        ),
-        (
-            FullAccess,
-            [true, true, true],
-            json!(["default", "accept-edits", "auto", "plan"]),
-            "unavailable",
-        ),
+async fn agent_native_modes_ignore_legacy_switches_and_preserve_unknown_ids() -> Result<()> {
+    for (runtime, mode) in [
+        (RuntimeKind::Antigravity, "turbo"),
+        (RuntimeKind::Antigravity, "plan"),
+        (RuntimeKind::Claude, "bypassPermissions"),
+        (RuntimeKind::Claude, "future-mode"),
+        (RuntimeKind::Dsh, "full-access"),
     ] {
-        let mut ctx = preset_context(wanted);
-        let [can_write, can_run_commands, can_network] = permissions;
-        ctx.agent.permissions.can_write = can_write;
-        ctx.agent.permissions.can_run_commands = can_run_commands;
-        ctx.agent.permissions.can_network = can_network;
-        let events = first_prompt_events(
-            ctx,
-            json!({
-                "mode": "accept-edits",
-                "modes": modes,
-                "expected_config": [["mode", "default"]],
-            }),
-        )
-        .await?;
-        assert_eq!(composer_mode(&events), Some(("mode", "default")));
-        let notice = fallback(&events).expect("fallback notice");
-        assert_eq!(notice["requestedMode"], wanted.as_str());
-        assert_eq!(notice["effectiveMode"], "default");
-        assert_eq!(notice["reason"], reason);
-        assert!(events
-            .iter()
-            .any(|event| event.kind == SessionEventKind::ApprovalRequested));
+        let mut ctx = preset_context(AntigravityPermissionMode::Default);
+        ctx.agent.runtime = runtime;
+        ctx.initial_permission_mode = Some(mode.into());
+        ctx.agent.permissions.can_write = false;
+        ctx.agent.permissions.can_run_commands = false;
+        ctx.agent.permissions.can_network = false;
+        let events = first_prompt_events(ctx, json!({
+            "mode_id":"tool-mode", "mode":"default", "modes":["default", mode],
+            "expected_config":[["tool-mode", mode]]
+        })).await?;
+        assert_eq!(composer_mode(&events), Some(("tool-mode", mode)));
+        assert!(acp_fallback(&events).is_none());
         assert_eq!(automatic_approvals(&events), 0);
     }
     Ok(())
@@ -656,25 +620,13 @@ async fn fallback_accepts_plan_or_an_unreported_mode() -> Result<()> {
 }
 
 #[tokio::test]
-async fn agent_preset_blocks_first_prompt_when_supervised_fallback_is_rejected() -> Result<()> {
-    for fixture in [
-        json!({"mode": "auto", "reject_modes": ["accept-edits", "default"]}),
-        json!({"modes": [], "reported_mode": "auto"}),
-    ] {
-        let ctx = preset_context(AntigravityPermissionMode::AcceptEdits);
-        let (_commands, receiver) = mpsc::channel(8);
-        let (events, mut received) = crate::lifecycle::test_channel();
-        let error = tokio::time::timeout(
-            Duration::from_secs(5),
-            run(ctx, receiver, events, startup_provider(fixture)),
-        )
-        .await?
-        .unwrap_err();
-        assert!(error.to_string().contains("当前模式为 auto，未发送消息"));
-        while let Ok(event) = received.try_recv() {
-            assert_ne!(event.kind, SessionEventKind::TurnStarted);
-        }
-    }
+async fn rejected_default_notifies_once_without_overwriting_provider_mode() -> Result<()> {
+    let ctx = preset_context(AntigravityPermissionMode::AcceptEdits);
+    let events = first_prompt_events(ctx, json!({
+        "mode":"auto", "reject_modes":["accept-edits", "default"]
+    })).await?;
+    assert_eq!(fallback(&events).unwrap()["effectiveMode"], "auto");
+    assert_eq!(events.iter().filter(|event| fallback(std::slice::from_ref(*event)).is_some()).count(), 1);
     Ok(())
 }
 
@@ -843,27 +795,12 @@ async fn provider_offered_full_access_is_not_treated_as_legacy() -> Result<()> {
         json!({
             "mode": "accept-edits",
             "modes": ["default", "accept-edits", "auto", "plan", "full-access"],
-            "expected_config": [["mode", "default"]],
+            "expected_config": [["mode", "full-access"]],
         }),
     )
     .await?;
-    assert_eq!(composer_mode(&events), Some(("mode", "default")));
-    let fallback = fallback(&events).expect("restricted fallback");
-    assert_eq!(fallback["requestedMode"], "full-access");
-    assert_eq!(fallback["effectiveMode"], "default");
-    assert_eq!(fallback["reason"], "restricted");
-    assert_eq!(fallback["runtime"], "antigravity");
-    assert_eq!(fallback["configId"], "mode");
-    assert_eq!(fallback["saved"], true);
-    assert_eq!(fallback["confirmed"], true);
-    let notice = events
-        .iter()
-        .find(|event| event.kind == SessionEventKind::Notice)
-        .unwrap();
-    let text = notice.text.as_deref().unwrap();
-    assert!(!text.contains("旧版完全访问模式"), "{text}");
-    assert!(!text.contains("新建会话"), "{text}");
-    assert!(!text.contains("重连原会话"), "{text}");
+    assert_eq!(composer_mode(&events), Some(("mode", "full-access")));
+    assert!(fallback(&events).is_none());
     assert_eq!(automatic_approvals(&events), 0);
     Ok(())
 }
@@ -963,7 +900,14 @@ async fn antigravity_launch_access_supported_checks_native_entry_help_and_permis
         native.to_string_lossy().into_owned(),
     );
     ctx.agent.permissions.can_network = false;
-    assert!(!antigravity_launch_access_supported(&ctx).await);
+    assert!(antigravity_launch_access_supported(&ctx).await);
+    let agy = native_antigravity_fixture(&root, "agy", true, &marker)?;
+    let alias = root.join("local-acp");
+    std::os::unix::fs::symlink(&agy, &alias)?;
+    for path in [&agy, &alias] {
+        ctx.runtime_env.insert(crate::runtime_env::BINARY_OVERRIDE.into(), path.display().to_string());
+        assert!(antigravity_launch_access_supported(&ctx).await);
+    }
 
     ctx.agent.permissions = all_permissions();
     ctx.agent.runtime = RuntimeKind::Dsh;
@@ -1321,7 +1265,7 @@ async fn permission_modes_change_while_a_tool_is_waiting_for_approval() -> Resul
 }
 
 #[tokio::test]
-async fn mode_switch_cannot_exceed_agent_permissions() -> Result<()> {
+async fn native_mode_switch_does_not_resolve_pending_requests() -> Result<()> {
     let mut ctx = composer_context(std::env::temp_dir());
     ctx.initial_prompt = Some("Run the command".into());
     let mut session = prompt_until_approval(
@@ -1332,8 +1276,8 @@ async fn mode_switch_cannot_exceed_agent_permissions() -> Result<()> {
     let approval = session.history.last().unwrap().clone();
     for (value, allowed) in [
         ("accept-edits", true),
-        ("auto", false),
-        ("full-access", false),
+        ("auto", true),
+        ("full-access", true),
     ] {
         let (reply, acknowledgement) = tokio::sync::oneshot::channel();
         session
@@ -1521,52 +1465,19 @@ async fn dsh_initial_permission_mode_uses_native_selector_and_falls_back() -> Re
         Some("end_turn")
     );
 
-    for (permissions, modes, reason) in [
-        (
-            [true, true, true],
-            json!(["default", "accept-edits"]),
-            "unavailable",
-        ),
-        (
-            [true, true, false],
-            json!(["default", "accept-edits", "full-access"]),
-            "restricted",
-        ),
-    ] {
-        let mut ctx = composer_context(std::env::temp_dir());
-        ctx.agent.runtime = RuntimeKind::Dsh;
-        let [can_write, can_run_commands, can_network] = permissions;
-        ctx.agent.permissions.can_write = can_write;
-        ctx.agent.permissions.can_run_commands = can_run_commands;
-        ctx.agent.permissions.can_network = can_network;
-        ctx.agent.dsh_permission_mode = Some(DshPermissionMode::FullAccess);
-        ctx.initial_permission_mode = Some(DshPermissionMode::FullAccess.as_str().into());
-        ctx.initial_prompt = Some("Run the command".into());
-        let events = first_prompt_events(
-            ctx,
-            json!({
-                "mode": "accept-edits",
-                "modes": modes,
-                "expected_config": [["mode", "default"]],
-            }),
-        )
-        .await?;
-        assert_eq!(
-            composer_mode(&events),
-            Some(("mode", "default")),
-            "{reason}"
-        );
-        assert!(permission_notice(&events), "{reason}");
-        let notice = acp_fallback(&events).expect("ACP fallback data");
-        assert_eq!(notice["requestedMode"], "full-access");
-        assert_eq!(notice["effectiveMode"], "default");
-        assert_eq!(notice["reason"], reason);
-        assert!(fallback(&events).is_none());
-        assert!(events
-            .iter()
-            .any(|event| event.kind == SessionEventKind::ApprovalRequested));
-        assert_eq!(automatic_approvals(&events), 0);
-    }
+    let mut missing = composer_context(std::env::temp_dir());
+    missing.agent.runtime = RuntimeKind::Dsh;
+    missing.initial_permission_mode = Some("full-access".into());
+    missing.initial_prompt = Some("Run the command".into());
+    let events = first_prompt_events(missing, json!({
+        "mode":"accept-edits", "modes":["default","accept-edits"], "expected_config":[]
+    })).await?;
+    assert_eq!(composer_mode(&events), Some(("mode", "accept-edits")));
+    let notice = acp_fallback(&events).expect("ACP fallback data");
+    assert_eq!(notice["requestedMode"], "full-access");
+    assert_eq!(notice["effectiveMode"], "accept-edits");
+    assert_eq!(notice["reason"], "unavailable");
+    assert_eq!(automatic_approvals(&events), 0);
 
     let mut ctx = composer_context(std::env::temp_dir());
     ctx.agent.runtime = RuntimeKind::Dsh;

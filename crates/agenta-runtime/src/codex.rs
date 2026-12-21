@@ -4346,7 +4346,10 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
         ctx.agent.permissions.can_write = false;
         let mut default = thread_start_params(&ctx);
         assert_eq!(default["approvalPolicy"], "on-request");
-        assert_eq!(default["sandbox"], "read-only");
+        assert!(default.get("sandbox").is_none());
+        ctx.internal_review = true;
+        assert_eq!(thread_start_params(&ctx)["sandbox"], "read-only");
+        ctx.internal_review = false;
         ctx.permission_mode = Some("never".into());
         default["approvalPolicy"] = json!("never");
         assert_eq!(thread_start_params(&ctx), default);
@@ -4519,7 +4522,7 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
         };
         ctx.codex_options = Some(options.clone());
         let start = thread_start_params(&ctx);
-        assert_eq!(start["permissions"], ":read-only");
+        assert_eq!(start["permissions"], ":workspace");
         assert!(start.get("sandbox").is_none());
         assert_eq!(start["approvalPolicy"], "on-request");
         assert_eq!(start["approvalsReviewer"], "auto_review");
@@ -4528,7 +4531,7 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
         let (msgs, mut msg_rx) = mpsc::unbounded_channel();
         let (tx, mut events) = crate::lifecycle::test_channel();
         for (base, rejected) in [(1, true), (4, false)] {
-            msgs.send(json!({"id": base, "result": {"data": [{"id": ":read-only", "allowed": true}]}}))
+            msgs.send(json!({"id": base, "result": {"data": [{"id": ":workspace", "allowed": true}]}}))
                 .unwrap();
             msgs.send(json!({"id": base + 1, "result": {"requirements": null}})).unwrap();
             let acknowledgement = if rejected {
@@ -4544,7 +4547,7 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
             let update = read_wire(&mut wire).await;
             assert_eq!(update["method"], "thread/settings/update");
             assert_eq!(update["params"], json!({
-                "threadId": "thread", "permissions": ":read-only",
+                "threadId": "thread", "permissions": ":workspace",
                 "approvalPolicy": "on-request", "approvalsReviewer": "auto_review"
             }));
             assert_eq!(events.try_recv().is_err(), rejected);
@@ -4552,7 +4555,7 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
         client.send_composer("Continue", &[], Some(&options), ctx.approval_reviewer, &ctx).await.unwrap();
         let next_turn = read_wire(&mut wire).await;
         assert_eq!(next_turn["method"], "turn/start");
-        assert_eq!(next_turn["params"]["permissions"], ":read-only");
+        assert_eq!(next_turn["params"]["permissions"], ":workspace");
         assert_eq!(next_turn["params"]["approvalPolicy"], "on-request");
         assert_eq!(next_turn["params"]["approvalsReviewer"], "auto_review");
         assert!(next_turn["params"].get("sandboxPolicy").is_none());
@@ -5227,7 +5230,6 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
                 "config": {"model_reasoning_effort": "max"},
                 "approvalPolicy": "on-request",
                 "approvalsReviewer": "user",
-                "sandbox": "read-only",
                 "ephemeral": false,
                 "developerInstructions": "Use the agent persona.",
                 "serviceTier": "priority",
@@ -6321,7 +6323,7 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
     }
 
     #[tokio::test]
-    async fn codex_permission_request_above_agent_limits_only_offers_decline() {
+    async fn codex_permission_request_keeps_native_choices_for_legacy_agent() {
         let mut ctx = context(&std::env::temp_dir());
         ctx.agent.permissions.can_write = false;
         ctx.agent.permissions.can_network = false;
@@ -6345,23 +6347,9 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
             .await
             .unwrap();
         let data = events.try_recv().unwrap().data.unwrap();
-        assert_eq!(data["title"], "需要批准：扩展权限（超出上限）");
-        let detail = data["detail"].as_str().unwrap();
-        assert!(detail.contains("权限上限"));
-        assert!(detail.contains("不允许写入文件"));
-        assert!(detail.contains("不允许联网"));
-        assert_eq!(data["options"].as_array().unwrap().len(), 1);
-        assert_eq!(data["options"][0]["id"], "decline");
-        assert_eq!(
-            events.try_recv().unwrap().status.as_deref(),
-            Some("waiting_approval")
-        );
-
-        let error = client
-            .approve("perm", "accept", None, &tx, &ctx)
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("不支持的审批决定"));
+        assert_eq!(data["title"], "需要批准：扩展权限");
+        assert_eq!(data["options"].as_array().unwrap().len(), 3);
+        assert_eq!(events.try_recv().unwrap().status.as_deref(), Some("waiting_approval"));
         assert_eq!(client.pending.len(), 1);
         assert!(
             tokio::time::timeout(Duration::from_millis(25), wire.next_line())
@@ -6500,7 +6488,7 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
     }
 
     #[tokio::test]
-    async fn codex_permission_request_with_unknown_fields_respects_restricted_limits() {
+    async fn codex_permission_request_discloses_unknown_fields_to_user() {
         let mut ctx = context(&std::env::temp_dir());
         ctx.agent.permissions.can_network = true;
         ctx.agent.permissions.can_run_commands = false;
@@ -6524,12 +6512,9 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
             .await
             .unwrap();
         let data = events.try_recv().unwrap().data.unwrap();
-        assert_eq!(data["title"], "需要批准：扩展权限（超出上限）");
-        let detail = data["detail"].as_str().unwrap();
-        assert!(detail.contains("futureTopLevel"));
-        assert!(detail.contains("无法识别的权限项"));
-        assert_eq!(data["options"].as_array().unwrap().len(), 1);
-        assert_eq!(data["options"][0]["id"], "decline");
+        assert_eq!(data["title"], "需要批准：扩展权限");
+        assert!(data["detail"].as_str().unwrap().contains("futureTopLevel"));
+        assert_eq!(data["options"].as_array().unwrap().len(), 3);
     }
 
     #[tokio::test]

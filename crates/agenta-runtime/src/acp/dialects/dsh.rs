@@ -463,6 +463,15 @@ pub(crate) async fn prepare(
         value
     } else if let Some(requested) = requested_initial.as_deref() {
         if presets_obj.is_some_and(|presets| presets.contains_key(requested)) {
+            // An Agent default stores only the native id. If both mechanisms
+            // advertise the same id, prefer the session's hot selector.
+            let probe = super::super::driver::probe_inner(
+                launch, Path::new(&ctx.cwd), &DshDialect, None, true, Duration::from_secs(4),
+            ).await;
+            if probe.is_ok_and(|(_, composer, _)| composer.mode().is_some()) {
+                ctx.initial_permission_mode = initial;
+                return Ok(None);
+            }
             requested.to_owned()
         } else {
             // Native ACP mode values are applied by the shared driver after
@@ -471,10 +480,8 @@ pub(crate) async fn prepare(
             return Ok(None);
         }
     } else {
-        match presets_obj {
-            Some(presets) => current_preset(launch, presets, None).await,
-            None => return Ok(None),
-        }
+        // Following the provider default never needs an override.
+        return Ok(None);
     };
     let Some(presets) = presets else {
         return Ok(None);

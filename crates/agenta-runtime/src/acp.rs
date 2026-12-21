@@ -1396,7 +1396,7 @@ done
                 ..all.clone()
             },
         ] {
-            assert!(!ag::should_launch_native_full_access(
+            assert!(ag::should_launch_native_full_access(
                 true,
                 true,
                 &restricted,
@@ -1487,7 +1487,7 @@ done
         let mut restricted = ctx.clone();
         restricted.agent.permissions.can_network = false;
         let mut denied = launch.clone();
-        assert!(!apply_antigravity_native_full_access(&mut denied, true, true, &restricted).await);
+        assert!(apply_antigravity_native_full_access(&mut denied, true, true, &restricted).await);
 
         let mut wrong_program = launch.clone();
         wrong_program.program = bridge.to_string_lossy().into_owned();
@@ -1545,7 +1545,7 @@ done
     }
 
     #[tokio::test]
-    async fn over_limit_provider_mode_falls_back_to_confirmed_default_before_prompt() -> Result<()>
+    async fn provider_mode_survives_legacy_restrictions() -> Result<()>
     {
         let root =
             std::env::temp_dir().join(format!("agenta-ceiling-fallback-{}", uuid::Uuid::new_v4()));
@@ -1569,7 +1569,7 @@ while IFS= read -r request; do
             printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"id":"mode","category":"mode","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"auto","name":"Auto"},{"value":"plan","name":"Plan"}]}]}}\n' "$id"
             ;;
         *'"method":"session/prompt"'*)
-            [ "$mode" = default ] || exit 7
+            [ "$mode" = auto ] || exit 7
             printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}\n'
             printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
             ;;
@@ -1615,124 +1615,14 @@ done
         cmd_tx.send(RuntimeCommand::Stop).await?;
         task.await??;
         let _ = std::fs::remove_dir_all(root);
-        assert!(saw_notice, "missing ceiling fallback notice");
-        assert!(saw_default, "composer did not confirm default mode");
-        assert!(saw_answer, "initial prompt was not sent after fallback");
+        assert!(!saw_notice);
+        assert!(!saw_default);
+        assert!(saw_answer, "initial prompt was not sent");
         Ok(())
     }
 
     #[tokio::test]
-    async fn over_limit_provider_mode_without_usable_default_fails_without_prompt() -> Result<()> {
-        for (options, reject_default) in [
-            (
-                r#"[{"value":"auto","name":"Auto"},{"value":"plan","name":"Plan"}]"#,
-                "0",
-            ),
-            (
-                r#"[{"value":"default","name":"Default"},{"value":"auto","name":"Auto"},{"value":"plan","name":"Plan"}]"#,
-                "1",
-            ),
-        ] {
-            let root =
-                std::env::temp_dir().join(format!("agenta-ceiling-deny-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&root)?;
-            let mut launch = AcpLaunch::shell(
-                "ACP ceiling deny fixture",
-                r#"
-while IFS= read -r request; do
-    id=${request#*'"id":'}
-    id=${id%%,*}
-    case "$request" in
-        *'"method":"initialize"'*)
-            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
-            ;;
-        *'"method":"session/new"'*)
-            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native","configOptions":[{"id":"mode","category":"mode","currentValue":"auto","options":%s}]}}\n' "$id" "$AGENTA_OPTIONS"
-            ;;
-        *'"method":"session/set_config_option"'*)
-            if [ "$AGENTA_REJECT_DEFAULT" = 1 ]; then
-                printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"default rejected"}}\n' "$id"
-            else
-                printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"unexpected option request"}}\n' "$id"
-            fi
-            ;;
-        *'"method":"session/prompt"'*)
-            touch prompt-sent
-            exit 8
-            ;;
-        *'"method":"session/close"'*) exit 0 ;;
-        *) exit 9 ;;
-    esac
-done
-"#,
-            );
-            launch.env.push(("AGENTA_OPTIONS".into(), options.into()));
-            launch
-                .env
-                .push(("AGENTA_REJECT_DEFAULT".into(), reject_default.into()));
-            let mut ctx = composer_context(root.clone());
-            ctx.agent.permissions.can_network = false;
-            ctx.initial_prompt = Some("Run".into());
-            let (_cmd_tx, cmd_rx) = mpsc::channel(4);
-            let (event_tx, _events) = crate::lifecycle::test_channel();
-            let result =
-                tokio::time::timeout(Duration::from_secs(5), run(ctx, cmd_rx, event_tx, launch))
-                    .await?;
-            let error = result.unwrap_err().to_string();
-            assert!(error.contains("超出 Agent 或小组权限上限"), "{error}");
-            assert!(error.contains("未发送消息"), "{error}");
-            assert!(!root.join("prompt-sent").exists(), "{options}");
-            let _ = std::fs::remove_dir_all(root);
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn over_limit_resumed_provider_mode_fails_without_prompt() -> Result<()> {
-        let root =
-            std::env::temp_dir().join(format!("agenta-ceiling-resume-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root)?;
-        let launch = AcpLaunch::shell(
-            "ACP resumed ceiling fixture",
-            r#"
-while IFS= read -r request; do
-    id=${request#*'"id":'}
-    id=${id%%,*}
-    case "$request" in
-        *'"method":"initialize"'*)
-            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}\n' "$id"
-            ;;
-        *'"method":"session/resume"'*)
-            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native","configOptions":[{"id":"mode","category":"mode","currentValue":"auto","options":[{"value":"auto","name":"Auto"},{"value":"plan","name":"Plan"}]}]}}\n' "$id"
-            ;;
-        *'"method":"session/prompt"'*)
-            touch prompt-sent
-            exit 8
-            ;;
-        *'"method":"session/close"'*) exit 0 ;;
-        *) exit 9 ;;
-    esac
-done
-"#,
-        );
-        let mut ctx = composer_context(root.clone());
-        ctx.agent.permissions.can_network = false;
-        ctx.resume_session_id = Some("native".into());
-        ctx.send_initial_prompt = false;
-        let (_cmd_tx, cmd_rx) = mpsc::channel(4);
-        let (event_tx, _events) = crate::lifecycle::test_channel();
-        let result =
-            tokio::time::timeout(Duration::from_secs(5), run(ctx, cmd_rx, event_tx, launch))
-                .await?;
-        let error = result.unwrap_err().to_string();
-        assert!(error.contains("超出 Agent 或小组权限上限"), "{error}");
-        assert!(!root.join("prompt-sent").exists());
-        let _ = std::fs::remove_dir_all(root);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn subsequent_prompt_does_not_send_known_over_limit_mode() -> Result<()> {
+    async fn subsequent_prompt_keeps_native_mode() -> Result<()> {
         let root =
             std::env::temp_dir().join(format!("agenta-ceiling-next-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root)?;
@@ -1809,30 +1699,18 @@ done
                     context_notes: None,
                 })
                 .await?;
-            let mut saw_error = false;
             while let Some(event) = events.recv().await {
-                if event.kind == SessionEventKind::Error {
-                    assert!(event
-                        .text
-                        .as_deref()
-                        .unwrap_or("")
-                        .contains("超出 Agent 或小组权限上限"));
-                    saw_error = true;
-                }
-                if saw_error
-                    && event.kind == SessionEventKind::Status
-                    && event.status.as_deref() == Some("waiting_input")
-                {
+                assert_ne!(event.kind, SessionEventKind::Error);
+                if event.kind == SessionEventKind::TurnCompleted {
                     break;
                 }
             }
-            assert!(saw_error);
             Ok::<(), anyhow::Error>(())
         })
         .await??;
         cmd_tx.send(RuntimeCommand::Stop).await?;
         task.await??;
-        assert!(!root.join("second-prompt-sent").exists());
+        assert!(root.join("second-prompt-sent").exists());
         let _ = std::fs::remove_dir_all(root);
         Ok(())
     }
@@ -1927,7 +1805,16 @@ done
             .iter()
             .map(|choice| choice["value"].as_str().unwrap())
             .collect();
-        assert_eq!(values, ["default", "accept-edits"]);
+        assert_eq!(values, ["default", "accept-edits", "auto", "native-full-access"]);
+        let launch = &data["options"][0]["choices"][3];
+        assert_eq!(launch["switchScope"], "reconnect_idle");
+        assert_eq!(launch["elevated"], true);
+        for value in ["turbo", "bypassPermissions", "full-access"] {
+            let mut data = json!({"options": [{"id": "mode", "category":"mode",
+                "choices":[{"value": value}]}]});
+            ag::antigravity_catalog_mode_choices(data.as_object_mut().unwrap(), &all, true);
+            assert_eq!(data["options"][0]["choices"], json!([{"value":value}]));
+        }
     }
 
     #[tokio::test]

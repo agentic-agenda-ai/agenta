@@ -84,7 +84,7 @@ async fn prepare_rewind(state: &AppState, request: &RestoreRequest) -> Result<Wo
             && session.workspace_id.as_deref() == Some(request.workspace.id.as_str()),
         "消息与工作区检查点不匹配"
     );
-    let agent = state
+    state
         .store
         .get_agent(&session.agent_id)
         .await?

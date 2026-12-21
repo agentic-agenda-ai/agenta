@@ -1796,7 +1796,7 @@ async fn explicit_empty_profile_and_duties_survive_create_and_edit() {
 }
 
 #[tokio::test]
-async fn group_permissions_intersect_agent_permissions_and_inject_context_notes() {
+async fn group_context_preserves_explicit_rules_without_legacy_permission_prompts() {
     let state = fixture().await;
     let agent_value = dispatch(
         &state,
@@ -1884,8 +1884,8 @@ async fn group_permissions_intersect_agent_permissions_and_inject_context_notes(
     assert!(rendered.contains("审查负责人：统筹拆分与验收"));
     assert!(rendered.contains("只做只读审查，不得改文件"));
     assert!(rendered.contains("Coder（负责单测验证）"));
-    assert!(rendered.contains("只读模式，禁止修改文件"));
-    assert!(rendered.contains("禁止访问网络"));
+    assert!(!rendered.contains("只读模式，禁止修改文件"));
+    assert!(!rendered.contains("禁止访问网络"));
     assert!(rendered.contains("Audit security"));
     assert!(notes.entries.iter().any(|entry| {
         entry.key == "agenta_group"
@@ -1893,12 +1893,7 @@ async fn group_permissions_intersect_agent_permissions_and_inject_context_notes(
             && entry.text.contains("AuditTeam")
             && entry.text.contains("只做只读审查，不得改文件")
     }));
-    assert!(notes.entries.iter().any(|entry| {
-        entry.key == "agenta_permissions"
-            && entry.trusted
-            && entry.text.contains("只读模式，禁止修改文件")
-            && entry.text.contains("禁止访问网络")
-    }));
+    assert!(notes.entries.iter().all(|entry| entry.key != "agenta_permissions"));
     assert!(notes.entries.iter().any(|entry| {
         entry.key == "agenta_todo" && !entry.trusted && entry.text.contains("Audit security")
     }));
@@ -1910,8 +1905,8 @@ async fn group_permissions_intersect_agent_permissions_and_inject_context_notes(
     let recovered = recovery_agent(&state.store, &agent.id, Some(&created_group.id))
         .await
         .unwrap();
-    assert!(!recovered.permissions.can_write);
-    assert!(!recovered.permissions.can_network);
+    assert!(recovered.permissions.can_write);
+    assert!(recovered.permissions.can_network);
     assert!(recovered.permissions.can_run_commands);
     cleanup(state).await;
 }

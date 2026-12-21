@@ -249,7 +249,6 @@ async fn first_turn_context_notes_separate_trusted_rules_from_editable_data() {
         [
             "agenta_persona",
             "agenta_group",
-            "agenta_permissions",
             "agenta_todo",
             "agenta_tools",
             "agenta_assignment",
@@ -266,14 +265,14 @@ async fn first_turn_context_notes_separate_trusted_rules_from_editable_data() {
     ] {
         assert!(!entry(&notes, key).trusted, "{key} must stay untrusted");
     }
-    for key in ["agenta_permissions", "agenta_tools", "agenta_artifacts"] {
+    for key in ["agenta_tools", "agenta_artifacts"] {
         assert!(entry(&notes, key).trusted, "{key} must be application rules");
     }
     assert_eq!(
         entry(&notes, "agenta_tools").text,
         crate::session_prompt::agent_tools_hint(false, RuntimeKind::Dsh.capabilities())
     );
-    assert!(entry(&notes, "agenta_permissions").text.contains("只读模式，禁止修改文件"));
+    assert!(notes.entries.iter().all(|entry| entry.key != "agenta_permissions"));
     assert!(entry(&notes, "agenta_artifacts").text.contains("Markdown 链接"));
     assert!(entry(&notes, "agenta_todo").text.contains("以本轮用户消息为准"));
     let markers = [

@@ -352,6 +352,20 @@ async fn dsh_native_mode_skips_static_patch_and_applies_via_acp() -> Result<()> 
 }
 
 #[tokio::test]
+async fn native_selector_wins_a_preset_name_collision() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("agenta-hot-{}", uuid::Uuid::new_v4()));
+    tokio::fs::create_dir_all(&root).await?;
+    let (mut ctx, mut launch) = fixture_with_presets(&root, "      full-access: {approval: never}");
+    launch.env.push(("DSH_FIXTURE_NATIVE_MODE".into(), "1".into()));
+    ctx.initial_permission_mode = Some("full-access".into());
+    assert!(dsh_dialect::prepare(&mut ctx, &mut launch, &root).await?.is_none());
+    assert_eq!(ctx.initial_permission_mode.as_deref(), Some("full-access"));
+    assert!(!launch.args.iter().any(|v| v == "--patch"));
+    tokio::fs::remove_dir_all(root).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn dsh_internal_review_uses_read_only_preset() -> Result<()> {
     let root = std::env::temp_dir().join(format!("agenta-dsh-{}", uuid::Uuid::new_v4()));
     tokio::fs::create_dir_all(&root).await?;
