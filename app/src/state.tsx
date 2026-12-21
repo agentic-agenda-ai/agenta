@@ -49,9 +49,11 @@ type AppContextValue = {
   runtimeUpdates: Partial<Record<RuntimeKind, RuntimeUpdateState>>;
   toasts: Toast[];
   eventsBySession: Record<string, SessionEvent[]>;
+  /** Bumps only for memory status-relevant events (not streaming session updates). */
+  memorySyncRevision: number;
   rpc: <T>(method: string, params?: unknown, options?: RpcOptions) => Promise<T>;
   onEvent: (listener: (event: ServerEvent) => void) => () => void;
-  refresh: () => Promise<void>;
+  refresh: (options?: { memorySync?: boolean }) => Promise<void>;
   historyStart: Record<string, number>;
   loadOlder: (sessionId: string, beforeSeq: number, target?: HistoryTarget) => Promise<void>;
   loadEvents: (sessionId: string, options?: RpcOptions) => Promise<void>;
@@ -112,6 +114,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [connection, setConnection] = useState<ConnectionStatus>("connecting");
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [eventsBySession, setEventsBySession] = useState<Record<string, SessionEvent[]>>({});
+  const [memorySyncRevision, setMemorySyncRevision] = useState(0);
   const clientRef = useRef<RpcClient | null>(null);
   const eventsRef = useRef<Record<string, SessionEvent[]>>({});
   // A socket event can arrive before history has been loaded or across a reconnect gap.
@@ -129,6 +132,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setToasts((current) => current.filter((toast) => toast.id !== id));
   }, []);
 
+  const bumpMemorySyncRevision = useCallback(
+    () => setMemorySyncRevision((value) => value + 1),
+    [],
+  );
+
   const toast = useCallback(
     (message: string, level: ToastLevel = "info") => {
       const id = toastId.current++;
@@ -144,7 +152,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [],
   );
 
-  const receiveSnapshot = useCallback(async (request: () => Promise<Bootstrap>) => {
+  const receiveSnapshot = useCallback(async (
+    request: () => Promise<Bootstrap>,
+    options?: { memorySync?: boolean },
+  ) => {
     // Preserve socket mutations received during bootstrap, including conversations
     // created just before a late snapshot and deletions published as a new snapshot.
     const changes: InboxOrRoutineEvent[] = [];
@@ -193,17 +204,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
         snapshot.sessions = snapshot.sessions.filter((session) => !removedSessions.has(session.id));
       }
       setBootstrap((current) => mergeWorkSnapshot(current, snapshot));
+      if (options?.memorySync) bumpMemorySyncRevision();
       return snapshot;
     } finally {
       stop?.();
     }
-  }, []);
+  }, [bumpMemorySyncRevision]);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (options?: { memorySync?: boolean }) => {
     const client = clientRef.current;
     if (!client) return;
     try {
-      await receiveSnapshot(() => client.rpc<Bootstrap>("app.bootstrap", {}));
+      await receiveSnapshot(() => client.rpc<Bootstrap>("app.bootstrap", {}), options);
       setError(null);
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : String(cause);
@@ -382,7 +394,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const onFocus = () => {
       if (pending) return;
       pending = true;
-      void refresh().catch(() => {}).finally(() => { pending = false; });
+      void refresh({ memorySync: true }).catch(() => {}).finally(() => { pending = false; });
     };
     const onVisibility = () => {
       if (document.visibilityState === "visible") onFocus();
@@ -403,6 +415,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       switch (event.type) {
         case "bootstrap":
           setBootstrap((current) => mergeWorkSnapshot(current, normalizeBootstrapCapabilities(event.bootstrap)));
+          bumpMemorySyncRevision();
           break;
         case "todoUpserted":
           setBootstrap((current) =>
@@ -414,11 +427,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
         case "todoRemoved":
           setBootstrap(current => current && hideTodos(current, new Set([event.id])));
           break;
+        case "memoryUpserted":
+        case "memoryRemoved":
+          setBootstrap((current) => current && applyInboxOrRoutineEvent(current, event));
+          bumpMemorySyncRevision();
+          break;
         case "routineUpserted":
         case "routineRemoved":
         case "inboxUpserted":
-        case "memoryUpserted":
-        case "memoryRemoved":
         case "pendingActionUpserted":
           setBootstrap((current) => current && applyInboxOrRoutineEvent(current, event));
           break;
@@ -455,6 +471,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
         case "sessionEvent": {
           const incoming = event.event;
+          if (incoming.kind === "notice" && incoming.data && typeof incoming.data === "object"
+            && "memoryContext" in (incoming.data as Record<string, unknown>)) {
+            bumpMemorySyncRevision();
+          }
           const through = historyThrough.current.get(incoming.sessionId);
           if (through !== undefined && incoming.seq === through + 1) {
             historyThrough.current.set(incoming.sessionId, incoming.seq);
@@ -477,11 +497,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
           setBootstrap((current) =>
             current ? { ...current, agents: upsert(current.agents, event.agent) } : current,
           );
+          bumpMemorySyncRevision();
           break;
         case "groupUpserted":
           setBootstrap((current) =>
             current ? { ...current, groups: upsert(current.groups, event.group) } : current,
           );
+          bumpMemorySyncRevision();
           break;
         case "workspaceUpserted":
           setBootstrap((current) =>
@@ -553,7 +575,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       client.close();
       clientRef.current = null;
     };
-  }, [refresh, resync, toast]);
+  }, [bumpMemorySyncRevision, refresh, resync, toast]);
 
   const value: AppContextValue = {
     bootstrap: visibleBootstrap,
@@ -565,6 +587,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     runtimeUpdates,
     toasts,
     eventsBySession,
+    memorySyncRevision,
     rpc,
     onEvent,
     refresh,

@@ -549,7 +549,7 @@ export function MemoriesView({ onOpenTodo }: { onOpenTodo?: (todo: Todo) => void
             data-tooltip={offline ? t("连接恢复后可用") : t("刷新")}
             disabled={offline}
             onClick={() => {
-              void refresh().catch(() => {});
+              void refresh({ memorySync: true }).catch(() => {});
               setRepoRulesRevision((value) => value + 1);
             }}
           >

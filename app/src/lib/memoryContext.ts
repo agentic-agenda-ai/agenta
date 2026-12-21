@@ -350,15 +350,6 @@ export function projectForStandaloneWorkspace(
   return matches.length === 1 ? matches[0] : undefined;
 }
 
-export function memoryFingerprint(memories: readonly Memory[]): string {
-  return memories
-    .map((memory) => [
-      memory.id, memory.scope, memory.scopeId, memory.mode, memory.title,
-      memory.updatedAt, memory.filePath,
-    ].join(":"))
-    .join("|");
-}
-
 function isMemoryScope(value: unknown): value is MemoryScope {
   return value === "todo" || value === "project" || value === "global";
 }

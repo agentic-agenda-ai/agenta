@@ -255,9 +255,41 @@ function installFixture() {
     const rules = fixture.repoRules[projectId];
     if (rules && !rules.files.includes(file)) rules.files.push(file);
   };
+  fixture.emitEvent = (event) => {
+    fixture.socket?.onmessage?.({ data: JSON.stringify(event) });
+  };
   fixture.touchSession = () => {
-    snapshot.sessions[0].updatedAt = new Date().toISOString();
-    fixture.emitBootstrap();
+    const session = { ...snapshot.sessions[0], updatedAt: new Date().toISOString() };
+    snapshot.sessions[0] = session;
+    fixture.emitEvent({ type: "sessionUpserted", session });
+  };
+  fixture.emitStreamingEvent = () => {
+    fixture.emitEvent({
+      type: "sessionEvent",
+      event: {
+        id: "stream-delta", sessionId: "session-alpha", seq: 4, kind: "assistant_delta",
+        text: "stream", createdAt: new Date().toISOString(), data: { itemId: "stream" },
+      },
+    });
+  };
+  fixture.emitMemoryContextNotice = () => {
+    fixture.emitEvent({
+      type: "sessionEvent",
+      event: {
+        id: "live-memory-notice", sessionId: "session-alpha", seq: 5, kind: "notice",
+        title: "已自动带入记忆", text: "已自动带入 1 条记忆",
+        createdAt: new Date().toISOString(),
+        data: {
+          memoryContext: {
+            count: 1, scopes: { todo: 1, project: 0, global: 0 },
+            items: [{ id: "t-always", scope: "todo", scopeId: "todo-alpha", title: "Todo 规则", mode: "always", preview: "先跑定向测试" }],
+          },
+        },
+      },
+    });
+  };
+  fixture.emitAgentUpserted = () => {
+    fixture.emitEvent({ type: "agentUpserted", agent: { ...snapshot.agents[0] } });
   };
 }
 
@@ -457,12 +489,16 @@ async function run() {
     // Todo memory: sync status badge, omitted warning, budget warning, project/global inheritance and composer.
     await click(".side-item", "全部 Todo");
     await click(".todo-row", "Alpha task");
+    // The conversation composer badge fetches once; switching to the memory tab reuses the shared cache.
+    await until(() => Boolean(document.querySelector(".composer-footer-bar .memory-sync-badge")));
+    const statusAfterComposer = (await calls("memory.status")).length;
+    assert.ok(statusAfterComposer > 0);
     await click(".todo-detail-nav .tab", "记忆");
-    await until(() => Boolean(document.querySelector(".memory-section-header")));
+    await until(() => Boolean(document.querySelector(".memory-section-header .memory-sync-badge")));
     await shows(".memory-sync-badge", "将在下一轮发送时同步");
     await shows(".memory-sync-badge", "1 条超出预算未注入");
     const statusCalls = await calls("memory.status");
-    assert.ok(statusCalls.length > 0);
+    assert.equal(statusCalls.length, statusAfterComposer, "tab switch reuses cached session sync status");
     assert.equal(statusCalls.every((call) => call.params?.sessionId === "session-alpha"), true);
     await shows("[data-memory-budget-warning]", "超出单会话 4000 字符预算");
     await shows(".memory-inherited-section", "项目 · Alpha project");
@@ -504,25 +540,49 @@ async function run() {
     await shows("#todo-memory-length", "500");
     await click(".memory-composer .memory-rule-tab", "参考资料");
     await setField(".memory-composer .memory-source-textarea", "阶段笔记");
+    const statusBeforeAdd = (await calls("memory.status")).length;
     await click(".memory-composer button", "记下");
     await until(() => !document.querySelector(".memory-composer"));
+    await until((before) => window.memoryFixture.calls
+      .filter((call) => call.method === "memory.status").length > before, statusBeforeAdd);
     const todoAdd = (await calls("memory.add")).at(-1);
     assert.equal(todoAdd.params.title, "Todo 新笔记");
     assert.equal(todoAdd.params.mode, "on_demand");
     assert.equal(todoAdd.params.scope, "todo");
 
-    // Sync status refreshes after the session or memory snapshot changes.
+    // Ordinary session updatedAt and streaming events must not trigger memory.status.
+    const statusBeforeStreaming = (await calls("memory.status")).length;
     await page(() => {
       const fixture = window.memoryFixture;
       fixture.syncStatus = { synced: true, omittedIds: [] };
       fixture.touchSession();
+      fixture.emitStreamingEvent();
     });
+    await delay(150);
+    assert.equal((await calls("memory.status")).length, statusBeforeStreaming,
+      "streaming/session updatedAt must not refetch memory.status");
+    assert.equal(await page(() =>
+      document.querySelector(".memory-section-header .memory-sync-badge")?.dataset.synced), "false");
+
+    // A memoryContext Notice refreshes the badge once.
+    await page(() => window.memoryFixture.emitMemoryContextNotice());
     await until(() => {
-      const badge = document.querySelector(".memory-sync-badge");
+      const badge = document.querySelector(".memory-section-header .memory-sync-badge");
       return badge?.dataset.synced === "true" && badge.textContent.includes("已同步至当前会话")
         && badge.dataset.omittedCount === "0";
     });
     await until(() => !document.querySelector(".memory-inherited-section .memory-omitted-badge"));
+    const statusAfterNotice = (await calls("memory.status")).length;
+    assert.equal(statusAfterNotice, statusBeforeStreaming + 1);
+
+    // Agent/inherit and snapshot changes also refresh exactly once.
+    await page(() => window.memoryFixture.emitAgentUpserted());
+    await until((before) => window.memoryFixture.calls
+      .filter((call) => call.method === "memory.status").length > before, statusAfterNotice);
+    const statusAfterAgent = (await calls("memory.status")).length;
+    await page(() => window.memoryFixture.emitBootstrap());
+    await until((before) => window.memoryFixture.calls
+      .filter((call) => call.method === "memory.status").length > before, statusAfterAgent);
 
     // Old history remains visible in the conversation transcript alongside new mode/title items.
     await click(".todo-detail-nav .tab", "对话");
