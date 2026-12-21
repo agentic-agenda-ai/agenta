@@ -583,6 +583,7 @@
   "删除小组": "Delete group",
   "删除 Agent": "Delete agent",
   "权限": "Permissions",
+  "模式": "Mode",
   "小组可进一步收紧这些权限。": "Groups can further restrict these permissions.",
   "{0} 个小组": "{0} total",
   "Agent 等待批准": "Agent waiting for approval",

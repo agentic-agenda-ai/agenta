@@ -108,6 +108,7 @@ function installFixture() {
   ];
   const fixture = window.fixture = {
     calls: [], delayed: {}, hold: { "session.events": true }, fail: {}, opens: [], externalOpens: [], inspections: {}, sources,
+    snapshot,
     lastSequence: events.project.length,
     queue: { messages: [], paused: false, sendingId: null, error: null },
     fileFailure: false, clipboard: "", clipboardBlocked: false,
@@ -161,6 +162,7 @@ function installFixture() {
     readyState = 0;
     constructor() {
       const emit = (event) => this.onmessage?.({ data: JSON.stringify(event) });
+      fixture.publish = (event) => emit(event);
       fixture.update = (change) => {
         Object.assign(project, change, { updatedAt: new Date(Date.parse(at) + ++fixture.lastSequence * 1000).toISOString() });
         emit({ type: "sessionUpserted", session: project });
@@ -4040,6 +4042,307 @@ async function run() {
     await shows(".transcript-rows", "Original question");
     assert.equal(await page(() => document.querySelector(".transcript-history") === null), true);
     log("CONV-PREVIOUS-TURN");
+
+    // CONV-PERMISSION-MODE-SEMANTICS: runtime bootstrap mode options paint the
+    // first frame while the catalog request is pending, provider plan modes
+    // drive title/icon semantics in both languages, and command-free catalogs
+    // are requested for Codex and Agent settings.
+    await page(() => {
+      window.fixture.acpModeChoices = [
+        { value: "default", name: "Default", description: "Ask before edits and commands, per your permission settings.", switchScope: "hot", elevated: false },
+        { value: "accept-edits", name: "Accept edits", description: "Approve file edits in the workspace without asking.", switchScope: "hot", elevated: false },
+        { value: "auto", name: "Auto", description: "Approve edits and safe commands; ask before irreversible actions.", switchScope: "hot", elevated: false },
+        { value: "plan", name: "Plan", description: "Draft a plan before editing.", switchScope: "hot", elevated: false },
+        { value: "native-full-access", name: "完全访问（Turbo / 跳过确认）", description: "Start with --dangerously-skip-permissions.", switchScope: "reconnect_idle", elevated: true },
+      ];
+      window.fixture.codexCatalogPermission = true;
+      window.fixture.codexPermissionChoices = [
+        { value: "ask-for-approval", name: "需审批", switchScope: "hot", elevated: false },
+        { value: "auto-accept-edits", name: "自动接受编辑", switchScope: "hot", elevated: false },
+        { value: "approve-for-me", name: "自动", switchScope: "hot", elevated: false },
+        { value: "full-access", name: "完全访问", switchScope: "hot", elevated: true },
+        { value: "read-only", name: "只读模式", switchScope: "hot", elevated: false },
+      ];
+      window.fixture.dshLaunchPermission = {
+        currentValue: "workspace-write",
+        choices: [
+          { value: "read-only", name: "只读", switchScope: "launch_only", elevated: false },
+          { value: "workspace-write", name: "工作区访问", switchScope: "launch_only", elevated: false },
+          { value: "danger-full-access", name: "完全访问", switchScope: "launch_only", elevated: true },
+        ],
+      };
+      const runtimes = window.fixture.snapshot.runtimes;
+      runtimes.find((entry) => entry.kind === "antigravity").permissionModeOption = {
+        id: "mode", name: "Mode", currentValue: "auto",
+        choices: [
+          { value: "default", name: "Default", description: "执行命令和修改文件前询问。", switchScope: "hot", elevated: false },
+          { value: "auto", name: "Auto", description: "自动批准常规操作。", switchScope: "hot", elevated: false },
+          { value: "plan", name: "Plan", description: "先制定计划。", switchScope: "hot", elevated: false },
+          { value: "fallback-only", name: "Fallback only", description: "Bootstrap fallback mode.", switchScope: "hot", elevated: false },
+          { value: "native-full-access", name: "完全访问", description: "跳过确认运行。", switchScope: "reconnect_idle", elevated: true },
+        ],
+      };
+      runtimes.find((entry) => entry.kind === "codex").permissionModeOption = {
+        id: "permission_preset", name: "权限模式", currentValue: null,
+        choices: [
+          { value: "ask-for-approval", name: "需审批", switchScope: "hot", elevated: false },
+          { value: "full-access", name: "完全访问", switchScope: "hot", elevated: true },
+          { value: "instant-only", name: "Instant only", switchScope: "hot", elevated: false },
+        ],
+      };
+      runtimes.find((entry) => entry.kind === "dsh").permissionModeOption = {
+        id: "dsh-launch-permission", name: "权限", currentValue: "workspace-write",
+        choices: [
+          { value: "read-only", name: "只读", switchScope: "launch_only", elevated: false },
+          { value: "workspace-write", name: "工作区访问", switchScope: "launch_only", elevated: false },
+          { value: "danger-full-access", name: "完全访问", switchScope: "launch_only", elevated: true },
+        ],
+      };
+      for (const key of [
+        "agenta.acp.default:antigravity:antigravity-agent:repo",
+        "agenta.codex.recent:member",
+        "agenta.codex.default:member:repo",
+      ]) localStorage.removeItem(key);
+      for (const agent of window.fixture.snapshot.agents) {
+        agent.archived ??= false;
+        agent.title ??= "";
+        agent.description ??= "";
+        agent.avatar ??= "";
+        agent.color ??= "#0a84ff";
+        agent.codexAccountId ??= null;
+        agent.reasoningEffort ??= agent.effort;
+        agent.approvalReviewer ??= "user";
+        agent.defaultPermissionMode ??= null;
+        agent.systemPrompt ??= "";
+        agent.skills ??= [];
+        agent.skillIsolation ??= false;
+        agent.inheritGlobalMemory ??= true;
+        agent.bot ??= null;
+        agent.createdAt ??= "2026-12-04T08:00:00Z";
+        agent.updatedAt ??= "2026-12-04T08:00:00Z";
+      }
+      window.fixture.publish({ type: "bootstrap", bootstrap: window.fixture.snapshot });
+    });
+    await settleUi();
+    const setLanguage = (language) => page((language) => {
+      const raw = JSON.parse(localStorage.getItem("agenta.interface-preferences") || "{}");
+      localStorage.setItem("agenta.interface-preferences", JSON.stringify({ ...raw, language }));
+      window.dispatchEvent(new StorageEvent("storage", { key: "agenta.interface-preferences" }));
+    }, language);
+    const measureFirstPermissionFrame = async (navLabel) => {
+      await page((navLabel) => {
+        window.__instantPermissionFrame = -1;
+        const start = performance.now();
+        const tick = () => {
+          const trigger = document.querySelector(".composer-footer-permission");
+          if (trigger && trigger.getClientRects().length > 0 && !trigger.disabled) {
+            window.__instantPermissionFrame = performance.now() - start;
+            return;
+          }
+          requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+        const button = [...document.querySelectorAll("nav button")]
+          .find((entry) => entry.textContent.trim() === navLabel);
+        if (!button) { window.__instantPermissionFrame = -2; return; }
+        button.click();
+      }, navLabel);
+      await until(() => window.__instantPermissionFrame !== -1);
+      return page(() => window.__instantPermissionFrame);
+    };
+    const permissionsMenuInfo = () => page(() => {
+      const menu = document.querySelector("[data-composer-permissions]");
+      if (!menu) return null;
+      return {
+        title: menu.firstElementChild?.textContent?.trim() ?? "",
+        items: [...menu.querySelectorAll('[role="menuitemradio"]')].map((item) => ({
+          label: item.getAttribute("aria-label"),
+          icon: item.querySelector("svg")?.getAttribute("class") ?? "",
+        })),
+      };
+    });
+    const triggerInfo = () => page(() => {
+      const trigger = document.querySelector(".composer-footer-permission");
+      return trigger ? {
+        text: trigger.textContent.trim(),
+        mode: trigger.getAttribute("data-mode"),
+        label: trigger.getAttribute("aria-label"),
+        icon: trigger.querySelector("svg")?.getAttribute("class") ?? "",
+      } : null;
+    });
+    const openModeMenu = async () => {
+      await click(".composer-footer-permission");
+      await exists("[data-composer-permissions]");
+      return permissionsMenuInfo();
+    };
+    const closeModeMenu = async () => {
+      await press("Escape");
+      await until(() => !document.querySelector("[data-composer-permissions]"));
+    };
+    const composerInput = '[data-composer-input="true"]';
+    const openSlashPanelTitle = async (command) => {
+      await page((selector) => document.querySelector(selector)?.focus(), composerInput);
+      await fill(composerInput, command);
+      await press("Enter");
+      await until(() => Boolean(document.querySelector(".composer-palette:popover-open .composer-palette__heading")));
+      const title = await page(() =>
+        document.querySelector(".composer-palette:popover-open .composer-palette__heading")?.textContent?.trim());
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (await page(() => !document.querySelector(".composer-palette:popover-open"))) break;
+        await press("Escape");
+        await settleUi();
+      }
+      await until(() => !document.querySelector(".composer-palette:popover-open"));
+      await fill(composerInput, "");
+      return title;
+    };
+
+    // Antigravity draft: pending catalog must not block the first frame.
+    await click("nav button", "files");
+    await until(() => !document.querySelector(".composer-footer-permission"));
+    await page(() => { window.fixture.hold["runtime.conversationCatalog"] = true; });
+    const acpFrameMs = await measureFirstPermissionFrame("antigravity-draft");
+    assert.ok(acpFrameMs >= 0 && acpFrameMs < 50,
+      `Antigravity permission bar should paint before catalog resolves within 50ms, got ${acpFrameMs}ms`);
+    await waitCall("runtime.conversationCatalog");
+    const acpCatalogParams = await lastCall("runtime.conversationCatalog");
+    assert.equal(acpCatalogParams.agentId, "antigravity-agent");
+    assert.equal(acpCatalogParams.includeCommands, undefined, "ACP catalog requests keep commands included by default");
+    assert.equal(await page(() => Boolean(window.fixture.delayed["runtime.conversationCatalog"])), true);
+    const acpTrigger = await triggerInfo();
+    assert.equal(acpTrigger.mode, "auto");
+    assert.equal(acpTrigger.text, "自动");
+    assert.match(acpTrigger.label, /^模式 /);
+    assert.match(acpTrigger.icon, /lucide-shield-check/);
+    const acpMenu = await openModeMenu();
+    assert.equal(acpMenu.title, "模式");
+    assert.deepEqual(acpMenu.items.map((item) => item.label), ["需审批", "自动", "计划模式", "Fallback only", "完全访问"]);
+    assert.match(acpMenu.items.find((item) => item.label === "计划模式").icon, /lucide-clipboard-list/,
+      "plan mode uses the clipboard list icon");
+    assert.match(acpMenu.items.find((item) => item.label === "完全访问").icon, /lucide-shield-off/,
+      "native-full-access uses the shield-off icon");
+    await page(() => document.querySelector('[data-composer-permissions] [role="menuitemradio"][aria-label="计划模式"]')?.click());
+    await until(() => !document.querySelector("[data-composer-permissions]"));
+    await shows('.composer-footer-permission[data-mode="plan"]:enabled', "计划模式");
+    assert.match((await triggerInfo()).icon, /lucide-clipboard-list/);
+    assert.equal(await openSlashPanelTitle("/mode"), "模式");
+    await release("runtime.conversationCatalog");
+    await until(() => !window.fixture.delayed["runtime.conversationCatalog"]);
+    await settleUi();
+    const acpAfterRelease = await triggerInfo();
+    assert.equal(acpAfterRelease.mode, "plan", "catalog resolution must not overwrite an explicit draft selection");
+    assert.equal(acpAfterRelease.text, "计划模式");
+    const acpCatalogMenu = await openModeMenu();
+    await until(() => ![...document.querySelectorAll('[data-composer-permissions] [role="menuitemradio"]')]
+      .some((item) => item.getAttribute("aria-label") === "Fallback only"));
+    const acpResolvedMenu = await permissionsMenuInfo();
+    assert.equal(acpResolvedMenu.title, "模式");
+    assert.equal(acpResolvedMenu.items.some((item) => item.label === "Fallback only"), false,
+      "resolved catalog choices replace bootstrap fallback choices");
+    assert.deepEqual(acpResolvedMenu.items.map((item) => item.label), ["需审批", "自动接受编辑", "自动", "计划模式", "完全访问（Turbo / 跳过确认）"]);
+    await closeModeMenu();
+    log("CONV-PERMISSION-ACP-INSTANT");
+
+    // Codex draft: same first-frame path, but Codex keeps permissions wording
+    // and must request the catalog without workspace commands.
+    await click("nav button", "files");
+    await until(() => !document.querySelector(".composer-footer-permission"));
+    await page(() => { window.fixture.hold["runtime.conversationCatalog"] = true; });
+    const codexFrameMs = await measureFirstPermissionFrame("draft");
+    assert.ok(codexFrameMs >= 0 && codexFrameMs < 50,
+      `Codex permission bar should paint before catalog resolves within 50ms, got ${codexFrameMs}ms`);
+    await waitCall("runtime.conversationCatalog");
+    const codexCatalogParams = await lastCall("runtime.conversationCatalog");
+    assert.equal(codexCatalogParams.agentId, "member");
+    assert.equal(codexCatalogParams.includeCommands, false, "Codex catalog requests skip workspace commands");
+    const codexTrigger = await triggerInfo();
+    assert.equal(codexTrigger.mode, "default");
+    assert.equal(codexTrigger.text, "运行时默认");
+    assert.match(codexTrigger.label, /^权限 /);
+    const codexMenu = await openModeMenu();
+    assert.equal(codexMenu.title, "权限");
+    assert.deepEqual(codexMenu.items.map((item) => item.label), ["需审批", "完全访问", "Instant only"]);
+    assert.match(codexMenu.items.find((item) => item.label === "完全访问").icon, /lucide-shield-off/);
+    await page(() => document.querySelector('[data-composer-permissions] [role="menuitemradio"][aria-label="完全访问"]')?.click());
+    await until(() => !document.querySelector("[data-composer-permissions]"));
+    await shows('.composer-footer-permission[data-mode="full-access"]:enabled', "完全访问");
+    assert.equal(await openSlashPanelTitle("/permissions"), "权限");
+    await release("runtime.conversationCatalog");
+    await until(() => !window.fixture.delayed["runtime.conversationCatalog"]);
+    await settleUi();
+    const codexAfterRelease = await triggerInfo();
+    assert.equal(codexAfterRelease.mode, "full-access", "catalog resolution must not overwrite the explicit Codex preset");
+    assert.equal(codexAfterRelease.text, "完全访问");
+    const codexCatalogMenu = await openModeMenu();
+    await until(() => ![...document.querySelectorAll('[data-composer-permissions] [role="menuitemradio"]')]
+      .some((item) => item.getAttribute("aria-label") === "Instant only"));
+    const codexResolvedMenu = await permissionsMenuInfo();
+    assert.equal(codexResolvedMenu.title, "权限");
+    assert.equal(codexResolvedMenu.items.some((item) => item.label === "Instant only"), false);
+    assert.deepEqual(codexResolvedMenu.items.map((item) => item.label), ["需审批", "自动接受编辑", "自动", "完全访问", "只读模式"]);
+    await closeModeMenu();
+    log("CONV-PERMISSION-CODEX-INSTANT");
+
+    // Agent settings: default-mode label follows plan availability and the
+    // fallback option fills the selector before its catalog request resolves.
+    await page(() => { window.fixture.hold["runtime.conversationCatalog"] = true; });
+    await click("nav button", "agents");
+    await until(() => Boolean(document.querySelector(".settings-entity-heading h2")));
+    await until(() => [...document.querySelectorAll(".settings-data dt")]
+      .some((entry) => entry.textContent.trim() === "默认权限模式"));
+    await waitCall("runtime.conversationCatalog");
+    const agentCatalogParams = await lastCall("runtime.conversationCatalog");
+    assert.equal(agentCatalogParams.agentId, "dsh-agent");
+    assert.equal(agentCatalogParams.includeCommands, false, "Agent settings catalog requests skip workspace commands");
+    assert.equal(await page(() => Boolean(window.fixture.delayed["runtime.conversationCatalog"])), true);
+    await release("runtime.conversationCatalog");
+    await until(() => !window.fixture.delayed["runtime.conversationCatalog"]);
+    await page(() => document.querySelector('.settings-entity-row[data-agent-id="antigravity-agent"]')?.click());
+    await until(() => document.querySelector(".settings-entity-heading h2")?.textContent.includes("Antigravity developer"));
+    await until(() => [...document.querySelectorAll(".settings-data dt")]
+      .some((entry) => entry.textContent.trim() === "默认模式"));
+    assert.equal(await page(() => [...document.querySelectorAll(".settings-data dt")]
+      .some((entry) => entry.textContent.trim() === "默认权限模式")), false,
+    "Antigravity Agent details use the Mode default label");
+    await click(".settings-entity-actions button", "编辑");
+    await exists('[role="dialog"]');
+    await until(() => document.querySelector('[role="dialog"] [id$="-permission-label"]')?.textContent?.trim() === "默认模式");
+    await click('[role="dialog"] .modal-foot button', "取消");
+    await until(() => !document.querySelector('[role="dialog"]'));
+    await page(() => document.querySelector('.settings-entity-row[data-agent-id="dsh-agent"]')?.click());
+    await until(() => document.querySelector(".settings-entity-heading h2")?.textContent.includes("DSH developer"));
+    await until(() => [...document.querySelectorAll(".settings-data dt")]
+      .some((entry) => entry.textContent.trim() === "默认权限模式"));
+    log("CONV-PERMISSION-AGENT-LABELS");
+
+    // English mode/permission wording for conversation and Agent settings.
+    await setLanguage("en");
+    await click("nav button", "files");
+    await until(() => !document.querySelector(".settings-entity-heading"));
+    await click("nav button", "agents");
+    await until(() => Boolean(document.querySelector(".settings-entity-heading h2")));
+    await until(() => [...document.querySelectorAll(".settings-data dt")]
+      .some((entry) => entry.textContent.trim() === "Default permission mode"));
+    await page(() => document.querySelector('.settings-entity-row[data-agent-id="antigravity-agent"]')?.click());
+    await until(() => document.querySelector(".settings-entity-heading h2")?.textContent.includes("Antigravity developer"));
+    await until(() => [...document.querySelectorAll(".settings-data dt")]
+      .some((entry) => entry.textContent.trim() === "Default mode"));
+    await click("nav button", "draft");
+    await until(() => document.querySelector(".composer-footer-permission")?.getAttribute("aria-label")?.startsWith("Permissions "));
+    const englishCodexMenu = await openModeMenu();
+    assert.equal(englishCodexMenu.title, "Permissions");
+    await closeModeMenu();
+    assert.equal(await openSlashPanelTitle("/permissions"), "Permissions");
+    await click("nav button", "antigravity-draft");
+    await until(() => document.querySelector(".composer-footer-permission")?.getAttribute("aria-label")?.startsWith("Mode "));
+    const englishAcpMenu = await openModeMenu();
+    assert.equal(englishAcpMenu.title, "Mode");
+    assert.match(englishAcpMenu.items.find((item) => item.label === "Plan mode").icon, /lucide-clipboard-list/);
+    assert.match(englishAcpMenu.items.find((item) => item.label.startsWith("Full access")).icon, /lucide-shield-off/);
+    await closeModeMenu();
+    assert.equal(await openSlashPanelTitle("/mode"), "Mode");
+    console.log(`INSTANT-FIRST-FRAME acp=${acpFrameMs.toFixed(1)}ms codex=${codexFrameMs.toFixed(1)}ms`);
+    log("CONV-PERMISSION-ENGLISH");
   } finally {
     win.destroy();
   }

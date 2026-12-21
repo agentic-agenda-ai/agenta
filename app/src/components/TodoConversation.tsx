@@ -106,7 +106,7 @@ import { ApprovalBanner } from "./chat/ApprovalBanner";
 import { ComposerBanner } from "./chat/ComposerBanner";
 import { ConversationSendNotice } from "./chat/ConversationSendNotice";
 import { ComposerCheckoutMenu, type DraftCheckoutChoice } from "./chat/ComposerCheckoutMenu";
-import { ComposerPermissionsMenu, iconForPermissionMode, type PermissionOptionItem } from "./chat/ComposerPermissions";
+import { ComposerPermissionsMenu, iconForPermissionMode, modeSelectorTitle, type PermissionOptionItem } from "./chat/ComposerPermissions";
 import { ComposerSendButton, type ComposerSendAction } from "./chat/ComposerSendButton";
 import { ComposerSurface, composerMainSurfaceClassName } from "./chat/ComposerSurface";
 import { FastBolt } from "./chat/EffortGlyph";
@@ -1089,7 +1089,6 @@ function SessionComposer(props: ConversationComposerProps) {
     return nativeModeLabel({ value });
   };
   const showPermissions = hasCodexNativePermissions || legacyPermissions.length > 1;
-  const permissionTitle = t("权限");
   const activeTurnPermission = useMemo(
     () => activeTurnPermissionPreset(session, events, capabilities),
     [events, session?.id, session?.runtime, session?.turnId, capabilities],
@@ -1206,9 +1205,7 @@ function SessionComposer(props: ConversationComposerProps) {
   const acpModeDisabled = acp ? offline : modelDisabled;
   const selectOptionValue = (configId: string, currentValue: string | undefined) =>
     acpSetup.choices.find((choice) => choice.configId === configId)?.value ?? currentValue ?? "";
-  const acpModeTitle = acpMode
-    ? (acpMode.name.trim() && acpMode.name.trim().toLowerCase() !== "mode" ? t(acpMode.name) : t("权限"))
-    : "";
+  const acpModeTitle = acpMode ? modeSelectorTitle(acpMode.choices) : "";
   const selectedAcpModeValue = acpMode ? selectOptionValue(acpMode.id, acpMode.currentValue) : "";
   const selectedAcpModeChoice = acpMode
     ? acpMode.choices.find((choice) => choice.value === selectedAcpModeValue)
@@ -1225,6 +1222,9 @@ function SessionComposer(props: ConversationComposerProps) {
   const hasAcpModePermission = Boolean(!nativeTurnOptions && acpMode
     && (acpMode.locked || acpMode.choices.length > 0));
   const acpPermissionMode = hasAcpModePermission ? acpMode : undefined;
+  const permissionTitle = modeSelectorTitle(
+    nativeTurnOptions ? codexPermissionChoices : acpPermissionMode?.choices ?? [],
+  );
   const acpOptionDefaultScope = (option: Pick<NativeOption, "id" | "locked">): PermissionSwitchScope =>
     option.locked || (dshPreset && option.id === DSH_LAUNCH_PERMISSION) ? "launch_only" : "hot";
   const acpChoiceScope = (option: Pick<NativeOption, "id" | "locked">, choice: NativeModeChoice): PermissionSwitchScope =>

@@ -28,6 +28,7 @@ import { useComposerPopover } from "./useComposerPopover";
 import { FastBolt } from "./chat/EffortGlyph";
 import {
   ComposerPermissionsMenu,
+  modeSelectorTitle,
   type PermissionOptionItem,
 } from "./chat/ComposerPermissions";
 import { Kbd } from "./t3-ui/kbd";
@@ -723,7 +724,7 @@ export function ComposerModelPicker({
         {fallbackPermissionOptions.length > 0 && onSelectPermission ? (
           <ComposerPermissionsMenu
             variant="picker-footer"
-            title={permissionTitle ?? t("权限")}
+            title={permissionTitle ?? modeSelectorTitle(fallbackPermissionOptions)}
             value={activePermissionMode}
             selectedLabel={
               permissionSelectedLabel ?? permissionName?.(activePermissionMode) ?? activePermissionMode

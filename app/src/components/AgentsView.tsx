@@ -19,7 +19,7 @@ import {
 import { ModelSelect } from "./ModelControls";
 import { CodexAccountSelect } from "./CodexAccounts";
 import { t } from "../lib/i18n";
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { CodexAccount, AddGroupMemberParams, Agent, AgentPermissions, Bootstrap, CreateAgentParams, Group, Membership, RuntimeKind, Session, UpdateMembershipParams } from "../protocol";
 import { useApp } from "../state";
 import {
@@ -28,6 +28,7 @@ import {
   nativeModeLabel,
 } from "../lib/antigravityPermissions";
 import { effectiveDefaultPermissionMode } from "../lib/permissionModes";
+import { permissionModeChoicesFromRuntime } from "../lib/runtimeModeOption";
 import { effortBucket, formatEffortLabel, runtimeLabel } from "../lib/format";
 import {
   runtimeCapabilities,
@@ -44,6 +45,7 @@ import {
 } from "./agentPermissionMode";
 import "./agentPermissionMode.css";
 import { AddGroupIcon, GroupBadge, UnsetIcon } from "./choiceIcons";
+import { defaultModeSelectorLabel } from "./chat/ComposerPermissions";
 import { ChoiceSelect, ToggleSwitch, type ChoiceOption } from "./ChoiceControls";
 import { EditAgentSkillsModal } from "./EditAgentSkillsModal";
 import { EditBotModal } from "./EditBotModal";
@@ -105,14 +107,34 @@ const AGENT_TEMPLATES: ReadonlyArray<{
 const ELEVATED_MODE_RISK = "高风险模式：将跳过权限确认或关闭沙箱，请仅在可信任务中使用。";
 const UNREPORTED_MODE_NOTE = "当前运行时未报告此模式；新会话可能回退到运行时默认。";
 
-function useAgentModeChoices(agent: Agent | undefined, runtime: RuntimeKind, enabled: boolean) {
-  const { rpc } = useApp();
+function useAgentModeChoices(
+  agent: Agent | undefined,
+  runtime: RuntimeKind,
+  enabled: boolean,
+  accountId?: string | null,
+) {
+  const { rpc, bootstrap } = useApp();
+  const normalizedAccountId = accountId?.trim() || null;
+  const fallbackChoices = useMemo(() => {
+    const choices = permissionModeChoicesFromRuntime(
+      runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, normalizedAccountId,
+    );
+    return choices.length ? choices : undefined;
+  }, [bootstrap?.codexAccounts, bootstrap?.runtimes, normalizedAccountId, runtime]);
+  const probeAccountId = agent?.codexAccountId?.trim() || null;
+  // A Codex catalog probe resolves the probe Agent's bound account. Never show
+  // another account's modes when the form targets a different account.
+  const accountMatches = runtime !== "codex" || normalizedAccountId === probeAccountId;
   const key = agent && enabled
-    ? JSON.stringify([agent.id, runtime, agent.updatedAt, agent.codexAccountId ?? null])
+    ? JSON.stringify([agent.id, runtime, agent.updatedAt, probeAccountId, normalizedAccountId])
     : undefined;
-  const [state, setState] = useState<{ key: string; choices: AgentPermissionChoice[] }>();
+  const [state, setState] = useState<{
+    key: string;
+    choices: AgentPermissionChoice[];
+    failed?: boolean;
+  }>();
   useEffect(() => {
-    if (!agent || !key || !enabled || state?.key === key) return;
+    if (!agent || !key || !enabled || !accountMatches || state?.key === key) return;
     let active = true;
     void rpc<AgentPermissionCatalog>("runtime.conversationCatalog", {
       agentId: agent.id,
@@ -121,14 +143,17 @@ function useAgentModeChoices(agent: Agent | undefined, runtime: RuntimeKind, ena
       groupId: null,
       temporaryWorkspace: true,
       runtimeOverride: runtime !== agent.runtime ? runtime : null,
+      includeCommands: false,
     }, { quiet: true }).then((catalog) => {
       if (active) setState({ key, choices: modeChoicesFromCatalog(catalog) });
     }).catch(() => {
-      if (active) setState({ key, choices: [] });
+      if (active) setState({ key, choices: [], failed: true });
     });
     return () => { active = false; };
-  }, [agent, enabled, key, rpc, runtime, state?.key]);
-  return state && state.key === key ? state.choices : undefined;
+  }, [accountMatches, agent, enabled, key, rpc, runtime, state?.key]);
+  const catalogChoices = accountMatches && state && state.key === key && !state.failed
+    ? state.choices : undefined;
+  return catalogChoices ?? fallbackChoices;
 }
 
 function nativeModeChoice(choice: AgentPermissionChoice) {
@@ -492,7 +517,8 @@ function AgentDetails({ agent, onOpenGroup, editSkills, editBot, editGroups }: {
   const [leavingMembershipId, setLeavingMembershipId] = useState<string | null>(null);
   const { bot, skillIsolation } = agent;
   const capabilities = runtimeCapabilities(agent.runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, agent.codexAccountId);
-  const modeChoices = useAgentModeChoices(agent, agent.runtime, connection === "online");
+  const modeChoices = useAgentModeChoices(agent, agent.runtime, connection === "online", agent.codexAccountId);
+  const defaultModeFieldLabel = defaultModeSelectorLabel(modeChoices ?? []);
   const effectiveMode = effectiveDefaultPermissionMode(agent);
   const modeDisplay = resolvePermissionModeChoice(effectiveMode, modeChoices);
   const modeOptions = agentPermissionModeOptions(modeChoices, effectiveMode, isElevatedMode);
@@ -602,7 +628,7 @@ function AgentDetails({ agent, onOpenGroup, editSkills, editBot, editGroups }: {
           <dd>{formatEffortLabel(agent.reasoningEffort ?? agent.effort)}</dd>
           {hasDefaultModeRow ? (
             <>
-              <dt>{t("默认权限模式")}</dt>
+              <dt>{defaultModeFieldLabel}</dt>
               <dd>
                 <span className="agent-mode-value" data-agent-default-mode={modeDisplay.mode ?? ""}>
                   {defaultModeElevated ? <TriangleAlertIcon size={14} aria-hidden="true" /> : null}
@@ -905,7 +931,8 @@ export function AgentFormModal({
   const probeAgent = agent
     ?? bootstrap?.agents.find((entry) => entry.id === bootstrap.settings.defaultAgentId)
     ?? bootstrap?.agents[0];
-  const modeChoices = useAgentModeChoices(probeAgent, runtime, connection === "online");
+  const modeChoices = useAgentModeChoices(probeAgent, runtime, connection === "online", accountId);
+  const defaultModeFieldLabel = defaultModeSelectorLabel(modeChoices ?? []);
   const modeOptions = agentPermissionModeOptions(modeChoices, defaultMode, isElevatedMode);
   const defaultModeSelectOptions: ChoiceOption<string>[] = [
     { value: "", label: t("跟随运行时默认") },
@@ -970,6 +997,12 @@ export function AgentFormModal({
   }
 
   function changeAccount(id: string, account?: CodexAccount) {
+    if (id !== accountId) {
+      // A permission mode belongs to one runtime account. Do not carry the
+      // previous account's default over to the newly selected one.
+      setDefaultMode(undefined);
+      setDefaultModeDirty(true);
+    }
     setAccountId(id);
     const models = (account?.runtime ?? runtimes.find((entry) =>
       supportsAccountIsolation(runtimeCapabilities(entry.kind, runtimes, bootstrap?.codexAccounts))))?.models ?? [];
@@ -1146,7 +1179,7 @@ export function AgentFormModal({
         {hasDefaultModeSelector ? (
           <>
             <div>
-              <div className="field-label" id={`${runtime}-permission-label`}>{t("默认权限模式")}</div>
+              <div className="field-label" id={`${runtime}-permission-label`}>{defaultModeFieldLabel}</div>
               <ChoiceSelect
                 aria-labelledby={`${runtime}-permission-label`}
                 aria-describedby={`${fieldId}-${runtime}-permission-help`}

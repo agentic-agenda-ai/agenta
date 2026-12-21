@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { AcpOptionSelection, Agent, ConversationCatalogParams, RuntimeKind, Session, SessionEvent } from "../protocol";
+import type { AcpOptionSelection, Agent, ConversationCatalogParams, RuntimeKind, RuntimeModeOption, Session, SessionEvent } from "../protocol";
 import {
   DSH_LAUNCH_PERMISSION,
   dshLaunchPermissionLockedReason,
@@ -10,6 +10,7 @@ import {
 } from "../lib/antigravityPermissions";
 import { effectiveDefaultPermissionMode } from "../lib/permissionDefaults";
 import { isProviderUnrestrictedMode } from "../lib/permissionModes";
+import { permissionModeChoicesFromOption, permissionModeOptionFromRuntime } from "../lib/runtimeModeOption";
 import {
   runtimeCapabilities,
   usesAcpConfigOptions,
@@ -39,6 +40,19 @@ export type NativeCatalog = {
   options?: NativeOption[];
 };
 type Preferences = { model?: string; options?: AcpOptionSelection[] };
+
+function runtimeModeOptionAsNative(option: RuntimeModeOption | undefined): NativeOption | undefined {
+  if (!option) return undefined;
+  const choices = permissionModeChoicesFromOption(option);
+  if (!choices.length) return undefined;
+  return {
+    id: option.id,
+    category: "mode",
+    name: option.name,
+    currentValue: option.currentValue ?? undefined,
+    choices,
+  };
+}
 
 export function readChoicePreferences<T>(key: string): T | undefined {
   try { return JSON.parse(localStorage.getItem(key) ?? "null") ?? undefined; }
@@ -132,10 +146,18 @@ export function useAcpConversation(
   const dshLaunchPreset = dshPreset
     ? session?.acpOptions?.find((choice) => choice.configId === DSH_LAUNCH_PERMISSION)?.value
     : undefined;
+  // Bootstrap runtime metadata paints the mode selector on the first frame;
+  // a resolved catalog or live reported options always take precedence.
+  const fallbackModeOption = useMemo(() => runtimeModeOptionAsNative(
+    permissionModeOptionFromRuntime(runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, accountId),
+  ), [accountId, bootstrap?.codexAccounts, bootstrap?.runtimes, runtime]);
   const nativeOptions = useMemo(() => {
-    let rawOptions = (hasReportedOptions ? reportedOptions : undefined) ?? catalog?.options ?? [];
+    const catalogOptions = catalog?.options;
+    const fallbackOptions = supported && fallbackModeOption ? [fallbackModeOption] : [];
+    const modeSourceOptions = catalogOptions ?? fallbackOptions;
+    let rawOptions = (hasReportedOptions ? reportedOptions : undefined) ?? catalogOptions ?? fallbackOptions;
     if (!supported) return rawOptions;
-    const catalogMode = catalog?.options?.find((entry) => entry.category === "mode");
+    const catalogMode = modeSourceOptions.find((entry) => entry.category === "mode");
     // Some dormant sessions only have model/effort metadata. The fresh catalog
     // supplies possible modes, never evidence of the saved session's current mode.
     if (session && antigravityPreset && catalogMode && !rawOptions.some((entry) => entry.category === "mode")) {
@@ -149,7 +171,7 @@ export function useAcpConversation(
     if (dshPreset && session) {
       // Never substitute the new-session default for a historical permission.
       // A live ACP selector takes precedence over a launch-only preset.
-      const launch = catalog?.options?.find(isDshLaunchPermissionOption);
+      const launch = modeSourceOptions.find(isDshLaunchPermissionOption);
       rawOptions = rawOptions.filter((entry) => !isDshLaunchPermissionOption(entry));
       if ((launch || dshLaunchPreset) && !sessionRealMode && !rawOptions.some((entry) => entry.category === "mode")) {
         const choices = launch?.choices.slice() ?? [];
@@ -165,7 +187,15 @@ export function useAcpConversation(
     }
     return rawOptions.map((option) => {
       if (option.category !== "mode") return option;
-      if (dshPreset && isDshLaunchPermissionOption(option)) return option;
+      if (dshPreset && isDshLaunchPermissionOption(option)) {
+        if (session) return option;
+        // The bootstrap option is the runtime default; the Agent default still
+        // previews as a new-session selection once the runtime matches.
+        const previewMode = agentDefaultMode
+          && option.choices.some((choice) => choice.value === agentDefaultMode && !choice.disabled)
+          ? agentDefaultMode : undefined;
+        return previewMode ? { ...option, currentValue: previewMode } : option;
+      }
       let choices = option.choices.map((choice) => ({ ...choice }));
       if (!session) {
         if (antigravityPreset && choices.some((choice) => isProviderUnrestrictedMode(choice.value))) {
@@ -215,7 +245,7 @@ export function useAcpConversation(
       }
       return { ...option, currentValue, choices };
     });
-  }, [reportedOptions, hasReportedOptions, catalog?.options, supported, antigravityPreset, dshPreset, session, dshLaunchPreset, reportedPermissionMode, reconnectBlockedReason,
+  }, [reportedOptions, hasReportedOptions, catalog?.options, fallbackModeOption, supported, antigravityPreset, dshPreset, session, dshLaunchPreset, reportedPermissionMode, reconnectBlockedReason,
     sessionLaunchFullAccess, sessionRealMode, agent, runtime]);
   const remembered = useMemo(() => {
     return supported && workspaceId && !preferAgentPreset

@@ -3,6 +3,7 @@ import type { Agent, CodexPermissionPreset, CodexTurnOptions, ModelInfo, Runtime
 import { configuredEffort } from "../lib/model-favorites";
 import { effectiveDefaultPermissionMode } from "../lib/permissionDefaults";
 import { permissionChoiceElevated, permissionSwitchScope } from "../lib/permissionModes";
+import { permissionModeChoicesFromRuntime } from "../lib/runtimeModeOption";
 import { runtimeCapabilities, usesNativeTurnOptions } from "../lib/runtimeCapabilities";
 import { useApp } from "../state";
 import type { NativeModeChoice } from "../lib/antigravityPermissions";
@@ -122,7 +123,7 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
     reportedModes?: string[];
     capabilities?: RuntimeCapabilities;
   }) {
-  const { rpc } = useApp();
+  const { rpc, bootstrap } = useApp();
   const scope = session?.workspaceId ?? workspaceId;
   const agentId = session?.agentId ?? agent?.id;
   const accountId = (session ?? agent)?.codexAccountId;
@@ -158,6 +159,12 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
   const agentDefaultPermission = !session && agent && effectiveRuntime === agent.runtime
     ? effectiveDefaultPermissionMode(agent)
     : undefined;
+  // Bootstrap runtime metadata paints draft permission choices immediately
+  // while the unified catalog probe is still pending.
+  const runtimePermissionChoices = useMemo(() => permissionModeChoicesFromRuntime(
+    effectiveRuntime, bootstrap?.runtimes, bootstrap?.codexAccounts, accountId, "hot",
+  ), [accountId, bootstrap?.codexAccounts, bootstrap?.runtimes, effectiveRuntime]);
+  const fallbackPermissionChoices = runtimePermissionChoices.length ? runtimePermissionChoices : undefined;
 
   useEffect(() => {
     requestSeq.current += 1;
@@ -190,6 +197,7 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
       workspaceId: scope ?? null,
       temporaryWorkspace: permissions.temporaryWorkspace ?? (!sessionId && !scope),
       runtimeOverride: effectiveRuntime && effectiveRuntime !== agent?.runtime ? effectiveRuntime : null,
+      includeCommands: false,
     }, { quiet: true }).then((value) => {
       if (!live) return;
       const mode = Array.isArray(value?.options)
@@ -251,16 +259,17 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
     if (permissions.reported !== undefined) return mergePermissionChoices(permissions.reported, undefined);
     if (session && (session.status === "archived" || session.id.endsWith("-space-worker"))) return [];
     if (!session) {
-      if (!catalogSettled) return undefined;
-      if (catalogSettled.supported) return catalogSettled.choices;
-      if (!rpcReady) return undefined;
-      if (rpcReady.failed) return [];
-      return mergePermissionChoices(rpcReady.presets, undefined);
+      if (catalogSettled?.supported) return catalogSettled.choices;
+      if (catalogSettled && rpcReady) {
+        if (rpcReady.failed) return fallbackPermissionChoices ?? [];
+        return mergePermissionChoices(rpcReady.presets, undefined);
+      }
+      return fallbackPermissionChoices;
     }
     if (!rpcReady) return undefined;
     if (rpcReady.failed) return [];
     return mergePermissionChoices(rpcReady.presets, undefined);
-  }, [reportedChoices, permissions.reported, session, catalogSettled, rpcReady]);
+  }, [reportedChoices, permissions.reported, session, catalogSettled, rpcReady, fallbackPermissionChoices]);
   const permissionPresets = permissionChoices?.map((choice) => choice.value);
   const defaultPermissionPreset = useMemo(() => {
     if (session || !agentDefaultPermission) return undefined;

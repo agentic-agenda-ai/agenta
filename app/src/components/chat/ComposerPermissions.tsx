@@ -1,6 +1,7 @@
 import { Menu as MenuPrimitive } from "@base-ui/react/menu";
 import {
   ChevronUpIcon,
+  ClipboardListIcon,
   EyeIcon,
   LockIcon,
   PenLineIcon,
@@ -34,8 +35,10 @@ const KNOWN_ICON_BY_VALUE: Record<string, ComponentType<SVGProps<SVGSVGElement>>
   "workspace-write": PenLineIcon,
   "approve-for-me": ShieldCheckIcon,
   auto: ShieldCheckIcon,
+  plan: ClipboardListIcon,
   "full-access": ShieldOffIcon,
   "danger-full-access": ShieldOffIcon,
+  "native-full-access": ShieldOffIcon,
   bypassPermissions: ShieldOffIcon,
   "bypass-permissions": ShieldOffIcon,
   "dangerously-skip-permissions": ShieldOffIcon,
@@ -44,6 +47,16 @@ const KNOWN_ICON_BY_VALUE: Record<string, ComponentType<SVGProps<SVGSVGElement>>
 
 export function iconForPermissionMode(mode: string | undefined, elevated = false) {
   return (mode && KNOWN_ICON_BY_VALUE[mode]) || (elevated ? ShieldOffIcon : ShieldIcon);
+}
+
+// Provider modes that include a peer `plan` mode are modes, not just
+// permission tiers (Codex keeps /plan separate from its permission presets).
+export function modeSelectorTitle(choices: readonly { value: string }[]): string {
+  return choices.some((choice) => choice.value === "plan") ? t("模式") : t("权限");
+}
+
+export function defaultModeSelectorLabel(choices: readonly { value: string }[]): string {
+  return choices.some((choice) => choice.value === "plan") ? t("默认模式") : t("默认权限模式");
 }
 
 export function ComposerPermissionsSection({
