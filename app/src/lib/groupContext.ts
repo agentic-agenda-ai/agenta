@@ -1,4 +1,4 @@
-import type { Agent, Group, GroupPermissions, Membership } from "../protocol";
+import type { Agent, Group, Membership } from "../protocol";
 
 // Keep the literal prompt in sync with build_group_context_section in rpc.rs,
 // including membership order and raw provider/model IDs, even in the English UI.
@@ -20,12 +20,4 @@ export function groupContextPreview(group: Group, memberships: Membership[], age
     ...(rules.length ? ["小组规则：", ...rules.map(rule => `- ${rule}`)] : []),
     ...(members.length ? ["可委派的小组成员及默认配置：", ...members] : []),
   ].join("\n");
-}
-
-export function groupPermissionSummary(agent: Agent, group: Group): GroupPermissions {
-  return {
-    canWrite: agent.permissions.canWrite && group.permissions.canWrite,
-    canRunCommands: agent.permissions.canRunCommands && group.permissions.canRunCommands,
-    canNetwork: agent.permissions.canNetwork && group.permissions.canNetwork,
-  };
 }

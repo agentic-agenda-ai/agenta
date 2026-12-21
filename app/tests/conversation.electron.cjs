@@ -43,8 +43,8 @@ function installFixture() {
         permissions: { canWrite: true, canRunCommands: true, canNetwork: true } },
     ],
     memberships: [
-      { groupId: "team", agentId: "secondary", extraSkills: [] },
-      { groupId: "team", agentId: "dsh-agent", extraSkills: [] },
+      { id: "team-secondary", duty: "", groupId: "team", agentId: "secondary", extraSkills: [] },
+      { id: "team-dsh", duty: "", groupId: "team", agentId: "dsh-agent", extraSkills: [] },
     ],
     workspaces: [workspace], inbox: [], routines: [], memories: [],
     runtimes: [{

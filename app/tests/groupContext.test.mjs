@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { groupContextPreview, groupPermissionSummary } from "../src/lib/groupContext.ts";
+import { groupContextPreview } from "../src/lib/groupContext.ts";
 
 const group = { id: "g", name: "QA", leadAgentId: "lead", description: "display", rules: [" 先查证 ", "", "再验收"] };
 const agents = ["lead", "one", "two"].map(id => ({
@@ -22,8 +22,9 @@ test("lead preview matches the raw group prompt, with distinct IDs and no fallba
   assert.equal(groupContextPreview({ ...group, rules: [] }, [member("lead", "")], agents), "所在小组：QA（身份：组长）");
 });
 
-test("effective permissions respect both the member and the group ceiling", () => {
-  const agent = { permissions: { canWrite: true, canRunCommands: true, canNetwork: false } };
-  const team = { permissions: { canWrite: false, canRunCommands: true, canNetwork: true } };
-  assert.deepEqual(groupPermissionSummary(agent, team), { canWrite: false, canRunCommands: true, canNetwork: false });
+test("legacy switches do not inject permission rules into the group prompt", () => {
+  const permissions = { canWrite: false, canNetwork: false, canRunCommands: false };
+  const members = [member("lead", "lead"), member("one", "review")];
+  assert.equal(groupContextPreview({ ...group, permissions }, members, agents.map(a => ({ ...a, permissions }))),
+    groupContextPreview(group, members, agents));
 });
