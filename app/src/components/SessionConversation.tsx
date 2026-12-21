@@ -1574,7 +1574,7 @@ const TimelineRow = memo(function TimelineRow({
     const { count, scopes, items } = entry.memoryContext;
     const scopeSummary = formatMemoryScopeSummary(scopes, t);
     return (
-      <details className="memory-context-strip" data-memory-context="">
+      <details className="memory-context-strip" data-memory-context="" data-memory-count={count}>
         <summary>
           <BookOpenIcon className="memory-context-icon size-3.5" aria-hidden="true" />
           <span className="memory-context-label">
@@ -1584,6 +1584,11 @@ const TimelineRow = memo(function TimelineRow({
           <ChevronRightIcon className="memory-context-chevron size-3.5" aria-hidden="true" />
         </summary>
         <div className="memory-context-body">
+          {count === 0 ? (
+            <div className="memory-context-item">
+              <div className="memory-context-item-preview">{t("无")}</div>
+            </div>
+          ) : null}
           {items.map((item) => {
             const title = item.title || item.headline;
             const preview = item.preview.trim();
@@ -1607,9 +1612,11 @@ const TimelineRow = memo(function TimelineRow({
               </div>
             );
           })}
-          <p className="memory-context-note">
-            {t("常驻规则已全文带入；参考资料仅注入目录索引，Agent 需要时读取磁盘最新内容；对话中途修改的规则会在下一轮发送前同步。")}
-          </p>
+          {count > 0 ? (
+            <p className="memory-context-note">
+              {t("常驻规则已全文带入；参考资料仅注入目录索引，Agent 需要时读取磁盘最新内容；对话中途修改的规则会在下一轮发送前同步。")}
+            </p>
+          ) : null}
         </div>
       </details>
     );

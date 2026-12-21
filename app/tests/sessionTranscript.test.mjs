@@ -1051,6 +1051,17 @@ test("memoryContext notice stays visible above chat for new and legacy items", (
   assert.equal(legacyContext.items[1].scope, "agent");
   assert.equal(legacyContext.items[1].mode, undefined);
   assert.equal(formatMemoryScopeSummary(legacyContext.scopes), "小组共享 1 · Agent 个人 1");
+
+  const cleared = event(2, "notice", {
+    title: "已同步会话上下文",
+    text: "已同步 0 条常驻规则、0 条参考资料索引",
+    data: { memoryContext: { count: 0, scopes: { todo: 0, project: 0, global: 0 }, items: [] } },
+  });
+  assert.equal(findSessionMemoryContext([memoryNotice, cleared]).count, 0);
+  const clearedTimeline = buildTimeline([memoryNotice, cleared], "conversation", "waiting_input");
+  const clearedNotice = clearedTimeline.find((entry) => entry.kind === "notice" && entry.memoryContext?.count === 0);
+  assert.ok(clearedNotice);
+  assert.deepEqual(clearedNotice.memoryContext.items, []);
 });
 
 test("selectSessionInjectedMemories mirrors backend scope priority, modes and inherit switch", () => {

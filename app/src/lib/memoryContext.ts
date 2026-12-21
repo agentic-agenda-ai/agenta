@@ -365,6 +365,10 @@ function isMemoryMode(value: unknown): value is MemoryMode {
 export function parseMemoryContext(raw: unknown): MemoryContextInfo | undefined {
   if (!raw || typeof raw !== "object") return undefined;
   const record = raw as Record<string, unknown>;
+  const hasContextShape = typeof record.count === "number"
+    || Array.isArray(record.items)
+    || (Boolean(record.scopes) && typeof record.scopes === "object");
+  if (!hasContextShape) return undefined;
   const rawItems = Array.isArray(record.items) ? record.items : [];
   const items: MemoryContextItem[] = [];
   for (const entry of rawItems) {
@@ -407,20 +411,26 @@ export function parseMemoryContext(raw: unknown): MemoryContextInfo | undefined 
       scopes[item.scope] = (scopes[item.scope] ?? 0) + 1;
     }
   }
-  const rawCount = typeof record.count === "number" && Number.isFinite(record.count) && record.count > 0
+  const rawCount = typeof record.count === "number" && Number.isFinite(record.count) && record.count >= 0
     ? record.count
     : items.length;
   const count = items.length > 0 ? items.length : rawCount;
-  if (count <= 0) return undefined;
   return { count, scopes, items };
 }
 
 export function findSessionMemoryContext(events: readonly SessionEvent[] | undefined): MemoryContextInfo | undefined {
   if (!events?.length) return undefined;
-  for (const event of events) {
+  let latest: MemoryContextInfo | undefined;
+  let latestOrder = -Infinity;
+  for (const [index, event] of events.entries()) {
     if (event.kind !== "notice" || !event.data || typeof event.data !== "object") continue;
     const parsed = parseMemoryContext((event.data as Record<string, unknown>).memoryContext);
-    if (parsed) return parsed;
+    if (!parsed) continue;
+    const order = Number.isFinite(event.seq) ? event.seq : index;
+    if (!latest || order >= latestOrder) {
+      latest = parsed;
+      latestOrder = order;
+    }
   }
-  return undefined;
+  return latest;
 }

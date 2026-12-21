@@ -373,8 +373,21 @@ export function MemoriesView({ onOpenTodo }: { onOpenTodo?: (todo: Todo) => void
 
   const trimmed = editorText.trim();
   const charCount = memoryCharLength(editorText);
-  const targetOption = scopeOptions.find((option) => option.key === targetScopeKey) ?? scopeOptions[0];
-  const scopeChanged = Boolean(activeMemory && targetOption && targetOption.key !== currentScopeKey);
+  const selectedTargetOption = scopeOptions.find((option) => option.key === targetScopeKey);
+  // Todo scopes are not part of the "save/move to" list. Keep the current
+  // scope as the target unless the user explicitly picked another option;
+  // falling back to scopeOptions[0] would silently promote Todo memories to global.
+  const currentMemoryTargetOption: MemoryScopeOption | undefined = activeMemory
+    ? activeNoteScopeOption ?? {
+        key: currentScopeKey,
+        scope: activeMemory.scope,
+        scopeId: activeMemory.scopeId,
+        label: scopeShortLabel(activeMemory),
+        shortLabel: scopeShortLabel(activeMemory),
+      }
+    : undefined;
+  const targetOption = selectedTargetOption ?? currentMemoryTargetOption ?? scopeOptions[0];
+  const scopeChanged = Boolean(activeMemory && targetOption.key !== currentScopeKey);
   const canSave = Boolean(
     !busy && !offline && trimmed && (!activeMemory || isDirty),
   );

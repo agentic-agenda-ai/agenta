@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   computeMemoryBudget,
+  findSessionMemoryContext,
   formatMemoryScopeSummary,
   memoryAlwaysCharCount,
   normalizeMemoryMode,
@@ -179,4 +180,37 @@ test("standalone session selection includes only the uniquely matched project an
   ];
   const selected = planMemoryInjection(entries, { projectId: project.id }).context;
   assert.deepEqual(selected.items.map((item) => item.id), ["p1-m", "g"]);
+});
+
+test("zero memory snapshots stay visible and the latest snapshot wins", () => {
+  const cleared = parseMemoryContext({
+    count: 0,
+    scopes: { todo: 0, project: 0, global: 0 },
+    items: [],
+  });
+  assert.deepEqual(cleared, {
+    count: 0,
+    scopes: { todo: 0, project: 0, global: 0 },
+    items: [],
+  });
+  assert.equal(parseMemoryContext({}), undefined);
+
+  const filled = {
+    id: "n1", sessionId: "s", seq: 1, kind: "notice", data: {
+      memoryContext: {
+        count: 1,
+        scopes: { todo: 1, project: 0, global: 0 },
+        items: [{ id: "m1", scope: "todo", scopeId: "t1", title: "Rule", mode: "always", preview: "Rule" }],
+      },
+    },
+  };
+  const empty = {
+    id: "n2", sessionId: "s", seq: 2, kind: "notice", data: {
+      memoryContext: { count: 0, scopes: { todo: 0, project: 0, global: 0 }, items: [] },
+    },
+  };
+  assert.equal(findSessionMemoryContext([filled, empty]).count, 0);
+  assert.equal(findSessionMemoryContext([empty, filled]).count, 0);
+  assert.equal(findSessionMemoryContext([filled]).items[0].title, "Rule");
+  assert.equal(findSessionMemoryContext([{ ...empty, data: { memoryContext: {} } }]), undefined);
 });

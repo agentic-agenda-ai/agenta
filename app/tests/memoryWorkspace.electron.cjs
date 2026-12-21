@@ -1,7 +1,9 @@
 const assert = require("node:assert/strict");
-const { mkdtempSync, rmSync, writeFileSync } = require("node:fs");
+const {
+  existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync,
+} = require("node:fs");
 const { tmpdir } = require("node:os");
-const { join, resolve } = require("node:path");
+const { dirname, join, resolve } = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
 const { app, BrowserWindow } = require("electron");
 
@@ -32,7 +34,13 @@ function installFixture() {
     {
       id: "t-always", scope: "todo", scopeId: todo.id, title: "Todo 规则", mode: "always",
       filePath: "/fixture/memory/todos/todo-alpha/t-always.md", content: "先跑定向测试",
-      createdAt: "2026-12-01T01:00:00Z", updatedAt: "2026-12-01T02:00:00Z",
+      createdAt: "2026-12-01T02:00:00Z", updatedAt: "2026-12-01T02:00:00Z",
+    },
+    {
+      id: "t-ref", scope: "todo", scopeId: todo.id, title: "Todo 资料", mode: "on_demand",
+      filePath: "/fixture/memory/todos/todo-alpha/very-long-project-name-for-narrow-layout/another-long-segment/t-ref.md",
+      content: "原正文",
+      createdAt: "2026-12-01T01:00:00Z", updatedAt: "2026-12-01T01:30:00Z",
     },
     {
       id: "p-always", scope: "project", scopeId: "alpha", title: "项目规则", mode: "always",
@@ -62,7 +70,9 @@ function installFixture() {
   ];
   const snapshot = {
     settings: { onboarded: true, theme: "dark", inputCommands: [] },
-    agents: [agent], groups: [], memberships: [],
+    agents: [agent],
+    groups: [{ id: "group-1", name: "QA group", emoji: "🧪", leadAgentId: agent.id, allowedWorkspaceIds: [], rules: ["旧组规"] }],
+    memberships: [],
     workspaces: [workspaceAlpha, workspaceBeta], projects: [projectAlpha, projectBeta],
     todos: [todo], sessions: [session], inbox: [], routines: [], memories,
     memoryLegacyCount: 2, pendingActions: [], runtimes: [], machines: [], sources: [],
@@ -132,7 +142,18 @@ function installFixture() {
           },
         },
       },
-      { id: "e3", sessionId: "session-alpha", seq: 3, kind: "assistant_message", text: "已读取记忆。", createdAt: at, data: null },
+      {
+        id: "e3", sessionId: "session-alpha", seq: 3, kind: "notice",
+        title: "已同步会话上下文", text: "已同步 0 条常驻规则、0 条参考资料索引",
+        createdAt: at,
+        data: {
+          memoryContext: {
+            count: 0, rulesCount: 0, indexCount: 0,
+            scopes: { todo: 0, project: 0, global: 0 }, items: [],
+          },
+        },
+      },
+      { id: "e4", sessionId: "session-alpha", seq: 4, kind: "assistant_message", text: "已读取记忆。", createdAt: at, data: null },
     ],
   };
 
@@ -258,6 +279,13 @@ function installFixture() {
   fixture.emitEvent = (event) => {
     fixture.socket?.onmessage?.({ data: JSON.stringify(event) });
   };
+  fixture.externalEditGroupRules = () => {
+    snapshot.groups[0] = { ...snapshot.groups[0], rules: ["旧组规", "新组规"] };
+  };
+  fixture.externalEditAlwaysBody = () => {
+    const memory = snapshot.memories.find((entry) => entry.id === "g-big");
+    if (memory) memory.content = "改".repeat(3900);
+  };
   fixture.touchSession = () => {
     const session = { ...snapshot.sessions[0], updatedAt: new Date().toISOString() };
     snapshot.sessions[0] = session;
@@ -267,7 +295,7 @@ function installFixture() {
     fixture.emitEvent({
       type: "sessionEvent",
       event: {
-        id: "stream-delta", sessionId: "session-alpha", seq: 4, kind: "assistant_delta",
+        id: "stream-delta", sessionId: "session-alpha", seq: 10, kind: "assistant_delta",
         text: "stream", createdAt: new Date().toISOString(), data: { itemId: "stream" },
       },
     });
@@ -276,7 +304,7 @@ function installFixture() {
     fixture.emitEvent({
       type: "sessionEvent",
       event: {
-        id: "live-memory-notice", sessionId: "session-alpha", seq: 5, kind: "notice",
+        id: "live-memory-notice", sessionId: "session-alpha", seq: 11, kind: "notice",
         title: "已自动带入记忆", text: "已自动带入 1 条记忆",
         createdAt: new Date().toISOString(),
         data: {
@@ -404,20 +432,22 @@ async function run() {
       && projectMetrics.splitOverflow <= 1 && projectMetrics.rowOverflow <= 1, JSON.stringify(projectMetrics));
     assert.equal(projectMetrics.actionsInside, true);
     assert.equal(projectMetrics.ruleLabelVisible, true);
-    win.setContentSize(900, 780);
-    await until(() => window.innerWidth === 900);
-    const narrowProject = await page(() => {
-      const header = document.querySelector(".memory-project-header");
-      const split = document.querySelector(".memory-workspace-split");
-      const row = document.querySelector(".repo-rule-row");
-      return {
-        headerOverflow: header ? header.scrollWidth - header.clientWidth : 999,
-        splitOverflow: split ? split.scrollWidth - split.clientWidth : 999,
-        rowOverflow: row ? row.scrollWidth - row.clientWidth : 999,
-      };
-    });
-    assert.ok(narrowProject.headerOverflow <= 1 && narrowProject.splitOverflow <= 1
-      && narrowProject.rowOverflow <= 1, JSON.stringify(narrowProject));
+    for (const width of [900, 420]) {
+      win.setContentSize(width, 780);
+      await until((expected) => window.innerWidth === expected, width);
+      const narrowProject = await page(() => {
+        const header = document.querySelector(".memory-project-header");
+        const split = document.querySelector(".memory-workspace-split");
+        const row = document.querySelector(".repo-rule-row");
+        return {
+          headerOverflow: header ? header.scrollWidth - header.clientWidth : 999,
+          splitOverflow: split ? split.scrollWidth - split.clientWidth : 999,
+          rowOverflow: row ? row.scrollWidth - row.clientWidth : 999,
+        };
+      });
+      assert.ok(narrowProject.headerOverflow <= 1 && narrowProject.splitOverflow <= 1
+        && narrowProject.rowOverflow <= 1, JSON.stringify({ width, ...narrowProject }));
+    }
     win.setContentSize(1280, 850);
     await until(() => window.innerWidth === 1280);
 
@@ -484,6 +514,39 @@ async function run() {
     await shows("[data-repo-rules='alpha']", "AGENTS.override.md");
     assert.equal((await calls("project.repoRules")).filter((call) => call.params.projectId === "alpha").length >= 2, true);
 
+    // Editing a Todo memory from the memory center must keep its original Todo scope.
+    await click(".memory-tree-item", "Todo 记忆");
+    await shows('.memory-list-item[data-memory-id="t-ref"]', "Todo 资料");
+    await click('.memory-list-item[data-memory-id="t-ref"]');
+    await until(() => document.querySelector(".memory-editor-meta .memory-title-input")?.value === "Todo 资料");
+    assert.equal(await page(() => document.querySelector(".memory-edit-scope select")?.value), "todo:todo-alpha");
+    await click(".memory-editor-pane .memory-mode-tab", "源码");
+    await setField(".memory-editor-pane .memory-source-textarea", "更新后的 Todo 正文");
+    await click(".memory-pane-footer button", "保存");
+    await until(() => window.memoryFixture.calls.filter((call) => call.method === "memory.update").length === 1);
+    let updateCalls = await calls("memory.update");
+    assert.deepEqual(updateCalls[0].params, {
+      id: "t-ref", title: "Todo 资料", mode: "on_demand", content: "更新后的 Todo 正文",
+    });
+    assert.equal("scope" in updateCalls[0].params || "scopeId" in updateCalls[0].params, false);
+    assert.deepEqual(await page(() => {
+      const memory = window.memoryFixture.snapshot.memories.find((entry) => entry.id === "t-ref");
+      return { scope: memory?.scope, scopeId: memory?.scopeId, content: memory?.content, mode: memory?.mode };
+    }), { scope: "todo", scopeId: "todo-alpha", content: "更新后的 Todo 正文", mode: "on_demand" });
+
+    // Switching only the rule mode also keeps the Todo scope.
+    await click(".memory-editor-pane .memory-rule-tab", "常驻规则");
+    await click(".memory-pane-footer button", "保存");
+    await until(() => window.memoryFixture.calls.filter((call) => call.method === "memory.update").length === 2);
+    updateCalls = await calls("memory.update");
+    assert.equal(updateCalls[1].params.id, "t-ref");
+    assert.equal(updateCalls[1].params.mode, "always");
+    assert.equal("scope" in updateCalls[1].params || "scopeId" in updateCalls[1].params, false);
+    assert.deepEqual(await page(() => {
+      const memory = window.memoryFixture.snapshot.memories.find((entry) => entry.id === "t-ref");
+      return { scope: memory?.scope, scopeId: memory?.scopeId, mode: memory?.mode };
+    }), { scope: "todo", scopeId: "todo-alpha", mode: "always" });
+
     await click(".settings-back", "返回");
 
     // Todo memory: sync status badge, omitted warning, budget warning, project/global inheritance and composer.
@@ -529,6 +592,67 @@ async function run() {
     assert.notEqual(todoMetrics.badgeColor, "");
     assert.equal(await page(() => [...document.querySelectorAll(".memory-scope-tabs .choice-pill")]
       .some((entry) => entry.textContent.includes("Agent 个人") || entry.textContent.includes("小组共享"))), false);
+
+    // Narrow window: sync badge and the long memory path must stay inside their containers.
+    win.setContentSize(420, 780);
+    await until(() => window.innerWidth === 420);
+    await delay(80);
+    const narrowTodo = await page(() => {
+      const header = document.querySelector(".memory-section-header");
+      const badge = document.querySelector(".memory-section-header .memory-sync-badge");
+      const pathActions = [...document.querySelectorAll(".memory-file-actions")]
+        .find((element) => element.dataset.memoryFilePath?.includes("very-long-project-name-for-narrow-layout"));
+      const card = pathActions?.closest(".memory-row.memory-card");
+      const pathButton = pathActions?.querySelector(".memory-file-path-button");
+      const pathText = pathActions?.querySelector(".memory-file-path-text");
+      const headerRect = header?.getBoundingClientRect();
+      const badgeRect = badge?.getBoundingClientRect();
+      const cardRect = card?.getBoundingClientRect();
+      const pathRect = pathButton?.getBoundingClientRect();
+      const actionRects = [...(pathActions?.querySelectorAll("button") ?? [])].map((button) => button.getBoundingClientRect());
+      return {
+        pageOverflow: document.documentElement.scrollWidth - window.innerWidth,
+        headerOverflow: header ? header.scrollWidth - header.clientWidth : 999,
+        cardOverflow: card ? card.scrollWidth - card.clientWidth : 999,
+        badgeVisible: Boolean(badge?.getClientRects().length),
+        badgeInsideHeader: Boolean(headerRect && badgeRect
+          && badgeRect.left >= headerRect.left - 1 && badgeRect.right <= headerRect.right + 1
+          && badgeRect.top >= headerRect.top - 1 && badgeRect.bottom <= headerRect.bottom + 1
+          && badgeRect.right <= window.innerWidth + 1),
+        pathVisible: Boolean(pathText?.getClientRects().length),
+        pathEllipsis: pathText ? getComputedStyle(pathText).textOverflow === "ellipsis"
+          && getComputedStyle(pathText).overflow === "hidden" : false,
+        pathTruncated: Boolean(pathText && pathText.scrollWidth > pathText.clientWidth),
+        pathInsideCard: Boolean(cardRect && pathRect
+          && pathRect.left >= cardRect.left - 1 && pathRect.right <= cardRect.right + 1),
+        actionsInsideCard: Boolean(cardRect && actionRects.length > 0 && actionRects.every((rect) =>
+          rect.left >= cardRect.left - 1 && rect.right <= cardRect.right + 1
+          && rect.top >= cardRect.top - 1 && rect.bottom <= cardRect.bottom + 1)),
+        pathTooltip: pathButton?.getAttribute("data-tooltip") ?? "",
+      };
+    });
+    assert.ok(narrowTodo.pageOverflow <= 1 && narrowTodo.headerOverflow <= 1
+      && narrowTodo.cardOverflow <= 1, JSON.stringify(narrowTodo));
+    assert.equal(narrowTodo.badgeVisible, true);
+    assert.equal(narrowTodo.badgeInsideHeader, true);
+    assert.equal(narrowTodo.pathVisible, true);
+    assert.equal(narrowTodo.pathEllipsis, true);
+    assert.equal(narrowTodo.pathTruncated, true);
+    assert.equal(narrowTodo.pathInsideCard, true);
+    assert.equal(narrowTodo.actionsInsideCard, true);
+    assert.ok(narrowTodo.pathTooltip.includes("very-long-project-name-for-narrow-layout"));
+
+    const screenshotPath = resolve(__dirname, "../../.probe/memory/ui.png");
+    mkdirSync(dirname(screenshotPath), { recursive: true });
+    await win.webContents.executeJavaScript(
+      "new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))",
+    );
+    const screenshot = await win.webContents.capturePage();
+    writeFileSync(screenshotPath, screenshot.toPNG());
+    assert.ok(existsSync(screenshotPath) && statSync(screenshotPath).size > 1000,
+      `Expected memory UI screenshot at ${screenshotPath}`);
+    win.setContentSize(1280, 850);
+    await until(() => window.innerWidth === 1280);
     await click(".memory-section-header button", "记一条");
     await until(() => Boolean(document.querySelector(".memory-composer")));
     assert.deepEqual(await page(() => [...document.querySelectorAll(".memory-composer .memory-scope-tabs .choice-pill")]
@@ -579,14 +703,51 @@ async function run() {
     await page(() => window.memoryFixture.emitAgentUpserted());
     await until((before) => window.memoryFixture.calls
       .filter((call) => call.method === "memory.status").length > before, statusAfterNotice);
+    await delay(30);
     const statusAfterAgent = (await calls("memory.status")).length;
-    await page(() => window.memoryFixture.emitBootstrap());
+    assert.equal(statusAfterAgent, statusAfterNotice + 1);
+
+    // Group rule updates arrive as a bootstrap snapshot and refresh the badge.
+    await page(() => {
+      const fixture = window.memoryFixture;
+      fixture.syncStatus = { synced: false, omittedIds: [] };
+      fixture.externalEditGroupRules();
+      fixture.emitBootstrap();
+    });
     await until((before) => window.memoryFixture.calls
       .filter((call) => call.method === "memory.status").length > before, statusAfterAgent);
+    await until(() => document.querySelector(".memory-section-header .memory-sync-badge")
+      ?.dataset.synced === "false");
+    const statusAfterGroup = (await calls("memory.status")).length;
+    assert.equal(statusAfterGroup, statusAfterAgent + 1);
 
-    // Old history remains visible in the conversation transcript alongside new mode/title items.
+    // External always-rule body edits with unchanged YAML timestamps refresh on focus.
+    const alwaysBefore = await page(() => {
+      const memory = window.memoryFixture.snapshot.memories.find((entry) => entry.id === "g-big");
+      return { updatedAt: memory.updatedAt, content: memory.content };
+    });
+    await page(() => {
+      const fixture = window.memoryFixture;
+      fixture.externalEditAlwaysBody();
+      fixture.syncStatus = { synced: true, omittedIds: [] };
+    });
+    const alwaysAfter = await page(() => {
+      const memory = window.memoryFixture.snapshot.memories.find((entry) => entry.id === "g-big");
+      return { updatedAt: memory.updatedAt, content: memory.content };
+    });
+    assert.equal(alwaysAfter.updatedAt, alwaysBefore.updatedAt);
+    assert.notEqual(alwaysAfter.content, alwaysBefore.content);
+    await page(() => { window.dispatchEvent(new Event("focus")); });
+    await until((before) => window.memoryFixture.calls
+      .filter((call) => call.method === "memory.status").length > before, statusAfterGroup);
+    await until(() => document.querySelector(".memory-section-header .memory-sync-badge")
+      ?.dataset.synced === "true");
+    const statusAfterExternalBody = (await calls("memory.status")).length;
+    assert.equal(statusAfterExternalBody, statusAfterGroup + 1);
+
+    // Old history remains visible in the conversation transcript alongside new mode/title items and a cleared snapshot.
     await click(".todo-detail-nav .tab", "对话");
-    await until(() => document.querySelectorAll(".memory-context-strip").length >= 2);
+    await until(() => document.querySelectorAll(".memory-context-strip").length >= 4);
     const showsAny = (selector, needle) => until((selector, needle) =>
       [...document.querySelectorAll(selector)].some((el) => el.textContent.includes(needle)), selector, needle);
     await click(".memory-context-strip summary", "已自动带入 3 条记忆");
@@ -598,6 +759,11 @@ async function run() {
     await showsAny(".memory-context-strip", "Todo 规则");
     await showsAny(".memory-context-strip .memory-context-mode", "常驻规则");
     await showsAny(".memory-context-strip .memory-context-mode", "参考资料");
+    await click('.memory-context-strip[data-memory-count="0"] summary');
+    await shows('.memory-context-strip[data-memory-count="0"]', "已自动带入 0 条记忆");
+    await shows('.memory-context-strip[data-memory-count="0"]', "无");
+    assert.equal(await page(() => [...document.querySelectorAll(".memory-context-strip")]
+      .filter((strip) => strip.dataset.memoryCount === "0").length), 1);
 
     assert.deepEqual(errors, []);
     console.log("PASS: three-layer memory workspace, repo rules, file preview/reveal, sync status, budget warnings, legacy history and focus refresh");
