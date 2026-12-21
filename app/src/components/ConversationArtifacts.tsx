@@ -52,6 +52,8 @@ import { assignmentOrigin } from "../lib/teamTasks";
 import {
   closeConversationTab,
   conversationTabKey,
+  disambiguateExternalFileLabels,
+  externalFileTabTitle,
   isConversationUtilityTab,
   isHtmlArtifact,
   mergeUtilityTabs,
@@ -70,8 +72,10 @@ import { syncElementAnimations } from "../lib/visibleAnimation";
 import { t } from "../lib/i18n";
 import { ArtifactFileIcon } from "./ArtifactFileIcon";
 import type {
+  ArtifactFormat,
   ConversationArtifact,
   ConversationArtifactPreview,
+  ExternalFileView,
   ReadSessionArtifactParams,
   Session,
 } from "../protocol";
@@ -79,10 +83,11 @@ import { useOpenConversationFile } from "./useOpenConversationFile";
 import { useApp } from "../state";
 import { ChatTabStrip, sessionNavigationIndicator } from "./chat/ChatTabStrip";
 import { ThreadFindBar } from "./chat/ThreadFindBar";
-import { KnownArtifactsContext, Markdown } from "./Markdown";
+import { KnownArtifactsContext, Markdown, type MarkdownDocumentContext } from "./Markdown";
 import { ConversationFilesDialog } from "./ConversationFiles";
 
 import "./conversation-artifacts.css";
+import "./external-file-preview.css";
 
 // Kept on the workspace API; ChatTabStrip imports the module directly to avoid a cycle.
 export { ArtifactFileIcon };
@@ -142,6 +147,13 @@ function useCopyArtifactPath() {
   );
 }
 
+type OpenConversationFile = (
+  path: string,
+  base?: ConversationArtifact,
+  owner?: string,
+  baseExternalPath?: string,
+) => void;
+
 type ConversationWorkspace = {
   pin: ReturnType<typeof useArtifactRegistry>["pin"];
   artifacts: ConversationArtifact[];
@@ -149,7 +161,7 @@ type ConversationWorkspace = {
   activeArtifact?: string;
   onOverviewToggle?: (open: boolean) => void;
   openArtifact: (artifact: ConversationArtifact) => void;
-  openFile?: (path: string) => void;
+  openFile?: OpenConversationFile;
   openFind?: () => void;
   finding?: boolean;
   inlineActivity: boolean;
@@ -166,11 +178,17 @@ export function useConversationWorkspace() {
   return workspace;
 }
 
+type LegacyReaderTab = Extract<ConversationTab, { kind: "artifact" | "file" }>;
+
 type ArtifactReaderState = {
   sessionId: string;
-  tabs: ConversationArtifact[];
+  tabs: LegacyReaderTab[];
   active?: string;
 };
+
+function legacyReaderTabKey(tab: LegacyReaderTab) {
+  return tab.kind === "artifact" ? artifactKey(tab.artifact) : conversationTabKey(tab);
+}
 
 type WorkspaceProps = {
   session?: Session;
@@ -798,7 +816,18 @@ function TabbedConversationWorkspace({
     },
     [selectTab, ownerId],
   );
-  const { openFile, linkPanel } = useOpenConversationFile(owner, headingOnly ? undefined : tabs.activeKey, openArtifact);
+  const openExternal = useCallback(
+    (file: ExternalFileView, sessionId: string) => {
+      selectTab({ kind: "file", sessionId, file });
+    },
+    [selectTab],
+  );
+  const { openFile, linkPanel } = useOpenConversationFile(
+    owner,
+    headingOnly ? undefined : tabs.activeKey,
+    openArtifact,
+    openExternal,
+  );
 
   const handleWorkspaceKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (headingOnly && !ownerId) return;
@@ -1408,15 +1437,28 @@ function TabbedConversationWorkspace({
           </section>
         ) : null}
       </ConversationWorkspaceContext.Provider>
-      {!headingOnly && tabs.tabs.some((tab) => tab.kind === "artifact") ? (
+      {!headingOnly && tabs.tabs.some((tab) => tab.kind === "artifact" || tab.kind === "file") ? (
         <section
           className="conversation-artifact-reader"
-          hidden={active?.kind !== "artifact"}
-          aria-label={t("产物预览")}
+          hidden={active?.kind !== "artifact" && active?.kind !== "file"}
+          aria-label={active?.kind === "file" ? t("外部文件") : t("产物预览")}
         >
           {tabs.tabs.map((tab) => {
-            if (tab.kind !== "artifact") return null;
+            if (tab.kind !== "artifact" && tab.kind !== "file") return null;
             const key = conversationTabKey(tab);
+            if (tab.kind === "file") {
+              return (
+                <div key={key} className="conversation-reader-page" hidden={key !== tabs.activeKey}>
+                  <ExternalFilePreview
+                    key={`${tab.file.path}:${tab.file.updatedAt}`}
+                    file={tab.file}
+                    sessionId={tab.sessionId}
+                    onOpenFile={openFile}
+                    active={key === tabs.activeKey}
+                  />
+                </div>
+              );
+            }
             const latest =
               tab.sessionId === owner?.id &&
               artifacts.find((artifact) => artifactKey(artifact) === artifactKey(tab.artifact));
@@ -1470,34 +1512,75 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
   const [findOpen, setFindOpen] = useState(false);
   const [findFocusId, setFindFocusId] = useState(0);
   const current = reader?.sessionId === sessionId ? reader : undefined;
-  const activeArtifact = current?.active;
-  const hints = disambiguateArtifactLabels(current?.tabs ?? []);
-  const reading = Boolean(activeArtifact);
+  const activeKey = current?.active;
+  const activeTab = current?.tabs.find((tab) => legacyReaderTabKey(tab) === activeKey);
+  const activeArtifact = activeTab?.kind === "artifact" ? activeKey : undefined;
+  const hints = disambiguateArtifactLabels(
+    (current?.tabs ?? []).flatMap((tab) => (tab.kind === "artifact" ? [tab.artifact] : [])),
+  );
+  const fileHints = disambiguateExternalFileLabels(
+    (current?.tabs ?? []).flatMap((tab) => (tab.kind === "file" ? [tab.file] : [])),
+  );
+  const labelForTab = (tab: LegacyReaderTab) => {
+    if (tab.kind === "artifact") return artifactLabel(tab.artifact, hints);
+    const name = externalFileTabTitle(tab.file);
+    const hint = fileHints.get(tab.file.path);
+    return hint ? `${name} · ${hint}` : name;
+  };
+  const reading = Boolean(activeKey);
   const renderedHeading = typeof heading === "function" ? heading(null) : heading;
   const { artifacts, status, pin, matcher } = useArtifactRegistry(session);
 
   const openArtifact = useCallback(
     (artifact: ConversationArtifact) => {
       if (!sessionId) return;
-      const active = artifactKey(artifact);
+      const key = artifactKey(artifact);
+      const tab: LegacyReaderTab = { kind: "artifact", sessionId, artifact };
       setReader((previous) => {
         const tabs = previous?.sessionId === sessionId ? previous.tabs : [];
-        const index = tabs.findIndex((item) => artifactKey(item) === active);
+        const index = tabs.findIndex((item) => legacyReaderTabKey(item) === key);
         return {
           sessionId,
-          active,
+          active: key,
           tabs:
             index < 0
-              ? [...tabs, artifact]
+              ? [...tabs, tab]
               : artifact.line == null && !isHtmlArtifact(artifact)
                 ? tabs
-                : tabs.map((item, offset) => (offset === index ? artifact : item)),
+                : tabs.map((item, offset) => (offset === index ? tab : item)),
         };
       });
     },
     [sessionId],
   );
-  const { openFile, linkPanel } = useOpenConversationFile(session, activeArtifact, openArtifact);
+  const openExternal = useCallback(
+    (file: ExternalFileView, owner: string) => {
+      if (!sessionId) return;
+      const tab: LegacyReaderTab = { kind: "file", sessionId: owner, file };
+      const key = conversationTabKey(tab);
+      setReader((previous) => {
+        const tabs = previous?.sessionId === sessionId ? previous.tabs : [];
+        const index = tabs.findIndex((item) => legacyReaderTabKey(item) === key);
+        if (index < 0) return { sessionId, active: key, tabs: [...tabs, tab] };
+        const existing = tabs[index];
+        const unchanged = existing.kind === "file" &&
+          existing.sessionId === tab.sessionId &&
+          existing.file.line === file.line &&
+          existing.file.column === file.column &&
+          existing.file.updatedAt === file.updatedAt &&
+          existing.file.format === file.format &&
+          existing.file.title === file.title &&
+          existing.file.displayPath === file.displayPath;
+        return {
+          sessionId,
+          active: key,
+          tabs: unchanged ? tabs : tabs.map((item, offset) => (offset === index ? tab : item)),
+        };
+      });
+    },
+    [sessionId],
+  );
+  const { openFile, linkPanel } = useOpenConversationFile(session, activeKey, openArtifact, openExternal);
 
   function updateReader(update: (state: ArtifactReaderState) => ArtifactReaderState | undefined) {
     setReader((previous) =>
@@ -1515,22 +1598,22 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
 
   function closeTab(key: string) {
     updateReader((state) => {
-      const index = state.tabs.findIndex((item) => artifactKey(item) === key);
+      const index = state.tabs.findIndex((item) => legacyReaderTabKey(item) === key);
       if (index < 0) return state;
-      const tabs = state.tabs.filter((item) => artifactKey(item) !== key);
+      const tabs = state.tabs.filter((item) => legacyReaderTabKey(item) !== key);
       if (!tabs.length) return undefined;
       const active =
-        state.active === key ? artifactKey(tabs[Math.min(index, tabs.length - 1)]) : state.active;
+        state.active === key ? legacyReaderTabKey(tabs[Math.min(index, tabs.length - 1)]) : state.active;
       return { ...state, tabs, active };
     });
   }
 
   useTabShortcuts(rootRef, () => {
-    if (activeArtifact) closeTab(activeArtifact);
+    if (activeKey) closeTab(activeKey);
   }, (direction) => {
     if (!current?.tabs.length) return;
-    const keys = [undefined, ...current.tabs.map(artifactKey)];
-    const active = keys[(keys.indexOf(activeArtifact) + direction + keys.length) % keys.length];
+    const keys = [undefined, ...current.tabs.map(legacyReaderTabKey)];
+    const active = keys[(keys.indexOf(activeKey) + direction + keys.length) % keys.length];
     updateReader((state) => ({ ...state, active }));
   });
 
@@ -1587,19 +1670,20 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
               {t("对话消息")}
             </button>
             <div className="conversation-reader-tabs" role="group" aria-label={t("已打开的产物")}>
-              {current?.tabs.map((artifact) => {
-                const key = artifactKey(artifact);
-                const label = artifactLabel(artifact, hints);
+              {current?.tabs.map((tab) => {
+                const key = legacyReaderTabKey(tab);
+                const label = labelForTab(tab);
                 return (
                   <div
                     className="conversation-reader-tab"
                     key={key}
-                    data-active={key === activeArtifact ? "" : undefined}
+                    data-tab-kind={tab.kind}
+                    data-active={key === activeKey ? "" : undefined}
                   >
                     <button
                       type="button"
                       data-tooltip={label} data-tooltip-overflow=""
-                      aria-pressed={key === activeArtifact}
+                      aria-pressed={key === activeKey}
                       onClick={() => updateReader((state) => ({ ...state, active: key }))}
                     >
                       {label}
@@ -1623,23 +1707,36 @@ function LegacyConversationWorkspace({ session, heading, children }: WorkspacePr
       {current && sessionId ? (
         <section
           className="conversation-artifact-reader"
-          hidden={!activeArtifact}
-          aria-label={t("产物预览")}
+          hidden={!activeKey}
+          aria-label={activeTab?.kind === "file" ? t("外部文件") : t("产物预览")}
         >
           {current.tabs.map((stored) => {
-            const key = artifactKey(stored);
+            const key = legacyReaderTabKey(stored);
+            if (stored.kind === "file") {
+              return (
+                <div key={key} className="conversation-reader-page" hidden={key !== activeKey}>
+                  <ExternalFilePreview
+                    key={`${stored.file.path}:${stored.file.updatedAt}`}
+                    file={stored.file}
+                    sessionId={stored.sessionId}
+                    onOpenFile={openFile}
+                    active={key === activeKey}
+                  />
+                </div>
+              );
+            }
             const latest = artifacts.find((item) => artifactKey(item) === key);
             const artifact = latest
-              ? { ...latest, line: stored.line, column: stored.column }
-              : stored;
+              ? { ...latest, line: stored.artifact.line, column: stored.artifact.column }
+              : stored.artifact;
             return (
-              <div key={key} className="conversation-reader-page" hidden={key !== activeArtifact}>
+              <div key={key} className="conversation-reader-page" hidden={key !== activeKey}>
                 <ArtifactPreview
                   key={artifact.updatedAt}
                   artifact={artifact}
                   onOpenFile={openFile}
                   sessionId={artifact.sessionId ?? sessionId}
-                  active={key === activeArtifact}
+                  active={key === activeKey}
                 />
               </div>
             );
@@ -1739,6 +1836,199 @@ function HtmlArtifactFrame({ content, title, visible, sessionId, path }: {
   );
 }
 
+function PreviewHeader({
+  location,
+  copyPath,
+  badge,
+  language,
+  lineCount,
+  leadingActions,
+  copyContent,
+  copyLabel,
+  copyButtonText,
+  trailingActions,
+}: {
+  location: string;
+  copyPath: () => Promise<boolean>;
+  badge?: ReactNode;
+  language?: string;
+  lineCount?: number;
+  leadingActions?: ReactNode;
+  copyContent?: string;
+  copyLabel?: string;
+  copyButtonText?: boolean;
+  trailingActions?: ReactNode;
+}) {
+  const [copied, setCopied] = useState(false);
+  const [pathCopied, setPathCopied] = useState(false);
+  const copyTimer = useRef<number | undefined>(undefined);
+  const pathCopyTimer = useRef<number | undefined>(undefined);
+
+  useEffect(() => () => {
+    window.clearTimeout(copyTimer.current);
+    window.clearTimeout(pathCopyTimer.current);
+  }, []);
+
+  async function copy() {
+    if (!copyContent) return;
+    try {
+      await navigator.clipboard.writeText(copyContent);
+      window.clearTimeout(copyTimer.current);
+      setCopied(true);
+      copyTimer.current = window.setTimeout(() => setCopied(false), 1200);
+    } catch {
+      setCopied(false);
+    }
+  }
+
+  async function handleCopyPath() {
+    if (!(await copyPath())) return;
+    window.clearTimeout(pathCopyTimer.current);
+    setPathCopied(true);
+    pathCopyTimer.current = window.setTimeout(() => setPathCopied(false), 1200);
+  }
+
+  return (
+    <header>
+      <div className="conversation-artifact-meta">
+        <button
+          type="button"
+          className={cn("conversation-artifact-path-button", pathCopied && "is-copied")}
+          aria-label={t("复制路径")}
+          data-tooltip={t("复制路径")}
+          data-tooltip-detail={location}
+          onClick={() => void handleCopyPath()}
+        >
+          <span className="conversation-artifact-path-text">{location}</span>
+          {pathCopied ? (
+            <CheckIcon className="size-3.5 shrink-0" aria-hidden="true" />
+          ) : (
+            <CopyIcon className="size-3.5 shrink-0" aria-hidden="true" />
+          )}
+        </button>
+        {badge}
+        {language ? (
+          <span className="conversation-artifact-lang">{language}</span>
+        ) : null}
+        {lineCount ? (
+          <span className="conversation-artifact-lines">{t("{0} 行", lineCount)}</span>
+        ) : null}
+      </div>
+      <div className="conversation-artifact-actions">
+        {leadingActions}
+        {copyContent ? (
+          <button
+            type="button"
+            className="ghost-button conversation-artifact-copy"
+            aria-label={copyLabel}
+            data-tooltip={copyLabel}
+            onClick={() => void copy()}
+          >
+            {copied ? (
+              <CheckIcon className="size-3.5" aria-hidden="true" />
+            ) : (
+              <CopyIcon className="size-3.5" aria-hidden="true" />
+            )}
+            {copyButtonText && <span>{copied ? t("已复制") : t("复制")}</span>}
+          </button>
+        ) : null}
+        {trailingActions}
+      </div>
+    </header>
+  );
+}
+
+function PreviewBody({
+  active,
+  connection,
+  error,
+  format,
+  html,
+  showPage,
+  preview,
+  line,
+  title,
+  documentContext,
+  codeLanguage,
+  onRetry,
+  frame,
+  streamedImage,
+  externalFile,
+}: {
+  active: boolean;
+  connection: ReturnType<typeof useApp>["connection"];
+  error: boolean;
+  format: ArtifactFormat;
+  html: boolean;
+  showPage: boolean;
+  preview?: ConversationArtifactPreview;
+  line?: number;
+  title: string;
+  documentContext: MarkdownDocumentContext;
+  codeLanguage?: ReturnType<typeof detectCodeLanguage>;
+  onRetry: () => void;
+  frame?: ReactNode;
+  streamedImage?: ReactNode;
+  externalFile?: ExternalFileView;
+}) {
+  if (format === "file") {
+    return <p className="conversation-artifact-unavailable">{t("此文件格式暂无应用内预览。")}</p>;
+  }
+  return (
+    <div
+      className="conversation-artifact-content"
+      aria-busy={!streamedImage && !preview && !error && connection === "online"}
+    >
+      {frame}
+      {html && !showPage && preview?.truncated ? (
+        <p role="status">{t("HTML 文件过大，仅显示部分源码。")}</p>
+      ) : null}
+      {streamedImage ? (
+        streamedImage
+      ) : preview ? (
+        <>
+          {showPage ? null : format === "image" ? (
+            /^data:image\/(png|jpeg|gif|webp);base64,/.test(preview.content) ? (
+              <img
+                className="conversation-artifact-image"
+                alt={title}
+                src={preview.content}
+              />
+            ) : (
+              <p role="status">{t("无法预览产物")}</p>
+            )
+          ) : format === "markdown" && !line ? (
+            <Markdown
+              text={preview.content}
+              documentContext={documentContext}
+              externalFile={externalFile}
+            />
+          ) : (
+            <ArtifactSource
+              content={preview.content}
+              grammar={codeLanguage?.grammar}
+              line={line ?? undefined}
+              active={active}
+            />
+          )}
+          {preview.truncated && !html ? <p role="status">{t("预览仅显示文件开头。")}</p> : null}
+        </>
+      ) : (
+        <>
+          <p role="status">
+            {t(connection !== "online" ? "连接恢复后可用" : error ? "无法预览产物" : "正在读取文件…")}
+          </p>
+          {error && connection === "online" ? (
+            <button type="button" className="ghost-button" onClick={onRetry}>
+              {t("重试")}
+            </button>
+          ) : null}
+        </>
+      )}
+    </div>
+  );
+}
+
 export function ArtifactPreview({
   artifact,
   onOpenFile,
@@ -1755,10 +2045,6 @@ export function ArtifactPreview({
   const [preview, setPreview] = useState<ConversationArtifactPreview>();
   const [error, setError] = useState(false);
   const [retry, setRetry] = useState(0);
-  const [copied, setCopied] = useState(false);
-  const [pathCopied, setPathCopied] = useState(false);
-  const copyTimer = useRef<number | undefined>(undefined);
-  const pathCopyTimer = useRef<number | undefined>(undefined);
   const { format, path, source, line, column } = artifact;
   const endpoint = useContext(AssetEndpoint);
   const streamedImage = format === "image" && Boolean(endpoint);
@@ -1776,11 +2062,10 @@ export function ArtifactPreview({
   const codeLanguage = format === "image" ? undefined : detectCodeLanguage(path);
   const lineCount =
     format !== "image" && preview?.content ? preview.content.split("\n").length : undefined;
-
-  useEffect(() => () => {
-    window.clearTimeout(copyTimer.current);
-    window.clearTimeout(pathCopyTimer.current);
-  }, []);
+  const copyPath = useCallback(
+    () => copyArtifactPath(artifact, sessionId),
+    [artifact, copyArtifactPath, sessionId],
+  );
 
   useEffect(() => {
     if (streamedImage || format === "file" || connection !== "online" || preview) return;
@@ -1799,145 +2084,155 @@ export function ArtifactPreview({
     };
   }, [connection, format, path, preview, retry, rpc, sessionId, source, streamedImage]);
 
-  async function copyContent() {
-    if (!preview?.content) return;
-    try {
-      await navigator.clipboard.writeText(preview.content);
-      window.clearTimeout(copyTimer.current);
-      setCopied(true);
-      copyTimer.current = window.setTimeout(() => setCopied(false), 1200);
-    } catch {
-      setCopied(false);
-    }
-  }
-
-  async function copyPath() {
-    if (!(await copyArtifactPath(artifact, sessionId))) return;
-    window.clearTimeout(pathCopyTimer.current);
-    setPathCopied(true);
-    pathCopyTimer.current = window.setTimeout(() => setPathCopied(false), 1200);
-  }
-
   return (
     <article className="conversation-artifact-preview" data-html={html || undefined} aria-label={artifactFileName(artifact)}>
-      <header>
-        <div className="conversation-artifact-meta">
-          <button
-            type="button"
-            className={cn("conversation-artifact-path-button", pathCopied && "is-copied")}
-            aria-label={t("复制路径")}
-            data-tooltip={t("复制路径")}
-            data-tooltip-detail={location}
-            onClick={() => void copyPath()}
-          >
-            <span className="conversation-artifact-path-text">{location}</span>
-            {pathCopied ? (
-              <CheckIcon className="size-3.5 shrink-0" aria-hidden="true" />
-            ) : (
-              <CopyIcon className="size-3.5 shrink-0" aria-hidden="true" />
-            )}
-          </button>
-          {codeLanguage && !html ? (
-            <span className="conversation-artifact-lang">{codeLanguage.label}</span>
-          ) : null}
-          {lineCount && !showPage ? (
-            <span className="conversation-artifact-lines">{t("{0} 行", lineCount)}</span>
-          ) : null}
-        </div>
-        <div className="conversation-artifact-actions">
-          {html && preview ? (
-            <>
-              <div className="artifact-view-switch" role="group" aria-label={t("HTML 视图")}>
-                <button type="button" aria-label={t("预览")} aria-pressed={showPage} disabled={sourceOnly}
-                  data-tooltip={framePath ? t("隔离预览可加载同目录资源") : t("隔离预览仅加载内嵌资源")} onClick={() => setSourceView(false)}>
-                  <EyeIcon aria-hidden="true" className="size-3.5" />{t("预览")}
-                </button>
-                <button type="button" aria-label={t("源码")} aria-pressed={!showPage} onClick={() => setSourceView(true)}>
-                  <Code2Icon aria-hidden="true" className="size-3.5" />{t("源码")}
-                </button>
-              </div>
-              <button type="button" className="ghost-button artifact-html-refresh" aria-label={t("刷新")}
-                data-tooltip={t("刷新")} disabled={connection !== "online"} onClick={() => setPreview(undefined)}>
-                <RefreshCwIcon aria-hidden="true" className="size-3.5" />
+      <PreviewHeader
+        location={location}
+        copyPath={copyPath}
+        language={codeLanguage && !html ? codeLanguage.label : undefined}
+        lineCount={lineCount && !showPage ? lineCount : undefined}
+        leadingActions={html && preview ? (
+          <>
+            <div className="artifact-view-switch" role="group" aria-label={t("HTML 视图")}>
+              <button type="button" aria-label={t("预览")} aria-pressed={showPage} disabled={sourceOnly}
+                data-tooltip={framePath ? t("隔离预览可加载同目录资源") : t("隔离预览仅加载内嵌资源")} onClick={() => setSourceView(false)}>
+                <EyeIcon aria-hidden="true" className="size-3.5" />{t("预览")}
               </button>
-            </>
-          ) : null}
-          {format !== "image" && preview?.content ? (
-            <button
-              type="button"
-              className="ghost-button conversation-artifact-copy"
-              aria-label={html ? t("复制源码") : t("复制文件内容")}
-              data-tooltip={html ? t("复制源码") : t("复制文件内容")}
-              onClick={() => void copyContent()}
-            >
-              {copied ? (
-                <CheckIcon className="size-3.5" aria-hidden="true" />
-              ) : (
-                <CopyIcon className="size-3.5" aria-hidden="true" />
-              )}
-              {!html && <span>{copied ? t("已复制") : t("复制")}</span>}
+              <button type="button" aria-label={t("源码")} aria-pressed={!showPage} onClick={() => setSourceView(true)}>
+                <Code2Icon aria-hidden="true" className="size-3.5" />{t("源码")}
+              </button>
+            </div>
+            <button type="button" className="ghost-button artifact-html-refresh" aria-label={t("刷新")}
+              data-tooltip={t("刷新")} disabled={connection !== "online"} onClick={() => setPreview(undefined)}>
+              <RefreshCwIcon aria-hidden="true" className="size-3.5" />
             </button>
-          ) : null}
-          <ArtifactOpenOptions artifact={artifact} sessionId={sessionId} />
-        </div>
-      </header>
-      {format === "file" ? (
-        <p className="conversation-artifact-unavailable">{t("此文件格式暂无应用内预览。")}</p>
-      ) : (
-        <div
-          className="conversation-artifact-content"
-          aria-busy={!streamedImage && !preview && !error && connection === "online"}
-        >
-          {html && preview && !sourceOnly ? (
-            <HtmlArtifactFrame key={JSON.stringify([sessionId, framePath, endpoint?.port])} path={framePath} sessionId={sessionId} content={preview.content} title={artifactFileName(artifact)} visible={active && showPage} />
-          ) : null}
-          {html && !showPage && preview?.truncated ? (
-            <p role="status">{t("HTML 文件过大，仅显示部分源码。")}</p>
-          ) : null}
-          {streamedImage ? (
-            <MarkdownImage standalone doc={{ mode: "artifact", sessionId, source }} src={path} alt={artifact.title} />
-          ) : preview ? (
-            <>
-              {showPage ? null : format === "image" ? (
-                /^data:image\/(png|jpeg|gif|webp);base64,/.test(preview.content) ? (
-                  <img
-                    className="conversation-artifact-image"
-                    alt={artifact.title}
-                    src={preview.content}
-                  />
-                ) : (
-                  <p role="status">{t("无法预览产物")}</p>
-                )
-              ) : format === "markdown" && !line ? (
-                <Markdown text={preview.content} documentContext={documentContext} />
-              ) : (
-                <ArtifactSource
-                  content={preview.content}
-                  grammar={codeLanguage?.grammar}
-                  line={line ?? undefined}
-                  active={active}
-                />
-              )}
-              {preview.truncated && !html ? <p role="status">{t("预览仅显示文件开头。")}</p> : null}
-            </>
-          ) : (
-            <>
-              <p role="status">
-                {t(connection !== "online" ? "连接恢复后可用" : error ? "无法预览产物" : "正在读取文件…")}
-              </p>
-              {error && connection === "online" ? (
-                <button
-                  type="button"
-                  className="ghost-button"
-                  onClick={() => setRetry((value) => value + 1)}
-                >
-                  {t("重试")}
-                </button>
-              ) : null}
-            </>
-          )}
-        </div>
-      )}
+          </>
+        ) : null}
+        copyContent={format !== "image" && preview?.content ? preview.content : undefined}
+        copyLabel={html ? t("复制源码") : t("复制文件内容")}
+        copyButtonText={!html}
+        trailingActions={<ArtifactOpenOptions artifact={artifact} sessionId={sessionId} />}
+      />
+      <PreviewBody
+        active={active}
+        connection={connection}
+        error={error}
+        format={format}
+        html={html}
+        showPage={showPage}
+        preview={preview}
+        line={line}
+        title={artifact.title}
+        documentContext={documentContext}
+        codeLanguage={codeLanguage}
+        onRetry={() => setRetry((value) => value + 1)}
+        frame={html && preview && !sourceOnly ? (
+          <HtmlArtifactFrame key={JSON.stringify([sessionId, framePath, endpoint?.port])} path={framePath} sessionId={sessionId} content={preview.content} title={artifactFileName(artifact)} visible={active && showPage} />
+        ) : null}
+        streamedImage={streamedImage ? (
+          <MarkdownImage standalone doc={{ mode: "artifact", sessionId, source }} src={path} alt={artifact.title} />
+        ) : undefined}
+      />
+    </article>
+  );
+}
+
+export function ExternalFilePreview({
+  file,
+  sessionId,
+  onOpenFile,
+  active,
+}: {
+  file: ExternalFileView;
+  sessionId: string;
+  onOpenFile?: OpenConversationFile;
+  active: boolean;
+}) {
+  const { rpc, connection, toast } = useApp();
+  const [previewState, setPreviewState] = useState<{
+    path: string;
+    value: ConversationArtifactPreview;
+  }>();
+  const [errorState, setErrorState] = useState<{ path: string; attempt: number }>();
+  const [retry, setRetry] = useState(0);
+  const { format, path, displayPath, line, column } = file;
+  const html = format === "text" && /\.html?$/i.test(path);
+  const preview = previewState?.path === path ? previewState.value : undefined;
+  const error = errorState?.path === path && errorState.attempt === retry;
+  const location = line
+    ? [displayPath, line, column].filter((part) => part != null).join(":")
+    : displayPath;
+  const codeLanguage = format === "image" ? undefined : detectCodeLanguage(path);
+  const lineCount =
+    format !== "image" && preview?.content ? preview.content.split("\n").length : undefined;
+  const documentContext = useMemo<MarkdownDocumentContext>(() => ({
+    mode: "external",
+    onOpenFile: onOpenFile
+      ? (target: string) => onOpenFile(target, undefined, sessionId, file.path)
+      : undefined,
+  }), [file.path, onOpenFile, sessionId]);
+  const copyPath = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(file.path);
+      toast(t("已复制路径"), "success");
+      return true;
+    } catch {
+      toast(t("复制失败"), "error");
+      return false;
+    }
+  }, [file.path, toast]);
+
+  useEffect(() => {
+    if (format === "file" || connection !== "online" || preview) return;
+    let active = true;
+    setErrorState(undefined);
+    void rpc<ConversationArtifactPreview>("file.preview", { path }, { quiet: true })
+      .then((result) => {
+        if (active) {
+          setPreviewState({ path, value: result });
+          setErrorState(undefined);
+        }
+      })
+      .catch(() => {
+        if (active) setErrorState({ path, attempt: retry });
+      });
+    return () => {
+      active = false;
+    };
+  }, [connection, format, path, preview, retry, rpc]);
+
+  return (
+    <article
+      className="conversation-artifact-preview"
+      data-external-file=""
+      aria-label={externalFileTabTitle(file)}
+    >
+      <PreviewHeader
+        location={location}
+        copyPath={copyPath}
+        badge={<span className="conversation-artifact-external-badge">{t("外部文件")}</span>}
+        language={codeLanguage && !html ? codeLanguage.label : undefined}
+        lineCount={lineCount}
+        copyContent={format !== "image" && preview?.content ? preview.content : undefined}
+        copyLabel={html ? t("复制源码") : t("复制文件内容")}
+        copyButtonText={!html}
+        trailingActions={<ExternalFileOpenOptions file={file} />}
+      />
+      <PreviewBody
+        active={active}
+        connection={connection}
+        error={error}
+        format={format}
+        html={html}
+        showPage={false}
+        preview={preview}
+        line={line}
+        title={file.title}
+        documentContext={documentContext}
+        codeLanguage={codeLanguage}
+        onRetry={() => setRetry((value) => value + 1)}
+        externalFile={file}
+      />
     </article>
   );
 }
@@ -2176,6 +2471,162 @@ function ArtifactOpenOptions({
                 onClick={() => {
                   popover.current?.hidePopover();
                   void copyArtifactPath(artifact, sessionId);
+                }}
+              >
+                <CopyIcon className="size-3.5 shrink-0" aria-hidden="true" />
+                <span>{t(label)}</span>
+              </button>
+            );
+          }
+          const Icon =
+            action === "reveal"
+              ? FolderOpenIcon
+              : action === "choose"
+                ? AppWindowIcon
+                : ExternalLinkIcon;
+          return (
+            <button
+              type="button"
+              key={action}
+              onClick={() => void runOpen(action)}
+            >
+              <Icon className="size-3.5 shrink-0" aria-hidden="true" />
+              <span>{t(label)}</span>
+            </button>
+          );
+        })}
+      </div>
+    </>
+  );
+}
+
+function ExternalFileOpenOptions({ file }: { file: ExternalFileView }) {
+  const { toast } = useApp();
+  const id = useId();
+  const popover = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(false);
+  const [launching, setLaunching] = useState(false);
+  const [apps, setApps] = useState<OpenAppEntry[]>([]);
+  const [preferredPath, setPreferredPath] = useState<string | undefined>(readPreferredAppPath);
+  const bridge = window.agenta;
+  const openLocal = bridge?.openLocalFile;
+
+  useEffect(() => {
+    if (!bridge?.listOpenApps || bridge.remoteId) return;
+    let active = true;
+    void bridge.listOpenApps().then((list) => {
+      if (active && Array.isArray(list)) setApps(list);
+    }).catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [bridge]);
+
+  if (!openLocal || bridge?.remoteId) return null;
+  const launchLocal = openLocal;
+
+  const preferredApp = apps.find((app) => app.path === preferredPath) ?? apps[0];
+
+  async function runOpen(action: "default" | "choose" | "reveal" | "app", appPath?: string) {
+    popover.current?.hidePopover();
+    setLaunching(true);
+    try {
+      if (action === "app" && appPath) {
+        savePreferredAppPath(appPath);
+        setPreferredPath(appPath);
+        await launchLocal(file.path, "app", appPath);
+      } else {
+        await launchLocal(file.path, action);
+      }
+    } catch {
+      toast(t("文件不可用"), "error");
+    } finally {
+      setLaunching(false);
+    }
+  }
+
+  return (
+    <>
+      {preferredApp ? (
+        <div className="conversation-artifact-open-group">
+          <button
+            type="button"
+            className="conversation-artifact-open-primary"
+            disabled={launching}
+            data-tooltip={t("使用 {0} 打开", preferredApp.name)}
+            onClick={() => void runOpen("app", preferredApp.path)}
+          >
+            <Code2Icon className="size-3.5 shrink-0" aria-hidden="true" />
+            <span>{preferredApp.name}</span>
+          </button>
+          <button
+            type="button"
+            className="conversation-artifact-open is-split"
+            popoverTarget={id}
+            aria-haspopup="dialog"
+            aria-expanded={open}
+            aria-controls={id}
+            aria-label={t("打开方式")}
+            data-tooltip={t("打开方式")}
+            disabled={launching}
+          >
+            <ChevronDownIcon className="size-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          className="ghost-button conversation-artifact-open"
+          popoverTarget={id}
+          aria-haspopup="dialog"
+          aria-expanded={open}
+          aria-controls={id}
+          disabled={launching}
+        >
+          <ExternalLinkIcon className="size-3.5 shrink-0" aria-hidden="true" />
+          <span>{t("打开方式")}</span>
+          <ChevronDownIcon className="size-3.5 shrink-0" aria-hidden="true" />
+        </button>
+      )}
+      <div
+        id={id}
+        ref={popover}
+        className="conversation-artifact-open-options"
+        popover="auto"
+        role="dialog"
+        aria-label={t("打开方式")}
+        onToggle={(event) => setOpen(event.newState === "open")}
+      >
+        {apps.length > 0 ? (
+          <>
+            <div className="conversation-artifact-open-section">{t("本机编辑器")}</div>
+            {apps.map((app) => {
+              const chosen = preferredApp?.path === app.path;
+              return (
+                <button
+                  type="button"
+                  key={app.path}
+                  data-preferred={chosen ? "" : undefined}
+                  onClick={() => void runOpen("app", app.path)}
+                >
+                  <Code2Icon className="size-3.5 shrink-0" aria-hidden="true" />
+                  <span className="flex-1 truncate">{app.name}</span>
+                  {chosen ? <CheckIcon className="size-3.5 shrink-0 text-primary" aria-hidden="true" /> : null}
+                </button>
+              );
+            })}
+            <div className="conversation-artifact-open-divider" role="separator" />
+          </>
+        ) : null}
+        {openArtifactOptions.map(({ action, label }) => {
+          if (action === "copy-path") {
+            return (
+              <button
+                type="button"
+                key={action}
+                onClick={() => {
+                  popover.current?.hidePopover();
+                  void copyTextWithFeedback(file.path, toast, "已复制路径");
                 }}
               >
                 <CopyIcon className="size-3.5 shrink-0" aria-hidden="true" />

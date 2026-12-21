@@ -1,0 +1,13 @@
+.conversation-artifact-external-badge {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  padding: 1px 7px;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--t3-contrast-border));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 10%, var(--t3-secondary));
+  color: var(--t3-contrast-foreground);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
