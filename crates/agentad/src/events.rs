@@ -681,9 +681,19 @@ async fn pending_question_reason(
     state: &AppState, session: &Session, finished: bool,
 ) -> anyhow::Result<Option<String>> {
     let open = crate::conversation_interaction::questions::pending(&state.store, &session.id).await?;
-    let idle = finished || matches!(session.status, SessionStatus::Completed | SessionStatus::WaitingInput);
+    // Async questions hold the Todo once the turn is no longer advancing,
+    // including after a restart interrupted or failed the session. This
+    // matches the settled states produced by restart recovery.
+    let settled = finished
+        || matches!(
+            session.status,
+            SessionStatus::Completed
+                | SessionStatus::WaitingInput
+                | SessionStatus::Interrupted
+                | SessionStatus::Failed
+        );
     Ok(open.iter().find(|q| q.blocking)
-        .or_else(|| open.iter().find(|q| idle && q.asynchronous()))
+        .or_else(|| open.iter().find(|q| settled && q.asynchronous()))
         .map(|q| question_reason(&q.event)))
 }
 

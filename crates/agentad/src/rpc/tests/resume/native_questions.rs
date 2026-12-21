@@ -36,6 +36,21 @@ async fn ask(state: &AppState, id: &str, key: &str) {
     record(state,id,Kind::QuestionRequested,json!({"requestId":key,"delivery":"steer_or_message","blocking":false,"questions":[{"id":"q1","question":"Color?"}]})).await;
 }
 
+async fn ask_titled(state: &AppState, id: &str, key: &str, title: &str) {
+    let _guard = state.session_updates.for_session(id).await;
+    let mut event = SessionEvent::new(id, 0, Kind::QuestionRequested);
+    event.title = Some(title.into());
+    event.data = Some(json!({
+        "requestId": key,
+        "delivery": "steer_or_message",
+        "blocking": false,
+        "questions": [{"id": "q1", "question": title}],
+    }));
+    crate::events::record_locked(state, &mut event, true)
+        .await
+        .unwrap();
+}
+
 fn answer(id: &str, key: &str) -> Option<Value> {
     Some(json!({"sessionId":id,"requestId":key,"answers":{"q1":["blue"]}}))
 }
@@ -271,6 +286,61 @@ async fn durable_questions_survive_paging_and_only_idle_questions_hold_todo() {
         )
         .await;
     }
+    consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn dismissing_first_async_question_after_restart_keeps_remaining_todo_hold() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut session = codex_worktree_before_turn(&state).await;
+    let id = &session.id;
+    let todo_id = session.todo_id.clone().unwrap();
+    let mut todo = state.store.get_todo(&todo_id).await.unwrap().unwrap();
+    todo.status = TodoStatus::InProgress;
+    state.store.save_todo(&todo).await.unwrap();
+    session.status = SessionStatus::Running;
+    session.turn_id = Some("old".into());
+    state.store.save_session(&session).await.unwrap();
+    ask_titled(&state, id, "first", "First color?").await;
+    ask_titled(&state, id, "second", "Second color?").await;
+    assert_eq!(
+        state.store.get_todo(&todo_id).await.unwrap().unwrap().status,
+        TodoStatus::InProgress
+    );
+
+    service::recover_active_sessions(&state.store)
+        .await
+        .unwrap();
+    assert_eq!(
+        state.store.get_session(id).await.unwrap().unwrap().status,
+        SessionStatus::Interrupted
+    );
+    let held = state.store.get_todo(&todo_id).await.unwrap().unwrap();
+    assert_eq!(held.status, TodoStatus::NeedsMe);
+    assert_eq!(
+        held.needs_me_reason.as_deref(),
+        Some("待回答：First color?")
+    );
+
+    dispatch(
+        &state,
+        "session.dismissQuestion",
+        Some(json!({"sessionId":id,"requestId":"first"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resolution(&state, id, "first").await["outcome"], "dismissed");
+    let remaining = pending(&state.store, id).await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, "second");
+    let held = state.store.get_todo(&todo_id).await.unwrap().unwrap();
+    assert_eq!(held.status, TodoStatus::NeedsMe);
+    assert_eq!(
+        held.needs_me_reason.as_deref(),
+        Some("待回答：Second color?")
+    );
     consumer.abort();
     cleanup(state).await;
 }
