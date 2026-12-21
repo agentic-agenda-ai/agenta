@@ -121,6 +121,80 @@ async function run() {
       }
     });
 
+    await check("math layout covers equations, matrices, cases, prose and fenced math", async () => {
+      const source = lines(
+        "成本 $34.58 和 $15.00，路径 $HOME/$USER，行内 $E=mc^2$ 与 \\(\\sqrt{a^2+b^2}\\)。", "",
+        "$$\\int_0^1 x^2\\,dx=\\frac{1}{3}$$", "",
+        "\\begin{align*}", "f(x)&=x^2+2x+1 \\\\", "&=(x+1)^2", "\\end{align*}", "",
+        "\\[A=\\begin{bmatrix}1&2\\\\[2pt]3&4\\end{bmatrix}\\]", "",
+        "$$", "f(x)=\\begin{cases}x^2 & x<0 \\\\ x & x\\ge 0\\end{cases}", "$$", "",
+        "~~~math", "\\sum_{i=1}^n i=\\frac{n(n+1)}{2}", "~~~", "",
+        "| 量 | 值 |", "| --- | --- |", "| 概率 | $P(A\\mid B)$ |", "",
+        "> \\[", "a=b+c", "\\]", "",
+        "1. \\(\\alpha_{i,j}\\)", "",
+        "~~~tex", "$x$ stays code", "~~~",
+      );
+      for (const streaming of [true, false]) {
+        await render(source, { streaming });
+        assert.equal(await page(() => document.querySelectorAll(".katex-error").length), 0);
+        assert.equal(await page(() => document.querySelectorAll(".katex-display").length), 6);
+        assert.equal(await page(() => document.querySelectorAll(".katex").length), 10);
+        assert.equal(await page(() => document.querySelectorAll("td .katex, li .katex, blockquote .katex").length), 3);
+        assert.equal(await page(() => [...document.querySelectorAll(".katex-html")]
+          .every(el => el.getBoundingClientRect().height > 0)), true);
+        assert.match(await text("#first"), /成本 \$34.58 和 \$15.00，路径 \$HOME\/\$USER/);
+        assert.match(await text("#first pre"), /\$x\$ stays code/);
+      }
+    });
+
+    await check("streaming math converges to replay without sealing a partial display", async () => {
+      for (const [open, close] of [["$$", "$$"], ["\\[", "\\]"], ["\\begin{equation}", "\\end{equation}"]]) {
+        const source = lines("前文", "", open, "T", "=", "\\frac{1}{2}", close + "。", "", "后文");
+        const counts = await page(source => {
+          const { render } = window.markdownFixture;
+          const fragments = [];
+          for (let i = 1; i <= source.length; i++) {
+            render(source.slice(0, i), { streaming: true });
+            fragments.push(document.querySelectorAll(".katex").length);
+          }
+          const result = document.querySelector("#first .md").innerHTML;
+          render(source);
+          return [fragments, result, document.querySelector("#first .md").innerHTML];
+        }, source);
+        const end = source.indexOf("。");
+        assert.deepEqual(counts[0], Array.from(source, (_, i) => Number(i + 1 >= end)));
+        assert.equal(counts[1], counts[2]);
+        assert.equal(await page(() => document.querySelectorAll("#first .mfrac").length), 1);
+      }
+      const open = lines("~~~math", "\\frac{1}");
+      await render(open, { streaming: true });
+      assert.equal(await page(() => document.querySelectorAll(".katex, .katex-error").length), 0);
+      assert.match(await text("pre"), /\\frac/);
+      await render(open + "{2}\n~~~", { streaming: true });
+      assert.equal(await page(() => document.querySelectorAll(".katex-display .mfrac").length), 1);
+    });
+
+    await check("wide inline and display equations scroll inside the message", async () => {
+      const expression = "x_1+" + "x_{k}+".repeat(40) + "x_n";
+      await render(lines("$" + expression + "$", "", "$$" + expression + "$$"));
+      assert.deepEqual(await page(() => {
+        const pane = document.querySelector("#first");
+        const inline = pane.querySelector("p > .katex");
+        const display = pane.querySelector(".katex-display");
+        return [pane.scrollWidth <= pane.clientWidth, ...[inline, display].map(el =>
+          el.scrollWidth > el.clientWidth && getComputedStyle(el).overflowX === "auto")];
+      }), [true, true, true]);
+    });
+
+    await check("untrusted and broken TeX stays local and the next formula still renders", async () => {
+      await render(lines("$$\\frac{1}{$$", "", "\\(\\href{javascript:alert(1)}{bad}\\)",
+        "", "\\(\\includegraphics{https://example.org/math.png}\\)", "", "$$x^2$$"));
+      assert.equal(await page(() => !!document.querySelector("#first a, #first img, #first script")), false);
+      assert.match(await text("#first"), /\\frac/);
+      assert.equal(await page(() => document.querySelectorAll("#first .katex-display .msupsub").length), 1);
+      assert.deepEqual(requests, []);
+    });
+
     await check("fragments target the right Unicode or duplicate heading in the current message", async () => {
       const source = lines("# 概要", "", "# 概要", "", "[Jump](#%E6%A6%82%E8%A6%81-1) · [Missing](#missing)");
       await render(source, { second: source });

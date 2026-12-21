@@ -8,6 +8,7 @@ import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import rehypeKatex from "rehype-katex";
 import { parseConversationMarkdown } from "./conversation-markdown";
 
+const displayMarker = /\$\$|\\\[|\\begin\{/;
 const structuralTags = new Set(["ol", "ul", "li", "table", "thead", "tbody", "tr", "blockquote", "section", "details"]);
 const inlineTags = new Set(["a", "code", "del", "em", "img", "input", "strong", "sub", "sup"]);
 
@@ -26,7 +27,14 @@ function stripLayoutBreaks(el: Element) {
 const pipeline = unified()
   .use(remarkRehype, { allowDangerousHtml: true, clobberPrefix: "" })
   // rehypeRaw merges the separator before a nested list into the preceding text.
-  .use(() => (tree: Root) => { visit(tree, "element", stripLayoutBreaks); })
+  .use(() => (tree: Root) => {
+    visit(tree, "element", stripLayoutBreaks);
+    // Keep synthetic separators out of the punctuation after a display.
+    // rehypeRaw otherwise merges them into its text only on full replay.
+    tree.children = tree.children.filter((node, i, nodes) =>
+      node.type !== "text" || node.value !== "\n" || node.position ||
+      (nodes[i - 1]?.type !== "text" && nodes[i + 1]?.type !== "text"));
+  })
   .use(rehypeRaw)
   .use(rehypeSanitize, {
     ...defaultSchema,
@@ -52,7 +60,25 @@ const pipeline = unified()
 export type MarkdownBlock = { node: Root["children"][number]; original: WeakMap<Element, string> };
 export type DocumentRender = { text: string; blocks: MarkdownBlock[]; resumeAt: number; closed: number };
 
+export function fenceInfo(raw: string) {
+  const [, fence, language, meta = ""] = /^(`{3,}|~{3,})[ \t]*([^\s]*)([^\r\n]*)/.exec(raw) ?? [];
+  const last = raw.trimEnd().split(/\r\n?|\n/).at(-1)?.replace(/^[\s>]+/, "") ?? "";
+  const closed = !fence || (last.length >= fence.length && last.split("").every(c => c === fence[0]) && /[\r\n]/.test(raw));
+  const attr = /(?:^|\s)(?:title|file(?:name)?)=(?:"([^"]+)"|'([^']+)'|([^\s"']+))/i.exec(meta);
+  const title = attr?.[1] ?? attr?.[2] ?? attr?.[3] ??
+    meta.split(/\s+/).find((token) => /^[\w@./-]+\.[A-Za-z0-9]+$/.test(token));
+  return { language, title, closed };
+}
+
 function render(root: MarkdownRoot, source: string): MarkdownBlock[] {
+  // Markdown accepts an unfinished code fence. Only send a complete math
+  // fence to KaTeX, so streaming and interrupted replies keep readable code.
+  visit(root, "code", node => {
+    if (node.lang === "math" && node.position &&
+        !fenceInfo(source.slice(node.position.start.offset, node.position.end.offset)).closed) {
+      node.lang = null;
+    }
+  });
   const tree = pipeline.runSync(root);
   // Retain only copyable source ranges, never one full transcript per streamed block.
   const original = new WeakMap<Element, string>();
@@ -82,13 +108,20 @@ export function compileDocument(text: string, streaming: boolean, previous?: Doc
   const blocks = resume?.blocks.slice(0, resume.closed) ?? [];
   let resumeAt = start;
   let closed = blocks.length;
-  // Before a closing \] arrives, TeX lines like "=" can temporarily parse as
-  // multiple Markdown blocks. Keep that whole suffix open for the next chunk.
-  const opener = source.lastIndexOf("\\[");
-  const unfinished = opener > source.lastIndexOf("\\]") && /^\\\[[ \t]*(?:[\r\n]|$)/.test(source.slice(opener));
-  const pending = unfinished && root.children.find(child =>
-    child.type !== "code" && (child.position?.start.offset ?? 0) <= opener &&
-    (child.position?.end.offset ?? 0) > opener);
+  // Like T3's markdownStreamBlocks, don't seal across a possible display.
+  // Only unresolved markers in prose can still join blocks. Finished math,
+  // links and code retain their cached prefix even in a long response.
+  let pending: MarkdownRoot["children"][number] | undefined;
+  if (displayMarker.test(source)) {
+    for (const child of root.children) {
+      visit(child, "text", node => {
+        if (node.position && displayMarker.test(source.slice(node.position.start.offset, node.position.end.offset))) {
+          pending = child;
+        }
+      });
+      if (pending) break;
+    }
+  }
   const last = root.children.at(-1);
   const previousBlock = root.children.at(-2);
   // Trailing punctuation and a display fence share a line. Reparse both.

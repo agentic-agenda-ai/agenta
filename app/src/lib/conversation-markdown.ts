@@ -1,5 +1,5 @@
 import type { Link, Parent, Root, RootContent, Text } from "mdast";
-import type { Extension as FromMarkdownExtension, Handle as FromMarkdownHandle } from "mdast-util-from-markdown";
+import type { Extension as FromMarkdownExtension } from "mdast-util-from-markdown";
 import type {
   Code,
   Construct,
@@ -12,14 +12,12 @@ import type {
 } from "micromark-util-types";
 import { unified, type Processor } from "unified";
 import remarkGfm from "remark-gfm";
-import remarkMath from "remark-math";
+// @ts-expect-error Node tests import TypeScript directly.
+import { remarkAgentaMath } from "./markdown-math.ts";
 import remarkParse from "remark-parse";
 
 declare module "micromark-util-types" {
   interface TokenTypeMap {
-    texMath: "texMath";
-    texMathBlock: "texMathBlock";
-    texMathChunk: "texMathChunk";
     literalAutolink: "literalAutolink";
     literalAutolinkHttp: "literalAutolinkHttp";
     literalAutolinkWww: "literalAutolinkWww";
@@ -212,107 +210,6 @@ function stripGfmAutolinkTransforms(
   }
 }
 
-// Match TeX before CommonMark consumes the backslash. Standalone \[ fences
-// also need a flow construct so a line like "=" cannot become a heading.
-function tokenizeTexMath(block: boolean): Tokenizer {
-  return function (effects, ok, nok) {
-    const type = block ? "texMathBlock" : "texMath";
-    const context = this;
-    let token: Token;
-    const slash = 92, backtick = 96;
-    const leftParen = 40, rightParen = 41, leftBracket = 91, rightBracket = 93;
-    let closer: number;
-    let content = false;
-    return start;
-
-    function start(code: Code) {
-      token = effects.enter(type);
-      effects.enter("texMathChunk");
-      effects.consume(code);
-      return open;
-    }
-
-    function open(code: Code) {
-      if (code !== leftBracket && (block || code !== leftParen)) return nok(code); // \( or \[
-      closer = code === leftParen ? rightParen : rightBracket;
-      effects.consume(code);
-      return block ? afterOpen : body;
-    }
-
-    function afterOpen(code: Code): State | undefined {
-      if (code === 32 || code === -2 || code === -1) {
-        effects.consume(code);
-        return afterOpen;
-      }
-      return code !== null && code < 0 ? body(code) : nok(code);
-    }
-
-    function body(code: Code): State | undefined {
-      if (code === null || code === backtick) return nok(code);
-      // Micromark joins paragraph chunks using one leaf token per line break
-      // (CR, LF or CRLF). The TeX value comes from the original slice.
-      if (code >= -5 && code <= -3) {
-        effects.consume(code);
-        effects.exit("texMathChunk");
-        effects.enter("texMathChunk");
-        return body;
-      }
-      effects.consume(code);
-      if (code === slash) return escaped;
-      if (code > 32) content = true;
-      return body;
-    }
-
-    function escaped(code: Code): State | undefined {
-      // An unmatched opener must not swallow the next expression.
-      if (code === null || code === leftParen || code === leftBracket) return nok(code);
-      if (code < 0) return body(code);
-      if (code === closer && !content) return nok(code);
-      effects.consume(code);
-      if (code === closer) {
-        effects.exit("texMathChunk");
-        effects.exit(type);
-        // Keep escaped log tags such as \[INFO\] literal.
-        if (!block && closer === rightBracket && /^\\\[[A-Z]{2,}\\\]$/.test(context.sliceSerialize(token))) {
-          return nok;
-        }
-        return block ? afterClose : ok;
-      }
-      content = true;
-      return body;
-    }
-
-    function afterClose(code: Code): State | undefined {
-      if (code === null || (code >= -5 && code <= -3)) return ok(code);
-      // Keep punctuation after a display fence as prose, outside KaTeX.
-      if (code !== 32 && code >= 0 && !"。，；：！？、.,;:!?".includes(String.fromCharCode(code))) return nok(code);
-      effects.enter("data");
-      effects.consume(code);
-      effects.exit("data");
-      return afterClose;
-    }
-  };
-}
-
-const enterTexMath: FromMarkdownHandle = function (token) {
-  const raw = this.sliceSerialize(token);
-  const value = raw.slice(2, -2).trim();
-  const style = raw[1] === "[" ? "math-display" : "math-inline";
-  this.enter({
-    type: token.type === "texMathBlock" ? "math" : "inlineMath", value,
-    data: {
-      hName: "code",
-      hProperties: { className: ["language-math", style] },
-      hChildren: [{ type: "text", value }],
-    },
-  }, token);
-};
-
-const texMathNodes: FromMarkdownExtension = {
-  enter: { texMath: enterTexMath, texMathBlock: enterTexMath },
-  exit: { texMath(token) { this.exit(token); }, texMathBlock(token) { this.exit(token); } },
-};
-
 function remarkAgenta(this: Processor): void {
   const data = this.data();
   const micromarkExtensions = data.micromarkExtensions || (data.micromarkExtensions = []);
@@ -335,19 +232,16 @@ function remarkAgenta(this: Processor): void {
   stripGfmAutolinkTransforms(fromMarkdownExtensions);
 
   const extension: Extension = {
-    flow: { 92: { name: "texMathBlock", tokenize: tokenizeTexMath(true) } },
     text: {
       70: protocolAutolink,
       72: protocolAutolink,
       102: protocolAutolink,
       104: protocolAutolink,
       87: wwwAutolink,
-      92: { name: "texMath", tokenize: tokenizeTexMath(false) },
       119: wwwAutolink,
     },
   };
   micromarkExtensions.push(extension);
-  fromMarkdownExtensions.push(texMathNodes);
 }
 
 function buildLineStarts(source: string): number[] {
@@ -618,7 +512,7 @@ function suppressUnclosedInlineCode(root: Root, source: string, lineStarts: read
 const processor = unified()
   .use(remarkParse)
   .use(remarkGfm)
-  .use(remarkMath)
+  .use(remarkAgentaMath)
   .use(remarkAgenta)
   .freeze();
 

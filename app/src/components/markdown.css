@@ -372,6 +372,16 @@
 .md-image-zoom::backdrop { background: rgb(0 0 0 / 70%); }
 
 .md .md-mermaid { margin: .8em 0; max-width: 100%; overflow: auto; }
+/* Keep long inline expressions scrollable without clipping tall fractions. */
+.md .katex:not(.katex-display > .katex) {
+  white-space: nowrap;
+  display: inline-block;
+  max-width: 100%;
+  overflow: auto hidden;
+  vertical-align: middle;
+  padding-block: .2em;
+}
+.md .katex-error { white-space: pre-wrap; overflow-wrap: anywhere; }
 .md .katex-display { margin: .55em 0; padding-block: .25em; max-width: 100%; overflow: auto hidden; }
 .md .md-mermaid img { display: block; margin: auto; max-width: 100%; }
 .md details { border-inline-start: 2px solid var(--border); padding-inline-start: .8em; }

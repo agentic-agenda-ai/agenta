@@ -592,3 +592,66 @@ test("TeX leaves code, escaped delimiters, incomplete streams and link targets a
   }
   assert.deepEqual(findAll(parse("\\(dangling " + tex), "inlineMath").map(node => node.value), ["x"]);
 });
+
+test("math syntax selects inline or display independently of the formula body", () => {
+  const body = String.raw`\sum_{i=1}^n a_i * b_i`;
+  const forms = [
+    ["$", "$", "inline"], ["\\(", "\\)", "inline"],
+    ["$$", "$$", "display"], ["\\[", "\\]", "display"],
+  ];
+  for (const [left, right, style] of forms) {
+    for (const context of ["", "正文 ", "> ", "- ", "1. "]) {
+      const raw = left + body + right;
+      const source = context + raw + "。";
+      const nodes = walk(parse(source), node => node.type === "math" || node.type === "inlineMath");
+      assert.deepEqual(nodes.map(n => n.value), [body], source);
+      assert.equal(nodes[0].data.hProperties.className[1], "math-" + style);
+      assert.equal(sliceOf(source, nodes[0]), raw);
+    }
+  }
+  for (const name of ["equation", "equation*", "align", "align*", "gather", "bmatrix", "cases"]) {
+    const raw = "\\begin{" + name + "}\n" + body + "\n\\end{" + name + "}";
+    assert.deepEqual(findAll(parse(raw), "math").map(node => node.value), [raw]);
+  }
+});
+
+test("prices, variables, literal code and interrupted math stay apart from valid expressions", () => {
+  for (const source of [
+    "Costs $34.58 and $15.00", "价格 $5 到 $20。", "一共 $10、$20，",
+    "Set $HOME,$PATH and $FOO to `$BAR`.", "$HOME/$USER", "$HOME/bin and $PATH",
+    "\\$5 和 \\$7", "[doc](https://example.org/$foo/$bar)", "`$x$`",
+    "~~~tex\n$$x$$\n~~~", "$$x$", "$x$$", "${HOME}/${USER}", "$$\n\\frac{a}{b}", "\\begin{align}x\\end{gather}",
+  ]) {
+    const allMath = text => walk(parse(text), node => node.type === "math" || node.type === "inlineMath");
+    assert.deepEqual(allMath(source), [], source);
+    assert.deepEqual(allMath(source + "\n\n$x^2$").map(node => node.value), ["x^2"], source);
+  }
+  const mixed = "Costs $34.58 and $15.00, and $x^2 \\text{ for } n$ is math. $\\text{fee \\$20}$";
+  assert.deepEqual(findAll(parse(mixed), "inlineMath").map(n => n.value), ["x^2 \\text{ for } n", "\\text{fee \\$20}"]);
+});
+
+test("only a complete display expression renders across stream chunk boundaries", () => {
+  for (const eol of ["\n", "\r", "\r\n"]) {
+    for (const [open, close] of [["$$", "$$"], ["\\[", "\\]"], ["\\begin{align*}", "\\end{align*}"]]) {
+      const raw = [open, "T", "=", "\\frac{1}{2}", close].join(eol);
+      for (let i = 1; i <= raw.length; i++) {
+        const ast = parse(raw.slice(0, i), { optimizeForStreaming: true });
+        assert.equal(walk(ast, n => n.type === "math" || n.type === "inlineMath").length, Number(i === raw.length), raw.slice(0, i));
+      }
+    }
+  }
+});
+
+test("display math owns Markdown-looking rows and nested environments", () => {
+  for (const line of ["+ y", "- y", "> 0", "=", "1. x"]) {
+    const body = "x\n" + line;
+    for (const source of ["$$\n" + body + "\n$$", "\\[\n" + body + "\n\\]"]) {
+      assert.deepEqual(findAll(parse(source), "math").map(n => n.value), [body]);
+    }
+  }
+  const nested = "\\begin{matrix}a&\\begin{matrix}b\\end{matrix}\\end{matrix}";
+  assert.deepEqual(findAll(parse(nested), "inlineMath").map(n => n.value), [nested]);
+  const mixed = parse("$5，$10，见[a](b)，$x$");
+  assert.deepEqual(linkUrls(mixed), ["b"]);
+  assert.deepEqual(findAll(mixed, "inlineMath").map(n => n.value), ["x"]);
+});

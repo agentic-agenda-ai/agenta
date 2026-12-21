@@ -8,7 +8,7 @@ import { toJsxRuntime } from "hast-util-to-jsx-runtime";
 import type { Element, RootContent } from "hast";
 import { toString as plain } from "hast-util-to-string";
 import { visit } from "unist-util-visit";
-import { compileDocument, type DocumentRender, type MarkdownBlock } from "../lib/markdown-document";
+import { compileDocument, fenceInfo, type DocumentRender, type MarkdownBlock } from "../lib/markdown-document";
 import "katex/dist/katex.min.css";
 import { CheckIcon, CopyIcon, WrapTextIcon } from "lucide-react";
 import { Fragment, lazy, memo, Suspense, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
@@ -112,16 +112,6 @@ function FileLink({ target, open, children }: { target: string; open: OpenFile; 
       event.preventDefault();
       open(target);
     }}>{children}</span>;
-}
-
-function fenceInfo(raw: string) {
-  const [, fence, language, meta = ""] = /^(`{3,}|~{3,})[ \t]*([^\s]*)([^\r\n]*)/.exec(raw) ?? [];
-  const last = raw.trimEnd().split(/\r?\n/).at(-1)?.replace(/^[\s>]+/, "") ?? "";
-  const closed = !fence || (last.length >= fence.length && last.split("").every(c => c === fence[0]) && /[\r\n]/.test(raw));
-  const attr = /(?:^|\s)(?:title|file(?:name)?)=(?:"([^"]+)"|'([^']+)'|([^\s"']+))/i.exec(meta);
-  const title = attr?.[1] ?? attr?.[2] ?? attr?.[3] ??
-    meta.split(/\s+/).find((token) => /^[\w@./-]+\.[A-Za-z0-9]+$/.test(token));
-  return { language, title, closed };
 }
 
 const CodeBlock = memo(function CodeBlock({
