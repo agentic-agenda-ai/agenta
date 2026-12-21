@@ -457,7 +457,6 @@ export function TodoMemory({ todo, onOpenSession, onManageMemories }: {
               <div className="memory-inherited-head">
                 <div className="memory-layer-head">
                   <h3>{t("自动继承的记忆 · {0}", String(inheritedEntries.length))}</h3>
-                  <span className="settings-row-meta">{t("默认折叠摘要，点击展开查看与编辑")}</span>
                 </div>
                 <div className="memory-inherited-controls">
                   {inheritedLayerTabs.length >= 2 ? (

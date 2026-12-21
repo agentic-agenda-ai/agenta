@@ -376,7 +376,7 @@
   flex-wrap: wrap;
 }
 
-.todo-workflow-body :is(.approval-card, .todo-action-record, .memory-copy) {
+.todo-workflow-body :is(.approval-card, .todo-action-record) {
   overflow-wrap: anywhere;
 }
 

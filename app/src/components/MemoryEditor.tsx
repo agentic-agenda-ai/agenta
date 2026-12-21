@@ -1,10 +1,10 @@
-import { ArrowUpRight, ChevronRight } from "lucide-react";
+import { ArrowUpRight, ChevronDown, ChevronRight, Copy, Pencil, Trash2 } from "lucide-react";
 import { useState } from "react";
 import type { Agent, Memory, MemoryScope, Session } from "../protocol";
 import { copyTextWithFeedback } from "../lib/clipboard";
 import { dateTime } from "../lib/format";
 import { t } from "../lib/i18n";
-import { Markdown } from "./Markdown";
+import { MemoryMarkdown } from "./MemoryMarkdown";
 import { MemoryRichEditor } from "./MemoryRichEditor";
 import "./MemoryWorkspace.css";
 
@@ -26,40 +26,25 @@ export function memoryCharLength(text: string): number {
   return Array.from(text.trim()).length;
 }
 
-export function memoryHeadline(content: string): string {
-  const first = content
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find(Boolean);
-  if (!first) return t("未命名记忆");
-  const stripped = first
+// Strip paired formatting only. A filename, glob or home directory may contain Markdown punctuation.
+function previewLine(line: string) {
+  return line.trim()
     .replace(/^(?:#{1,6}\s+|>[ \t]*|[-+*][ \t]+|\d+[.)][ \t]+)/, "")
-    .replace(/[`*_~]/g, "")
+    .replace(/(^|\s)(\*\*|__|~~|`|\*|_)(\S(?:.*?\S)?)\2(?=\s|$|[，。,:：])/gu, "$1$3")
     .trim();
-  const clean = stripped || first;
+}
+
+export function memoryHeadline(content: string): string {
+  const first = content.trim().split(/\r?\n/, 1)[0];
+  if (!first) return t("未命名记忆");
+  const clean = previewLine(first) || first;
   const chars = Array.from(clean);
   return chars.length > 26 ? `${chars.slice(0, 26).join("")}…` : clean;
 }
 
 export function memoryPreview(content: string, maxChars = 76): string {
-  const lines = content
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  if (lines.length <= 1) return "";
-  const rest = lines
-    .slice(1)
-    .map((line) =>
-      line
-        .replace(/^(?:#{1,6}\s+|>[ \t]*|[-+*][ \t]+|\d+[.)][ \t]+)/, "")
-        .replace(/[`*_~]/g, "")
-        .trim(),
-    )
-    .filter(Boolean)
-    .join(" · ")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (!rest) return "";
+  const rest = content.trim().split(/\r?\n/).slice(1).map(previewLine)
+    .filter(Boolean).join(" · ").replace(/\s+/g, " ");
   const chars = Array.from(rest);
   return chars.length > maxChars ? `${chars.slice(0, maxChars).join("")}…` : rest;
 }
@@ -356,13 +341,20 @@ export function MemoryCard({
         </div>
       ) : (
         <>
-          <div className="memory-copy">
-            <div className="memory-markdown">
-              <Markdown text={memory.content} />
-            </div>
-          </div>
-          <div className="memory-card-footer">
+          <div className="memory-card-header">
             <div className="todo-memory-source">
+              {collapsible && onToggleExpand ? (
+                <button
+                  type="button"
+                  className="memory-action-button"
+                  aria-expanded={true}
+                  data-tooltip={t("收起")}
+                  onClick={onToggleExpand}
+                >
+                  <ChevronDown size={15} aria-hidden="true" />
+                  <span className="sr-only">{t("收起")}</span>
+                </button>
+              ) : null}
               {scopeBadge ? <span className="chip dim">{scopeBadge}</span> : null}
               {inactiveBadge ? <span className="memory-compact-inactive">{inactiveBadge}</span> : null}
               {memory.sourceSessionId ? (
@@ -388,31 +380,25 @@ export function MemoryCard({
             </div>
 
             <div className="memory-card-actions">
-              {collapsible && onToggleExpand ? (
-                <button
-                  type="button"
-                  className="memory-action-button"
-                  onClick={onToggleExpand}
-                >
-                  {t("收起")}
-                </button>
-              ) : null}
               <button
                 type="button"
                 className="memory-action-button"
+                data-tooltip={t("复制")}
                 onClick={() => void copyTextWithFeedback(memory.content, toast)}
               >
-                {t("复制")}
+                <Copy size={14} aria-hidden="true" />
+                <span className="sr-only">{t("复制")}</span>
               </button>
               {canEdit ? (
                 <button
                   type="button"
                   className="memory-action-button"
                   disabled={busy || offline}
-                  data-tooltip={offline ? t("连接恢复后可用") : undefined}
+                  data-tooltip={offline ? t("连接恢复后可用") : t("编辑")}
                   onClick={startEdit}
                 >
-                  {t("编辑")}
+                  <Pencil size={14} aria-hidden="true" />
+                  <span className="sr-only">{t("编辑")}</span>
                 </button>
               ) : null}
               {canDelete ? (
@@ -420,14 +406,16 @@ export function MemoryCard({
                   type="button"
                   className="memory-action-button danger"
                   disabled={busy || offline}
-                  data-tooltip={offline ? t("连接恢复后可用") : undefined}
+                  data-tooltip={offline ? t("连接恢复后可用") : t("删除")}
                   onClick={() => void onDelete(memory)}
                 >
-                  {t("删除")}
+                  <Trash2 size={14} aria-hidden="true" />
+                  <span className="sr-only">{t("删除")}</span>
                 </button>
               ) : null}
             </div>
           </div>
+          <MemoryMarkdown text={memory.content} />
         </>
       )}
     </div>

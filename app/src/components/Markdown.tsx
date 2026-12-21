@@ -69,7 +69,7 @@ async function copyToClipboard(value: string) {
   }
 }
 
-function CopyButton({ value, label, caption }: { value: string; label: string; caption?: string }) {
+export function CopyButton({ value, label, caption }: { value: string; label: string; caption?: string }) {
   const [feedback, setFeedback] = useState<{ value: string; copied: boolean }>();
   const request = useRef(0);
   const reset = useRef<number | undefined>(undefined);
@@ -211,7 +211,12 @@ function FragmentLink({ id, target, children, label }: {
   );
 }
 
-function renderMarkdown(blocks: MarkdownBlock[], scope: string, doc: MarkdownDocumentContext, stream?: string, skillLinks?: SkillLinks) {
+type BlockContent = (node: Element) => ReactNode;
+
+function renderMarkdown(
+  blocks: MarkdownBlock[], scope: string, doc: MarkdownDocumentContext,
+  stream?: string, skillLinks?: SkillLinks, renderBlockContent?: BlockContent,
+) {
   const onOpenFile = doc.onOpenFile;
   function linkedFile(target: string | undefined, label: ReactNode) {
     if (!target) return label;
@@ -276,6 +281,10 @@ function renderMarkdown(blocks: MarkdownBlock[], scope: string, doc: MarkdownDoc
     if (node.type !== "element") return null;
     const { tagName: tag, properties: props } = node;
     const raw = source.get(node) ?? "";
+    if (renderBlockContent && !linked && (tag === "p" || (tag === "li" && !props.id))) {
+      const content = renderBlockContent(node);
+      if (content != null) return createElement(tag, { key, dir: "auto" }, content);
+    }
     const children = () => node.children.map((child, i) => render(child, i, source, linked || tag === "a"));
     if (headings.has(node)) return createElement(tag, { key, id: headings.get(node), dir: "auto", tabIndex: -1 }, children());
     switch (tag) {
@@ -386,12 +395,14 @@ export const Markdown = memo(function Markdown({
   documentContext,
   onOpenFile,
   skillLinks,
+  renderBlockContent,
   streaming,
 }: {
   text: string;
   documentContext?: MarkdownDocumentContext;
   onOpenFile?: OpenFile;
   skillLinks?: SkillLinks;
+  renderBlockContent?: BlockContent;
   streaming?: boolean;
 }) {
   const scope = useId();
@@ -421,7 +432,7 @@ export const Markdown = memo(function Markdown({
   }, [text, skillLinks]);
   const result = useMemo(() => compileDocument(source, !!streaming, streaming ? previous.current : undefined), [source, streaming]);
   useEffect(() => { previous.current = streaming ? result : undefined; }, [streaming, result]);
-  const rendered = useMemo(() => renderMarkdown(result.blocks, scope, doc, streaming ? text : undefined, skillLinks),
-    [result, scope, doc, streaming, text, skillLinks]);
+  const rendered = useMemo(() => renderMarkdown(result.blocks, scope, doc, streaming ? text : undefined, skillLinks, renderBlockContent),
+    [result, scope, doc, streaming, text, skillLinks, renderBlockContent]);
   return <div className="md chat-markdown" data-streaming={streaming ? "" : undefined}>{rendered}</div>;
 });
