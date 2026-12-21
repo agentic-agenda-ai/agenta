@@ -14,6 +14,9 @@
 //!   staging-<uuid>/                    (created and cleaned by this module)
 //! ```
 
+mod npm;
+pub use npm::NpmUpdate;
+
 use agenta_protocol::{
     RuntimeInstallSource, RuntimeKind, RuntimeSettings, RuntimeUpdateCapability,
 };
@@ -352,16 +355,23 @@ pub fn install_command(
             let pkg = package(kind)
                 .ok_or_else(|| anyhow!("运行时 {} 不支持 npm 安装", kind.display_name()))?;
             anyhow::ensure!(valid_version(version), "无效的版本号：{version}");
-            Ok((
-                "npm".to_string(),
-                vec![
-                    "install".to_string(),
-                    "-g".to_string(),
-                    "--no-audit".to_string(),
-                    "--no-fund".to_string(),
-                    format!("{pkg}@{version}"),
-                ],
-            ))
+            let mut args = vec![
+                "install".into(),
+                "-g".into(),
+                "--no-audit".into(),
+                "--no-fund".into(),
+                "--include=optional".into(),
+            ];
+            if let Some(dir) = staging {
+                anyhow::ensure!(dir.is_absolute(), "staging 目录必须是绝对路径");
+                args.extend([
+                    "--ignore-scripts".into(),
+                    "--prefix".into(),
+                    dir.to_str().context("无效的安装路径")?.to_owned(),
+                ]);
+            }
+            args.push(format!("{pkg}@{version}"));
+            Ok(("npm".to_string(), args))
         }
         RuntimeInstallSource::Homebrew => {
             let formula = brew_formula(kind)
@@ -1090,6 +1100,7 @@ mod tests {
             "-g",
             "--no-audit",
             "--no-fund",
+            "--include=optional",
             "@openai/codex@0.50.0",
         ];
         let cases: [(Kind, Source, &str, &str, Option<&Path>, &str, &[&str]); 4] = [

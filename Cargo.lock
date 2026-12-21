@@ -82,6 +82,7 @@ dependencies = [
  "base64",
  "chrono",
  "dirs",
+ "libc",
  "regex",
  "serde",
  "serde_json",

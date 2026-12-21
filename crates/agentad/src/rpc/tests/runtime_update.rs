@@ -231,3 +231,149 @@ ADAPTER
     );
     cleanup(app).await;
 }
+
+// Mirrors npm 11 reporting "changed 2 packages" and exiting 0 after dropping
+// the Darwin arm64 optional dependency of @openai/codex@0.179.0.
+async fn codex_install_fixture(mode: &str, broken: bool) -> AppState {
+    let app = fixture().await;
+    let prefix = app.home.canonicalize().unwrap().join("npm global");
+    let bin = prefix.join("bin");
+    let dir = prefix.join("lib/node_modules/@openai/codex");
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    let executable = |path: PathBuf, body: &str| {
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"@openai/codex","version":"0.177.3"}"#,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(dir.join("bin/codex.js"), bin.join("codex")).unwrap();
+    executable(
+        dir.join("bin/codex.js"),
+        if broken {
+            "echo 'Error: Missing optional dependency @openai/codex-darwin-arm64. Reinstall Codex' >&2; exit 1"
+        } else {
+            "echo codex-cli 0.177.3"
+        },
+    );
+    executable(bin.join("npm"), &r#"set -eu
+prefix=${0%/bin/npm}
+if [ "$1" = prefix ]; then
+  if [ MODE = mismatch ]; then echo "$prefix/bin"; else echo "$prefix"; fi
+  exit 0
+fi
+case "$*" in *--ignore-scripts*) ;; *) exit 3;; esac
+while [ "$1" != --prefix ]; do shift; done
+stage=$2
+[ "$stage" != "$prefix" ] || exit 4
+case "$stage" in
+*/repair)
+  [ MODE != offline ] || exit 5
+  [ "$7" = '@openai/codex-darwin-arm64@npm:@openai/codex@0.179.0-darwin-arm64' ] || exit 6
+  /bin/mkdir -p "$stage/node_modules/@openai/codex-darwin-arm64"
+  exit 0;;
+esac
+pkg="$stage/lib/node_modules/@openai/codex"
+/bin/mkdir -p "$pkg/bin"
+echo '{"name":"@openai/codex","version":"0.179.0","optionalDependencies":{"@openai/codex-darwin-arm64":"npm:@openai/codex@0.179.0-darwin-arm64"}}' > "$pkg/package.json"
+/bin/cat > "$pkg/bin/codex.js" <<'CLI'
+#!/bin/sh
+case "$0" in
+  */.agenta-*) [ MODE != wrong ] || { echo codex-cli 0.178.0; exit 0; };;
+  *) [ MODE != rollback ] || { echo codex-cli 0.177.3; exit 0; };;
+esac
+if [ ! -d "${0%/bin/codex.js}/node_modules/@openai/codex-darwin-arm64" ] && [ "${0##*/}" = codex.js ]; then
+  echo 'Error: Missing optional dependency @openai/codex-darwin-arm64. Reinstall Codex' >&2
+  exit 1
+fi
+echo codex-cli 0.179.0
+CLI
+/bin/chmod +x "$pkg/bin/codex.js"
+echo 'changed 2 packages in 2s'"#.replace("MODE",mode));
+    call(
+        &app,
+        "settings.update",
+        json!({"runtimeEnv":{"codex":{"PATH":bin}}}),
+    )
+    .await;
+    let info = call(&app, "runtime.detectOne", json!({"runtime":"codex"})).await;
+    assert_eq!(info["available"], !broken, "{info}");
+    assert_eq!(info["installSource"], "npm_global");
+    if broken {
+        assert_eq!(info["adapterReady"], false);
+        assert!(info["diagnosticError"]
+            .as_str()
+            .unwrap()
+            .contains("codex-darwin-arm64"));
+    }
+    app
+}
+
+#[tokio::test]
+async fn runtime_update_repairs_missing_platform_package_in_private_prefix() {
+    for broken in [false, true] {
+        let app = codex_install_fixture("success", broken).await;
+        let mut rx = app.broadcast_tx.subscribe();
+        let action = if broken { "install" } else { "update" };
+        call(
+            &app,
+            "runtime.update",
+            json!({"runtime":"codex","action":action,"targetVersion":"0.179.0"}),
+        )
+        .await;
+        let result = phase(&mut rx, RuntimeUpdatePhase::Succeeded).await;
+        assert!(result.logs.join(" ").contains("codex-darwin-arm64"));
+        assert_eq!(
+            app.runtimes.read().await[0].version.as_deref(),
+            Some("codex-cli 0.179.0")
+        );
+        assert!(app
+            .home
+            .join(
+                "npm global/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64"
+            )
+            .is_dir());
+        cleanup(app).await;
+    }
+}
+
+#[tokio::test]
+async fn runtime_update_keeps_previous_cli_on_path_download_version_and_activation_failures() {
+    for (mode, reason) in [
+        ("mismatch", "PATH"),
+        ("offline", "补装"),
+        ("wrong", "0.178.0"),
+        ("rollback", "已恢复"),
+    ] {
+        let app = codex_install_fixture(mode, false).await;
+        let mut rx = app.broadcast_tx.subscribe();
+        let bin = app.home.join("npm global/bin/codex");
+        let old = std::fs::read(&bin).unwrap();
+        call(
+            &app,
+            "runtime.update",
+            json!({"runtime":"codex","action":"update","targetVersion":"0.179.0"}),
+        )
+        .await;
+        let result = phase(&mut rx, RuntimeUpdatePhase::Failed).await;
+        assert!(
+            result.error.as_deref().unwrap().contains(reason),
+            "{mode}: {result:?}"
+        );
+        assert_eq!(std::fs::read(&bin).unwrap(), old);
+        assert_eq!(
+            std::fs::read_dir(app.home.join("npm global/lib/node_modules/@openai"))
+                .unwrap()
+                .count(),
+            1
+        );
+        assert_eq!(
+            app.runtimes.read().await[0].version.as_deref(),
+            Some("codex-cli 0.177.3")
+        );
+        cleanup(app).await;
+    }
+}

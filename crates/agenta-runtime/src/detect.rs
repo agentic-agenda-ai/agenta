@@ -225,27 +225,54 @@ fn apply_env(command: &mut Command, vars: &[(String, String)]) {
     }
 }
 
-async fn command_version(bin: &PathBuf, args: &[&str]) -> Option<String> {
+#[derive(Debug)]
+pub struct MissingPlatformPackage(pub String);
+
+impl std::fmt::Display for MissingPlatformPackage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "缺少平台依赖 {}，CLI 无法启动", self.0)
+    }
+}
+
+impl std::error::Error for MissingPlatformPackage {}
+
+/// Use the launch PATH for env-based npm shims. Keep errors distinct from a
+/// successful probe returning a different version.
+pub async fn probe_version(mut command: Command) -> Result<String> {
     let output = tokio::time::timeout(
         Duration::from_secs(8),
-        Command::new(bin)
-            .args(args)
+        command
+            .arg("--version")
             .stdin(Stdio::null())
             .kill_on_drop(true)
             .output(),
     )
     .await
-    .ok()?
-    .ok()?;
+    .map_err(|_| anyhow!("--version 超时"))?
+    .map_err(|e| anyhow!("无法启动 --version：{e}"))?;
     if !output.status.success() {
-        return None;
+        let err = String::from_utf8_lossy(&output.stderr);
+        let reason = err
+            .lines()
+            .find(|line| line.starts_with("Error: "))
+            .or_else(|| err.lines().find(|line| !line.trim().is_empty()))
+            .unwrap_or_default();
+        if let Some(dep) = reason.strip_prefix("Error: Missing optional dependency ") {
+            let dep = dep
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches('.');
+            return Err(MissingPlatformPackage(dep.into()).into());
+        }
+        anyhow::bail!("--version 失败（{}）{reason}", output.status);
     }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if text.is_empty() {
-        None
-    } else {
-        Some(text.lines().next().unwrap_or_default().to_string())
-    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("--version 未返回版本号"))
 }
 
 // Named profiles must not silently inherit the daemon's default CLI login.
@@ -298,10 +325,13 @@ pub async fn detect_codex(
         command
     };
     let (version, logged_in, result) = tokio::join!(
-        command_version(&path, &["--version"]),
+        probe_version(command()),
         check_codex_login(command()),
         query_codex_models(command()),
     );
+    // A cached catalog cannot prove a broken launcher is usable. Preserve
+    // compatibility with wrappers implementing app-server but not --version.
+    let available = version.is_ok() || result.is_ok();
     let mut detail = if logged_in {
         "已登录，支持流式输出、审批和打断。".to_string()
     } else {
@@ -337,6 +367,16 @@ pub async fn detect_codex(
             }
         }
     };
+    if let Err(error) = &version {
+        if !available {
+            detail = crate::runtime_env::redact_diagnostic(
+                &format!("Codex CLI 检测失败：{error}"),
+                configured,
+                &RuntimeSettings::default(),
+            );
+            diagnostic_error = Some(detail.clone());
+        }
+    }
     RuntimeInfo {
         enabled: true,
         install_source: None,
@@ -348,12 +388,12 @@ pub async fn detect_codex(
         model_source: Some(model_source),
         kind: RuntimeKind::Codex,
         name: "Codex".to_string(),
-        available: true,
+        available,
         logged_in,
         auth_status: None,
-        adapter_ready: true,
+        adapter_ready: available,
         path: Some(path.to_string_lossy().to_string()),
-        version,
+        version: version.ok(),
         detail: append_proxy_detail(detail, &resolved),
         models,
         capabilities: RuntimeCapabilities {
@@ -579,7 +619,7 @@ async fn cached_models(home: &Path) -> Vec<ModelInfo> {
 pub(crate) async fn detect_dsh(home: &Path, configured: &BTreeMap<String, String>) -> RuntimeInfo {
     let path = crate::runtime_env::configured_binary(configured).or_else(acp::dsh_binary);
     let version = match &path {
-        Some(path) => command_version(path, &["--version"]).await,
+        Some(path) => probe_version(Command::new(path)).await.ok(),
         None => None,
     };
     let credentials = dirs::home_dir()
