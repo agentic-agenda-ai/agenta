@@ -1497,7 +1497,7 @@ export function MainWindow() {
           await rpc("session.delete", params);
           if (navigation === conversationNavigation.current) forgetSelection();
           toast(t("已删除会话"), "success");
-          break;
+          return true;
         default: {
           const update = action === "rename" ? { type: action, title: name ?? "" } as const : { type: action };
           await rpc<Session>("session.updateSidebar", { ...params, action: update } satisfies UpdateSessionSidebarParams);

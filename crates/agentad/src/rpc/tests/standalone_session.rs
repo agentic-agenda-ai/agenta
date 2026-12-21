@@ -476,13 +476,9 @@ async fn restore_stays_stopped_and_deletion_preserves_files_and_self_contained_f
     let mut updates = state.broadcast_tx.subscribe();
     let deleted: Value = call(&state, "session.delete", json!({"sessionId": source.id})).await;
     assert_eq!(deleted, json!({"ok": true}));
-    let ServerEvent::Bootstrap { bootstrap } = updates.recv().await.unwrap() else {
-        panic!("expected a snapshot after deletion");
-    };
-    assert!(bootstrap
-        .sessions
-        .iter()
-        .all(|session| session.id != source.id));
+    assert!(matches!(updates.recv().await.unwrap(),
+        ServerEvent::SessionRemoved { id } if id == source.id));
+    assert!(matches!(updates.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
     let error = dispatch(
         &state,
         "session.events",
@@ -1173,5 +1169,49 @@ async fn artifact_frame_grant_cannot_escape_the_document_directory() {
             .status(),
         StatusCode::NOT_FOUND
     );
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn session_isolation_allows_delivery_and_delete_while_another_session_is_locked() {
+    let (state, events) = fixture_with_events().await;
+    // Both launches can queue events before we start the consumer. The first
+    // one must not monopolize the entire event stream while its lock is held.
+    let first = temporary_session(&state).await;
+    let second = temporary_session(&state).await;
+    let mut updates = state.broadcast_tx.subscribe();
+    let guard = state.session_updates.for_session(&first.id).await;
+    let pump = tokio::spawn(crate::events::consume(state.clone(), events));
+    wait_for_input(&mut updates, &second.id).await;
+    tokio::time::timeout(std::time::Duration::from_secs(2),
+        call::<Value>(&state, "session.delete", json!({"sessionId":second.id})))
+        .await.expect("unrelated delete blocked");
+    assert!(state.store.get_session(&second.id).await.unwrap().is_none());
+    drop(guard);
+    wait_for_input(&mut updates, &first.id).await;
+    pump.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn storage_compaction_rechecks_activity_and_preserves_history() {
+    let state = fixture().await;
+    let mut session = temporary_session(&state).await;
+    state.runtime_manager.stop_all().await;
+    session.status = SessionStatus::Running;
+    state.store.save_session(&session).await.unwrap();
+    let stats: StorageStats = call(&state, "app.storageStats", json!({})).await;
+    assert!(stats.size_bytes > 0 && stats.busy);
+    let err = dispatch(&state, "app.compactStorage", None).await.unwrap_err();
+    assert_eq!(err.code, -32009);
+    session.status = SessionStatus::WaitingInput;
+    state.store.save_session(&session).await.unwrap();
+    let before = state.store.event_count(&session.id).await.unwrap();
+    let after: StorageStats = call(&state, "app.compactStorage", json!({})).await;
+    assert!(!after.busy);
+    assert_eq!(after.reclaimable_bytes, 0);
+    assert_eq!(before, state.store.event_count(&session.id).await.unwrap());
+    assert_eq!(sqlx::query_scalar::<_, i64>("PRAGMA auto_vacuum")
+        .fetch_one(state.store.pool()).await.unwrap(), 2);
     cleanup(state).await;
 }

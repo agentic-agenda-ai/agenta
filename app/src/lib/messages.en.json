@@ -2796,5 +2796,16 @@
   "搜索文件名、路径、说明或会话": "Search names, paths, descriptions, or sessions",
   "没有匹配的产物": "No matching artifacts",
   "另见于 {0} 个会话": "In {0} other sessions",
-  "来源会话": "Source sessions"
+  "来源会话": "Source sessions",
+  "数据库存储": "Database storage",
+  "当前数据库体积": "Current database size",
+  "可回收空间（估算）": "Reclaimable space (estimated)",
+  "包含会话事件与 Todo 等本地数据。清理会整理可压缩的历史数据，并重建数据库文件以归还磁盘空间。": "Includes local data such as session events and Todos. Cleanup trims compressible history and rebuilds the database file to return disk space.",
+  "Agenta 后台服务未连接，暂时无法读取或压缩数据库。": "The Agenta daemon is not connected, so the database cannot be read or compacted right now.",
+  "数据库体积统计暂不可用：{0}": "Database size statistics are unavailable: {0}",
+  "有正在运行的会话，暂时无法清理并压缩数据库。": "Sessions are running, so the database cannot be cleaned and compacted right now.",
+  "清理并压缩数据库需要重建整个数据库文件，可能耗时数十秒并短暂阻塞写入。建议先结束正在运行的会话。确定继续吗？": "Cleaning and compacting the database rebuilds the entire database file. It can take tens of seconds and briefly block writes. Consider ending running sessions first. Continue?",
+  "数据库已清理并压缩": "Database cleaned and compacted",
+  "正在压缩…": "Compacting…",
+  "清理并压缩": "Clean and compact"
 }

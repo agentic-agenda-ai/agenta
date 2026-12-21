@@ -332,6 +332,10 @@ function installFixture() {
             return fail(message);
           }
           return reply([submission, closedQuestion]);
+        case "runtime.update.status":
+          return reply([]);
+        case "app.storageStats":
+          return reply({ sizeBytes: 0, reclaimableBytes: 0, busy: false });
         case "background.inspect":
           if (fixture.inspectError) return fail(fixture.inspectError);
           return reply({ todoId: params.todoId, paused, runs: [run] });
@@ -706,7 +710,7 @@ function installFixture() {
           const index = snapshot.sessions.findIndex((entry) => entry.id === params.sessionId);
           if (index < 0) return fail("会话不存在");
           snapshot.sessions.splice(index, 1);
-          emit({ type: "bootstrap", bootstrap: snapshot });
+          emit({ type: "sessionRemoved", id: params.sessionId });
           return reply({ ok: true });
         }
         case "todo.artifacts":
@@ -2433,11 +2437,16 @@ async function run(check) {
     await page(() => { window.todoDetailFixture.confirm = true; });
     await click('.todo-heading-actions .conversation-navigator-trigger[aria-label="会话概览"]');
     await until(() => Boolean(document.querySelector('.conversation-navigator:popover-open [data-session-id="older-running"]')));
+    const bootstrapsBeforeDelete = await page(() =>
+      window.todoDetailFixture.calls.filter((entry) => entry.method === "app.bootstrap").length);
     await click('.conversation-navigator:popover-open [data-session-id="older-running"] button[aria-label="删除会话"]', "");
     await until((selector) =>
       ![...document.querySelectorAll(`${selector} button`)].some((el) => el.textContent.includes("排查根因")),
       sessionTabsSelector,
     );
+    assert.equal(await page(() =>
+      window.todoDetailFixture.calls.filter((entry) => entry.method === "app.bootstrap").length), bootstrapsBeforeDelete,
+      "Deleting a Todo conversation should not refetch the full snapshot");
     assert.deepEqual(
       await page(() =>
         window.todoDetailFixture.calls

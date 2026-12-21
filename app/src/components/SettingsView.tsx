@@ -17,6 +17,7 @@ import { ChoiceSelect, ToggleSwitch } from "./ChoiceControls";
 import { InterfaceLanguageSetting } from "./InterfaceSettings";
 import { formatRuleMatch, RouterRuleEditor } from "./RouterRuleEditor";
 import { SettingsDisclosure, SettingsPage, SettingsStatus } from "./SettingsPage";
+import { StorageSettings } from "./StorageSettings";
 import { TodoCommandsSettings } from "./TodoCommandsSettings";
 
 type SettingsSection = "general" | "routing" | "sources";
@@ -389,6 +390,7 @@ export function SettingsView({ section }: { section: SettingsSection }) {
 
             <ChiefReviewSetting />
             <QuietHoursSetting />
+            <StorageSettings />
           </>
         ) : null}
 

@@ -199,14 +199,15 @@ pub(crate) async fn delete(state: &AppState, id: &str) -> Result<(), RpcError> {
                 internal(error)
             }
         })?;
-    // Keep the idle runtime usable if the store rejects deletion.
+    // The delete has committed. Even a late process cleanup error must not
+    // leave connected clients showing a session that no longer exists.
+    state.broadcast(ServerEvent::SessionRemoved { id: id.to_owned() });
     state
         .runtime_manager
         .stop_for_history(id)
         .await
         .map_err(internal)?;
     conversation_checkpoints::discard(id);
-    broadcast_snapshot(state).await;
     Ok(())
 }
 

@@ -248,7 +248,7 @@ pub(crate) async fn enqueue_rejected_steer(
     text: String,
     staged: &[RuntimeAttachment],
 ) -> Result<ConversationQueue, RpcError> {
-    let _update = state.session_updates.lock().await;
+    let _update = state.session_updates.for_session(&target.id).await;
     let session = get_session(state, &target.id).await?;
     if !session.runtime.capabilities().native_turn_options() || target.native_session_id.as_ref().is_some_and(|id| {
         session.native_session_id.as_ref() != Some(id)
@@ -586,7 +586,7 @@ async fn deliver(
 }
 
 async fn settle_rejected_steer(state: &AppState, session_id: &str, id: &str, error: anyhow::Error) -> Result<(), RpcError> {
-    let _update = state.session_updates.lock().await;
+    let _update = state.session_updates.for_session(session_id).await;
     let mut queue = load(state, session_id).await?;
     if queue.sending_id.as_deref() != Some(id) {
         return Ok(());
@@ -712,7 +712,7 @@ async fn deliver_prompt(state: &AppState, session: &Session, queue: &mut Queue, 
             &session_id, &reservation, entry.text, entry.attachments, options,
             Some(entry.id.clone()), reviewer, None, context_notes,
         ).await {
-            let _update = state.session_updates.lock().await;
+            let _update = state.session_updates.for_session(&session_id).await;
             if !reservation.was_cancelled() {
                 if let Err(failure) = fail_delivery(&state, &session_id, &entry.id, previous, error.to_string()).await {
                     tracing::warn!(error = %failure.message, %session_id, "could not settle queued prompt");

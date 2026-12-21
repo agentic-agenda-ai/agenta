@@ -2817,6 +2817,17 @@ pub struct Machine {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
+pub struct StorageStats {
+    #[ts(type = "number")]
+    pub size_bytes: i64,
+    #[ts(type = "number")]
+    pub reclaimable_bytes: i64,
+    pub busy: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
 pub struct Bootstrap {
     /// Read-only capability for local previews. Never used as RPC authorization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2898,6 +2909,7 @@ pub enum ServerEvent {
     TodoUpserted { todo: Todo },
     TodoRemoved { id: Id },
     SessionUpserted { session: Session },
+    SessionRemoved { id: Id },
     SessionEvent { event: SessionEvent },
     ArtifactsChanged {
         #[serde(rename = "sessionId")]

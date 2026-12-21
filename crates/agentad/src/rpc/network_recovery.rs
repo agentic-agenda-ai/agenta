@@ -341,7 +341,7 @@ pub(super) async fn resume_due(
     now: DateTime<Utc>,
 ) -> Result<(), RpcError> {
     let admitted = {
-        let _update = state.session_updates.lock().await;
+        let _update = state.session_updates.for_session(id).await;
         let Some(mut session) = state.store.get_session(id).await.map_err(internal)? else {
             return Ok(());
         };
@@ -379,7 +379,7 @@ pub(super) async fn before_send(state: &AppState, id: &str, seq: i64) -> Result<
     else {
         return Ok(());
     };
-    let _update = state.session_updates.lock().await;
+    let _update = state.session_updates.for_session(id).await;
     let mut session = state
         .store
         .get_session(id)

@@ -1190,7 +1190,7 @@ async fn configure_antigravity_permission_switch(
         }
     }
 
-    let update = state.session_updates.lock().await;
+    let update = state.session_updates.for_session(&previous.id).await;
     let session = state
         .store
         .get_session(&previous.id)
@@ -1224,7 +1224,7 @@ async fn configure_antigravity_permission_switch(
         Err(_) => return Err(conflict("切换权限模式超时，请稍后重试")),
     }
 
-    let _update = state.session_updates.lock().await;
+    let _update = state.session_updates.for_session(&previous.id).await;
     let mut session = state
         .store
         .get_session(&previous.id)
@@ -1388,7 +1388,7 @@ pub(crate) async fn configure_acp_option(
             }
         };
 
-        let _update = state.session_updates.lock().await;
+        let _update = state.session_updates.for_session(&previous.id).await;
         let mut session = state
             .store
             .get_session(&previous.id)

@@ -139,7 +139,7 @@ pub(crate) async fn answer_question(
                 Some(event_data),
             )
             .await?;
-            let _update = state.session_updates.lock().await;
+            let _update = state.session_updates.for_session(session_id).await;
             let mut resolved =
                 SessionEvent::new(session_id, 0, SessionEventKind::QuestionResolved);
             resolved.data = Some(json!({
@@ -164,7 +164,7 @@ pub(crate) async fn configure_permissions(
     if mode.is_empty() {
         return Err(rpc_error(-32602, "请选择权限模式"));
     }
-    let mut update = state.session_updates.lock().await;
+    let mut update = state.session_updates.for_session(session_id).await;
     let mut session = open_session(state, session_id).await?;
     let preset = codex::parse_permission_preset(&mode);
     if preset.is_some()
@@ -195,7 +195,7 @@ pub(crate) async fn configure_permissions(
                 let choices = crate::conversation_provider::codex_permission_presets(
                     state, Some(&session), Default::default(),
                 ).await?;
-                update = state.session_updates.lock().await;
+                update = state.session_updates.for_session(session_id).await;
                 let latest = open_session(state, session_id).await?;
                 if !same_permission_scope(&session, &latest)
                     || validate_permission_scope(state, &latest, Some(preset)).await? != limits
@@ -350,6 +350,7 @@ mod tests {
             runtime_manager: agenta_runtime::RuntimeManager::new(events, home.join("runtimes/codex")),
             worktrees: agenta_node::WorktreeManager::new(&home),
             session_updates: Default::default(),
+            maintenance: Default::default(),
             space_worker_updates: Default::default(),
             acp_model_updates: Default::default(),
             broadcast_tx: tokio::sync::broadcast::channel(16).0,

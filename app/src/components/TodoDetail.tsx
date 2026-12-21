@@ -1219,7 +1219,6 @@ export function TodoDetail({
       setSelectedSessionId((current) => (current === session.id ? null : current));
       if (evidence?.sessionId === session.id) setEvidence(undefined);
       toast(t("会话已删除"), "success");
-      await refresh().catch(() => {});
     } catch {
       // handled by rpc
     }

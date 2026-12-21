@@ -1,17 +1,39 @@
 use agenta_protocol::{
-    Agent, AppSettings, ApprovalReviewer, CodexAccount, ConversationSearchHit, CreateProjectParams,
-    Group, Id, InboxItem, Membership, Project, RouterRole, Session, SessionEvent, SessionStatus, Todo,
-    TodoStatus, Workspace,
+    Agent, AppSettings, ApprovalReviewer, CodexAccount, CreateProjectParams, Group, Id, InboxItem,
+    Membership, Project, RouterRole, Session, SessionEvent, SessionStatus, Todo, TodoStatus,
+    Workspace,
 };
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Executor, Row, Sqlite, SqliteConnection, SqlitePool};
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
+
+mod search;
+
+const DELETE_SESSION_CHECKS: &str = "SELECT
+    EXISTS(SELECT 1 FROM pending_actions WHERE session_id=?1 AND status='pending'),
+    EXISTS(
+        SELECT 1 FROM pending_actions WHERE session_id=?1
+        UNION ALL SELECT 1 FROM memories WHERE source_session_id=?1
+        UNION ALL SELECT 1 FROM routines WHERE json_extract(data,'$.originSessionId')=?1
+        UNION ALL SELECT 1 FROM event_queue WHERE session_id=?1 OR origin_session_id=?1
+            OR json_extract(payload,'$.sessionId')=?1
+            OR json_extract(payload,'$.retrySessionId')=?1
+        UNION ALL SELECT 1 FROM entities WHERE kind='todo'
+            AND (json_extract(data,'$.progressReport.sessionId')=?1
+                OR (json_extract(data,'$.source.kind')='agent'
+                    AND json_extract(data,'$.source.detail')=?1))
+    ),
+    EXISTS(SELECT 1 FROM session_events AS event
+        JOIN entities AS session ON session.kind='session' AND session.id=event.session_id
+        WHERE event.session_id<>?1
+            AND instr(event.data,'attachmentOwner') > 0
+            AND json_extract(event.data,'$.data.attachmentOwner')=?1)";
 
 /// SQLite-backed state store.
 ///
@@ -81,7 +103,10 @@ impl Store {
             .with_context(|| format!("invalid sqlite path {}", path.display()))?
             .create_if_missing(true)
             .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_secs(5));
+            .busy_timeout(Duration::from_secs(10))
+            .synchronous(SqliteSynchronous::Normal)
+            .pragma("temp_store", "MEMORY")
+            .pragma("cache_size", "-32000");
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
             .connect_with(options)
@@ -133,6 +158,9 @@ impl Store {
             // Keep marker lookups off the full transcript. Only candidate rows need JSON parsing.
             "CREATE INDEX IF NOT EXISTS idx_session_rewinds ON session_events(session_id, seq)
                 WHERE instr(data, 'historyRewind') > 0",
+            search::SEARCH_MESSAGES_TABLE,
+            search::SEARCH_MESSAGES_CREATED_INDEX,
+            search::SEARCH_MESSAGES_TRIGGER,
             "CREATE TABLE IF NOT EXISTS session_artifacts (
                 session_id TEXT NOT NULL, todo_id TEXT, source TEXT NOT NULL, path TEXT NOT NULL,
                 role TEXT NOT NULL, title TEXT, pinned INTEGER NOT NULL DEFAULT 0,
@@ -209,6 +237,23 @@ impl Store {
                 .with_context(|| format!("migration failed: {statement}"))?;
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // Building the partial attachment index scans the entire event log. A
+        // fresh database can afford it inline and has nothing to backfill into
+        // the search projection; existing databases defer both to the
+        // background starter so cold start stays responsive.
+        let has_events: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM session_events)")
+            .fetch_one(&mut *tx)
+            .await?;
+        if !has_events {
+            sqlx::query(search::ATTACHMENT_OWNER_INDEX)
+                .execute(&mut *tx)
+                .await
+                .with_context(|| format!("migration failed: {}", search::ATTACHMENT_OWNER_INDEX))?;
+            sqlx::query("INSERT OR IGNORE INTO meta (key, value) VALUES (?, '1')")
+                .bind(search::BACKFILLED_META_KEY)
+                .execute(&mut *tx)
+                .await?;
+        }
         for (name, definition) in [
             ("completion_snapshot", "TEXT"),
             ("auto_authorized", "INTEGER NOT NULL DEFAULT 0"),
@@ -970,28 +1015,11 @@ impl Store {
         );
 
         // Evidence can still refer to a session after its original Todo is deleted.
-        let (pending, evidence, attachment_references): (bool, bool, bool) = sqlx::query_as(
-            "SELECT
-                EXISTS(SELECT 1 FROM pending_actions WHERE session_id=?1 AND status='pending'),
-                EXISTS(
-                    SELECT 1 FROM pending_actions WHERE session_id=?1
-                    UNION ALL SELECT 1 FROM memories WHERE source_session_id=?1
-                    UNION ALL SELECT 1 FROM routines WHERE json_extract(data,'$.originSessionId')=?1
-                    UNION ALL SELECT 1 FROM event_queue WHERE session_id=?1 OR origin_session_id=?1
-                        OR json_extract(payload,'$.sessionId')=?1
-                        OR json_extract(payload,'$.retrySessionId')=?1
-                    UNION ALL SELECT 1 FROM entities WHERE kind='todo'
-                        AND (json_extract(data,'$.progressReport.sessionId')=?1
-                            OR (json_extract(data,'$.source.kind')='agent'
-                                AND json_extract(data,'$.source.detail')=?1))
-                ),
-                EXISTS(SELECT 1 FROM session_events AS event
-                    JOIN entities AS session ON session.kind='session' AND session.id=event.session_id
-                    WHERE event.session_id<>?1 AND json_extract(event.data,'$.data.attachmentOwner')=?1)",
-        )
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
+        let (pending, evidence, attachment_references): (bool, bool, bool) =
+            sqlx::query_as(DELETE_SESSION_CHECKS)
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
         ensure!(!pending, SessionDeletionBlocked("此会话仍有待批准动作"));
         ensure!(
             !evidence,
@@ -1029,16 +1057,24 @@ impl Store {
             .bind(id).execute(&mut *conn).await?;
         sqlx::query("DELETE FROM session_artifact_index_state WHERE session_id = ?")
             .bind(id).execute(&mut *conn).await?;
+        sqlx::query("DELETE FROM session_search_messages WHERE session_id = ?")
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
         sqlx::query("DELETE FROM session_events WHERE session_id = ?")
             .bind(id)
-            .execute(conn)
+            .execute(&mut *conn)
             .await?;
         Ok(())
     }
 
     pub async fn append_event(&self, event: &mut SessionEvent) -> Result<i64> {
-        let mut conn = self.pool.acquire().await?;
-        Self::append_event_on(&mut conn, event).await
+        // Keep the event and its search projection in one transaction so a
+        // crash cannot leave a message permanently missing from search.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let seq = Self::append_event_on(&mut tx, event).await?;
+        tx.commit().await?;
+        Ok(seq)
     }
 
     async fn append_event_on(conn: &mut SqliteConnection, event: &mut SessionEvent) -> Result<i64> {
@@ -1059,7 +1095,7 @@ impl Store {
         .bind(seq)
         .bind(data)
         .bind(event.created_at.to_rfc3339())
-        .execute(conn)
+        .execute(&mut *conn)
         .await?;
         Ok(seq)
     }
@@ -1247,53 +1283,6 @@ impl Store {
             .context("decode session event")
     }
 
-    pub async fn search_conversations(&self, query: &str) -> Result<Vec<ConversationSearchHit>> {
-        let titles = sqlx::query(
-            "SELECT id, json_extract(data, '$.title') AS title
-             FROM entities
-             WHERE kind = 'session' AND json_extract(data, '$.status') != 'archived'
-                AND instr(lower(json_extract(data, '$.title')), lower(?)) > 0
-             ORDER BY updated_at DESC LIMIT 12"
-        ).bind(query).fetch_all(&self.pool).await?;
-        let mut hits = titles.into_iter().map(|row| ConversationSearchHit {
-            session_id: row.get("id"),
-            seq: None,
-            title: row.get("title"),
-            excerpt: String::new(),
-        }).collect::<Vec<_>>();
-        let messages = sqlx::query(
-            "SELECT event.session_id, event.seq, json_extract(session.data, '$.title') AS title,
-                json_extract(event.data, '$.text') AS text
-             FROM session_events AS event
-             JOIN entities AS session ON session.kind = 'session' AND session.id = event.session_id
-             WHERE json_extract(session.data, '$.status') != 'archived'
-                AND json_extract(event.data, '$.kind') IN ('user_message', 'assistant_message')
-                AND instr(lower(json_extract(event.data, '$.text')), lower(?)) > 0
-                AND NOT EXISTS (
-                    SELECT 1 FROM session_events AS marker
-                    WHERE marker.session_id = event.session_id AND marker.seq > event.seq
-                        AND json_extract(marker.data, '$.data.historyRewind.afterSeq') < event.seq
-                        AND json_extract(marker.data, '$.data.historyRewind.beforeSeq') >= event.seq
-                )
-             ORDER BY event.created_at DESC LIMIT 40"
-        ).bind(query).fetch_all(&self.pool).await?;
-        hits.extend(messages.into_iter().map(|row| {
-            let text: String = row.get("text");
-            let exact = text.find(query);
-            let folded = (text.is_ascii() && query.is_ascii()).then(|| text.to_ascii_lowercase());
-            let index = exact.or_else(|| folded.as_ref()?.find(&query.to_ascii_lowercase())).unwrap_or(0);
-            let start = text[..index].char_indices().rev().nth(35).map_or(0, |(index, _)| index);
-            let excerpt = text[start..].chars().take(200).collect::<String>().replace('\n', " ");
-            ConversationSearchHit {
-                session_id: row.get("session_id"),
-                seq: Some(row.get("seq")),
-                title: row.get("title"),
-                excerpt: if start == 0 { excerpt } else { format!("…{excerpt}") },
-            }
-        }));
-        Ok(hits)
-    }
-
     pub async fn event_count(&self, session_id: &str) -> Result<i64> {
         let row = sqlx::query("SELECT COUNT(*) AS count FROM session_events WHERE session_id = ?")
             .bind(session_id)
@@ -1344,6 +1333,7 @@ impl Store {
             "DELETE FROM session_artifacts",
             "DELETE FROM session_artifact_registrations",
             "DELETE FROM session_artifact_index_state",
+            "DELETE FROM session_search_messages",
             "DELETE FROM session_events",
             "DELETE FROM entities",
             "DELETE FROM kv",

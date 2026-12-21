@@ -103,7 +103,8 @@ async fn reopen_after_input(
     .fetch_optional(state.store.pool())
     .await?;
     let Some(todo_id) = candidate else { return Ok(()) };
-    let _update = state.session_updates.lock().await;
+    let _update = state.session_updates.for_session(id).await;
+    let _projection = state.session_updates.projection(&todo_id).await;
     let Some(session) = state.store.get_session(id).await? else { return Ok(()) };
     // Replaying an idempotent create must not undo a later acceptance.
     if session.todo_id.as_ref() != Some(&todo_id)
@@ -143,6 +144,26 @@ async fn dispatch_inner(
     };
     // Serialize session/Todo rewrites and group membership mutations with
     // each other, including cleanup when a group or Agent is deleted.
+    let _single = match method {
+        "session.archive"
+        | "session.restore"
+        | "session.delete"
+        | "session.rename"
+        | "session.updateSidebar"
+        | "session.markRead"
+        | "session.setApprovalReviewer"
+        | "session.interrupt"
+        | "session.queueAdd"
+        | "session.queueEdit"
+        | "session.queueRemove"
+        | "session.queueSendNow"
+        | "session.queueResume" => {
+            let id = params.as_ref().and_then(|p| p.get("sessionId")).and_then(Value::as_str)
+                .ok_or_else(|| invalid_params("sessionId"))?;
+            Some(state.session_updates.for_session(id).await)
+        }
+        _ => None,
+    };
     let _session_update = match method {
         "app.reset"
         | "app.completeOnboarding"
@@ -182,21 +203,8 @@ async fn dispatch_inner(
         | "session.promote"
         | "session.finish"
         | "session.cleanup"
-        | "session.archive"
         | "session.copy"
-        | "session.restore"
-        | "session.delete"
-        | "session.rename"
-        | "session.updateSidebar"
         | "session.promoteProject"
-        | "session.markRead"
-        | "session.setApprovalReviewer"
-        | "session.interrupt"
-        | "session.queueAdd"
-        | "session.queueEdit"
-        | "session.queueRemove"
-        | "session.queueSendNow"
-        | "session.queueResume"
         | "workspace.remove"
         | "agent.create"
         | "agent.update"
@@ -219,6 +227,8 @@ async fn dispatch_inner(
         _ => None,
     };
     match method {
+        "app.storageStats" => to_value(state.storage_stats().await?),
+        "app.compactStorage" => to_value(state.compact_storage().await?),
         "app.health" => Ok(json!({
             "ok": true,
             "version": env!("CARGO_PKG_VERSION"),
@@ -622,7 +632,7 @@ async fn dispatch_inner(
         }
         "session.configureCodex" => {
             let mut params: ConfigureCodexParams = parse(params)?;
-            let _update = state.session_updates.lock().await;
+            let _update = state.session_updates.for_session(&params.session_id).await;
             let mut session = state
                 .store
                 .get_session(&params.session_id)
@@ -837,7 +847,7 @@ async fn dispatch_inner(
                     .map_err(internal)?;
                 if !codex {
                     let check = {
-                        let _update = state.session_updates.lock().await;
+                        let _update = state.session_updates.for_session(&session.id).await;
                         crate::conversation_provider::check_steer_permissions(&state, &session).await
                     };
                     if let Err(error) = check {
@@ -2349,7 +2359,7 @@ async fn restart_with_permissions(
     let deadline = tokio::time::Instant::now() + SEND_DELIVERY_BUDGET;
 
     let native_session_id = {
-        let _update = tokio::time::timeout_at(deadline, state.session_updates.lock())
+        let _update = tokio::time::timeout_at(deadline, state.session_updates.for_session(&session_id))
             .await
             .map_err(|_| restart_deadline_error())?;
         let session = state
@@ -2393,7 +2403,7 @@ async fn restart_with_permissions(
     .await?;
 
     let admitted = {
-        let _update = tokio::time::timeout_at(deadline, state.session_updates.lock())
+        let _update = tokio::time::timeout_at(deadline, state.session_updates.for_session(&session_id))
             .await
             .map_err(|_| restart_deadline_error())?;
         let session = state
@@ -2763,7 +2773,7 @@ async fn deliver_admitted_send_unlocked(
     let result = delivery.unwrap_or_else(|_| Err(deadline_error()));
     if let Err(error) = &result {
         {
-            let _update = state.session_updates.lock().await;
+            let _update = state.session_updates.for_session(&admitted.session.id).await;
             admitted.reservation.reject();
             if !admitted.reservation.was_cancelled() {
                 let id = &admitted.session.id;
@@ -2821,7 +2831,7 @@ pub(crate) async fn send_session_with_metadata_unlocked(
 ) -> Result<(), RpcError> {
     let deadline = tokio::time::Instant::now() + SEND_DELIVERY_BUDGET;
     let admitted = {
-        let _update = tokio::time::timeout_at(deadline, state.session_updates.lock())
+        let _update = tokio::time::timeout_at(deadline, state.session_updates.for_session(&params.session_id))
             .await
             .map_err(|_| send_deadline_error())?;
         Box::pin(admit_send_locked(state, params, event_data)).await?
@@ -2944,7 +2954,7 @@ async fn admit_resume_locked(
 async fn resume_interrupted_session(state: &AppState, session_id: &str) -> Result<(), RpcError> {
     let deadline = tokio::time::Instant::now() + SEND_DELIVERY_BUDGET;
     let admitted = {
-        let _update = tokio::time::timeout_at(deadline, state.session_updates.lock())
+        let _update = tokio::time::timeout_at(deadline, state.session_updates.for_session(session_id))
             .await
             .map_err(|_| resume_deadline_error())?;
         let mut session = state
@@ -3021,7 +3031,7 @@ async fn restore_restarted_session(
     restart_seq: i64,
 ) -> Result<(), RpcError> {
     let start = {
-        let update = state.session_updates.lock().await;
+        let update = state.session_updates.for_session(&candidate.id).await;
         let Some(mut session) = state
             .store
             .get_session(&candidate.id)
@@ -3097,7 +3107,7 @@ async fn restore_restarted_session(
         Ok(readiness) => readiness.wait().await.map_err(internal),
         Err(error) => Err(error.clone()),
     };
-    let _update = state.session_updates.lock().await;
+    let _update = state.session_updates.for_session(&candidate.id).await;
     let cancelled = start
         .as_ref()
         .is_ok_and(|readiness| readiness.was_cancelled());
@@ -3236,7 +3246,7 @@ async fn configure_acp_model(
         .await
         .map_err(conflict)?;
 
-    let _update = state.session_updates.lock().await;
+    let _update = state.session_updates.for_session(&previous.id).await;
     let mut session = state
         .store
         .get_session(&previous.id)

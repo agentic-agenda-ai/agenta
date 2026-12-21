@@ -463,7 +463,7 @@ pub(crate) async fn configure_target(
                 }
             }
 
-            let _update = state.session_updates.lock().await;
+            let _update = state.session_updates.for_session(&previous.id).await;
             let mut session = state
                 .store
                 .get_session(&previous.id)
@@ -493,7 +493,7 @@ pub(crate) async fn configure_target(
     }
 
     if needs_handoff {
-        let _update = state.session_updates.lock().await;
+        let _update = state.session_updates.for_session(&params.session_id).await;
         let mut session = state
             .store
             .get_session(&params.session_id)
@@ -675,7 +675,7 @@ pub(crate) async fn configure_target(
     }
 
     if target_runtime.capabilities().native_turn_options() {
-        let _update = state.session_updates.lock().await;
+        let _update = state.session_updates.for_session(&params.session_id).await;
         let mut session = state
             .store
             .get_session(&params.session_id)
@@ -749,7 +749,7 @@ async fn update_stopped_or_fake_locked(
     update_acp_effort_options: bool,
     fallback_effort: Effort,
 ) -> Result<Session, RpcError> {
-    let _update = state.session_updates.lock().await;
+    let _update = state.session_updates.for_session(session_id).await;
     let mut session = state
         .store
         .get_session(session_id)

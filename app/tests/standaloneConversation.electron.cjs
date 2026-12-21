@@ -167,8 +167,10 @@ function installFixture() {
         case "spaceWorker.list":
         case "delivery.due":
         case "runtime.subscriptionQuotas":
+        case "runtime.update.status":
         case "approval.listForTodo":
         case "todo.listCopies": return reply([]);
+        case "app.storageStats": return reply({ sizeBytes: 0, reclaimableBytes: 0, busy: false });
         case "session.events": {
           const first = target?.eventCount ? [{ ...event, sessionId: target.id, id: `${target.id}-prompt` }] : [];
           const history = target?.id === session.id ? [...first, ...activity] : first;
@@ -256,6 +258,7 @@ function installFixture() {
         case "session.delete":
           if (fixture.deleteBlocked) return emit({ error: { code: -32009, message: "会话仍在处理消息，请稍后重试" } });
           snapshot.sessions = snapshot.sessions.filter((entry) => entry.id !== params.sessionId);
+          search.publish({ type: "sessionRemoved", id: params.sessionId });
           return reply({ ok: true });
         case "session.promoteProject": {
           const project = { id: "promoted-project", name: params.name, workspaceId: target.workspaceId, archived: false, isDefault: false };
@@ -1180,10 +1183,13 @@ async function run() {
     await shows(".toast.error", "会话仍在处理消息");
     await shows(copyRow, copyTitle);
     await page(() => { window.fixture.deleteBlocked = false; });
+    const bootstrapsBeforeDelete = await calls("app.bootstrap");
     await click(`${dialog} button[type="submit"]`, "删除会话");
     await absent(copyRow);
     await shows(".toast.success", "已删除会话");
     assert.deepEqual(await calls("session.delete"), [{ sessionId: "copy" }, { sessionId: "copy" }]);
+    assert.equal((await calls("app.bootstrap")).length, bootstrapsBeforeDelete.length,
+      "Deleting a conversation relies on sessionRemoved and does not refetch the full snapshot");
     assert.deepEqual(await calls("session.archive"), [{ sessionId: "standalone", stopActive: false }]);
 
     await openMenu(chatRow);

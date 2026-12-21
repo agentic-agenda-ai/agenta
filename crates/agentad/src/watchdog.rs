@@ -13,7 +13,7 @@ pub(crate) async fn tick(state: &AppState) -> Result<()> {
 
 pub(crate) async fn tick_at(state: &AppState, now: DateTime<Utc>, policy: &Watchdog) -> Result<()> {
     for id in state.runtime_manager.live_session_ids().await {
-        let _update = state.session_updates.lock().await;
+        let _update = state.session_updates.for_session(&id).await;
         let Some(mut session) = state.store.get_session(&id).await? else {
             continue;
         };
@@ -48,6 +48,10 @@ pub(crate) async fn tick_at(state: &AppState, now: DateTime<Utc>, policy: &Watch
 async fn remind(state: &AppState, session: &Session) -> Result<()> {
     let Some(anchor) = state.runtime_manager.quiet_turn(&session.id).await else {
         return Ok(());
+    };
+    let _projection = match session.todo_id.as_deref() {
+        Some(id) => Some(state.session_updates.projection(id).await),
+        None => None,
     };
     let mut siblings = Vec::new();
     if let Some(id) = &session.todo_id {

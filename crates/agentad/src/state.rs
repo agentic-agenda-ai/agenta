@@ -1,3 +1,6 @@
+mod maintenance;
+mod session_locks;
+use session_locks::SessionLockPool;
 use agenta_core::service;
 use agenta_core::Store;
 use agenta_node::WorktreeManager;
@@ -30,7 +33,8 @@ pub struct AppState {
     pub machines: Vec<Machine>,
     pub runtime_manager: RuntimeManager,
     pub worktrees: WorktreeManager,
-    pub session_updates: Arc<Mutex<()>>,
+    pub session_updates: Arc<SessionLockPool>,
+    pub(crate) maintenance: maintenance::Maintenance,
     pub space_worker_updates: Arc<Mutex<()>>,
     pub acp_model_updates: Arc<Mutex<()>>,
     pub broadcast_tx: broadcast::Sender<ServerEvent>,
@@ -95,7 +99,7 @@ impl AppState {
             is_local: true,
         };
 
-        let state = Self {
+        let mut state = Self {
             store,
             home,
             auth_token,
@@ -108,6 +112,7 @@ impl AppState {
             runtime_manager,
             worktrees,
             session_updates: Default::default(),
+            maintenance: Default::default(),
             space_worker_updates: Default::default(),
             acp_model_updates: Default::default(),
             broadcast_tx,
@@ -126,6 +131,7 @@ impl AppState {
             .map_err(|error| anyhow::anyhow!(error.message))?;
         state.recover_sessions().await?;
         crate::conversation_queue::recover(&state).await?;
+        state.maintenance = maintenance::Maintenance::start(state.store.clone(), state.session_updates.clone());
         tokio::spawn(crate::events::consume(state.clone(), event_rx));
         tokio::spawn(crate::sources::persist_events(
             state.store.clone(),

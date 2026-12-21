@@ -126,9 +126,41 @@ pub async fn consume(
     state: AppState,
     mut rx: mpsc::UnboundedReceiver<agenta_runtime::RuntimeEvent>,
 ) {
-    while let Some(mut delivery) = rx.recv().await {
-        if let Err(error) = apply_delivery(&state, &mut delivery).await {
-            tracing::warn!(%error, session_id = delivery.event.session_id, "failed to persist runtime event");
+    use futures::{stream::FuturesUnordered, StreamExt};
+    use std::collections::{HashMap, VecDeque};
+    // One in-flight delivery per session preserves provider order without
+    // blocking unrelated streams behind a slow session or a history rewrite.
+    let mut pending = HashMap::<String, VecDeque<agenta_runtime::RuntimeEvent>>::new();
+    let mut active = FuturesUnordered::new();
+    let mut open = true;
+    let run = |mut delivery: agenta_runtime::RuntimeEvent| {
+        let state = &state;
+        async move {
+            if let Err(error) = apply_delivery(state, &mut delivery).await {
+                tracing::warn!(%error, session_id = delivery.event.session_id, "failed to persist runtime event");
+            }
+            delivery.event.session_id.clone()
+        }
+    };
+    while open || !active.is_empty() {
+        tokio::select! {
+            event = rx.recv(), if open => {
+                let Some(event) = event else { open = false; continue };
+                let id = &event.event.session_id;
+                if let Some(queue) = pending.get_mut(id) {
+                    queue.push_back(event);
+                } else {
+                    pending.insert(id.clone(), VecDeque::new());
+                    active.push(run(event));
+                }
+            }
+            Some(id) = active.next(), if !active.is_empty() => {
+                if let Some(next) = pending.get_mut(&id).and_then(VecDeque::pop_front) {
+                    active.push(run(next));
+                } else {
+                    pending.remove(&id);
+                }
+            }
         }
     }
 }
@@ -137,7 +169,7 @@ pub(crate) async fn apply_delivery(
     state: &AppState,
     delivery: &mut agenta_runtime::RuntimeEvent,
 ) -> anyhow::Result<()> {
-    let _update = state.session_updates.lock().await;
+    let _update = state.session_updates.for_session(&delivery.event.session_id).await;
     if !delivery.is_retired() {
         let current = delivery.projects_current_turn();
         let projection = persist_locked(state, &mut delivery.event, current).await?;
@@ -447,15 +479,12 @@ async fn persist_locked(
                 tracing::warn!(%error, session_id = session.id, "failed to sync parent todo");
             }
         }
-        // The next turn and history readers must see a stable snapshot as
-        // soon as we announce completion. Never compact an incomplete turn.
+        // The terminal event is durable. Defer only redundant replay data.
         if current_turn && event.kind == SessionEventKind::TurnCompleted
             && event.status.as_deref().and_then(SessionTurnOutcome::from_turn_status)
                 == Some(SessionTurnOutcome::Completed)
         {
-            if let Err(error) = state.store.compact_turn(&event.session_id, event.seq).await {
-                tracing::warn!(%error, session_id = event.session_id, "could not compact turn deltas");
-            }
+            state.maintenance.enqueue(&event.session_id, event.seq);
         }
         if matches!(event.kind, SessionEventKind::AssistantMessage | SessionEventKind::FileChange) {
             crate::conversation_artifacts::index_after_event(state, &session);
@@ -493,6 +522,7 @@ async fn sync_todo(
     let Some(todo_id) = session.todo_id.as_deref() else {
         return Ok(());
     };
+    let _projection = state.session_updates.projection(todo_id).await;
     let Some(mut todo) = state.store.get_todo(todo_id).await? else {
         return Ok(());
     };

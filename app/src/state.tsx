@@ -149,6 +149,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     // created just before a late snapshot and deletions published as a new snapshot.
     const changes: InboxOrRoutineEvent[] = [];
     const removedTodos = new Set<string>();
+    const removedSessions = new Set<string>();
     const sessionChanges: Session[] = [];
     let pushed: Bootstrap | undefined;
     const stop = clientRef.current?.onEvent((event) => {
@@ -158,6 +159,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         sessionChanges.length = 0;
       } else if (event.type === "todoRemoved") {
         removedTodos.add(event.id);
+      } else if (event.type === "sessionRemoved") {
+        removedSessions.add(event.id);
       } else if (event.type === "sessionUpserted") {
         sessionChanges.push(event.session);
       } else if (
@@ -186,6 +189,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
         : data;
       const snapshot = hideTodos(changes.reduce(applyInboxOrRoutineEvent, base), removedTodos);
       snapshot.sessions = sessionChanges.reduce((sessions, session) => upsert(sessions, session, latestWorkRecord), snapshot.sessions);
+      if (removedSessions.size) {
+        snapshot.sessions = snapshot.sessions.filter((session) => !removedSessions.has(session.id));
+      }
       setBootstrap((current) => mergeWorkSnapshot(current, snapshot));
       return snapshot;
     } finally {
@@ -404,6 +410,30 @@ export function AppProvider({ children }: { children: ReactNode }) {
               : current,
           );
           break;
+        case "sessionRemoved": {
+          const id = event.id;
+          historyThrough.current.delete(id);
+          historyLoads.current.delete(id);
+          olderLoads.current.delete(id);
+          setHistoryStart((current) => {
+            if (!(id in current)) return current;
+            const next = { ...current };
+            delete next[id];
+            return next;
+          });
+          setEventsBySession((current) => {
+            if (!(id in current)) return current;
+            const next = { ...current };
+            delete next[id];
+            return next;
+          });
+          setBootstrap((current) =>
+            current && current.sessions.some((session) => session.id === id)
+              ? { ...current, sessions: current.sessions.filter((session) => session.id !== id) }
+              : current,
+          );
+          break;
+        }
         case "sessionEvent": {
           const incoming = event.event;
           const through = historyThrough.current.get(incoming.sessionId);
