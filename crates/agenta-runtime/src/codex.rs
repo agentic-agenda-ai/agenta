@@ -3263,6 +3263,20 @@ fn strip_toml_comment(line: &str) -> String {
     out
 }
 
+pub(crate) fn initialize_params() -> Value {
+    json!({
+        "clientInfo": {
+            "name": "agenta",
+            "title": "Agenta",
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+        "capabilities": {
+            "experimentalApi": true,
+            "requestAttestation": false,
+        }
+    })
+}
+
 async fn launch_client(
     ctx: &RuntimeContext,
     codex_home: &Path,
@@ -3358,17 +3372,7 @@ async fn launch_client(
         .request(
             &mut msg_rx,
             "initialize",
-            json!({
-                "clientInfo": {
-                    "name": "agenta",
-                    "title": "Agenta",
-                    "version": env!("CARGO_PKG_VERSION"),
-                },
-                "capabilities": {
-                    "experimentalApi": true,
-                    "requestAttestation": false,
-                }
-            }),
+            initialize_params(),
             tx,
             ctx,
         )

@@ -359,6 +359,7 @@ impl RuntimeAuthManager {
         }
         let key = params
             .api_key
+            .as_deref()
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty());
         let has_key = key.is_some();

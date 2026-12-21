@@ -31,14 +31,6 @@ const SAFE_ENV_KEYS: &[&str] = &[
     "LC_ALL",
     "LC_CTYPE",
     "TERM",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "no_proxy",
     "NODE_EXTRA_CA_CERTS",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
@@ -162,7 +154,7 @@ async fn preflight_inner(
     apply_isolated_env(&mut command, env, root, &config.env)?;
 
     let protocol = config.protocol;
-    let mut child = match command.spawn() {
+    let child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
             return Err(preflight_error(
@@ -246,7 +238,7 @@ fn apply_isolated_env(
 
 async fn codex_handshake(stdin: &mut ChildStdin, stdout: ChildStdout) -> Result<()> {
     let mut lines = BufReader::new(stdout.take(MAX_HANDSHAKE_BYTES)).lines();
-    let result = request_initialize(stdin, &mut lines, codex_initialize_params()).await?;
+    let result = request_initialize(stdin, &mut lines, crate::codex::initialize_params()).await?;
     anyhow::ensure!(result.is_object(), "initialize 返回无效结果");
     write_line(
         stdin,
@@ -288,22 +280,6 @@ async fn acp_handshake(
         "返回不兼容的 protocolVersion：预期 {expected}，实际 {actual_version}"
     );
     Ok(())
-}
-
-fn codex_initialize_params() -> Value {
-    // Mirrors the production `initialize` sent by codex.rs/launch_client and
-    // detect.rs/read_catalog.
-    json!({
-        "clientInfo": {
-            "name": "agenta",
-            "title": "Agenta",
-            "version": env!("CARGO_PKG_VERSION"),
-        },
-        "capabilities": {
-            "experimentalApi": true,
-            "requestAttestation": false,
-        }
-    })
 }
 
 async fn request_initialize(

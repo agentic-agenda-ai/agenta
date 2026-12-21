@@ -477,10 +477,7 @@ async fn read_catalog(
     let mut account_label = None;
     let mut request = json!({
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": {
-            "clientInfo": {"name": "agenta", "title": "Agenta", "version": env!("CARGO_PKG_VERSION")},
-            "capabilities": {"experimentalApi": true, "requestAttestation": false}
-        }
+        "params": crate::codex::initialize_params()
     });
     let mut id = 1u64;
     loop {
