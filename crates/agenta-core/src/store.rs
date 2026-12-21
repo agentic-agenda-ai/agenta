@@ -9,18 +9,21 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Executor, Row, Sqlite, SqliteConnection, SqlitePool};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub mod lifecycle;
 mod search;
 
+// Memory references live in Markdown files now; `delete_session_checked`
+// checks them separately so the frozen legacy SQLite rows cannot block
+// session deletion forever.
 const DELETE_SESSION_CHECKS: &str = "SELECT
     EXISTS(SELECT 1 FROM pending_actions WHERE session_id=?1 AND status='pending'),
     EXISTS(
         SELECT 1 FROM pending_actions WHERE session_id=?1
-        UNION ALL SELECT 1 FROM memories WHERE source_session_id=?1
         UNION ALL SELECT 1 FROM routines WHERE json_extract(data,'$.originSessionId')=?1
         UNION ALL SELECT 1 FROM event_queue WHERE session_id=?1 OR origin_session_id=?1
             OR json_extract(payload,'$.sessionId')=?1
@@ -45,6 +48,10 @@ const DELETE_SESSION_CHECKS: &str = "SELECT
 #[derive(Clone)]
 pub struct Store {
     pool: SqlitePool,
+    /// Canonical parent directory of the SQLite database. Memory files live
+    /// under `<home>/memory/`, which keeps tests and workspaces isolated.
+    home: PathBuf,
+    pub(crate) memory: Arc<crate::memory::MemoryState>,
 }
 
 pub struct CreateRequest {
@@ -95,11 +102,20 @@ impl StoredTodo<Todo> {
 
 impl Store {
     pub async fn open(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent() {
+        let home = if path == Path::new(":memory:") {
+            std::env::temp_dir().join(format!("agenta-memory-{}", crate::new_id()))
+        } else {
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
             tokio::fs::create_dir_all(parent)
                 .await
                 .with_context(|| format!("create data directory {}", parent.display()))?;
-        }
+            tokio::fs::canonicalize(parent)
+                .await
+                .unwrap_or_else(|_| parent.to_path_buf())
+        };
         let options = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))
             .with_context(|| format!("invalid sqlite path {}", path.display()))?
             .create_if_missing(true)
@@ -113,13 +129,22 @@ impl Store {
             .connect_with(options)
             .await
             .with_context(|| format!("open sqlite {}", path.display()))?;
-        let store = Self { pool };
+        let store = Self {
+            pool,
+            home,
+            memory: Arc::new(crate::memory::MemoryState::default()),
+        };
         store.migrate().await?;
+        crate::memory::migrate(&store).await?;
         Ok(store)
     }
 
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
     }
 
     async fn migrate(&self) -> Result<()> {
@@ -776,7 +801,12 @@ impl Store {
     }
 
     pub async fn delete_todo(&self, id: &str) -> Result<bool> {
-        self.delete("todo", id).await
+        let deleted = self.delete("todo", id).await?;
+        if deleted && crate::memory::scope_id_is_safe(id) {
+            crate::memory::delete_for_scope(self, agenta_protocol::MemoryScope::Todo, id)
+                .await?;
+        }
+        Ok(deleted)
     }
 
     // -- sessions --------------------------------------------------------------
@@ -1023,8 +1053,9 @@ impl Store {
                 .fetch_one(&mut *tx)
                 .await?;
         ensure!(!pending, SessionDeletionBlocked("此会话仍有待批准动作"));
+        let memory_reference = crate::memory::referenced_by_session(self, id).await?;
         ensure!(
-            !evidence,
+            !evidence && !memory_reference,
             SessionDeletionBlocked("此会话被审批、记忆或 Todo 执行记录引用")
         );
         ensure!(
@@ -1099,6 +1130,17 @@ impl Store {
         .bind(event.created_at.to_rfc3339())
         .execute(&mut *conn)
         .await?;
+        // Point to the acknowledged snapshot in the same transaction as the notice.
+        // A primary-key lookup avoids decoding an entire long session on every send.
+        if event.kind == agenta_protocol::SessionEventKind::Notice
+            && event.data.as_ref().is_some_and(|d| d["memoryContext"]["rulesHash"].is_string())
+        {
+            sqlx::query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
+                .bind(format!("memory_snapshot:{}", event.session_id))
+                .bind(&event.id)
+                .execute(&mut *conn)
+                .await?;
+        }
         Ok(seq)
     }
 
@@ -1344,6 +1386,7 @@ impl Store {
         }
         crate::projects::ensure_default_on(&mut tx).await?;
         tx.commit().await?;
+        crate::memory::clear(self).await?;
         Ok(())
     }
 
@@ -1393,6 +1436,10 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        if crate::memory::scope_id_is_safe(todo_id) {
+            crate::memory::delete_for_scope(self, agenta_protocol::MemoryScope::Todo, todo_id)
+                .await?;
+        }
         Ok(children)
     }
 }
