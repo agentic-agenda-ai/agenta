@@ -1,5 +1,5 @@
 import { t } from "../lib/i18n";
-import { Fragment, useEffect, useId, useState, type ReactNode } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 import {
   ArchiveIcon,
   ArchiveRestoreIcon,
@@ -19,7 +19,7 @@ import { ChoiceSelect, ToggleSwitch } from "./ChoiceControls";
 import { EntityRemovalModal, type RemovalIntent } from "./EntityRemovalModal";
 import { MultiChoicePicker } from "./MultiChoicePicker";
 import { SkillPicker } from "./SkillPicker";
-import { groupContextPreview, groupPermissionSummary } from "../lib/groupContext";
+import { groupContextPreview } from "../lib/groupContext";
 import { SettingsDisclosure, SettingsPage } from "./SettingsPage";
 import { Avatar, EmptyState, Modal } from "./ui";
 
@@ -118,7 +118,7 @@ export function GroupsView({ initialGroupId, onOpenRemovalSession }: {
       <SettingsPage
         wide
         title={t("小组")}
-        subtitle={t("小组 = 组长 + 成员 + 授予的技能 + 允许的工作区。技能取并集，权限取交集。")}
+        subtitle={t("小组 = 组长 + 成员 + 授予的技能 + 允许的工作区。")}
         action={
           <button className="primary-button" onClick={() => setCreating(true)}>
             {t("＋ 新建小组")}
@@ -517,36 +517,7 @@ function GroupDetails({ group }: { group: Group }) {
 
       <SettingsDisclosure label={t("查看实际注入上下文")} summary={t("组长视角")}>
         <pre className="group-context-preview">{groupContextPreview(group, memberships, bootstrap?.agents ?? [])}</pre>
-        <div className="field-label">{t("实际权限（单独生效，不写入提示词）")}</div>
-        <dl className="settings-data">
-          {memberships.map(m => {
-            const agent = bootstrap?.agents.find(a => a.id === m.agentId);
-            if (!agent) return null;
-            const access = groupPermissionSummary(agent, group);
-            return <Fragment key={m.id}>
-              <dt>{agent.name}</dt>
-              <dd>{[
-                t(access.canWrite ? "可写文件" : "只读"),
-                t(access.canRunCommands ? "可执行命令" : "禁止执行命令"),
-                t(access.canNetwork ? "可联网" : "禁止联网"),
-              ].join(" · ")}</dd>
-            </Fragment>;
-          })}
-        </dl>
       </SettingsDisclosure>
-
-      <section className="settings-entity-block">
-        <h3>{t("权限上限（与成员取交集）")}</h3>
-        <dl className="settings-data">
-          <dt>{t("写文件")}</dt>
-          <dd>{t(group.permissions.canWrite ? "允许" : "只读")}</dd>
-          <dt>{t("执行命令")}</dt>
-          <dd>{t(group.permissions.canRunCommands ? "允许" : "禁止")}</dd>
-          <dt>{t("网络")}</dt>
-          <dd>{t(group.permissions.canNetwork ? "允许" : "禁止")}</dd>
-        </dl>
-        <p className="agent-permission-note settings-row-meta">{t("小组权限只收紧不放宽：成员实际权限 = Agent 权限 ∩ 小组权限。")}</p>
-      </section>
 
       <section className="settings-entity-block">
         <h3>{t("授予的技能（并集）")}</h3>
@@ -840,28 +811,6 @@ export function GroupFormModal({
             })}
           </div>
         ) : null}
-      </div>
-      <div>
-        <div className="field-label">{t("权限上限")}</div>
-        <label className="skill-row">
-          <span className="skill-row-text">
-            <span>{t("允许写文件")}</span>
-            <span className="skill-note">{t("小组权限只收紧不放宽：成员实际权限 = Agent 权限 ∩ 小组权限。")}</span>
-          </span>
-          <ToggleSwitch checked={permissions.canWrite} disabled={saving} onChange={(canWrite) => setPermissions((prev) => ({ ...prev, canWrite }))} />
-        </label>
-        <label className="skill-row">
-          <span className="skill-row-text">
-            <span>{t("允许执行命令")}</span>
-          </span>
-          <ToggleSwitch checked={permissions.canRunCommands} disabled={saving} onChange={(canRunCommands) => setPermissions((prev) => ({ ...prev, canRunCommands }))} />
-        </label>
-        <label className="skill-row">
-          <span className="skill-row-text">
-            <span>{t("允许访问网络")}</span>
-          </span>
-          <ToggleSwitch checked={permissions.canNetwork} disabled={saving} onChange={(canNetwork) => setPermissions((prev) => ({ ...prev, canNetwork }))} />
-        </label>
       </div>
       <div>
         <label className="field-label" htmlFor="group-rules">{t("组规（每行一条）")}<span className="role-scope">{t("注入全组")}</span></label>

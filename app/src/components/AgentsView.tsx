@@ -14,34 +14,35 @@ import {
   SearchIcon,
   ShapesIcon,
   Trash2Icon,
+  TriangleAlertIcon,
 } from "lucide-react";
 import { ModelSelect } from "./ModelControls";
 import { CodexAccountSelect } from "./CodexAccounts";
 import { t } from "../lib/i18n";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import type { CodexAccount, AddGroupMemberParams, Agent, AgentPermissions, AntigravityPermissionMode, ApprovalReviewer, Bootstrap, CreateAgentParams, DshPermissionMode, Group, Membership, RuntimeKind, Session, UpdateMembershipParams } from "../protocol";
+import type { CodexAccount, AddGroupMemberParams, Agent, AgentPermissions, Bootstrap, CreateAgentParams, Group, Membership, RuntimeKind, Session, UpdateMembershipParams } from "../protocol";
 import { useApp } from "../state";
 import {
-  acpModeAllowedByPermissions,
-  DSH_LAUNCH_PRESETS,
-  isDshLaunchPermissionOption,
-  isDshLaunchPreset,
-  NATIVE_FULL_ACCESS,
+  isElevatedMode,
   nativeModeDescription,
   nativeModeLabel,
-  permissionRestrictionSummary,
 } from "../lib/antigravityPermissions";
-import { approvalReviewerLabel, effortBucket, formatEffortLabel, runtimeLabel } from "../lib/format";
+import { effectiveDefaultPermissionMode } from "../lib/permissionModes";
+import { effortBucket, formatEffortLabel, runtimeLabel } from "../lib/format";
 import {
   runtimeCapabilities,
   supportsAccountIsolation,
-  supportsAgentDefaultPermissionMode,
-  usesAcpConfigOptions,
-  usesAntigravityPermissionPreset,
-  usesDshPermissionPreset,
   usesNativeTurnOptions,
 } from "../lib/runtimeCapabilities";
-import type { NativeCatalog, NativeOption } from "./useAcpConversation";
+import {
+  agentPermissionModeOptions,
+  defaultPermissionModeChange,
+  modeChoicesFromCatalog,
+  resolvePermissionModeChoice,
+  type AgentPermissionChoice,
+  type AgentPermissionCatalog,
+} from "./agentPermissionMode";
+import "./agentPermissionMode.css";
 import { AddGroupIcon, GroupBadge, UnsetIcon } from "./choiceIcons";
 import { ChoiceSelect, ToggleSwitch, type ChoiceOption } from "./ChoiceControls";
 import { EditAgentSkillsModal } from "./EditAgentSkillsModal";
@@ -101,21 +102,19 @@ const AGENT_TEMPLATES: ReadonlyArray<{
   },
 ];
 
-const AGENT_ANTIGRAVITY_MODES = new Set(["default", "accept-edits", "auto", "full-access"]);
-const AGENT_DSH_MODES = new Set<string>(["default", "accept-edits", "full-access", ...DSH_LAUNCH_PRESETS]);
+const ELEVATED_MODE_RISK = "高风险模式：将跳过权限确认或关闭沙箱，请仅在可信任务中使用。";
+const UNREPORTED_MODE_NOTE = "当前运行时未报告此模式；新会话可能回退到运行时默认。";
 
 function useAgentModeChoices(agent: Agent | undefined, runtime: RuntimeKind, enabled: boolean) {
-  const { rpc, bootstrap } = useApp();
-  const capabilities = runtimeCapabilities(runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, agent?.codexAccountId);
-  const supported = usesAcpConfigOptions(capabilities);
-  const defaultModeSupported = supportsAgentDefaultPermissionMode(capabilities);
-  const dshPreset = usesDshPermissionPreset(capabilities);
-  const key = agent && supported && defaultModeSupported ? JSON.stringify([agent.id, runtime, agent.updatedAt]) : undefined;
-  const [state, setState] = useState<{ key: string; choices: NativeOption["choices"] }>();
+  const { rpc } = useApp();
+  const key = agent && enabled
+    ? JSON.stringify([agent.id, runtime, agent.updatedAt, agent.codexAccountId ?? null])
+    : undefined;
+  const [state, setState] = useState<{ key: string; choices: AgentPermissionChoice[] }>();
   useEffect(() => {
     if (!agent || !key || !enabled || state?.key === key) return;
     let active = true;
-    void rpc<NativeCatalog>("runtime.conversationCatalog", {
+    void rpc<AgentPermissionCatalog>("runtime.conversationCatalog", {
       agentId: agent.id,
       todoId: null,
       workspaceId: null,
@@ -123,66 +122,47 @@ function useAgentModeChoices(agent: Agent | undefined, runtime: RuntimeKind, ena
       temporaryWorkspace: true,
       runtimeOverride: runtime !== agent.runtime ? runtime : null,
     }, { quiet: true }).then((catalog) => {
-      if (!active) return;
-      const mode = catalog.options?.find((option) => option.category === "mode");
-      // The DSH launch selector confirms all three presets, but the catalog
-      // filters it using saved limits. Only the Agent editor can change those
-      // limits, so re-evaluate the choices against the in-form permissions.
-      const choices = mode && dshPreset && isDshLaunchPermissionOption(mode)
-        ? DSH_LAUNCH_PRESETS.map((value) => mode.choices.find((item) => item.value === value) ?? { value, name: value })
-        : mode?.choices ?? [];
-      setState({ key, choices });
+      if (active) setState({ key, choices: modeChoicesFromCatalog(catalog) });
     }).catch(() => {
       if (active) setState({ key, choices: [] });
     });
     return () => { active = false; };
-  }, [agent, dshPreset, enabled, key, rpc, runtime, state?.key, supported]);
+  }, [agent, enabled, key, rpc, runtime, state?.key]);
   return state && state.key === key ? state.choices : undefined;
 }
 
-function agentDefaultModeOptions<Value extends string = string>(
-  choices: NativeOption["choices"] | undefined,
-  runtime: RuntimeKind,
-  capabilities: ReturnType<typeof runtimeCapabilities>,
-  permissions: AgentPermissions,
-): ChoiceOption<Value>[] {
-  if (!choices) return [];
-  const allowed = usesDshPermissionPreset(capabilities)
-    ? AGENT_DSH_MODES
-    : usesAntigravityPermissionPreset(capabilities) ? AGENT_ANTIGRAVITY_MODES : undefined;
-  if (!allowed) return [];
-  return choices.flatMap((choice) => {
-    if (!allowed.has(choice.value)) return [];
-    const restricted = !acpModeAllowedByPermissions(choice.value, permissions, runtime);
-    return [{
-      value: choice.value as Value,
-      label: nativeModeLabel(choice),
-      detail: [
-        nativeModeDescription(choice),
-        restricted ? t("受 Agent 或小组权限限制。") : "",
-      ].filter(Boolean).join(" "),
-      disabled: choice.disabled || restricted,
-    }];
+function nativeModeChoice(choice: AgentPermissionChoice) {
+  return {
+    value: choice.value,
+    name: choice.name ?? undefined,
+    description: choice.description ?? undefined,
+  };
+}
+
+function agentDefaultModeSelectOptions(
+  options: ReadonlyArray<ReturnType<typeof agentPermissionModeOptions>[number]>,
+): ChoiceOption<string>[] {
+  return options.map((option) => {
+    const modeChoice = option.choice ? nativeModeChoice(option.choice) : undefined;
+    const label = modeChoice
+      ? nativeModeLabel(modeChoice)
+      : nativeModeLabel({ value: option.value });
+    const baseDetail = [
+      modeChoice ? nativeModeDescription(modeChoice) : "",
+      option.historical ? t(UNREPORTED_MODE_NOTE) : "",
+    ].filter(Boolean).join(" ");
+    const risk = option.elevated ? t(ELEVATED_MODE_RISK) : "";
+    const detail = risk && !baseDetail.includes(risk)
+      ? [baseDetail, risk].filter(Boolean).join(" ")
+      : baseDetail;
+    return {
+      value: option.value,
+      label,
+      detail,
+      icon: option.elevated ? <TriangleAlertIcon size={14} aria-hidden="true" /> : undefined,
+      disabled: option.disabled,
+    };
   });
-}
-
-function selectedAgentDefaultMode<Value extends string>(
-  options: ReadonlyArray<ChoiceOption<Value>>,
-  current: Value | undefined,
-): Value | "" {
-  if (current && options.some((option) => option.value === current && !option.disabled)) return current;
-  // A missing or unsupported saved mode must not promote to whichever mode
-  // happens to be listed first (for example auto or full-access).
-  return options.some((option) => option.value === "default" && !option.disabled)
-    ? ("default" as Value)
-    : "";
-}
-
-function agentDefaultModeSelectOptions<Value extends string>(
-  options: ReadonlyArray<ChoiceOption<Value>>,
-  selected: Value | "",
-): ReadonlyArray<ChoiceOption<Value | "">> {
-  return selected === "" ? [{ value: "", label: t("跟随运行时默认") }, ...options] : options;
 }
 
 export function AgentsView({ initialWorkerAgentId, onOpenSession, onOpenGroup, onOpenRemovalSession }: {
@@ -506,30 +486,25 @@ function AgentDetails({ agent, onOpenGroup, editSkills, editBot, editGroups }: {
   editGroups: (creating: boolean) => void;
 }) {
   const { bootstrap, rpc, refresh, toast, connection } = useApp();
-  const [savingPerm, setSavingPerm] = useState(false);
+  const [savingSetting, setSavingSetting] = useState(false);
   const [editingDuty, setEditingDuty] = useState<{ membershipId: string; duty: string } | null>(null);
   const [savingDuty, setSavingDuty] = useState(false);
   const [leavingMembershipId, setLeavingMembershipId] = useState<string | null>(null);
   const { bot, skillIsolation } = agent;
-  const permissions: AgentPermissions = {
-    canWrite: agent.permissions?.canWrite === true,
-    canRunCommands: agent.permissions?.canRunCommands === true,
-    canNetwork: agent.permissions?.canNetwork === true,
-    allowedMachines: Array.isArray(agent.permissions?.allowedMachines) ? agent.permissions.allowedMachines : [],
-  };
   const capabilities = runtimeCapabilities(agent.runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, agent.codexAccountId);
   const modeChoices = useAgentModeChoices(agent, agent.runtime, connection === "online");
-  const defaultModeOptions = agentDefaultModeOptions(modeChoices, agent.runtime, capabilities, permissions);
-  const savedDefaultMode = usesDshPermissionPreset(capabilities)
-    ? agent.dshPermissionMode
-    : usesAntigravityPermissionPreset(capabilities) ? agent.antigravityPermissionMode : undefined;
-  const savedDefaultChoice = defaultModeOptions.find((choice) => choice.value === savedDefaultMode);
-  const hasDefaultModes = defaultModeOptions.length > 0;
-  const savedDefaultUnsupported = Boolean(savedDefaultMode && hasDefaultModes && !savedDefaultChoice);
-  const savedDefaultRestricted = Boolean(savedDefaultMode && savedDefaultChoice?.disabled);
-  const dshLaunchModes = usesDshPermissionPreset(capabilities) && Boolean(modeChoices?.some((choice) => isDshLaunchPreset(choice.value)));
-  const supportsNativeFullAccess = usesAntigravityPermissionPreset(capabilities) && Boolean(modeChoices?.some((choice) => choice.value === NATIVE_FULL_ACCESS));
-  const restriction = permissionRestrictionSummary(permissions);
+  const effectiveMode = effectiveDefaultPermissionMode(agent);
+  const modeDisplay = resolvePermissionModeChoice(effectiveMode, modeChoices);
+  const modeOptions = agentPermissionModeOptions(modeChoices, effectiveMode, isElevatedMode);
+  const defaultModeLabel = modeDisplay.mode
+    ? (modeDisplay.choice
+      ? nativeModeLabel(nativeModeChoice(modeDisplay.choice))
+      : nativeModeLabel({ value: modeDisplay.mode }))
+    : t("跟随运行时默认");
+  const defaultModeElevated = Boolean(modeDisplay.mode
+    && (modeDisplay.choice?.elevated || isElevatedMode(modeDisplay.mode)));
+  const hasDefaultModeRow = Boolean(modeDisplay.mode || modeOptions.length > 0);
+  const launchOnlyModes = modeOptions.some((option) => option.choice?.switchScope === "launch_only");
   const memberships = (bootstrap?.memberships ?? []).filter((entry) => entry.agentId === agent.id);
   const canJoinGroup = bootstrap?.groups.some((group) => !group.archived && !memberships.some((entry) => entry.groupId === group.id));
   const groupBusy = savingDuty || leavingMembershipId !== null;
@@ -537,26 +512,9 @@ function AgentDetails({ agent, onOpenGroup, editSkills, editBot, editGroups }: {
     ? bootstrap?.groups.find((group) => group.id === bot.groupId)?.name ?? t("当前小组不可用")
     : t("默认小组");
 
-  async function togglePermission(key: "canWrite" | "canRunCommands" | "canNetwork", next: boolean) {
-    if (savingPerm) return;
-    setSavingPerm(true);
-    try {
-      await rpc("agent.update", {
-        agentId: agent.id,
-        permissions: { ...permissions, [key]: next },
-      });
-      await refresh();
-      toast(t("Agent 权限已更新"), "success");
-    } catch {
-      // handled by rpc
-    } finally {
-      setSavingPerm(false);
-    }
-  }
-
   async function toggleGlobalMemory(next: boolean) {
-    if (savingPerm) return;
-    setSavingPerm(true);
+    if (savingSetting) return;
+    setSavingSetting(true);
     try {
       await rpc("agent.update", {
         agentId: agent.id,
@@ -567,7 +525,7 @@ function AgentDetails({ agent, onOpenGroup, editSkills, editBot, editGroups }: {
     } catch {
       // handled by rpc
     } finally {
-      setSavingPerm(false);
+      setSavingSetting(false);
     }
   }
 
@@ -617,7 +575,7 @@ function AgentDetails({ agent, onOpenGroup, editSkills, editBot, editGroups }: {
         {agent.systemPrompt?.trim() ? (
           <div className="settings-detail-text">{agent.systemPrompt}</div>
         ) : (
-          <div className="settings-row-meta">{t("未设置行为指令（将按默认助手风格执行，不影响查看下方权限与技能）。")}</div>
+          <div className="settings-row-meta">{t("未设置行为指令（将按默认助手风格执行，不影响查看下方配置与技能）。")}</div>
         )}
       </div>
       <div className="settings-entity-block">
@@ -642,68 +600,31 @@ function AgentDetails({ agent, onOpenGroup, editSkills, editBot, editGroups }: {
           <dd><code>{agent.model}</code></dd>
           <dt>{t("思考强度")}</dt>
           <dd>{formatEffortLabel(agent.reasoningEffort ?? agent.effort)}</dd>
-          {usesNativeTurnOptions(capabilities) ? (
+          {hasDefaultModeRow ? (
             <>
-              <dt>{t("命令审批")}</dt>
-              <dd>{t(approvalReviewerLabel[agent.approvalReviewer])}</dd>
-            </>
-          ) : null}
-          {supportsAgentDefaultPermissionMode(capabilities) && hasDefaultModes ? (
-            <>
-              <dt>{t("默认审批模式")}</dt>
-              <dd>{savedDefaultUnsupported
-                ? t("不受当前运行时支持")
-                : savedDefaultChoice?.label ?? t("跟随运行时默认")}</dd>
+              <dt>{t("默认权限模式")}</dt>
+              <dd>
+                <span className="agent-mode-value" data-agent-default-mode={modeDisplay.mode ?? ""}>
+                  {defaultModeElevated ? <TriangleAlertIcon size={14} aria-hidden="true" /> : null}
+                  <span>{defaultModeLabel}</span>
+                </span>
+              </dd>
             </>
           ) : null}
         </dl>
-        {usesNativeTurnOptions(capabilities) ? (
-          <p className="agent-permission-note settings-row-meta">{t("控制 Codex 执行命令时的审批方式；新建会话时沿用，单个会话可在对话里改。")}</p>
+        {modeDisplay.unsupported ? (
+          <p className="agent-permission-note settings-row-meta">{t(UNREPORTED_MODE_NOTE)}</p>
         ) : null}
-        {hasDefaultModes && savedDefaultUnsupported ? (
-          <p className="agent-permission-note settings-row-meta">{t("已保存的默认审批模式不受当前运行时支持，请重新选择。")}</p>
-        ) : null}
-        {savedDefaultRestricted ? (
-          <p className="agent-permission-note settings-row-meta">{t("已保存的默认审批模式受当前 Agent 权限限制，新建会话时会回退到允许的模式。")}</p>
-        ) : null}
-        {dshLaunchModes ? (
+        {launchOnlyModes ? (
           <p className="agent-permission-note settings-row-meta">{t("仅用于新会话和 Todo 自动开工。已有会话保留原权限。")}</p>
         ) : null}
-        {supportsNativeFullAccess ? (
-          <p className="agent-permission-note settings-row-meta">{t("原生完全访问可在空闲会话底栏切换，不作为 Agent 默认值。")}</p>
+        {defaultModeElevated ? (
+          <p className="agent-permission-note settings-row-meta agent-mode-risk" role="note" data-agent-mode-risk="">
+            <TriangleAlertIcon size={14} aria-hidden="true" />
+            <span>{t(ELEVATED_MODE_RISK)}</span>
+          </p>
         ) : null}
       </div>
-      <SettingsDisclosure label={t("权限")}>
-        <label className="skill-row">
-          <span className="skill-row-text">
-            <span>{t("允许写文件")}</span>
-            <span className="skill-note">{t("关闭后仅允许只读分析，不修改工作区文件。")}</span>
-          </span>
-          <ToggleSwitch checked={permissions.canWrite} disabled={savingPerm} onChange={(value) => void togglePermission("canWrite", value)} />
-        </label>
-        <label className="skill-row">
-          <span className="skill-row-text">
-            <span>{t("允许执行命令")}</span>
-            <span className="skill-note">{t("控制是否允许运行终端命令或测试脚本。")}</span>
-          </span>
-          <ToggleSwitch checked={permissions.canRunCommands} disabled={savingPerm} onChange={(value) => void togglePermission("canRunCommands", value)} />
-        </label>
-        <label className="skill-row">
-          <span className="skill-row-text">
-            <span>{t("允许访问网络")}</span>
-            <span className="skill-note">{t("控制模型在会话中是否具备网络访问权限。")}</span>
-          </span>
-          <ToggleSwitch checked={permissions.canNetwork} disabled={savingPerm} onChange={(value) => void togglePermission("canNetwork", value)} />
-        </label>
-        <dl className="settings-data" style={{ marginTop: 8 }}>
-          <dt>{t("机器")}</dt>
-          <dd>{permissions.allowedMachines.map((machine) => machine === "local" ? t("本机") : machine).join("、") || t("本机")}</dd>
-        </dl>
-        {restriction ? (
-          <p className="agent-permission-note settings-row-meta" data-agent-restriction="">{restriction}</p>
-        ) : null}
-        <p className="agent-permission-note settings-row-meta">{t("小组可进一步收紧这些权限。")}</p>
-      </SettingsDisclosure>
       <div className="settings-entity-block agent-setting-action">
         <div>
           <h3>{t("技能隔离")}</h3>
@@ -727,7 +648,7 @@ function AgentDetails({ agent, onOpenGroup, editSkills, editBot, editGroups }: {
             <span>{t("继承全局公共记忆")}</span>
             <span className="skill-note">{t("开启后自动加载全局公共记忆并在 recall 时检索；关闭后仅使用个人、小组与当前 Todo 记忆。")}</span>
           </span>
-          <ToggleSwitch checked={agent.inheritGlobalMemory !== false} disabled={savingPerm} onChange={(value) => void toggleGlobalMemory(value)} />
+          <ToggleSwitch checked={agent.inheritGlobalMemory !== false} disabled={savingSetting} onChange={(value) => void toggleGlobalMemory(value)} />
         </label>
       </div>
       <div className="settings-entity-block agent-setting-action">
@@ -959,15 +880,10 @@ export function AgentFormModal({
   const [reasoningEffort, setReasoningEffort] = useState<string>(
     agent?.reasoningEffort ?? agent?.effort ?? "medium",
   );
-  const [approvalReviewer, setApprovalReviewer] = useState<ApprovalReviewer>(
-    agent?.approvalReviewer ?? "user",
-  );
-  const [antigravityPermissionMode, setAntigravityPermissionMode] = useState<AntigravityPermissionMode | undefined>(
-    agent?.antigravityPermissionMode ?? undefined,
-  );
-  const [dshPermissionMode, setDshPermissionMode] = useState<DshPermissionMode | undefined>(
-    agent?.dshPermissionMode ?? undefined,
-  );
+  const [initialDefaultMode] = useState<string | undefined>(() =>
+    agent ? effectiveDefaultPermissionMode(agent) : undefined);
+  const [defaultMode, setDefaultMode] = useState<string | undefined>(initialDefaultMode);
+  const [defaultModeDirty, setDefaultModeDirty] = useState(false);
   const [systemPrompt, setSystemPrompt] = useState(agent?.systemPrompt ?? "");
   const [permissions, setPermissions] = useState<AgentPermissions>(
     agent
@@ -984,27 +900,20 @@ export function AgentFormModal({
   const [inheritGlobalMemory, setInheritGlobalMemory] = useState(agent?.inheritGlobalMemory ?? true);
   const [saving, setSaving] = useState(false);
   const capabilities = runtimeCapabilities(runtime, runtimes, bootstrap?.codexAccounts, accountId);
-  const antigravityPreset = usesAntigravityPermissionPreset(capabilities);
-  const dshPreset = usesDshPermissionPreset(capabilities);
-  // The catalog RPC requires an existing id even when creating the first DSH Agent.
-  const probeAgent = agent ?? (dshPreset
-    ? bootstrap?.agents.find((entry) => entry.id === bootstrap.settings.defaultAgentId) ?? bootstrap?.agents[0]
-    : undefined);
+  const initialRuntime = agent?.runtime ?? runtime;
+  // The catalog RPC needs an existing Agent id; probe with the default Agent when creating.
+  const probeAgent = agent
+    ?? bootstrap?.agents.find((entry) => entry.id === bootstrap.settings.defaultAgentId)
+    ?? bootstrap?.agents[0];
   const modeChoices = useAgentModeChoices(probeAgent, runtime, connection === "online");
-  const antigravityDefaultOptions = agentDefaultModeOptions<AntigravityPermissionMode>(
-    antigravityPreset ? modeChoices : undefined, runtime, capabilities, permissions,
-  );
-  const dshDefaultOptions = agentDefaultModeOptions<DshPermissionMode>(
-    dshPreset ? modeChoices : undefined, runtime, capabilities, permissions,
-  );
-  const hasDefaultModeSelector = antigravityDefaultOptions.length > 0 || dshDefaultOptions.length > 0;
-  const selectedAntigravityMode = selectedAgentDefaultMode(antigravityDefaultOptions, antigravityPermissionMode);
-  const selectedDshMode = selectedAgentDefaultMode(dshDefaultOptions, dshPermissionMode);
-  const antigravitySelectOptions = agentDefaultModeSelectOptions(antigravityDefaultOptions, selectedAntigravityMode);
-  const dshSelectOptions = agentDefaultModeSelectOptions(dshDefaultOptions, selectedDshMode);
-  const dshLaunchModes = dshPreset && Boolean(modeChoices?.some((choice) => isDshLaunchPreset(choice.value)));
-  const supportsNativeFullAccess = antigravityPreset && Boolean(modeChoices?.some((choice) => choice.value === NATIVE_FULL_ACCESS));
-  const restriction = permissionRestrictionSummary(permissions);
+  const modeOptions = agentPermissionModeOptions(modeChoices, defaultMode, isElevatedMode);
+  const defaultModeSelectOptions: ChoiceOption<string>[] = [
+    { value: "", label: t("跟随运行时默认") },
+    ...agentDefaultModeSelectOptions(modeOptions),
+  ];
+  const selectedModeOption = modeOptions.find((option) => option.value === (defaultMode?.trim() || ""));
+  const hasDefaultModeSelector = modeOptions.length > 0;
+  const hasLaunchOnlyModes = modeOptions.some((option) => option.choice?.switchScope === "launch_only");
 
   const selectedRuntime = supportsAccountIsolation(capabilities) && accountId
     ? bootstrap?.codexAccounts?.find((account) => account.id === accountId)?.runtime
@@ -1044,6 +953,11 @@ export function AgentFormModal({
   }
 
   function changeRuntime(kind: RuntimeKind) {
+    if (kind !== runtime) {
+      // A mode id from the previous runtime must not leak into the new one.
+      setDefaultMode(undefined);
+      setDefaultModeDirty(true);
+    }
     setRuntime(kind);
     setAccountId("");
     const info = runtimes.find((entry) => entry.kind === kind);
@@ -1077,13 +991,15 @@ export function AgentFormModal({
     if (saving || connection !== "online" || !name.trim() || !model.trim()) return;
     setSaving(true);
     try {
-      const modeChoicesKnown = Boolean(modeChoices?.length);
-      const selectedAntigravityDefault: AntigravityPermissionMode | undefined = antigravityPreset
-        ? (modeChoicesKnown ? (selectedAntigravityMode || undefined) : antigravityPermissionMode)
-        : undefined;
-      const selectedDshDefault: DshPermissionMode | undefined = dshPreset
-        ? (modeChoicesKnown ? (selectedDshMode || undefined) : dshPermissionMode)
-        : undefined;
+      const defaultModeChange = defaultPermissionModeChange({
+        isCreate: !agent,
+        initialMode: initialDefaultMode,
+        initialRuntime,
+        runtime,
+        selectedMode: defaultMode,
+        dirty: defaultModeDirty,
+      });
+      const clearingDefaultMode = defaultModeChange.include && defaultModeChange.value === null;
       const payload = {
         name: name.trim(),
         title: title === agent?.title ? null : title.trim(),
@@ -1094,9 +1010,10 @@ export function AgentFormModal({
         model: model.trim(),
         effort: effortBucket(activeEffort),
         reasoningEffort: activeEffort,
-        approvalReviewer: usesNativeTurnOptions(capabilities) ? approvalReviewer : ("user" as const),
-        antigravityPermissionMode: selectedAntigravityDefault,
-        dshPermissionMode: selectedDshDefault,
+        approvalReviewer: usesNativeTurnOptions(capabilities) && !clearingDefaultMode
+          ? (agent?.approvalReviewer ?? "user")
+          : ("user" as const),
+        ...(defaultModeChange.include ? { defaultPermissionMode: defaultModeChange.value } : {}),
         systemPrompt: systemPrompt === agent?.systemPrompt ? null : systemPrompt.trim(),
         permissions,
         inheritGlobalMemory,
@@ -1226,84 +1143,37 @@ export function AgentFormModal({
             onChange={setReasoningEffort}
           />
         </div>
-        {usesNativeTurnOptions(capabilities) ? (
+        {hasDefaultModeSelector ? (
           <>
             <div>
-              <div className="field-label" id="agent-reviewer-label">{t("命令审批方式")}</div>
+              <div className="field-label" id={`${runtime}-permission-label`}>{t("默认权限模式")}</div>
               <ChoiceSelect
-                aria-labelledby="agent-reviewer-label"
-                aria-describedby={`${fieldId}-reviewer-help`}
-                value={approvalReviewer}
-                options={(["user", "auto_review"] as const).map((value) => ({
-                  value,
-                  label: t(approvalReviewerLabel[value]),
-                }))}
-                onChange={setApprovalReviewer}
+                aria-labelledby={`${runtime}-permission-label`}
+                aria-describedby={`${fieldId}-${runtime}-permission-help`}
+                value={defaultMode ?? ""}
+                options={defaultModeSelectOptions}
+                emptyLabel={t("跟随运行时默认")}
+                onChange={(value) => {
+                  setDefaultMode(value || undefined);
+                  setDefaultModeDirty(true);
+                }}
               />
             </div>
-            <p id={`${fieldId}-reviewer-help`} className="agent-form-help">
-              {t("账号和审批方式用于新会话，已有会话保留原设置。")}
-            </p>
-          </>
-        ) : null}
-        {(antigravityPreset || dshPreset) && hasDefaultModeSelector ? (
-          <>
-            <div>
-              <div className="field-label" id={`${runtime}-permission-label`}>{t("默认审批模式")}</div>
-              {antigravityPreset ? (
-                <ChoiceSelect
-                  aria-labelledby={`${runtime}-permission-label`}
-                  aria-describedby={`${fieldId}-${runtime}-permission-help`}
-                  value={selectedAntigravityMode}
-                  options={antigravitySelectOptions}
-                  emptyLabel={t("跟随运行时默认")}
-                  onChange={(value) => setAntigravityPermissionMode(value || undefined)}
-                />
-              ) : (
-                <ChoiceSelect
-                  aria-labelledby={`${runtime}-permission-label`}
-                  aria-describedby={`${fieldId}-${runtime}-permission-help`}
-                  value={selectedDshMode}
-                  options={dshSelectOptions}
-                  emptyLabel={t("跟随运行时默认")}
-                  onChange={(value) => setDshPermissionMode(value || undefined)}
-                />
-              )}
-            </div>
             <p id={`${fieldId}-${runtime}-permission-help`} className="agent-form-help">
-              {dshLaunchModes
+              {hasLaunchOnlyModes
                 ? t("仅用于新会话和 Todo 自动开工。已有会话保留原权限。")
                 : t("用于此 Agent 的新会话和 Todo 自动开工；仅列出运行时报告支持的模式。")}
             </p>
+            {selectedModeOption?.historical ? (
+              <p className="agent-form-help">{t(UNREPORTED_MODE_NOTE)}</p>
+            ) : null}
+            {selectedModeOption?.elevated ? (
+              <p className="agent-form-help agent-mode-risk" role="note" data-agent-mode-risk="">
+                <TriangleAlertIcon size={14} aria-hidden="true" />
+                <span>{t(ELEVATED_MODE_RISK)}</span>
+              </p>
+            ) : null}
           </>
-        ) : null}
-        {(antigravityPreset || dshPreset) && supportsNativeFullAccess ? (
-          <p className="agent-form-help">{t("原生完全访问可在空闲会话底栏切换，不作为 Agent 默认值。")}</p>
-        ) : null}
-      </div>
-      <div className="agent-form-permissions">
-        <div className="field-label">{t("权限")}</div>
-        <label className="skill-row">
-          <span className="skill-row-text">
-            <span>{t("允许写文件")}</span>
-            <span className="skill-note">{t("关闭后作为只读 Agent（如代码审查/调研）。")}</span>
-          </span>
-          <ToggleSwitch checked={permissions.canWrite} disabled={saving} onChange={(canWrite) => setPermissions((prev) => ({ ...prev, canWrite }))} />
-        </label>
-        <label className="skill-row">
-          <span className="skill-row-text">
-            <span>{t("允许执行命令")}</span>
-          </span>
-          <ToggleSwitch checked={permissions.canRunCommands} disabled={saving} onChange={(canRunCommands) => setPermissions((prev) => ({ ...prev, canRunCommands }))} />
-        </label>
-        <label className="skill-row">
-          <span className="skill-row-text">
-            <span>{t("允许访问网络")}</span>
-          </span>
-          <ToggleSwitch checked={permissions.canNetwork} disabled={saving} onChange={(canNetwork) => setPermissions((prev) => ({ ...prev, canNetwork }))} />
-        </label>
-        {restriction ? (
-          <p className="agent-form-help" data-agent-restriction="">{restriction}</p>
         ) : null}
       </div>
       {!agent ? (

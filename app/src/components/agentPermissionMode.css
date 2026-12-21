@@ -1,0 +1,34 @@
+.agent-mode-value {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.agent-mode-value > svg {
+  flex: none;
+  color: var(--text-warning);
+}
+
+.agent-form-runtime .agent-mode-risk,
+.settings-entity-block .agent-mode-risk {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  color: var(--text-warning);
+  font-size: 0.88rem;
+}
+
+.agent-form-runtime .agent-mode-risk {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+
+.settings-entity-block .agent-mode-risk {
+  margin: 10px 0 0;
+}
+
+.agent-mode-risk > svg {
+  flex: none;
+  margin-top: 2px;
+}
