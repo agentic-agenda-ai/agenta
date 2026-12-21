@@ -2986,7 +2986,7 @@ function SessionComposer(props: ConversationComposerProps) {
         value={text}
         skillNames={skillNames}
         skillLinks={skillLinks}
-        disabled={!draftReady}
+        disabled={!draftReady || blockingRpcQuestion}
         editingDisabled={Boolean(panel) || editingLocked}
         previewOpen={false}
         onPasteFile={(file) => addFiles([file])}

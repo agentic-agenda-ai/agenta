@@ -251,6 +251,9 @@ async function run() {
     const native = "form.conversation-interaction";
     const nativeInput = `${native} .conversation-interaction-custom`;
 
+    // Answering the MCP question removes this row from Needs Me. Keep it
+    // visible for the subsequent checks of the pending question count.
+    await click(".side-item", "全部 Todo");
     await click(".todo-row", "Question fixture");
     await shows(`${overview} h2 strong`, "scope");
     await shows(`${overview} li code`, "logs/trace.txt");
@@ -610,7 +613,7 @@ async function run() {
 
     await click('.transcript-question-card[data-question-id="async-mixed"]');
     await until(() => document.activeElement?.matches('form.conversation-interaction[data-question-id="async-mixed"]'));
-    assert.equal(await page(() => Boolean(document.querySelector(`${native}[data-question-id="blocking-mixed"]`)?.getClientRects().length)), true,
+    assert.equal(await page((selector) => Boolean(document.querySelector(selector)?.getClientRects().length), `${native}[data-question-id="blocking-mixed"]`), true,
       "The blocking question stays visible when focusing the async card");
     await click('.transcript-question-card[data-question-id="blocking-mixed"]');
     await until(() => document.activeElement?.matches('form.conversation-interaction[data-question-id="blocking-mixed"]'));
