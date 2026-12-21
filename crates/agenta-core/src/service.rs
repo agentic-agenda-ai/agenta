@@ -814,45 +814,29 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
             .filter(|_| was_waiting_for_approval || matches!(outcome, "unknown" | "failed"))
         {
             if let Some(mut todo) = Store::get_todo_on(&mut *tx, todo_id).await? {
-                let reason = todo.needs_me_reason.as_deref();
-                let lost_session_approval = was_waiting_for_approval
-                    && (reason == Some("等待审批")
-                        || lost_approval
-                            .as_ref()
-                            .is_some_and(|request| reason == Some(request.title.as_str())));
-                if todo.status.is_open()
-                    && todo.status != TodoStatus::Blocked
-                    && (lost_session_approval
-                        || (todo.status != TodoStatus::NeedsMe
-                            && matches!(outcome, "unknown" | "failed")))
-                {
-                    // A provider approval dies on restart. A question or review on
-                    // another session still needs its original answer and callback.
-                    let pending = crate::actions::next_pending_reason_on(&mut *tx, todo_id).await?;
-                    let reason = match (pending, outcome) {
-                        (Some(reason), _) => Some(reason),
-                        (None, "failed") => Some(SESSION_FAILED_REASON.to_string()),
-                        // A queued answer already continues the Todo. A restart
-                        // hold would prevent the scheduler from delivering it.
-                        (None, "unknown")
-                            if !crate::actions::has_queued_question_reply_on(
-                                &mut *tx, todo_id, None,
-                            )
-                            .await? =>
-                        {
-                            Some(RESTART_NEEDS_ME_REASON.to_string())
-                        }
-                        _ => None,
+                if todo.status.is_open() && todo.status != TodoStatus::Blocked {
+                    let recompute = if todo.status == TodoStatus::NeedsMe {
+                        todo.needs_me_reason.as_deref().is_some_and(|reason| {
+                            is_recovery_hold_reason(reason, lost_approval.as_ref())
+                        })
+                    } else {
+                        matches!(outcome, "unknown" | "failed")
                     };
-                    if reason.is_some() || lost_session_approval {
-                        todo.status = if reason.is_some() {
-                            TodoStatus::NeedsMe
-                        } else {
-                            TodoStatus::InProgress
-                        };
-                        todo.needs_me_reason = reason;
-                        todo.updated_at = Utc::now();
-                        Store::save_todo_on(&mut tx, &todo).await?;
+                    if recompute {
+                        let reason = recovery_todo_reason_on(&mut tx, todo_id, outcome).await?;
+                        if reason.is_some() || todo.status == TodoStatus::NeedsMe {
+                            let status = if reason.is_some() {
+                                TodoStatus::NeedsMe
+                            } else {
+                                TodoStatus::InProgress
+                            };
+                            if todo.status != status || todo.needs_me_reason != reason {
+                                todo.status = status;
+                                todo.needs_me_reason = reason;
+                                todo.updated_at = Utc::now();
+                                Store::save_todo_on(&mut tx, &todo).await?;
+                            }
+                        }
                     }
                 }
             }
@@ -861,6 +845,130 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
         recovered += 1;
     }
     Ok(recovered)
+}
+
+const WAITING_APPROVAL_REASON: &str = "等待审批";
+const WAITING_QUESTION_REASON: &str = "等待你的回答";
+const WAITING_QUESTION_PREFIX: &str = "待回答：";
+
+fn is_recovery_hold_reason(
+    reason: &str,
+    lost_approval: Option<&agenta_protocol::ApprovalRequest>,
+) -> bool {
+    reason == WAITING_APPROVAL_REASON
+        || reason == WAITING_QUESTION_REASON
+        || reason.starts_with(WAITING_QUESTION_PREFIX)
+        || reason.starts_with(crate::actions::QUESTION_REASON)
+        || reason.starts_with(crate::actions::APPROVAL_REASON)
+        || reason == SESSION_FAILED_REASON
+        || matches!(
+            reason,
+            RESTART_NEEDS_ME_REASON | LEGACY_RESTART_NEEDS_ME_REASON
+        )
+        || lost_approval.is_some_and(|approval| approval.title.as_str() == reason)
+}
+
+/// Recompute a Todo's NeedsMe hold from surviving questions, approvals,
+/// failures and restart interruptions after process-bound interactions expire.
+async fn recovery_todo_reason_on(
+    conn: &mut SqliteConnection,
+    todo_id: &str,
+    outcome: &str,
+) -> Result<Option<String>> {
+    let sessions = todo_sessions_on(&mut *conn, todo_id).await?;
+    let pending = crate::actions::next_pending_reason_on(&mut *conn, todo_id).await?;
+    if let Some(reason) = pending
+        .as_deref()
+        .filter(|reason| reason.starts_with(crate::actions::QUESTION_REASON))
+    {
+        return Ok(Some(reason.to_string()));
+    }
+    if let Some(reason) =
+        crate::session_recovery::surviving_question_reason_on(&mut *conn, &sessions).await?
+    {
+        return Ok(Some(reason));
+    }
+    if let Some(reason) = pending {
+        return Ok(Some(reason));
+    }
+    for session in &sessions {
+        if let Some(approval) = &session.pending_approval {
+            return Ok(Some(approval.title.clone()));
+        }
+        if session.status == SessionStatus::WaitingApproval {
+            return Ok(Some(WAITING_APPROVAL_REASON.to_string()));
+        }
+    }
+    if outcome == "failed"
+        || sessions
+            .iter()
+            .any(|session| session.status == SessionStatus::Failed)
+    {
+        return Ok(Some(SESSION_FAILED_REASON.to_string()));
+    }
+    let interrupted = outcome == "unknown" || restart_interrupted_on(&mut *conn, &sessions).await?;
+    if interrupted
+        && !crate::actions::has_queued_question_reply_on(&mut *conn, todo_id, None).await?
+    {
+        return Ok(Some(RESTART_NEEDS_ME_REASON.to_string()));
+    }
+    Ok(None)
+}
+
+async fn todo_sessions_on(conn: &mut SqliteConnection, todo_id: &str) -> Result<Vec<Session>> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT data FROM entities WHERE kind='session' AND json_extract(data,'$.todoId')=?
+         ORDER BY updated_at DESC, id",
+    )
+    .bind(todo_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut sessions = Vec::with_capacity(rows.len());
+    for row in rows {
+        let session: Session = serde_json::from_str(&row)?;
+        if session.status == SessionStatus::Archived
+            || session
+                .assignment
+                .as_deref()
+                .is_some_and(|work| work.is_closed())
+        {
+            continue;
+        }
+        sessions.push(session);
+    }
+    Ok(sessions)
+}
+
+async fn restart_interrupted_on(conn: &mut SqliteConnection, sessions: &[Session]) -> Result<bool> {
+    for session in sessions {
+        if !matches!(
+            session.status,
+            SessionStatus::Starting | SessionStatus::Interrupted
+        ) {
+            continue;
+        }
+        let row: Option<String> = sqlx::query_scalar(
+            "SELECT data FROM session_events WHERE session_id=? ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(&session.id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(row) = row else { continue };
+        let event: SessionEvent = serde_json::from_str(&row)?;
+        let Some(data) = event.data.as_ref() else {
+            continue;
+        };
+        if (data["interruption"] == "daemonRestart"
+            && data["previousTurnOutcome"].as_str().unwrap_or("unknown") == "unknown")
+            || matches!(
+                data["restartRecovery"]["phase"].as_str(),
+                Some("restoring" | "restored" | "continuing" | "continuationFailed" | "failed")
+            )
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Only the latest restart marker can authorize an automatic native attach.
@@ -2533,6 +2641,134 @@ mod tests {
         assert_eq!(expired, vec!["q", "a"]);
         store.pool().close().await;
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn restart_recomputes_stale_rpc_question_hold_on_todo() {
+        for (index, (title, stale_reason)) in [
+            (None, "等待你的回答"),
+            (Some("Choose layout?"), "待回答：Choose layout?"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = temp_dir(&format!("restart-rpc-question-{index}"));
+            let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+            let mut todo = Todo::new("RPC question");
+            todo.status = TodoStatus::NeedsMe;
+            todo.needs_me_reason = Some(stale_reason.to_string());
+            store.save_todo(&todo).await.unwrap();
+            let id = format!("rpc-{index}");
+            let mut session = recovery_session(&id, &todo.id, SessionStatus::Running);
+            session.turn_id = Some("turn".into());
+            store.save_session(&session).await.unwrap();
+            let mut start = SessionEvent::new(&id, 0, SessionEventKind::TurnStarted);
+            start.data = Some(json!({"turn": {"id": "turn"}}));
+            store.append_event(&mut start).await.unwrap();
+            let mut question = SessionEvent::new(&id, 0, SessionEventKind::QuestionRequested)
+                .data(json!({
+                    "requestId": "rpc-q",
+                    "blocking": true,
+                    "delivery": "rpc",
+                    "questions": [{"id": "q1", "question": "Choose layout?"}],
+                }));
+            if let Some(title) = title {
+                question.title = Some(title.to_string());
+            }
+            store.append_event(&mut question).await.unwrap();
+
+            assert_eq!(recover_active_sessions(&store).await.unwrap(), 1);
+            let events = store.list_events(&id, None).await.unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| {
+                        event.kind == SessionEventKind::QuestionResolved
+                            && event.data.as_ref().is_some_and(|data| {
+                                data["requestId"] == "rpc-q" && data["outcome"] == "expired"
+                            })
+                    })
+                    .count(),
+                1,
+                "{stale_reason}"
+            );
+            let saved = store.get_todo(&todo.id).await.unwrap().unwrap();
+            assert_eq!(saved.status, TodoStatus::NeedsMe, "{stale_reason}");
+            assert_eq!(
+                saved.needs_me_reason.as_deref(),
+                Some(RESTART_NEEDS_ME_REASON),
+                "{stale_reason}"
+            );
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn restart_rpc_expiry_keeps_durable_async_questions_and_prompt_holds() {
+        for (index, (delivery, blocking, title, expected_reason)) in [
+            ("steer_or_message", false, "Async color?", "待回答：Async color?"),
+            ("prompt", true, "Prompt layout?", "待回答：Prompt layout?"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = temp_dir(&format!("restart-rpc-durable-{index}"));
+            let store = Store::open(&dir.join("agenta.db")).await.unwrap();
+            let mut todo = Todo::new("RPC and durable question");
+            todo.status = TodoStatus::NeedsMe;
+            todo.needs_me_reason = Some("待回答：Stale RPC?".into());
+            store.save_todo(&todo).await.unwrap();
+            let id = format!("durable-{index}");
+            let mut session = recovery_session(&id, &todo.id, SessionStatus::Running);
+            session.turn_id = Some("turn".into());
+            store.save_session(&session).await.unwrap();
+            let mut start = SessionEvent::new(&id, 0, SessionEventKind::TurnStarted);
+            start.data = Some(json!({"turn": {"id": "turn"}}));
+            store.append_event(&mut start).await.unwrap();
+            let mut rpc = SessionEvent::new(&id, 0, SessionEventKind::QuestionRequested)
+                .data(json!({
+                    "requestId": "rpc-q",
+                    "blocking": true,
+                    "delivery": "rpc",
+                    "questions": [{"id": "q1", "question": "Stale RPC?"}],
+                }));
+            rpc.title = Some("Stale RPC?".into());
+            store.append_event(&mut rpc).await.unwrap();
+            let mut durable = SessionEvent::new(&id, 0, SessionEventKind::QuestionRequested)
+                .title(title)
+                .data(json!({
+                    "requestId": "durable-q",
+                    "blocking": blocking,
+                    "delivery": delivery,
+                    "questions": [{"id": "q1", "question": title}],
+                }));
+            store.append_event(&mut durable).await.unwrap();
+
+            assert_eq!(recover_active_sessions(&store).await.unwrap(), 1);
+            let events = store.list_events(&id, None).await.unwrap();
+            let resolved = |request_id: &str| {
+                events
+                    .iter()
+                    .filter(|event| {
+                        event.kind == SessionEventKind::QuestionResolved
+                            && event
+                                .data
+                                .as_ref()
+                                .is_some_and(|data| data["requestId"] == request_id)
+                    })
+                    .count()
+            };
+            assert_eq!(resolved("rpc-q"), 1, "{delivery}");
+            assert_eq!(resolved("durable-q"), 0, "{delivery}");
+            let saved = store.get_todo(&todo.id).await.unwrap().unwrap();
+            assert_eq!(saved.status, TodoStatus::NeedsMe, "{delivery}");
+            assert_eq!(
+                saved.needs_me_reason.as_deref(),
+                Some(expected_reason),
+                "{delivery}"
+            );
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
     }
 
     #[tokio::test]
