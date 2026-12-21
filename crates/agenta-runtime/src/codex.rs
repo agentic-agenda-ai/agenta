@@ -6180,6 +6180,21 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
                 "params": {"threadId": "thread"},
             })
         );
+        tokio::fs::remove_dir_all(cwd).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_compaction_accepts_empty_response_before_notifications() {
+        let (mut client, mut stdout, _child) = wire_client();
+        let (tx, mut events) = crate::lifecycle::test_channel();
+        let cwd = fixture_dir();
+        tokio::fs::create_dir(&cwd).await.unwrap();
+        let ctx = context(&cwd);
+        let request_id = client
+            .send_composer("/compact", &[], None, Default::default(), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(read_wire(&mut stdout).await["method"], "thread/compact/start");
         client.queued_message = Some((
             request_id,
             user_message_event_with_data(&ctx.session_id, "/compact", &[], Some("queue-compact"), None),
