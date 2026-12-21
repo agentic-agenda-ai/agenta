@@ -5,7 +5,6 @@ import {
   ExternalLinkIcon,
   FolderOpenIcon,
   RefreshCwIcon,
-  TerminalIcon,
 } from "lucide-react";
 import { t } from "../lib/i18n";
 import type { RuntimeInfo, RuntimeUpdateCheck, RuntimeUpdateState } from "../protocol";
@@ -65,20 +64,23 @@ export function RuntimeUpdateCard({
     manualProtected,
     needsRepair,
     canRepair,
+    canManage,
+    manageTargetVersion,
     updateAvailable,
     upToDate,
     checkError,
+    staleCheck,
     showProgress: showUpdateProgress,
   } = view;
   const installed = runtime.available;
-  const latestLabel = formatVersion(check?.latestVersion) ?? check?.latestVersion ?? undefined;
+  const latestLabel = formatVersion(view.latestVersion) ?? undefined;
   const currentLabel = formatVersion(runtime.version) ?? undefined;
+  const manageTargetLabel = formatVersion(manageTargetVersion) ?? manageTargetVersion ?? undefined;
   const phase = updateState?.phase;
   const updating = phase === "checking" || phase === "updating" || phase === "verifying";
   const busy = updating || starting;
   const disabledRuntime = runtime.enabled === false;
   const logs = updateState?.logs ?? [];
-  const command = check?.command ?? installTip?.command;
   const remote = Boolean(window.agenta?.remoteId);
   const canReveal = !remote && Boolean(window.agenta?.openPath) && Boolean(runtime.path);
   const appPath = appBundleOf(runtime.path);
@@ -141,24 +143,28 @@ export function RuntimeUpdateCard({
     <p className="settings-row-meta runtime-path-missing">{t("尚未检测到可执行文件路径")}</p>
   );
 
-  const commandLine = command ? (
-    <div className="runtime-command-line">
-      <TerminalIcon size={14} aria-hidden="true" />
-      <code>{command}</code>
-      <button
-        type="button"
-        className="ghost-button runtime-icon-button"
-        aria-label={t("复制命令")}
-        data-tooltip={t("复制命令")}
-        onClick={() => onCopy(command, "已复制命令")}
-      >
-        <CopyIcon size={14} aria-hidden="true" />
-      </button>
-    </div>
-  ) : null;
-
   let actions: ReactNode = null;
-  if (canRepair || updateAvailable || (!installed && updatable && !manualProtected)) {
+  if (canManage) {
+    actions = (
+      <>
+        <p className="settings-row-meta runtime-manage-hint">
+          {t("在 Agenta 托管目录独立安装，不改动原安装。")}
+          {manageTargetLabel ? ` ${t("目标版本 {0}", manageTargetLabel)}` : ""}
+        </p>
+        {activeSessions > 0 ? (
+          <p className="settings-row-meta runtime-update-guard">
+            {t("当前有 {0} 个会话正在运行，切换到 Agenta 托管不会中断当前会话，仅对新会话生效", activeSessions)}
+          </p>
+        ) : null}
+        <div className="runtime-update-actions">
+          <button type="button" className="primary-button" disabled={disabled || busy} onClick={onApply}>
+            <DownloadIcon size={14} aria-hidden="true" />
+            {t("切换到 Agenta 托管")}
+          </button>
+        </div>
+      </>
+    );
+  } else if (canRepair || updateAvailable || (!installed && updatable && !manualProtected)) {
     const label = canRepair ? t("修复安装")
       : updateAvailable ? t("更新到 {0}", latestLabel ?? "")
       : capability === "auto_managed" ? t("安装到 Agenta 托管目录") : t("安装");
@@ -175,7 +181,6 @@ export function RuntimeUpdateCard({
             {label}
           </button>
         </div>
-        {capability === "package_manager" ? commandLine : null}
       </>
     );
   } else if (!installed || needsRepair || manualProtected || capability === "app_external") {
@@ -184,7 +189,7 @@ export function RuntimeUpdateCard({
         ? t("此路径由手动配置，Agenta 不会自动覆盖。请修复原安装，或更换可执行文件路径。")
         : t("请手动更新，Agenta 不会覆盖此路径")
       : !installed && installTip ? t(installTip.message)
-      : capability === "app_external" ? t("该运行时由外部应用管理，请在对应应用中更新后重新检测。")
+      : capability === "app_external" ? t("该运行时来自外部安装，当前不会自动更新。")
       : t("请先手动安装此运行时，或在下方指定可执行文件路径。");
     actions = (
       <>
@@ -202,12 +207,11 @@ export function RuntimeUpdateCard({
             </button>
           ) : null}
         </div>
-        {!manualProtected && !installed && installTip?.command && !check?.command ? commandLine : null}
       </>
     );
   } else if (upToDate) {
     actions = <p className="settings-row-meta runtime-up-to-date">{t("已是最新版本")}</p>;
-  } else if (check && !check.latestVersion && updatable && !manualProtected) {
+  } else if (check && !staleCheck && !latestLabel && updatable && !manualProtected) {
     actions = <p className="settings-row-meta runtime-up-to-date">{t("未获取到最新版本")}</p>;
   }
 
@@ -241,7 +245,7 @@ export function RuntimeUpdateCard({
       </div>
 
       <div className="runtime-check-meta">
-        {check?.checkedAt ? (
+        {check?.checkedAt && !staleCheck ? (
           <span className="settings-row-meta">{t("上次检查 {0}", new Date(check.checkedAt).toLocaleString())}</span>
         ) : null}
         {updateAvailable ? <span className="runtime-update-available">{t("有可用更新")}</span> : null}

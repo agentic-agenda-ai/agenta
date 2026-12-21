@@ -258,6 +258,8 @@ run(async ({ win, page, click, fill, find, calls, waitFor }) => {
   assert.equal(await read(() => document.querySelector(".runtime-update-card").innerText.includes("有可用更新")), false);
   assert.equal(await read(() => document.querySelectorAll(".runtime-update-badge").length), 0);
   assert.equal(await read(() => document.querySelector(".runtime-update-card").innerText.includes("请先手动安装此运行时")), false);
+  assert.equal(await read(() => document.querySelector(".runtime-command-line")), null);
+  assert.equal(await read(() => document.querySelector(".runtime-update-card").innerText.includes("npm install -g")), false);
 
   // Multi-account: the install card follows the global base runtime even when
   // the selected account has a stale healthy probe cached.
@@ -428,5 +430,214 @@ run(async ({ win, page, click, fill, find, calls, waitFor }) => {
   assert.equal(await read(() => document.querySelector(".runtime-update-card").innerText.includes("更新到")), false);
   assert.equal(await read(() => document.querySelector(".runtime-update-card").innerText.includes("有可用更新")), false);
   assert.equal(await read(() => document.querySelectorAll(".runtime-update-badge").length), 0);
-  console.log("PASS targeted detection, update lifecycle, broken install repair, stale prompt reset, manual protection and disabled picker");
+
+  // Old daemon app_external responses stay compatible without pointing users
+  // to update the external app.
+  await read(() => {
+    const f = window.onboardingFixture;
+    f.setRuntime("codex", {
+      available: true,
+      adapterReady: true,
+      loggedIn: true,
+      authStatus: null,
+      version: "codex-cli 0.178.0",
+      detail: "应用内置 Codex 已就绪",
+      diagnosticError: null,
+      path: "/Applications/Codex.app/Contents/MacOS/codex",
+      installSource: "app_bundle",
+      updateCapability: "app_external",
+    });
+    f.emit({ type: "runtimes", runtimes: f.snapshot.runtimes });
+  });
+  await see(".runtime-update-card", "该运行时来自外部安装，当前不会自动更新。");
+  assert.equal(await read(() => document.querySelector(".runtime-update-card").innerText.includes("请在对应应用中更新")), false);
+  assert.equal(await read(() => document.querySelector(".runtime-update-card").innerText.includes("来源应用")), false);
+  assert.equal(await read(() => document.querySelector(".runtime-update-card").innerText.includes("更新到")), false);
+
+  // A new-backend external npm install is adopted through an independent
+  // managed copy: same or newer version stays actionable, the original path
+  // is untouched and running sessions are confirmed before manage starts.
+  await read(() => {
+    const f = window.onboardingFixture;
+    const now = new Date().toISOString();
+    f.confirmAnswer = false;
+    f.confirmCount = 0;
+    f.confirmMessage = "";
+    f.updateParams = null;
+    f.emit({
+      type: "runtimeUpdateUpdated",
+      state: { runtime: "codex", phase: "idle", action: null, targetVersion: null, logs: [], error: null, updatedAt: now },
+    });
+    f.setRuntime("codex", {
+      enabled: true,
+      available: true,
+      adapterReady: true,
+      loggedIn: true,
+      authStatus: null,
+      path: "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+      version: "codex-cli 0.178.0",
+      detail: "Codex 已就绪",
+      diagnosticError: null,
+      installSource: "npm_global",
+      updateCapability: "auto_managed",
+      models: [],
+      checkedAt: now,
+    });
+    f.handle = (method, params, reply) => {
+      const kind = params.runtime ?? "codex";
+      const info = f.snapshot.runtimes.find((entry) => entry.kind === kind);
+      if (method === "runtime.checkUpdate") {
+        const current = info.version;
+        const latest = kind === "codex" ? "0.179.0" : "1.0.0";
+        const normalized = current.replace(/^codex-cli\s+/, "").replace(/^v/, "");
+        reply([{
+          runtime: kind,
+          currentVersion: current,
+          latestVersion: latest,
+          updateAvailable: normalized !== latest,
+          checkedAt: new Date().toISOString(),
+          installSource: info.installSource,
+          updateCapability: info.updateCapability,
+          hint: null,
+          command: null,
+        }]);
+      } else if (method === "runtime.update") {
+        f.updateParams = params;
+        reply({
+          runtime: params.runtime,
+          phase: "checking",
+          action: params.action,
+          targetVersion: params.targetVersion ?? null,
+          logs: [],
+          error: null,
+          updatedAt: new Date().toISOString(),
+        });
+      } else return false;
+      return true;
+    };
+    f.emit({ type: "runtimes", runtimes: f.snapshot.runtimes });
+  });
+  await see(".runtime-source-tag", "npm 全局");
+  await see(".runtime-manage-hint", "独立安装");
+  await see(".runtime-manage-hint", "不改动原安装");
+  await see(".runtime-manage-hint", "目标版本 v0.179.0");
+  await see(".runtime-update-actions button:enabled", "切换到 Agenta 托管");
+  await see(".runtime-update-guard", "1 个会话正在运行");
+  await see(".runtime-update-guard", "切换到 Agenta 托管");
+  assert.equal(await read(() => document.querySelector(".runtime-update-card").innerText.includes("npm install -g")), false);
+  assert.equal(await read(() => document.querySelector(".runtime-update-card").innerText.includes("外部应用")), false);
+  assert.equal(await read(() => document.querySelector(".runtime-update-card").innerText.includes("来源应用")), false);
+  const manageLayout = await read(() => {
+    const card = document.querySelector(".runtime-update-card");
+    const hint = card.querySelector(".runtime-manage-hint");
+    const button = [...card.querySelectorAll(".runtime-update-actions button")]
+      .find((node) => node.textContent.trim() === "切换到 Agenta 托管");
+    const cardRect = card.getBoundingClientRect();
+    const hintRect = hint.getBoundingClientRect();
+    const buttonRect = button.getBoundingClientRect();
+    return {
+      cardFits: card.scrollWidth <= card.clientWidth + 1,
+      hintVisible: hintRect.width > 0 && hintRect.height > 0 &&
+        hintRect.left >= cardRect.left && hintRect.right <= cardRect.right + 1,
+      buttonVisible: buttonRect.width > 0 && buttonRect.height > 0 &&
+        buttonRect.left >= cardRect.left && buttonRect.right <= cardRect.right + 1,
+    };
+  });
+  assert.deepEqual(manageLayout, { cardFits: true, hintVisible: true, buttonVisible: true });
+
+  const beforeManage = (await calls(win, "runtime.update")).length;
+  await press(".runtime-update-actions button", "切换到 Agenta 托管");
+  assert.equal(await read(() => window.onboardingFixture.confirmCount), 1);
+  const manageConfirm = await read(() => window.onboardingFixture.confirmMessage);
+  assert.ok(manageConfirm.includes("1 个会话正在运行"));
+  assert.ok(manageConfirm.includes("切换到 Agenta 托管"));
+  assert.equal((await calls(win, "runtime.update")).length, beforeManage);
+  await read(() => { window.onboardingFixture.confirmAnswer = true; });
+  await press(".runtime-update-actions button", "切换到 Agenta 托管");
+  await waitFor(async () => (await calls(win, "runtime.update")).length === beforeManage + 1, "managed switch");
+  assert.equal(await read(() => window.onboardingFixture.confirmCount), 2);
+  const [manageCall] = (await calls(win, "runtime.update")).slice(-1);
+  assert.deepEqual(manageCall, { runtime: "codex", action: "manage", targetVersion: "0.179.0" });
+
+  await read(() => {
+    const f = window.onboardingFixture;
+    const now = new Date().toISOString();
+    f.setRuntime("codex", {
+      enabled: true,
+      available: true,
+      adapterReady: true,
+      loggedIn: true,
+      authStatus: null,
+      path: "/fixture/agenta/tools/codex/versions/0.179.0/node_modules/.bin/codex",
+      version: "codex-cli 0.179.0",
+      detail: "Codex 已就绪",
+      diagnosticError: null,
+      installSource: "managed",
+      updateCapability: "auto_managed",
+      models: [],
+      checkedAt: now,
+    });
+    f.emit({ type: "runtimes", runtimes: f.snapshot.runtimes });
+    f.emit({
+      type: "runtimeUpdateUpdated",
+      state: {
+        runtime: "codex",
+        phase: "succeeded",
+        action: "manage",
+        targetVersion: "0.179.0",
+        logs: ["managed install verified"],
+        error: null,
+        updatedAt: now,
+      },
+    });
+  });
+  await see(".runtime-source-tag", "Agenta 托管");
+  await waitFor(async () => read(() => {
+    const card = document.querySelector(".runtime-update-card");
+    return Boolean(card) && !card.innerText.includes("切换到 Agenta 托管") &&
+      card.innerText.includes("已是最新版本");
+  }), "managed source after switch");
+  await see(".runtime-metric:first-child", "v0.179.0");
+  assert.equal(await read(() => document.querySelector(".runtime-manage-hint")), null);
+
+  // Same-version t3-managed install is still switchable, and no session
+  // confirmation is required when this runtime has no running sessions.
+  await read(() => {
+    const f = window.onboardingFixture;
+    const now = new Date().toISOString();
+    f.confirmCount = 0;
+    f.updateParams = null;
+    f.setRuntime("dsh", {
+      enabled: true,
+      available: true,
+      adapterReady: true,
+      loggedIn: true,
+      authStatus: null,
+      path: "/fixture/.t3/tools/dsh/node_modules/.bin/dsh",
+      version: "1.0.0",
+      detail: "DSH 已就绪",
+      diagnosticError: null,
+      installSource: "t3_managed",
+      updateCapability: "auto_managed",
+      models: [],
+      checkedAt: now,
+    });
+    f.emit({ type: "runtimes", runtimes: f.snapshot.runtimes });
+  });
+  await press(".settings-entity-row", "DSH");
+  await see(".settings-entity-heading h2", "DSH");
+  await see(".runtime-source-tag", "T3 托管");
+  await press(".runtime-update-check", "检查更新");
+  await waitFor(async () => (await calls(win, "runtime.checkUpdate"))
+    .some(({ runtime }) => runtime === "dsh"), "dsh check");
+  await see(".runtime-manage-hint", "目标版本 v1.0.0");
+  await see(".runtime-update-actions button:enabled", "切换到 Agenta 托管");
+  assert.equal(await read(() => document.querySelector(".runtime-update-card").innerText.includes("已是最新版本")), false);
+  const beforeDshManage = (await calls(win, "runtime.update")).length;
+  await press(".runtime-update-actions button", "切换到 Agenta 托管");
+  await waitFor(async () => (await calls(win, "runtime.update")).length === beforeDshManage + 1, "same-version manage");
+  assert.equal(await read(() => window.onboardingFixture.confirmCount), 0);
+  const [dshManage] = (await calls(win, "runtime.update")).slice(-1);
+  assert.deepEqual(dshManage, { runtime: "dsh", action: "manage", targetVersion: "1.0.0" });
+  console.log("PASS targeted detection, update lifecycle, broken install repair, stale prompt reset, manual protection, managed switch and disabled picker");
 }).catch((error) => { console.error(error); require("electron").app.exit(1); });

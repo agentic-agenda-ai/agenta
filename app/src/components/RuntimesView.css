@@ -211,8 +211,10 @@
 }
 
 .runtime-update-guard,
-.runtime-up-to-date {
+.runtime-up-to-date,
+.runtime-manage-hint {
   margin: 0;
+  overflow-wrap: anywhere;
 }
 
 .runtime-update-error {

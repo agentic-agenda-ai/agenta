@@ -21,8 +21,8 @@ export const INSTALL_SOURCE_LABELS: Record<RuntimeInstallSource, string> = {
 
 export const UPDATE_CAPABILITY_LABELS: Record<RuntimeUpdateCapability, string> = {
   auto_managed: "Agenta 托管更新",
-  package_manager: "包管理器更新",
-  app_external: "外部应用更新",
+  package_manager: "包管理器",
+  app_external: "外部安装",
   manual: "手动更新",
 };
 

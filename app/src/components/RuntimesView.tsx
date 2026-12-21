@@ -19,7 +19,8 @@ import { RuntimeUpdateCard } from "./RuntimeUpdateCard";
 import { RuntimeModelsSection } from "./RuntimeModelsSection";
 import { RuntimeAdvancedSection } from "./RuntimeAdvancedSection";
 import {
-  runtimeUpdateAction,
+  mergeRuntimeUpdateChecks,
+  runtimeUpdateCheckStale,
   runtimeUpdateNeedsSessionConfirm,
   runtimeUpdateView,
 } from "./runtimeUpdateModel";
@@ -178,13 +179,7 @@ export function RuntimesView() {
       );
       if (Array.isArray(results)) {
         found = results.find((item) => item && item.runtime === kind);
-        setChecks((current) => {
-          const next = { ...current };
-          for (const item of results) {
-            if (item && typeof item === "object" && item.runtime) next[item.runtime] = item;
-          }
-          return next;
-        });
+        setChecks((current) => mergeRuntimeUpdateChecks(current, results));
       }
       if (options?.announce) {
         const updatable = found?.updateCapability === "auto_managed"
@@ -196,7 +191,7 @@ export function RuntimesView() {
         } else if (found && updatable && found.latestVersion &&
             formatVersion(found.currentVersion) === formatVersion(found.latestVersion)) {
           toast(t("已是最新版本"), "success");
-        } else if (found?.hint) {
+        } else if (found?.updateCapability === "manual" && found.hint) {
           toast(t(redactSensitiveText(found.hint)), "info");
         }
       }
@@ -213,16 +208,33 @@ export function RuntimesView() {
     let cancelled = false;
     void rpc<RuntimeUpdateCheck[]>("runtime.checkUpdate", {}, { quiet: true }).then((items) => {
       if (cancelled || !Array.isArray(items)) return;
-      setChecks((current) => {
-        const next = { ...current };
-        for (const item of items) {
-          if (item && typeof item === "object" && item.runtime) next[item.runtime] = item;
-        }
-        return next;
-      });
+      setChecks((current) => mergeRuntimeUpdateChecks(current, items));
     }).catch(() => {});
     return () => { cancelled = true; };
   }, [connection, rpc]);
+
+  // Source/capability changes (detection, a managed switch or daemon upgrade)
+  // invalidate cached checks; drop them and refresh quietly in the background.
+  useEffect(() => {
+    if (connection !== "online") return;
+    const stale = runtimes
+      .filter((runtime) => runtimeUpdateCheckStale(runtime, checks[runtime.kind]))
+      .map((runtime) => runtime.kind);
+    if (stale.length === 0) return;
+    setChecks((current) => {
+      const next = { ...current };
+      for (const kind of stale) delete next[kind];
+      return next;
+    });
+    for (const kind of stale) {
+      void rpc<RuntimeUpdateCheck[]>("runtime.checkUpdate", { runtime: kind }, { quiet: true })
+        .then((items) => {
+          if (!Array.isArray(items)) return;
+          setChecks((current) => mergeRuntimeUpdateChecks(current, items));
+        })
+        .catch(() => {});
+    }
+  }, [checks, connection, rpc, runtimes]);
 
   useEffect(() => {
     const updates = (runtimeUpdates ?? {}) as Partial<Record<RuntimeKind, RuntimeUpdateState>>;
@@ -241,21 +253,31 @@ export function RuntimesView() {
       activeUpdateKindsRef.current.delete(kind);
       requestedUpdateKindsRef.current.delete(kind);
       if (state.phase === "succeeded") {
-        toast(t("「{0}」更新完成", runtimeLabel[kind]), "success");
-        setChecks((current) => {
-          const existing = current[kind];
-          if (!existing) return current;
-          return {
-            ...current,
-            [kind]: {
-              ...existing,
-              currentVersion: state.targetVersion ?? existing.latestVersion ?? existing.currentVersion ?? null,
-              updateAvailable: false,
-              checkedAt: new Date().toISOString(),
-              error: null,
-            },
-          };
-        });
+        const action = state.action;
+        toast(t(action === "manage" ? "「{0}」已切换到 Agenta 托管" : "「{0}」更新完成", runtimeLabel[kind]), "success");
+        if (action === "manage") {
+          setChecks((current) => {
+            if (!(kind in current)) return current;
+            const next = { ...current };
+            delete next[kind];
+            return next;
+          });
+        } else {
+          setChecks((current) => {
+            const existing = current[kind];
+            if (!existing) return current;
+            return {
+              ...current,
+              [kind]: {
+                ...existing,
+                currentVersion: state.targetVersion ?? existing.latestVersion ?? existing.currentVersion ?? null,
+                updateAvailable: false,
+                checkedAt: new Date().toISOString(),
+                error: null,
+              },
+            };
+          });
+        }
         const extraAccountId = kind === selected?.kind ? account?.id ?? null : null;
         if (extraAccountId) void detectOne(kind, extraAccountId, { quiet: true });
         void checkUpdate(kind, { force: true, announce: false });
@@ -322,21 +344,26 @@ export function RuntimesView() {
     const info = runtimes.find((entry) => entry.kind === kind);
     if (!info) return;
     const check = checks[kind];
-    const { updatable, manualProtected } = runtimeUpdateView(info, check);
-    if (!updatable || manualProtected) return;
-    const action = runtimeUpdateAction(info);
-    if (runtimeUpdateNeedsSessionConfirm(info) && activeSessions > 0) {
+    const view = runtimeUpdateView(info, check);
+    const action = view.requestAction;
+    if (!action || view.manualProtected) return;
+    if (view.canManage) {
+      if (activeSessions > 0) {
+        const message = t("当前有 {0} 个会话正在运行，切换到 Agenta 托管不会中断当前会话，仅对新会话生效", activeSessions);
+        if (!window.confirm(message)) return;
+      }
+    } else if (runtimeUpdateNeedsSessionConfirm(info) && activeSessions > 0) {
       const message = t("当前有 {0} 个会话正在运行，更新不会中断当前会话，仅对新会话生效", activeSessions);
       if (!window.confirm(message)) return;
     }
-    const latest = check?.latestVersion ?? null;
+    const targetVersion = view.requestTargetVersion;
     requestedUpdateKindsRef.current.add(kind);
     setStartingUpdate(kind);
     try {
       await rpc<RuntimeUpdateState>("runtime.update", {
         runtime: kind,
         action,
-        ...(latest ? { targetVersion: latest } : {}),
+        ...(targetVersion ? { targetVersion } : {}),
       });
     } catch {
       requestedUpdateKindsRef.current.delete(kind);

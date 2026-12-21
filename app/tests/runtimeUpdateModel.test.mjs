@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  mergeRuntimeUpdateChecks,
   normalizeRuntimeVersion,
   runtimeBroken,
   runtimeDetectedAfter,
   runtimeUpdateAction,
+  runtimeUpdateCheckStale,
   runtimeUpdateNeedsSessionConfirm,
   runtimeUpdateView,
   runtimeVersionsMatch,
@@ -362,4 +364,331 @@ test("successful progress is kept and version normalization matches CLI prefixes
   assert.equal(normalizeRuntimeVersion("codex-cli v1.2.3"), "1.2.3");
   assert.equal(runtimeVersionsMatch("codex-cli 1.2.3", "v1.2.3"), true);
   assert.equal(runtimeVersionsMatch(null, "1.2.3"), false);
+});
+
+const realKinds = ["codex", "claude", "dsh", "antigravity"];
+const adoptableSources = ["npm_global", "homebrew", "t3_managed", "app_bundle"];
+
+test("all four runtimes offer an explicit managed switch for adoptable external installs even at the same version", () => {
+  for (const kind of realKinds) {
+    for (const installSource of adoptableSources) {
+      const external = runtime({ kind, installSource, updateCapability: "auto_managed" });
+      const same = runtimeUpdateView(external, check({
+        runtime: kind,
+        currentVersion: "1.2.3",
+        latestVersion: "1.2.3",
+        updateAvailable: false,
+        installSource,
+        updateCapability: "auto_managed",
+      }));
+      assert.equal(same.manageable, true, `${kind}/${installSource}`);
+      assert.equal(same.canManage, true, `${kind}/${installSource}`);
+      assert.equal(same.manualProtected, false, `${kind}/${installSource}`);
+      assert.equal(same.manageTargetVersion, "1.2.3", `${kind}/${installSource}`);
+      assert.equal(same.requestAction, "manage", `${kind}/${installSource}`);
+      assert.equal(same.requestTargetVersion, "1.2.3", `${kind}/${installSource}`);
+      assert.equal(same.upToDate, true, `${kind}/${installSource}`);
+      assert.equal(same.updateAvailable, false, `${kind}/${installSource}`);
+      assert.equal(same.canRepair, false, `${kind}/${installSource}`);
+
+      const newer = runtimeUpdateView(external, check({
+        runtime: kind,
+        currentVersion: "1.2.3",
+        latestVersion: "1.3.0",
+        updateAvailable: true,
+        installSource,
+        updateCapability: "auto_managed",
+      }));
+      assert.equal(newer.requestAction, "manage", `${kind}/${installSource}`);
+      assert.equal(newer.manageTargetVersion, "1.3.0", `${kind}/${installSource}`);
+      assert.equal(newer.requestTargetVersion, "1.3.0", `${kind}/${installSource}`);
+      assert.equal(newer.updateAvailable, true, `${kind}/${installSource}`);
+      assert.equal(newer.upToDate, false, `${kind}/${installSource}`);
+    }
+  }
+});
+
+test("a broken external install switches to managed instead of repairing the original", () => {
+  const broken = runtime({
+    kind: "codex",
+    available: false,
+    adapterReady: false,
+    version: null,
+    installSource: "homebrew",
+    updateCapability: "auto_managed",
+  });
+  const view = runtimeUpdateView(broken, check({
+    runtime: "codex",
+    currentVersion: null,
+    latestVersion: "1.3.0",
+    updateAvailable: false,
+    installSource: "homebrew",
+    updateCapability: "auto_managed",
+  }));
+  assert.equal(view.manageable, true);
+  assert.equal(view.canManage, true);
+  assert.equal(view.needsRepair, true);
+  assert.equal(view.canRepair, true);
+  assert.equal(view.repairAction, "manage");
+  assert.equal(view.requestAction, "manage");
+  assert.equal(view.manageTargetVersion, "1.3.0");
+  assert.equal(view.requestTargetVersion, "1.3.0");
+});
+
+test("managed and fresh installs keep install and update actions", () => {
+  for (const kind of realKinds) {
+    const fresh = runtime({
+      kind,
+      available: false,
+      adapterReady: false,
+      loggedIn: false,
+      path: null,
+      version: null,
+      installSource: "managed",
+      updateCapability: "auto_managed",
+    });
+    const freshView = runtimeUpdateView(fresh, check({
+      runtime: kind,
+      currentVersion: null,
+      latestVersion: "1.2.3",
+      updateAvailable: false,
+      installSource: "managed",
+      updateCapability: "auto_managed",
+    }));
+    assert.equal(freshView.manageable, false, kind);
+    assert.equal(freshView.canManage, false, kind);
+    assert.equal(freshView.canRepair, false, kind);
+    assert.equal(freshView.needsRepair, false, kind);
+    assert.equal(freshView.requestAction, "install", kind);
+    assert.equal(freshView.requestTargetVersion, "1.2.3", kind);
+
+    const managed = runtime({ kind, installSource: "managed", updateCapability: "auto_managed" });
+    const currentView = runtimeUpdateView(managed, check({
+      runtime: kind,
+      currentVersion: "1.2.3",
+      latestVersion: "1.2.3",
+      updateAvailable: false,
+      installSource: "managed",
+      updateCapability: "auto_managed",
+    }));
+    assert.equal(currentView.manageable, false, kind);
+    assert.equal(currentView.canManage, false, kind);
+    assert.equal(currentView.requestAction, null, kind);
+    assert.equal(currentView.upToDate, true, kind);
+
+    const updateView = runtimeUpdateView(managed, check({
+      runtime: kind,
+      currentVersion: "1.2.3",
+      latestVersion: "1.3.0",
+      updateAvailable: true,
+      installSource: "managed",
+      updateCapability: "auto_managed",
+    }));
+    assert.equal(updateView.manageable, false, kind);
+    assert.equal(updateView.requestAction, "update", kind);
+    assert.equal(updateView.requestTargetVersion, "1.3.0", kind);
+    assert.equal(updateView.updateAvailable, true, kind);
+  }
+
+  const brokenManaged = runtime({
+    available: false,
+    adapterReady: false,
+    version: null,
+    installSource: "managed",
+    updateCapability: "auto_managed",
+  });
+  const brokenView = runtimeUpdateView(brokenManaged, check({
+    currentVersion: null,
+    latestVersion: "1.2.3",
+    updateAvailable: false,
+    installSource: "managed",
+    updateCapability: "auto_managed",
+  }));
+  assert.equal(brokenView.canManage, false);
+  assert.equal(brokenView.canRepair, true);
+  assert.equal(brokenView.repairAction, "install");
+  assert.equal(brokenView.requestAction, "install");
+});
+
+test("old package-manager and app-external responses remain compatible without becoming manageable", () => {
+  const packageManager = runtime({
+    version: "1.1.0",
+    installSource: "npm_global",
+    updateCapability: "package_manager",
+  });
+  const packageView = runtimeUpdateView(packageManager, check({
+    currentVersion: "1.1.0",
+    latestVersion: "1.2.3",
+    updateAvailable: true,
+    installSource: "npm_global",
+    updateCapability: "package_manager",
+  }));
+  assert.equal(packageView.manageable, false);
+  assert.equal(packageView.canManage, false);
+  assert.equal(packageView.updatable, true);
+  assert.equal(packageView.requestAction, "update");
+  assert.equal(packageView.requestTargetVersion, "1.2.3");
+
+  const appExternal = runtime({
+    kind: "dsh",
+    version: "1.0.0",
+    installSource: "t3_managed",
+    updateCapability: "app_external",
+  });
+  const externalView = runtimeUpdateView(appExternal);
+  assert.equal(externalView.manageable, false);
+  assert.equal(externalView.canManage, false);
+  assert.equal(externalView.updatable, false);
+  assert.equal(externalView.manualProtected, false);
+  assert.equal(externalView.requestAction, null);
+});
+
+test("custom and manual paths stay protected even with a managed capability or stale check", () => {
+  for (const overrides of [
+    { installSource: "custom", updateCapability: "manual" },
+    { installSource: "path", updateCapability: "manual" },
+    { installSource: "custom", updateCapability: "auto_managed" },
+  ]) {
+    const protectedRuntime = runtime(overrides);
+    const view = runtimeUpdateView(protectedRuntime, check({
+      currentVersion: "1.2.3",
+      latestVersion: "1.3.0",
+      updateAvailable: true,
+      installSource: "npm_global",
+      updateCapability: "auto_managed",
+    }));
+    assert.equal(view.manualProtected, true, JSON.stringify(overrides));
+    assert.equal(view.canManage, false, JSON.stringify(overrides));
+    assert.equal(view.canRepair, false, JSON.stringify(overrides));
+    assert.equal(view.updateAvailable, false, JSON.stringify(overrides));
+    assert.equal(view.requestAction, null, JSON.stringify(overrides));
+  }
+});
+
+test("stale check results from a previous source, capability or version are ignored", () => {
+  const managed = runtime({
+    version: "1.2.3",
+    installSource: "managed",
+    updateCapability: "auto_managed",
+    checkedAt: "2026-12-21T00:03:00Z",
+  });
+  const oldExternal = check({
+    currentVersion: "1.2.3",
+    latestVersion: "1.3.0",
+    updateAvailable: true,
+    installSource: "npm_global",
+    updateCapability: "auto_managed",
+    error: "old failure",
+    checkedAt: "2026-12-21T00:01:00Z",
+  });
+  assert.equal(runtimeUpdateCheckStale(managed, oldExternal), true);
+  const staleView = runtimeUpdateView(managed, oldExternal);
+  assert.equal(staleView.staleCheck, true);
+  assert.equal(staleView.latestVersion, null);
+  assert.equal(staleView.updateAvailable, false);
+  assert.equal(staleView.checkError, null);
+  assert.equal(staleView.manageable, false);
+  assert.equal(staleView.requestAction, null);
+
+  assert.equal(
+    runtimeUpdateCheckStale(
+      runtime({ installSource: "npm_global", updateCapability: "auto_managed" }),
+      check({ installSource: "npm_global", updateCapability: "package_manager" }),
+    ),
+    true,
+  );
+
+  const external = runtime({
+    version: "1.6.0",
+    installSource: "npm_global",
+    updateCapability: "auto_managed",
+    checkedAt: "2026-12-21T00:03:00Z",
+  });
+  const oldVersionCheck = check({
+    currentVersion: "1.5.0",
+    latestVersion: "2.0.0",
+    updateAvailable: true,
+    installSource: "npm_global",
+    updateCapability: "auto_managed",
+    checkedAt: "2026-12-21T00:01:00Z",
+  });
+  assert.equal(runtimeUpdateCheckStale(external, oldVersionCheck), true);
+  const versionView = runtimeUpdateView(external, oldVersionCheck);
+  assert.equal(versionView.staleCheck, true);
+  assert.equal(versionView.latestVersion, null);
+  assert.equal(versionView.updateAvailable, false);
+  assert.equal(versionView.requestAction, "manage");
+  assert.equal(versionView.manageTargetVersion, "1.6.0");
+});
+
+test("manage target falls back to the detected version and can be omitted when unknown", () => {
+  const external = runtime({
+    version: "codex-cli v1.2.3",
+    installSource: "homebrew",
+    updateCapability: "auto_managed",
+  });
+  const view = runtimeUpdateView(external);
+  assert.equal(view.requestAction, "manage");
+  assert.equal(view.manageTargetVersion, "1.2.3");
+  assert.equal(view.requestTargetVersion, "1.2.3");
+
+  const unknown = runtimeUpdateView(runtime({
+    version: null,
+    installSource: "homebrew",
+    updateCapability: "auto_managed",
+  }));
+  assert.equal(unknown.requestAction, "manage");
+  assert.equal(unknown.manageTargetVersion, null);
+  assert.equal(unknown.requestTargetVersion, null);
+
+  const devBuild = runtimeUpdateView(runtime({
+    version: "dev-build",
+    installSource: "homebrew",
+    updateCapability: "auto_managed",
+  }));
+  assert.equal(devBuild.requestAction, "manage");
+  assert.equal(devBuild.manageTargetVersion, null);
+  assert.equal(devBuild.requestTargetVersion, null);
+});
+
+test("background check results never replace a newer snapshot for the same runtime", () => {
+  const newer = check({
+    runtime: "codex",
+    latestVersion: "2.0.0",
+    updateCapability: "auto_managed",
+    installSource: "npm_global",
+    checkedAt: "2026-12-21T00:02:00Z",
+  });
+  const older = check({
+    runtime: "codex",
+    latestVersion: "1.0.0",
+    updateCapability: "package_manager",
+    installSource: "npm_global",
+    checkedAt: "2026-12-21T00:01:00Z",
+  });
+  const current = { codex: newer };
+  assert.equal(mergeRuntimeUpdateChecks(current, [older]), current);
+  assert.equal(mergeRuntimeUpdateChecks(current, [older]).codex.latestVersion, "2.0.0");
+  assert.equal(mergeRuntimeUpdateChecks(current, null), current);
+
+  const refreshed = mergeRuntimeUpdateChecks(current, [{
+    ...newer,
+    latestVersion: "2.1.0",
+    checkedAt: "2026-12-21T00:03:00Z",
+  }]);
+  assert.equal(refreshed.codex.latestVersion, "2.1.0");
+  assert.equal(refreshed.codex.checkedAt, "2026-12-21T00:03:00Z");
+
+  const sameTime = mergeRuntimeUpdateChecks(current, [{ ...newer, latestVersion: "2.2.0" }]);
+  assert.equal(sameTime.codex.latestVersion, "2.2.0");
+
+  const withAnother = mergeRuntimeUpdateChecks(current, [older, check({
+    runtime: "dsh",
+    latestVersion: "3.0.0",
+    updateCapability: "auto_managed",
+    installSource: "t3_managed",
+    checkedAt: "2026-12-21T00:01:00Z",
+  })]);
+  assert.equal(withAnother.codex.latestVersion, "2.0.0");
+  assert.equal(withAnother.dsh.latestVersion, "3.0.0");
 });
