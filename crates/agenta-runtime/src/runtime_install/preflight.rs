@@ -111,13 +111,7 @@ pub(super) async fn run(
     timeout: Duration,
 ) -> Result<()> {
     let probe = ProbeDir::create(kind)?;
-    let result = preflight_inner(kind, binary, env, &probe.root, timeout).await;
-    if let Err(error) = std::fs::remove_dir_all(&probe.root) {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            tracing::debug!(path = %probe.root.display(), %error, "remove preflight directory");
-        }
-    }
-    result
+    preflight_inner(kind, binary, env, &probe.root, timeout).await
 }
 
 async fn preflight_inner(
@@ -469,6 +463,7 @@ impl Drop for ProbeDir {
 struct ChildGuard {
     child: Option<Child>,
     pid: Option<u32>,
+    group_killed: bool,
 }
 
 impl ChildGuard {
@@ -477,22 +472,43 @@ impl ChildGuard {
         Self {
             child: Some(child),
             pid,
+            group_killed: false,
+        }
+    }
+
+    fn kill_group(&mut self) {
+        #[cfg(unix)]
+        if !self.group_killed {
+            if let Some(pid) = self.pid {
+                sys::kill_group(pid);
+            }
+            self.group_killed = true;
+        }
+        #[cfg(not(unix))]
+        {
+            self.group_killed = true;
         }
     }
 
     async fn shutdown(&mut self, grace: Duration) {
+        // Wait briefly for the direct launcher to exit after stdin is closed,
+        // but keep `child` in `self`: cancellation here must still reach Drop
+        // with both the child handle and process group intact.
+        if !grace.is_zero() {
+            if let Some(child) = self.child.as_mut() {
+                let _ = tokio::time::timeout(grace, child.wait()).await;
+            }
+        }
+        // The launcher may have exited during grace while background children
+        // remain in its process group. Always signal the group before reaping.
+        self.kill_group();
+        self.reap_child().await;
+    }
+
+    async fn reap_child(&mut self) {
         let Some(mut child) = self.child.take() else {
             return;
         };
-        if !grace.is_zero() {
-            if tokio::time::timeout(grace, child.wait()).await.is_ok() {
-                return;
-            }
-        }
-        #[cfg(unix)]
-        if let Some(pid) = self.pid {
-            sys::kill_group(pid);
-        }
         let _ = child.start_kill();
         if tokio::time::timeout(SHUTDOWN_WAIT, child.wait()).await.is_err() {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -506,13 +522,13 @@ impl ChildGuard {
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
+        // Even if the direct launcher was already reaped or moved into a
+        // cancelled shutdown future, background children can still hold the
+        // process group; always signal it before dropping the child handle.
+        self.kill_group();
         let Some(mut child) = self.child.take() else {
             return;
         };
-        #[cfg(unix)]
-        if let Some(pid) = self.pid {
-            sys::kill_group(pid);
-        }
         let _ = child.start_kill();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
@@ -913,6 +929,135 @@ wait
             .unwrap();
         wait_process_gone(pid).await;
         wait_process_gone(child_pid).await;
+    }
+
+    #[tokio::test]
+    async fn preflight_does_not_forward_proxy_environment() -> Result<()> {
+        let temp = TempDir::new("no-proxy");
+        let bin = temp.path().join("codex");
+        let env_file = temp.path().join("env.txt");
+        let body = r#"#!/bin/sh
+/usr/bin/env > "__ENV__"
+read -r init
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+read -r initialized
+"#;
+        write_exe(&bin, &script(body, &[("__ENV__", env_file.as_path())]));
+        let mut env = BTreeMap::new();
+        let proxy_keys = [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+        ];
+        for key in proxy_keys {
+            env.insert(
+                key.into(),
+                "http://user:proxy-secret@proxy.invalid:8080".into(),
+            );
+        }
+        run(RuntimeKind::Codex, &bin, &env, PREFLIGHT_TIMEOUT).await?;
+        let capture = fs::read_to_string(&env_file)?;
+        assert!(!capture.contains("proxy-secret"), "{capture}");
+        for key in proxy_keys {
+            assert!(
+                env_value(&capture, key).is_none(),
+                "{key} leaked into preflight: {capture}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn preflight_kills_background_children_when_launcher_exits_during_grace() -> Result<()> {
+        let temp = TempDir::new("background");
+        let bin = temp.path().join("codex");
+        let child_pid_file = temp.path().join("child.pid");
+        let body = r#"#!/bin/sh
+sleep 30 &
+echo $! > "__CHILD_PID__"
+read -r init
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+read -r initialized
+exit 0
+"#;
+        write_exe(
+            &bin,
+            &script(body, &[("__CHILD_PID__", child_pid_file.as_path())]),
+        );
+        let env = BTreeMap::new();
+        run(RuntimeKind::Codex, &bin, &env, PREFLIGHT_TIMEOUT).await?;
+        let child_pid = fs::read_to_string(&child_pid_file)?
+            .trim()
+            .parse::<u32>()?;
+        wait_process_gone(child_pid).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_shutdown_still_kills_background_children() -> Result<()> {
+        let temp = TempDir::new("cancel");
+        let launcher = temp.path().join("launcher.sh");
+        let launcher_pid_file = temp.path().join("launcher.pid");
+        let child_pid_file = temp.path().join("child.pid");
+        let body = r#"#!/bin/sh
+echo $$ > "__LAUNCHER_PID__"
+sleep 30 &
+echo $! > "__CHILD_PID__"
+sleep 30
+"#;
+        write_exe(
+            &launcher,
+            &script(
+                body,
+                &[
+                    ("__LAUNCHER_PID__", launcher_pid_file.as_path()),
+                    ("__CHILD_PID__", child_pid_file.as_path()),
+                ],
+            ),
+        );
+        let mut command = Command::new(&launcher);
+        command
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let child = command.spawn()?;
+        let mut guard = ChildGuard::new(child);
+        let child_pid = wait_pid_file(&child_pid_file).await;
+        let launcher_pid = fs::read_to_string(&launcher_pid_file)?
+            .trim()
+            .parse::<u32>()?;
+
+        // Cancellation during shutdown's grace wait must not lose the group.
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(50),
+            guard.shutdown(Duration::from_secs(10)),
+        )
+        .await;
+        assert!(cancelled.is_err(), "shutdown should still be waiting");
+        drop(guard);
+
+        wait_process_gone(launcher_pid).await;
+        wait_process_gone(child_pid).await;
+        Ok(())
+    }
+
+    async fn wait_pid_file(path: &Path) -> u32 {
+        for _ in 0..100 {
+            if let Ok(text) = fs::read_to_string(path) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    return pid;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("pid file {} was not written", path.display());
     }
 
     async fn wait_process_gone(pid: u32) {
