@@ -72,18 +72,20 @@ pub(crate) async fn deliver(state: &AppState, event: SourceEvent) -> Result<()> 
 }
 
 async fn deliver_inner(state: &AppState, event: SourceEvent, scope: Option<&Value>) -> Result<()> {
-    match ingest(
+    // Both ingestion and topic delivery may reach session admission. Keep
+    // those nested futures off the source worker's stack.
+    match Box::pin(ingest(
         &state.store,
         &state.home,
         event,
         Some(&state.runtime_manager),
         scope,
-    )
+    ))
     .await?
     {
         IngestOutcome::Todo(todo) => state.broadcast(ServerEvent::TodoUpserted { todo }),
         IngestOutcome::Inbox(item) => state.broadcast(ServerEvent::InboxUpserted { item }),
-        IngestOutcome::Topic(effect) => effect.apply(state).await,
+        IngestOutcome::Topic(effect) => Box::pin(effect.apply(state)).await,
         IngestOutcome::Duplicate | IngestOutcome::Ignored => {}
     }
     Ok(())

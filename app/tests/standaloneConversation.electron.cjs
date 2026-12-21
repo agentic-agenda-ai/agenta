@@ -172,6 +172,7 @@ function installFixture() {
       const target = snapshot.sessions.find((entry) => entry.id === params.sessionId);
       switch (method) {
         case "app.bootstrap": return reply(snapshot);
+        case "memory.status": return reply({ synced: true, omittedIds: [] });
         case "space.list":
         case "spaceWorker.list":
         case "delivery.due":
