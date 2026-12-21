@@ -113,7 +113,7 @@ export function nativeModeDescription(
 export function nativeReconnectBlockedReason(
   session: Pick<Session, "id" | "status" | "nativeSessionId" | "pendingApproval"> | undefined,
   hasPendingQuestion: boolean,
-  _modeSelectorReady?: boolean,
+  leavingLaunchMode = false,
 ): string | undefined {
   if (!session) return undefined;
   if (session.pendingApproval || hasPendingQuestion || session.status === "waiting_approval") {
@@ -123,6 +123,6 @@ export function nativeReconnectBlockedReason(
   // their next wake-up, so a missing live selector must not block switching.
   if (session.status === "starting" || session.status === "running") return t("等待当前回合完成后可重连切换");
   if (session.id.endsWith("-space-worker")) return t("共享会话不能重连原会话");
-  if (!session.nativeSessionId?.trim()) return t("原会话缺少可恢复的运行时标识");
+  if (!leavingLaunchMode && !session.nativeSessionId?.trim()) return t("原会话缺少可恢复的运行时标识");
   if (!["waiting_input", "interrupted", "failed"].includes(session.status)) return t("会话状态不支持重连原会话");
 }

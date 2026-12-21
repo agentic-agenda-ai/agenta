@@ -115,8 +115,11 @@ export function useAcpConversation(
     for (let index = events.length - 1; index >= 0; index -= 1) {
       const event = events[index];
       if (event.sessionId !== session.id) continue;
-      const data = event.data as { composer?: { permissionMode?: string } } | undefined;
-      if (data?.composer?.permissionMode) return data.composer.permissionMode;
+      const data = event.data as { composer?: { permissionMode?: string | null } } | undefined;
+      // A model handoff explicitly resets the previous runtime's mode to null.
+      if (data?.composer && Object.hasOwn(data.composer, "permissionMode")) {
+        return data.composer.permissionMode ?? undefined;
+      }
     }
   }, [events, session?.id, supported]);
   const hasReportedOptions = Boolean(session && reportedOptions?.length);
@@ -125,7 +128,7 @@ export function useAcpConversation(
   const sessionRealMode = Boolean(session?.acpOptions?.some((selection) =>
     selection.configId !== DSH_LAUNCH_PERMISSION && looksLikeOtherMode(selection)));
   const sessionLaunchFullAccess = antigravityPreset && hasAuthorizedLaunchMode(session?.acpOptions);
-  const reconnectBlockedReason = nativeReconnectBlockedReason(session, hasPendingQuestion);
+  const reconnectBlockedReason = nativeReconnectBlockedReason(session, hasPendingQuestion, sessionLaunchFullAccess);
   const dshLaunchPreset = dshPreset
     ? session?.acpOptions?.find((choice) => choice.configId === DSH_LAUNCH_PERMISSION)?.value
     : undefined;

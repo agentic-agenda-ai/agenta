@@ -38,8 +38,7 @@ export function agentPermissionModeOptions(
   current: string | undefined,
   isElevated: (value: string) => boolean = () => false,
 ): AgentPermissionModeOption[] {
-  if (!choices?.length) return [];
-  const options: AgentPermissionModeOption[] = choices.map((choice) => ({
+  const options: AgentPermissionModeOption[] = (choices ?? []).map((choice) => ({
     value: choice.value,
     choice,
     historical: false,

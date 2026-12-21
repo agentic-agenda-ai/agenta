@@ -62,8 +62,12 @@ test("select options keep reported modes in order and append saved history", () 
   );
   assert.equal(elevatedHistory.at(-1).elevated, true);
 
-  assert.deepEqual(agentPermissionModeOptions(undefined, "default"), []);
-  assert.deepEqual(agentPermissionModeOptions([], "default"), []);
+  for (const catalog of [undefined, []]) {
+    assert.deepEqual(agentPermissionModeOptions(catalog, undefined), []);
+    assert.deepEqual(agentPermissionModeOptions(catalog, "native-full-access", () => true), [
+      { value: "native-full-access", historical: true, elevated: true, disabled: false },
+    ]);
+  }
 });
 
 test("history display resolves matching choices and flags unreported modes", () => {

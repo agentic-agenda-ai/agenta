@@ -3844,6 +3844,18 @@ async function run() {
     assert.equal(await permissionUsable("完全访问"), false,
       "without a native session ID, native-full-access is unavailable");
 
+    await setExistingAgSession({ status: "failed", nativeSessionId: null,
+      acpOptions: [{ configId: "mode", value: "native-full-access" }] });
+    await reportExistingAgMode("native-full-access", [...existingAgModes, nativeFullAccessChoice]);
+    await shows('.composer-footer-permission[data-mode="native-full-access"]:enabled', "完全访问");
+    assert.equal(await permissionUsable("需审批"), true,
+      "a failed launch can drop native-full-access even before it obtained an id");
+    await page(() => {
+      window.fixture.update({ acpOptions: null });
+      window.fixture.event("status", { composer: { options: [], permissionMode: null } });
+    });
+    await until(() => !document.querySelector('.composer-footer-permission[data-mode="native-full-access"]'));
+
     const providerFullAccessModes = [
       ...existingAgModes,
       { value: "full-access", name: "Full access" },
