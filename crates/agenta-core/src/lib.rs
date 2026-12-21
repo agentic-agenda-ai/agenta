@@ -14,6 +14,8 @@ pub mod reminders;
 pub mod routines;
 pub mod service;
 pub mod session_decider;
+pub mod session_history;
+pub mod native_questions;
 mod session_recovery;
 pub mod answers;
 pub mod store;

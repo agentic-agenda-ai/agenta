@@ -848,16 +848,13 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
 }
 
 const WAITING_APPROVAL_REASON: &str = "等待审批";
-const WAITING_QUESTION_REASON: &str = "等待你的回答";
-const WAITING_QUESTION_PREFIX: &str = "待回答：";
 
 fn is_recovery_hold_reason(
     reason: &str,
     lost_approval: Option<&agenta_protocol::ApprovalRequest>,
 ) -> bool {
     reason == WAITING_APPROVAL_REASON
-        || reason == WAITING_QUESTION_REASON
-        || reason.starts_with(WAITING_QUESTION_PREFIX)
+        || crate::native_questions::is_waiting_question_reason(Some(reason))
         || reason.starts_with(crate::actions::QUESTION_REASON)
         || reason.starts_with(crate::actions::APPROVAL_REASON)
         || reason == SESSION_FAILED_REASON

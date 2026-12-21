@@ -1,3 +1,4 @@
+use agenta_core::native_questions::{is_waiting_question_reason, question_reason};
 use crate::rpc::network_recovery;
 use crate::state::AppState;
 use agenta_core::service::{LEGACY_RESTART_NEEDS_ME_REASON, RESTART_NEEDS_ME_REASON};
@@ -9,30 +10,7 @@ use chrono::Utc;
 use tokio::sync::mpsc;
 
 const WAITING_APPROVAL_REASON: &str = "等待审批";
-const WAITING_QUESTION_REASON: &str = "等待你的回答";
-const WAITING_QUESTION_PREFIX: &str = "待回答：";
 pub(crate) const FAILED_REASON: &str = agenta_core::service::SESSION_FAILED_REASON;
-
-fn is_waiting_question_reason(reason: Option<&str>) -> bool {
-    reason.is_some_and(|value| {
-        value == WAITING_QUESTION_REASON || value.starts_with(WAITING_QUESTION_PREFIX)
-    })
-}
-
-fn question_reason(event: &SessionEvent) -> String {
-    let title = event
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    match title {
-        Some(title) => {
-            let truncated: String = title.chars().take(60).collect();
-            format!("{WAITING_QUESTION_PREFIX}{truncated}")
-        }
-        None => WAITING_QUESTION_REASON.to_string(),
-    }
-}
 
 fn apply_permission_fallback_notice(session: &mut Session, event: &SessionEvent) {
     if event.kind != SessionEventKind::Notice {
