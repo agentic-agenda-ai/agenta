@@ -817,7 +817,7 @@ pub async fn recover_active_sessions(store: &Store) -> Result<usize> {
                 if todo.status.is_open() && todo.status != TodoStatus::Blocked {
                     let recompute = if todo.status == TodoStatus::NeedsMe {
                         todo.needs_me_reason.as_deref().is_some_and(|reason| {
-                            is_recovery_hold_reason(reason, lost_approval.as_ref())
+                            is_recovery_hold_reason(reason, lost_approval.as_deref())
                         })
                     } else {
                         matches!(outcome, "unknown" | "failed")
