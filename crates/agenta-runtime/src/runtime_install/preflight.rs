@@ -114,13 +114,24 @@ pub(super) async fn run(
     preflight_inner(kind, binary, env, &probe.root, timeout).await
 }
 
-async fn preflight_inner(
+/// Probe the staged npm entry before deciding whether platform repair is
+/// needed. It is candidate code too, so it must not inherit the npm environment.
+pub async fn staged_version(
+    kind: RuntimeKind,
+    binary: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<String> {
+    let probe = ProbeDir::create(kind)?;
+    let (command, _) = isolated_command(kind, binary, env, &probe.root)?;
+    crate::detect::probe_version(command).await
+}
+
+fn isolated_command(
     kind: RuntimeKind,
     binary: &Path,
     env: &BTreeMap<String, String>,
     root: &Path,
-    timeout: Duration,
-) -> Result<()> {
+) -> Result<(Command, PreflightConfig)> {
     let spec = install_spec(kind).with_context(|| {
         format!("{} 不支持托管安装激活前校验", kind.display_name())
     })?;
@@ -133,9 +144,21 @@ async fn preflight_inner(
     let config = setup(root)?;
 
     let mut command = Command::new(binary);
+    command.current_dir(root.join("cwd"));
+    apply_isolated_env(&mut command, env, root, &config.env)?;
+    Ok((command, config))
+}
+
+async fn preflight_inner(
+    kind: RuntimeKind,
+    binary: &Path,
+    env: &BTreeMap<String, String>,
+    root: &Path,
+    timeout: Duration,
+) -> Result<()> {
+    let (mut command, config) = isolated_command(kind, binary, env, root)?;
     command
         .args(&config.args)
-        .current_dir(root.join("cwd"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -145,8 +168,6 @@ async fn preflight_inner(
     {
         command.process_group(0);
     }
-    apply_isolated_env(&mut command, env, root, &config.env)?;
-
     let protocol = config.protocol;
     let child = match command.spawn() {
         Ok(child) => child,
@@ -932,12 +953,13 @@ wait
     }
 
     #[tokio::test]
-    async fn preflight_does_not_forward_proxy_environment() -> Result<()> {
+    async fn version_and_preflight_do_not_forward_proxy_environment() -> Result<()> {
         let temp = TempDir::new("no-proxy");
         let bin = temp.path().join("codex");
         let env_file = temp.path().join("env.txt");
         let body = r#"#!/bin/sh
 /usr/bin/env > "__ENV__"
+if [ "$1" = "--version" ]; then echo codex-cli 0.179.0; exit 0; fi
 read -r init
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
 read -r initialized
@@ -960,6 +982,10 @@ read -r initialized
                 "http://user:proxy-secret@proxy.invalid:8080".into(),
             );
         }
+        staged_version(RuntimeKind::Codex, &bin, &env).await?;
+        let version_env = fs::read_to_string(&env_file)?;
+        assert!(!version_env.contains("proxy-secret"));
+        assert!(env_value(&version_env, "HOME").unwrap().contains("agenta-preflight-"));
         run(RuntimeKind::Codex, &bin, &env, PREFLIGHT_TIMEOUT).await?;
         let capture = fs::read_to_string(&env_file)?;
         assert!(!capture.contains("proxy-secret"), "{capture}");

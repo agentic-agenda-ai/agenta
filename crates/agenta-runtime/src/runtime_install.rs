@@ -10,7 +10,7 @@
 mod npm;
 mod preflight;
 pub use npm::platform_repair;
-pub use preflight::PREFLIGHT_TIMEOUT;
+pub use preflight::{staged_version, PREFLIGHT_TIMEOUT};
 
 use agenta_protocol::{
     RuntimeInstallSource, RuntimeKind, RuntimeSettings, RuntimeUpdateCapability,

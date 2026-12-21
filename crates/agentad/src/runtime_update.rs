@@ -408,8 +408,7 @@ async fn execute(
         )
         .await?;
         if let Some(entry) = install::platform_check(kind, staging, &version)? {
-            let path = entry.to_str().context("无效的安装路径")?;
-            match detect::probe_version(target.command(path)).await {
+            match install::staged_version(kind, &entry, &target.env).await {
                 Ok(actual) => ensure!(
                     matches_version(&actual, &version),
                     "候选版本不匹配：预期 {version}，实际 {actual}"

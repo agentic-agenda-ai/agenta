@@ -39,6 +39,47 @@ def variants(schema, discriminator):
             yield name, props
 
 
+def referenced_contracts(document, root):
+    """Track referenced fields and enum alternatives, not just $ref names."""
+    contracts = {}
+
+    def contract(node):
+        if not isinstance(node, dict):
+            return signature(node)
+        if "$ref" in node:
+            key = signature(node)
+            if key not in contracts:
+                contracts[key] = {}  # Break recursive references.
+                contracts[key] = contract(document["definitions"][key])
+            return key
+        for union in ("anyOf", "oneOf", "allOf"):
+            if union in node:
+                # Key alternatives by wire discriminator, not schema order.
+                branches = {}
+                for part in node[union]:
+                    tag = part.get("properties", {}).get("type", part)
+                    label = tag.get("enum", [tag.get("const", signature(part))])[0]
+                    branches.setdefault(str(label), []).append(contract(part))
+                return {union: {k: v[0] if len(v) == 1 else sorted(v, key=str)
+                                for k, v in branches.items()}}
+        if "enum" in node:
+            return {"enum": {str(value): signature(node) for value in node["enum"]}}
+        if "const" in node:
+            return {"const": node["const"]}
+        if "properties" in node:
+            required = node.get("required", [])
+            return {"type": signature(node), "fields": {
+                k: {"required": k in required, "type": contract(v)}
+                for k, v in node["properties"].items()}}
+        if "items" in node:
+            return {"array": signature(node), "element": contract(node["items"])}
+        return signature(node)
+
+    for part in root:
+        contract(part)
+    return contracts
+
+
 def extract(root):
     def read(name):
         return json.loads((root / (name + ".json")).read_text())
@@ -50,36 +91,16 @@ def extract(root):
     initialize = read("v1/InitializeParams")
     items = completed["definitions"]["ThreadItem"]
     caps = initialize["definitions"]["InitializeCapabilities"]
-    # A stable $ref name doesn't imply a stable contract. Walk definitions
-    # reachable from the assistant payload once, including cyclic references.
-    dependencies = {}
-
-    def visit(node):
-        if isinstance(node, list):
-            for child in node:
-                visit(child)
-        elif isinstance(node, dict):
-            ref = node.get("$ref")
-            if ref and ref not in dependencies:
-                definition = completed["definitions"][ref.rsplit("/", 1)[-1]]
-                dependencies[ref] = {
-                    "type": signature(definition),
-                    "fields": fields(definition.get("properties", {})),
-                    "required": {name: True for name in definition.get("required", [])},
-                    "enum": {str(value): True for value in definition.get("enum", [])},
-                }
-                visit(definition)
-            for child in node.values():
-                visit(child)
-
-    visit(dict(variants(items, "type"))["agentMessage"])
+    requests = read("ServerRequest")
+    params = {method: props["params"] for method, props in variants(requests, "method")}
+    assistant = dict(variants(items, "type"))["agentMessage"]
     return {
-        "requests": {method: signature(props["params"]) for method, props
-                     in variants(read("ServerRequest"), "method")},
+        "requests": fields(params),
+        "requestRefs": referenced_contracts(requests, params.values()),
         "items": {name: fields(props) for name, props in variants(items, "type")},
         "capabilities": fields(caps["properties"]),
         "initialize": fields(initialize["properties"]),
-        "agentMessageRefs": dependencies,
+        "agentMessageRefs": referenced_contracts(completed, assistant.values()),
         "notifications": {method: True for method, _ in variants(read("ServerNotification"), "method")},
     }
 
@@ -112,6 +133,7 @@ def main():
                 subprocess.run(["codex", "app-server", "generate-json-schema", "--out", tmp],
                                check=True, timeout=30)
             manifest = json.loads(BASELINE.read_text())
+            manifest["surface"].update(json.loads(Path(__file__).with_name("codex-reference-contracts.json").read_text()))
             level = compare(manifest["surface"], extract(args.schema_dir or Path(tmp)))
             if level == 0:
                 print(f"Clean - matches {manifest['baseline']}")

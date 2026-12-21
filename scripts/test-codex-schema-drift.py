@@ -39,11 +39,23 @@ class SchemaDrift(unittest.TestCase):
             title = doc["definitions"]["AsyncUserInputQuestion"]["properties"]["title"]
             title["type"] = "integer"
             path.write_text(json.dumps(doc))
-            check(2, "AsyncUserInputQuestion.fields.title changed")
+            check(2, "AsyncUserInputQuestion.fields.title.type changed")
             title["type"] = "string"
+            phases = doc["definitions"]["MessagePhase"]["oneOf"]
+            phase = next(p for p in phases if "final_answer" in p["enum"])
+            phase["enum"] = ["renamed"]
+            path.write_text(json.dumps(doc))
+            check(2, "Breaking - removed agentMessageRefs.MessagePhase.oneOf.final_answer")
+            phase["enum"] = ["final_answer"]
             path.write_text(json.dumps(doc))
             requests = Path(folder, "ServerRequest.json")
             doc = json.loads(requests.read_text())
+            questions = doc["definitions"]["ToolRequestUserInputParams"]["properties"]
+            original = questions["questions"]
+            questions["questions"] = {"type": "string"}
+            requests.write_text(json.dumps(doc))
+            check(2, "ToolRequestUserInputParams.fields.questions.type changed")
+            questions["questions"] = original
             doc["oneOf"].pop()
             requests.write_text(json.dumps(doc))
             check(2, "Breaking - removed requests.")
