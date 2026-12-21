@@ -439,7 +439,7 @@ async fn execute(
     let path = entry.to_str().context("无效的安装路径")?;
     let mut env = app.runtime_env_for(kind).await;
     env.insert(runtime_env::BINARY_OVERRIDE.into(), path.into());
-    let mut info = detect::detect_one(&app.home, kind, &env, &target.cfg, None).await;
+    let info = detect::detect_one(&app.home, kind, &env, &target.cfg, None).await;
     ensure!(
         info.path.as_deref() == Some(path) && info.install_source == Some(Source::Managed),
         "检测到的入口与候选版本不符"
@@ -449,10 +449,6 @@ async fn execute(
         "新版本验证失败：{}",
         info.diagnostic_error.as_ref().unwrap_or(&info.detail)
     );
-    // Some ACP adapters require authentication before reporting their version.
-    if info.version.is_none() && install::adapter_manifest_version(kind) {
-        info.version = Some(version.clone());
-    }
     let actual = info.version.as_deref().context("未检测到候选版本号")?;
     ensure!(
         matches_version(actual, &version),

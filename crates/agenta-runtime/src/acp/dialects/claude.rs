@@ -217,6 +217,9 @@ impl AcpDialect for ClaudeDialect {
                 "Claude Code ACP 探测失败，请检查适配器路径、Node.js 和版本兼容性。"
             }
         };
+        if info.version.is_none() {
+            info.version = crate::runtime_install::claude_adapter_version(home, &path);
+        }
         let env = runtime_env::resolve_runtime_env(self.runtime(), configured);
         info.detail = crate::detect::append_proxy_detail(detail.into(), &env);
         info

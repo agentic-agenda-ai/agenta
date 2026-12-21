@@ -237,8 +237,36 @@ pub fn package(kind: RuntimeKind) -> Option<&'static str> {
     layout(kind)?.package
 }
 
-pub fn adapter_manifest_version(kind: RuntimeKind) -> bool {
-    kind == RuntimeKind::Claude
+fn package_version(root: &Path, pkg: &str) -> Result<String> {
+    let manifest = root
+        .join("node_modules")
+        .join(pkg)
+        .join("package.json")
+        .canonicalize()?;
+    anyhow::ensure!(manifest.starts_with(root), "npm 清单越界");
+    let data: serde_json::Value = serde_json::from_slice(&std::fs::read(manifest)?)?;
+    let version = data["version"].as_str().context("npm 清单缺少版本")?;
+    anyhow::ensure!(
+        data["name"] == pkg && valid_version(version),
+        "npm 包名或版本无效：{pkg}"
+    );
+    Ok(version.to_string())
+}
+
+// An unauthenticated ACP session may not return agentInfo. Only trust a
+// manifest alongside the exact managed adapter we probed, never a PATH binary.
+pub(crate) fn claude_adapter_version(home: &Path, binary: &Path) -> Option<String> {
+    let layout = layout(RuntimeKind::Claude)?;
+    let base = real_dir_canonical(&home.join(layout.root))?;
+    let root = real_dir_canonical(binary.ancestors().nth(3)?)?;
+    if !base.starts_with(home.canonicalize().ok()?)
+        || !root.starts_with(&base)
+        || root.join(layout.entry).canonicalize().ok()? != binary.canonicalize().ok()?
+        || !binary.canonicalize().ok()?.starts_with(&root)
+    {
+        return None;
+    }
+    package_version(&root, CLAUDE_PACKAGE).ok()
 }
 
 pub fn native_download(kind: RuntimeKind) -> bool {
@@ -561,15 +589,8 @@ fn validate_install(dir: &Path, kind: RuntimeKind, version: &str) -> Result<()> 
         check(dir.join("node_modules/.bin/dsh"))?;
     }
     if let Some(pkg) = layout.package {
-        let manifest = dir
-            .join("node_modules")
-            .join(pkg)
-            .join("package.json")
-            .canonicalize()?;
-        anyhow::ensure!(manifest.starts_with(&root), "npm 清单越界");
-        let data: serde_json::Value = serde_json::from_slice(&std::fs::read(manifest)?)?;
         anyhow::ensure!(
-            data["name"] == pkg && data["version"] == version,
+            package_version(&root, pkg)? == version,
             "npm 包名或版本不匹配：{pkg}@{version}"
         );
     }

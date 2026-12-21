@@ -203,7 +203,7 @@ echo '{{"name":"@agentclientprotocol/claude-agent-acp","version":"1.2.3"}}' > "$
 /bin/cat > "$root/.bin/claude-agent-acp" <<'ADAPTER'
 #!/bin/sh
 read -r line
-echo '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{}},"agentInfo":{{"version":"1.2.3"}}}}}}'
+echo '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}}'
 read -r line
 {response}
 ADAPTER
@@ -229,6 +229,8 @@ ADAPTER
         app.runtimes.read().await[0].version.as_deref(),
         Some("1.2.3")
     );
+    let redetected = call(&app, "runtime.detectOne", json!({"runtime":"claude"})).await;
+    assert_eq!(redetected["version"], "1.2.3");
     cleanup(app).await;
 }
 

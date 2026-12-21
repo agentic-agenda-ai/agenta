@@ -138,7 +138,7 @@ export function mergeRuntimeUpdateChecks(
   current: Partial<Record<RuntimeKind, RuntimeUpdateCheck>>,
   incoming: readonly RuntimeUpdateCheck[] | null | undefined,
 ): Partial<Record<RuntimeKind, RuntimeUpdateCheck>> {
-  if (!Array.isArray(incoming)) return current;
+  if (!incoming) return current;
   let next: Partial<Record<RuntimeKind, RuntimeUpdateCheck>> | null = null;
   for (const item of incoming) {
     if (!item || typeof item !== "object" || !item.runtime) continue;
