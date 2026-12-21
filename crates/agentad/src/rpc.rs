@@ -3772,53 +3772,31 @@ pub(crate) async fn ensure_runtime_started(
     state: &AppState,
     session: &Session,
 ) -> Result<(), RpcError> {
-    ensure_runtime_started_with_resume(state, session, false).await
+    Box::pin(ensure_runtime_started_with_resume(state, session, false)).await
 }
 
-pub(crate) async fn session_has_user_turn(
-    state: &AppState,
-    session_id: &str,
-) -> Result<bool, RpcError> {
-    state
-        .store
-        .latest_user_turn_at(session_id)
-        .await
-        .map(|at| at.is_some())
-        .map_err(internal)
+async fn session_has_user_turn(state: &AppState, id: &str) -> Result<bool, RpcError> {
+    // Even an automatic turn can carry native context. Only discard an
+    // unresumable empty thread when there has never been a turn.
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM session_events WHERE session_id=? AND
+         json_extract(data,'$.kind') IN ('user_message','turn_started','assistant_message'))",
+    )
+    .bind(id)
+    .fetch_one(state.store.pool())
+    .await
+    .map_err(internal)
 }
 
-async fn session_mcp_profile(
-    state: &AppState,
-    session: &Session,
-) -> Result<Option<McpToolProfile>, RpcError> {
+fn session_mcp_profile(state: &AppState, session: &Session) -> Option<McpToolProfile> {
     if crate::space_worker::is_shared_session(&session.id) || state.mcp_bin.is_none() {
-        return Ok(None);
+        return None;
     }
-    let has_todo = match session.todo_id.as_deref() {
-        Some(todo_id) => state
-            .store
-            .get_todo(todo_id)
-            .await
-            .map_err(internal)?
-            .is_some(),
-        None => false,
-    };
-    Ok(Some(McpToolProfile::for_session(
+    Some(McpToolProfile::for_session(
         session.assignment.is_some(),
-        has_todo,
+        session.todo_id.is_some(),
         session.runtime.capabilities(),
-    )))
-}
-
-pub(crate) async fn retire_stale_mcp_runtime(
-    state: &AppState,
-    session: &Session,
-) -> Result<McpProfileRefresh, RpcError> {
-    let expected = session_mcp_profile(state, session).await?;
-    Ok(state
-        .runtime_manager
-        .refresh_mcp_profile(&session.id, expected, session.native_session_id.clone())
-        .await)
+    ))
 }
 
 const MCP_PROFILE_KEPT_NOTICE: &str =
@@ -3830,15 +3808,16 @@ enum SendRuntime {
 }
 
 async fn notify_mcp_profile_kept(state: &AppState, session: &Session) -> Result<(), RpcError> {
-    let events = state
-        .store
-        .list_events(&session.id, None)
-        .await
-        .map_err(internal)?;
-    if events.iter().any(|event| {
-        event.kind == SessionEventKind::Notice
-            && event.text.as_deref() == Some(MCP_PROFILE_KEPT_NOTICE)
-    }) {
+    let already_notified: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM session_events WHERE session_id=? AND
+         json_extract(data,'$.kind')='notice' AND json_extract(data,'$.text')=?)",
+    )
+    .bind(&session.id)
+    .bind(MCP_PROFILE_KEPT_NOTICE)
+    .fetch_one(state.store.pool())
+    .await
+    .map_err(internal)?;
+    if already_notified {
         return Ok(());
     }
     let mut notice = SessionEvent::new(&session.id, 0, SessionEventKind::Notice);
@@ -3852,30 +3831,32 @@ async fn prepare_runtime_for_send(
     state: &AppState,
     session: &Session,
 ) -> Result<SendRuntime, RpcError> {
-    let refresh = retire_stale_mcp_runtime(state, session).await?;
+    let expected = session_mcp_profile(state, session);
+    let refresh = state
+        .runtime_manager
+        .refresh_mcp_profile(&session.id, expected, session.native_session_id.clone())
+        .await;
     let plan = match refresh {
         McpProfileRefresh::Current => SendRuntime::Reuse,
         McpProfileRefresh::NotRunning => SendRuntime::Start {
             skip_empty_resume: false,
         },
         McpProfileRefresh::Busy => {
-            return Err(conflict(
-                "会话正在运行，当前回合结束后会使用最新工具配置",
-            ));
+            return Err(conflict("会话正在运行，当前回合结束后会使用最新工具配置"));
         }
         McpProfileRefresh::Retired => SendRuntime::Start {
             skip_empty_resume: !session_has_user_turn(state, &session.id).await?,
         },
         McpProfileRefresh::IdleUnhibernated => {
             if session_has_user_turn(state, &session.id).await? {
-                notify_mcp_profile_kept(state, session).await?;
+                Box::pin(notify_mcp_profile_kept(state, session)).await?;
                 SendRuntime::Reuse
             } else if state.runtime_manager.retire_idle_runtime(&session.id).await {
                 SendRuntime::Start {
                     skip_empty_resume: true,
                 }
             } else {
-                notify_mcp_profile_kept(state, session).await?;
+                Box::pin(notify_mcp_profile_kept(state, session)).await?;
                 SendRuntime::Reuse
             }
         }
@@ -3888,7 +3869,7 @@ async fn prepare_runtime_for_send(
 
 async fn reusable_runtime(state: &AppState, session: &Session) -> Result<bool, RpcError> {
     Ok(matches!(
-        prepare_runtime_for_send(state, session).await?,
+        Box::pin(prepare_runtime_for_send(state, session)).await?,
         SendRuntime::Reuse
     ))
 }
@@ -3898,7 +3879,7 @@ pub(crate) async fn ensure_runtime_started_with_resume(
     session: &Session,
     require_original: bool,
 ) -> Result<(), RpcError> {
-    let skip_empty_resume = match prepare_runtime_for_send(state, session).await? {
+    let skip_empty_resume = match Box::pin(prepare_runtime_for_send(state, session)).await? {
         SendRuntime::Reuse => return Ok(()),
         SendRuntime::Start { skip_empty_resume } => skip_empty_resume,
     };
