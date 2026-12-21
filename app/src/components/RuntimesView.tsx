@@ -18,6 +18,11 @@ import { RuntimeAccess, useRuntimeAuth, authBusy } from "./RuntimeAccess";
 import { RuntimeUpdateCard } from "./RuntimeUpdateCard";
 import { RuntimeModelsSection } from "./RuntimeModelsSection";
 import { RuntimeAdvancedSection } from "./RuntimeAdvancedSection";
+import {
+  runtimeUpdateAction,
+  runtimeUpdateNeedsSessionConfirm,
+  runtimeUpdateView,
+} from "./runtimeUpdateModel";
 import { SettingsEntityPanel, SettingsPage, SettingsStatus } from "./SettingsPage";
 import { ToggleSwitch } from "./ChoiceControls";
 import { copyTextWithFeedback } from "../lib/clipboard";
@@ -141,14 +146,23 @@ export function RuntimesView() {
         options?.quiet ? { quiet: true } : undefined,
       );
       if (result && typeof result === "object" && "kind" in result) info = result;
-      if (!options?.quiet && info) {
-        toast(t("检测完成：{0} 个可用", runtimeReady(info) ? 1 : 0), "success");
-      }
     } catch {
       // The RPC client displays failures unless the probe was quiet.
-    } finally {
-      setDetectingKind((current) => current === kind ? null : current);
     }
+    if (targetAccountId) {
+      // The install/update card follows the global runtime, not an account's
+      // cached probe. Refresh it after every account detection, sequentially so
+      // the account bootstrap reply cannot overwrite a newer global snapshot.
+      try {
+        await rpc<RuntimeInfo>("runtime.detectOne", { runtime: kind }, { quiet: true });
+      } catch {
+        // Keep the account detection result when only the global probe fails.
+      }
+    }
+    if (!options?.quiet && info) {
+      toast(t("检测完成：{0} 个可用", runtimeReady(info) ? 1 : 0), "success");
+    }
+    setDetectingKind((current) => current === kind ? null : current);
     return info;
   }
 
@@ -303,13 +317,19 @@ export function RuntimesView() {
     if (info && runtimeEnabled(info)) void detectOne(kind, null, { quiet: true });
   }
 
-  async function runUpdate(kind: RuntimeKind, action: "install" | "update") {
+  async function runUpdate(kind: RuntimeKind) {
     if (offline) return;
-    if (action === "update" && activeSessions > 0) {
+    const info = runtimes.find((entry) => entry.kind === kind);
+    if (!info) return;
+    const check = checks[kind];
+    const { updatable, manualProtected } = runtimeUpdateView(info, check);
+    if (!updatable || manualProtected) return;
+    const action = runtimeUpdateAction(info);
+    if (runtimeUpdateNeedsSessionConfirm(info) && activeSessions > 0) {
       const message = t("当前有 {0} 个会话正在运行，更新不会中断当前会话，仅对新会话生效", activeSessions);
       if (!window.confirm(message)) return;
     }
-    const latest = checks[kind]?.latestVersion ?? null;
+    const latest = check?.latestVersion ?? null;
     requestedUpdateKindsRef.current.add(kind);
     setStartingUpdate(kind);
     try {
@@ -336,7 +356,7 @@ export function RuntimesView() {
     }
   }
 
-  const selectedVersion = formatVersion(selected?.version);
+  const selectedVersion = formatVersion(base?.version);
   const selectedSubtitle = selected
     ? [selectedVersion, selected.authStatus === "authentication_required"
       ? null : t("{0} 个模型", selectedModels.length)].filter(Boolean).join(" · ")
@@ -348,7 +368,7 @@ export function RuntimesView() {
       title={t("运行时与账号")}
       subtitle={t("检查模型和登录状态。在 Agent 库为不同 Agent 指定账号。")}
     >
-      {selected ? (
+      {selected && base ? (
         <SettingsEntityPanel
           listLabel={t("运行时列表")}
           items={runtimes.map((runtime) => {
@@ -360,7 +380,11 @@ export function RuntimesView() {
               runtime.models,
               bootstrap?.settings.runtimeConfig?.[runtime.kind]?.customModels,
             );
-            const hasUpdate = enabled && Boolean(checks[runtime.kind]?.updateAvailable);
+            const hasUpdate = enabled && runtimeUpdateView(
+              runtime,
+              checks[runtime.kind],
+              runtimeUpdates?.[runtime.kind],
+            ).updateAvailable;
             return {
               id: runtime.kind,
               name: runtimeLabel[runtime.kind],
@@ -414,7 +438,7 @@ export function RuntimesView() {
           ) : undefined}
         >
           <RuntimeUpdateCard
-            runtime={selected}
+            runtime={base}
             check={check}
             checking={checkingKind === selected.kind}
             updateState={updateState}
@@ -422,10 +446,9 @@ export function RuntimesView() {
             cancelling={cancellingUpdate === selected.kind}
             activeSessions={activeSessions}
             disabled={offline || !selectedEnabled}
-            installTip={runtimeRegistration(selected.kind)?.installTip}
+            installTip={runtimeRegistration(base.kind)?.installTip}
             onCheck={() => void checkUpdate(selected.kind, { force: true, announce: true })}
-            onInstall={() => void runUpdate(selected.kind, "install")}
-            onUpdate={() => void runUpdate(selected.kind, "update")}
+            onApply={() => void runUpdate(base.kind)}
             onCancel={() => void cancelUpdate(selected.kind)}
             onOpenPath={openLocalPath}
             onFocusPath={() => {

@@ -110,5 +110,323 @@ run(async ({ win, page, click, fill, find, calls, waitFor }) => {
   await press(".settings-heading .primary-button", "新建 Agent");
   await see('select[aria-labelledby="agent-runtime-label"]');
   assert.ok(await read(() => !document.querySelector('select[aria-labelledby=agent-runtime-label] option[value=claude]')));
-  console.log("PASS targeted detection, update lifecycle, custom models, secrets, dirty guard and disabled picker");
+
+  // Real bug sample: npm installed @openai/codex, but the platform dependency
+  // @openai/codex-darwin-arm64 is missing. Detection finds the CLI path, yet
+  // reports available=false/adapterReady=false with the failure reason.
+  const codexPath = "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js";
+  const codexFailure = "Codex CLI 检测失败：Error: Missing optional dependency @openai/codex-darwin-arm64. Reinstall Codex";
+  await read((codexPath, codexFailure) => {
+    const f = window.onboardingFixture;
+    const now = new Date().toISOString();
+    f.snapshot.sessions.push({
+      id: "running-codex-session",
+      todoId: null,
+      agentId: "assistant",
+      groupId: null,
+      membershipId: null,
+      workspaceId: null,
+      worktreePath: null,
+      branch: null,
+      baseBranch: null,
+      runtime: "codex",
+      model: "gpt-5-codex",
+      effort: "medium",
+      status: "running",
+      title: "Running Codex session",
+      nativeSessionId: null,
+      turnId: "turn-1",
+      pendingApproval: null,
+      unread: false,
+      eventCount: 1,
+      createdAt: now,
+      updatedAt: now,
+      lastEventAt: null,
+      defaultApprovalReviewer: "user",
+    });
+    f.snapshot.codexAccounts = [{
+      id: "work",
+      name: "工作账号",
+      home: "/fixture/work-codex",
+      checkedAt: now,
+      runtime: {
+        kind: "codex",
+        name: "Codex",
+        enabled: true,
+        available: true,
+        adapterReady: true,
+        loggedIn: true,
+        authStatus: null,
+        path: codexPath,
+        version: "codex-cli 0.178.0",
+        detail: "账号缓存已就绪",
+        diagnosticError: null,
+        installSource: "npm_global",
+        updateCapability: "package_manager",
+        models: [],
+        capabilities: {},
+        checkedAt: now,
+      },
+    }];
+    f.confirmAnswer = false;
+    f.confirmCount = 0;
+    window.confirm = (message) => {
+      f.confirmMessage = message;
+      f.confirmCount += 1;
+      return Boolean(f.confirmAnswer);
+    };
+    f.setRuntime("codex", {
+      enabled: true,
+      available: false,
+      adapterReady: false,
+      loggedIn: false,
+      authStatus: null,
+      path: codexPath,
+      version: null,
+      detail: codexFailure,
+      diagnosticError: codexFailure,
+      installSource: "npm_global",
+      updateCapability: "package_manager",
+      models: [],
+      checkedAt: now,
+    });
+    f.emit({ type: "bootstrap", bootstrap: f.snapshot });
+    f.handle = (method, params, reply) => {
+      const info = f.snapshot.runtimes.find((entry) => entry.kind === "codex");
+      if (method === "runtime.checkUpdate") {
+        reply([{
+          runtime: "codex",
+          currentVersion: null,
+          latestVersion: "0.179.0",
+          // A stale pre-failure check still claimed an update was available.
+          updateAvailable: true,
+          checkedAt: new Date(Date.now() - 60_000).toISOString(),
+          installSource: info.installSource,
+          updateCapability: info.updateCapability,
+          command: info.updateCapability === "package_manager"
+            ? "npm install -g --no-audit --no-fund @openai/codex@0.179.0"
+            : null,
+        }]);
+      } else if (method === "runtime.detectOne") {
+        if (params.accountId) {
+          const account = f.snapshot.codexAccounts.find((entry) => entry.id === params.accountId);
+          account.checkedAt = new Date(Date.now() + 2_000).toISOString();
+          reply(account.runtime);
+        } else {
+          const updated = f.setRuntime("codex", {
+            enabled: true,
+            available: true,
+            adapterReady: true,
+            loggedIn: true,
+            authStatus: null,
+            path: codexPath,
+            version: "codex-cli 0.179.0",
+            detail: "已登录，支持流式输出、审批和打断。",
+            diagnosticError: null,
+            installSource: "npm_global",
+            updateCapability: "package_manager",
+            models: [],
+            checkedAt: new Date(Date.now() + 2_000).toISOString(),
+          });
+          f.emit({ type: "runtimes", runtimes: f.snapshot.runtimes });
+          reply(updated);
+        }
+      } else if (method === "runtime.update") {
+        f.updateParams = params;
+        reply({
+          runtime: "codex",
+          phase: "checking",
+          action: params.action,
+          targetVersion: params.targetVersion ?? null,
+          logs: [],
+          error: null,
+          updatedAt: new Date().toISOString(),
+        });
+      } else return false;
+      return true;
+    };
+  }, codexPath, codexFailure);
+  await press(".settings-nav-item", "运行时与账号");
+  await press(".settings-entity-row", "Codex");
+  await see(".settings-entity-heading h2", "Codex");
+  await see(".runtime-update-card", "安装已损坏");
+  await see(".runtime-update-card", "Missing optional dependency @openai/codex-darwin-arm64");
+  await see(".runtime-update-actions button", "修复安装");
+  await see(".runtime-heading-actions .settings-status", "已损坏");
+  await see(".settings-entity-row[aria-pressed=true] .settings-status", "已损坏");
+  await see(".runtime-source-tag", "npm 全局");
+  assert.equal(await read(() => document.querySelector(".runtime-update-card").innerText.includes("有可用更新")), false);
+  assert.equal(await read(() => document.querySelectorAll(".runtime-update-badge").length), 0);
+  assert.equal(await read(() => document.querySelector(".runtime-update-card").innerText.includes("请先手动安装此运行时")), false);
+
+  // Multi-account: the install card follows the global base runtime even when
+  // the selected account has a stale healthy probe cached.
+  await read(() => {
+    const select = document.querySelector(".codex-account-select");
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(select, "work");
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await waitFor(async () => read(() => document.querySelector(".codex-account-select")?.value === "work"), "account selection");
+  await see(".runtime-update-card", "安装已损坏");
+  await see(".runtime-update-card", "Missing optional dependency @openai/codex-darwin-arm64");
+  await see(".runtime-update-actions button", "修复安装");
+  await see(".settings-entity-row[aria-pressed=true] .settings-status", "已损坏");
+  const brokenLayout = await read(() => {
+    const card = document.querySelector(".runtime-update-card");
+    const reason = card.querySelector(".runtime-broken-summary .runtime-diagnostic-error");
+    const button = [...card.querySelectorAll(".runtime-update-actions button")]
+      .find((node) => node.textContent.trim() === "修复安装");
+    const cardRect = card.getBoundingClientRect();
+    const reasonRect = reason.getBoundingClientRect();
+    const buttonRect = button.getBoundingClientRect();
+    return {
+      cardFits: card.scrollWidth <= card.clientWidth + 1,
+      reasonVisible: reasonRect.width > 0 && reasonRect.height > 0 &&
+        reasonRect.left >= cardRect.left && reasonRect.right <= cardRect.right + 1,
+      buttonVisible: buttonRect.width > 0 && buttonRect.height > 0 &&
+        buttonRect.left >= cardRect.left && buttonRect.right <= cardRect.right + 1,
+    };
+  });
+  assert.deepEqual(brokenLayout, { cardFits: true, reasonVisible: true, buttonVisible: true });
+
+  await see(".runtime-update-guard", "1 个会话正在运行");
+  const beforeRepair = (await calls(win, "runtime.update")).length;
+  await press(".runtime-update-actions button", "修复安装");
+  assert.equal(await read(() => window.onboardingFixture.confirmCount), 1);
+  assert.ok((await read(() => window.onboardingFixture.confirmMessage)).includes("1 个会话正在运行"));
+  assert.equal((await calls(win, "runtime.update")).length, beforeRepair);
+  await read(() => { window.onboardingFixture.confirmAnswer = true; });
+  await press(".runtime-update-actions button", "修复安装");
+  await waitFor(async () => (await calls(win, "runtime.update")).length === beforeRepair + 1, "repair install");
+  assert.equal(await read(() => window.onboardingFixture.confirmCount), 2);
+  const [repair] = (await calls(win, "runtime.update")).slice(-1);
+  assert.deepEqual(repair, { runtime: "codex", action: "install", targetVersion: "0.179.0" });
+
+  await read(() => {
+    const f = window.onboardingFixture;
+    f.failureAt = new Date().toISOString();
+    f.emit({
+      type: "runtimeUpdateUpdated",
+      state: {
+        runtime: "codex",
+        phase: "failed",
+        action: "install",
+        targetVersion: "0.179.0",
+        logs: ["npm install succeeded", "codex --version failed"],
+        error: "Codex CLI 检测失败：缺少平台依赖",
+        updatedAt: f.failureAt,
+      },
+    });
+  });
+  await see(".runtime-update-phase", "失败");
+  await see(".runtime-update-error", "缺少平台依赖");
+
+  // A cached runtime snapshot that merely matches the target version cannot
+  // hide the failure; only a later re-detection can.
+  await read(() => {
+    const f = window.onboardingFixture;
+    f.setRuntime("codex", {
+      available: true,
+      adapterReady: true,
+      loggedIn: true,
+      version: "codex-cli 0.179.0",
+      detail: "已登录，支持流式输出、审批和打断。",
+      diagnosticError: null,
+      checkedAt: new Date(Date.parse(f.failureAt) - 1_000).toISOString(),
+    });
+    f.emit({ type: "runtimes", runtimes: f.snapshot.runtimes });
+  });
+  await see(".runtime-update-card", "已是最新版本");
+  await see(".runtime-update-error", "缺少平台依赖");
+  await see(".runtime-update-phase", "失败");
+
+  // Re-detecting the selected account also refreshes the global base runtime.
+  // Once that later probe confirms the target version, stale failure and
+  // update prompts disappear.
+  await read(() => {
+    const f = window.onboardingFixture;
+    f.failureAt = new Date().toISOString();
+    f.emit({
+      type: "runtimeUpdateUpdated",
+      state: {
+        runtime: "codex",
+        phase: "failed",
+        action: "install",
+        targetVersion: "0.179.0",
+        logs: ["npm install succeeded", "codex --version failed"],
+        error: "Codex CLI 检测失败：缺少平台依赖",
+        updatedAt: f.failureAt,
+      },
+    });
+  });
+  await see(".runtime-update-error", "缺少平台依赖");
+  const beforeRedetect = (await calls(win, "runtime.detectOne")).length;
+  await press(".runtime-heading-actions button", "重新检测");
+  await waitFor(async () => (await calls(win, "runtime.detectOne")).length >= beforeRedetect + 2, "account and global re-detect");
+  const detectCalls = (await calls(win, "runtime.detectOne")).slice(beforeRedetect);
+  assert.ok(detectCalls.some(({ runtime, accountId }) => runtime === "codex" && accountId === "work"));
+  assert.ok(detectCalls.some(({ runtime, accountId }) => runtime === "codex" && !accountId));
+  await see(".runtime-heading-actions .settings-status", "已登录");
+  await see(".runtime-update-card", "已是最新版本");
+  await see(".runtime-metric:first-child", "v0.179.0");
+  assert.equal(await read(() => document.querySelectorAll(".runtime-update-progress").length), 0);
+  assert.equal(await read(() => document.querySelector(".runtime-update-card").innerText.includes("缺少平台依赖")), false);
+  assert.equal(await read(() => document.querySelector(".runtime-update-card").innerText.includes("有可用更新")), false);
+  assert.equal(await read(() => document.querySelectorAll(".runtime-update-badge").length), 0);
+  assert.equal(await read(() => document.querySelector(".runtime-update-card").innerText.includes("更新到")), false);
+  assert.equal(await read(() => document.querySelector(".runtime-update-card").innerText.includes("修复安装")), false);
+
+  // Manual/custom paths must never be overwritten by an automated repair.
+  await read(() => {
+    const f = window.onboardingFixture;
+    f.emit({
+      type: "runtimeUpdateUpdated",
+      state: { runtime: "codex", phase: "idle", targetVersion: null, logs: [], error: null, updatedAt: new Date().toISOString() },
+    });
+    f.setRuntime("codex", {
+      available: false,
+      adapterReady: false,
+      loggedIn: false,
+      authStatus: null,
+      path: "/Users/fixture/.local/bin/codex",
+      version: null,
+      detail: "手动安装的 Codex CLI 无法启动",
+      diagnosticError: "Error: custom adapter missing native dependency",
+      installSource: "custom",
+      updateCapability: "manual",
+      models: [],
+    });
+    f.emit({ type: "runtimes", runtimes: f.snapshot.runtimes });
+  });
+  await see(".runtime-update-card", "安装已损坏");
+  await see(".runtime-update-card", "custom adapter missing native dependency");
+  await see(".runtime-update-card", "此路径由手动配置，Agenta 不会自动覆盖。请修复原安装，或更换可执行文件路径。");
+  assert.equal(await read(() => document.querySelector(".runtime-update-card").innerText.includes("修复安装")), false);
+  assert.equal(await read(() => document.querySelector(".runtime-update-card").innerText.includes("更新到")), false);
+  assert.equal(await read(() => document.querySelector(".runtime-update-card").innerText.includes("有可用更新")), false);
+  assert.equal(await read(() => document.querySelector(".runtime-command-line")), null);
+  assert.equal(await read(() => document.querySelectorAll(".runtime-update-badge").length), 0);
+
+  // Even a healthy manual runtime with a stale update flag stays read-only.
+  await read(() => {
+    const f = window.onboardingFixture;
+    f.setRuntime("codex", {
+      available: true,
+      adapterReady: true,
+      loggedIn: true,
+      authStatus: null,
+      version: "codex-cli 0.178.0",
+      detail: "手动安装的 Codex CLI 已就绪",
+      diagnosticError: null,
+      path: "/Users/fixture/.local/bin/codex",
+      installSource: "custom",
+      updateCapability: "manual",
+    });
+    f.emit({ type: "runtimes", runtimes: f.snapshot.runtimes });
+  });
+  await see(".runtime-update-card", "请手动更新，Agenta 不会覆盖此路径");
+  assert.equal(await read(() => document.querySelector(".runtime-update-card").innerText.includes("更新到")), false);
+  assert.equal(await read(() => document.querySelector(".runtime-update-card").innerText.includes("有可用更新")), false);
+  assert.equal(await read(() => document.querySelectorAll(".runtime-update-badge").length), 0);
+  console.log("PASS targeted detection, update lifecycle, broken install repair, stale prompt reset, manual protection and disabled picker");
 }).catch((error) => { console.error(error); require("electron").app.exit(1); });

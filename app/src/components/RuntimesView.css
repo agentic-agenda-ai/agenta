@@ -224,6 +224,22 @@
   white-space: pre-wrap;
 }
 
+.runtime-broken-summary {
+  display: grid;
+  gap: 6px;
+}
+
+.runtime-broken-title {
+  margin: 0;
+  color: var(--text-danger);
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.runtime-broken-summary .runtime-diagnostic-error {
+  margin-top: 0;
+}
+
 .runtime-update-progress {
   display: grid;
   gap: 8px;

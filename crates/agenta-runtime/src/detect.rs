@@ -490,11 +490,13 @@ async fn read_catalog(
         }
         let mut params = json!({"limit": 50, "includeHidden": false});
         if id == 1 {
-            // Login and model/list failures do not invalidate a successful handshake.
-            *initialized = true;
             input
                 .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n")
                 .await?;
+            input.flush().await?;
+            // The handshake needs both directions. Later account or catalog
+            // errors do not invalidate the CLI installation.
+            *initialized = true;
             input.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"account/read\",\"params\":{\"refreshToken\":false}}\n").await?;
         } else {
             let result = &response["result"];

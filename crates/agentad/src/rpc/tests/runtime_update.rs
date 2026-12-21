@@ -292,7 +292,9 @@ fi
 if [ "$1" = app-server ]; then
   [ MODE != handshake ] || exit 1
   read -r init
+  if [ MODE = pipe ]; then exec 0<&-; fi
   echo '{"id":1,"result":{}}'
+  read -r initialized
   # A failed model list after a successful handshake is not a bad install.
   exit 0
 fi
@@ -355,6 +357,7 @@ async fn runtime_update_keeps_previous_cli_on_path_download_version_and_activati
         ("wrong", "0.178.0"),
         ("rollback", "已恢复"),
         ("handshake", "app-server 初始化失败"),
+        ("pipe", "app-server 初始化失败"),
     ] {
         let app = codex_install_fixture(mode, false).await;
         let mut rx = app.broadcast_tx.subscribe();

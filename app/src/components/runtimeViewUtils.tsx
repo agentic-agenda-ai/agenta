@@ -1,5 +1,6 @@
 import { t } from "../lib/i18n";
 import { runtimeStatusLabel } from "../lib/format";
+import { runtimeBroken } from "./runtimeUpdateModel";
 import type {
   RuntimeInfo,
   RuntimeInstallSource,
@@ -55,6 +56,7 @@ export function runtimeDisplayStatus(
 ): { label: string; tone: "ok" | "warn" | "off" } {
   const enabled = enabledOverride === undefined ? runtimeEnabled(runtime) : enabledOverride;
   if (!enabled) return { label: "已停用", tone: "off" };
+  if (runtimeBroken(runtime)) return { label: "已损坏", tone: "warn" };
   const tone: "ok" | "warn" | "off" = !runtime.available
     ? "off"
     : runtimeReady(runtime) ? "ok" : "warn";

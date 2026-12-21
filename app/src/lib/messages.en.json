@@ -1,6 +1,10 @@
 {
   "请通过来源应用更新": "Update through the original app.",
   "请手动更新，Agenta 不会覆盖此路径": "Update manually. Agenta will leave this path untouched.",
+  "已损坏": "Broken",
+  "安装已损坏": "Installation is broken",
+  "修复安装": "Repair install",
+  "此路径由手动配置，Agenta 不会自动覆盖。请修复原安装，或更换可执行文件路径。": "This path is configured manually and Agenta will not overwrite it. Repair the existing installation or choose a different executable path.",
   "使用本机 Claude Code 登录态，无需 API 密钥；网关地址和配置目录随本次登录一并保存。": "Use the local Claude Code login without an API key. The gateway and configuration directory are saved with this login.",
   "每次验证 API 密钥都需重新输入；网关地址和配置目录随本次登录一并保存。": "Re-enter your API key for each verification. The gateway and configuration directory are saved with this login.",
   "网关地址与独立配置目录随本次登录保存；留空使用默认值。": "The gateway and separate configuration directory are saved with this login. Leave blank for defaults.",

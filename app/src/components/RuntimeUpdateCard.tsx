@@ -18,6 +18,7 @@ import {
   updateCapabilityText,
   updatePhaseText,
 } from "./runtimeViewUtils";
+import { runtimeUpdateView } from "./runtimeUpdateModel";
 
 type InstallTip = { message: string; command?: string };
 
@@ -32,8 +33,7 @@ export function RuntimeUpdateCard({
   disabled,
   installTip,
   onCheck,
-  onInstall,
-  onUpdate,
+  onApply,
   onCancel,
   onOpenPath,
   onFocusPath,
@@ -49,8 +49,7 @@ export function RuntimeUpdateCard({
   disabled: boolean;
   installTip?: InstallTip;
   onCheck: () => void;
-  onInstall: () => void;
-  onUpdate: () => void;
+  onApply: () => void;
   onCancel: () => void;
   onOpenPath: (target: string, reveal?: boolean) => void;
   onFocusPath: () => void;
@@ -58,15 +57,22 @@ export function RuntimeUpdateCard({
 }) {
   const [logsOpen, setLogsOpen] = useState(true);
   const logsRef = useRef<HTMLPreElement>(null);
-  const capability = runtime.updateCapability ?? check?.updateCapability ?? null;
-  const source = runtime.installSource ?? check?.installSource ?? null;
+  const view = runtimeUpdateView(runtime, check, updateState);
+  const {
+    capability,
+    source,
+    updatable,
+    manualProtected,
+    needsRepair,
+    canRepair,
+    updateAvailable,
+    upToDate,
+    checkError,
+    showProgress: showUpdateProgress,
+  } = view;
   const installed = runtime.available;
   const latestLabel = formatVersion(check?.latestVersion) ?? check?.latestVersion ?? undefined;
-  const currentLabel = formatVersion(runtime.version ?? check?.currentVersion) ?? undefined;
-  const updateAvailable = Boolean(check?.updateAvailable && latestLabel);
-  const updatableCapability = capability === "auto_managed" || capability === "package_manager";
-  const upToDate = updatableCapability && check?.updateAvailable === false &&
-    Boolean(currentLabel && latestLabel && currentLabel === latestLabel);
+  const currentLabel = formatVersion(runtime.version) ?? undefined;
   const phase = updateState?.phase;
   const updating = phase === "checking" || phase === "updating" || phase === "verifying";
   const busy = updating || starting;
@@ -77,9 +83,12 @@ export function RuntimeUpdateCard({
   const canReveal = !remote && Boolean(window.agenta?.openPath) && Boolean(runtime.path);
   const appPath = appBundleOf(runtime.path);
   const openTarget = appPath ?? directoryOf(runtime.path ?? "");
-  const showProgress = starting || Boolean(updateState && (
-    updateState.phase !== "idle" || logs.length > 0 || Boolean(updateState.error)
-  ));
+  const showProgress = starting || showUpdateProgress;
+  const failureDetail = redactSensitiveText(t(runtime.detail));
+  const diagnosticError = runtime.diagnosticError ? redactSensitiveText(runtime.diagnosticError) : "";
+  const failureReason = diagnosticError || failureDetail;
+  const showFailureDetail = Boolean(needsRepair && failureDetail && failureDetail !== failureReason);
+  const checkErrorMessage = checkError ? redactSensitiveText(checkError) : null;
 
   useEffect(() => {
     if (updating) setLogsOpen(true);
@@ -149,84 +158,43 @@ export function RuntimeUpdateCard({
   ) : null;
 
   let actions: ReactNode = null;
-  if (!installed) {
-    if (capability === "auto_managed") {
-      actions = (
-        <div className="runtime-update-actions">
-          <button
-            type="button"
-            className="primary-button"
-            disabled={disabled || busy}
-            onClick={onInstall}
-          >
-            <DownloadIcon size={14} aria-hidden="true" />
-            {t("安装到 Agenta 托管目录")}
-          </button>
-        </div>
-      );
-    } else if (capability === "package_manager") {
-      actions = (
-        <>
-          <div className="runtime-update-actions">
-            <button
-              type="button"
-              className="primary-button"
-              disabled={disabled || busy}
-              onClick={onInstall}
-            >
-              <DownloadIcon size={14} aria-hidden="true" />
-              {t("安装")}
-            </button>
-          </div>
-          {commandLine}
-        </>
-      );
-    } else {
-      actions = (
-        <>
-          <p className="settings-row-meta">
-            {installTip ? t(installTip.message) : t("请先手动安装此运行时，或在下方指定可执行文件路径。")}
-          </p>
-          {commandLine}
-          {capability === "app_external" || capability === "manual" ? (
-            <div className="runtime-update-actions">
-              <button type="button" className="ghost-button" onClick={onFocusPath}>
-                {t("自定义路径")}
-              </button>
-            </div>
-          ) : null}
-        </>
-      );
-    }
-  } else if (updateAvailable && updatableCapability) {
+  if (canRepair || updateAvailable || (!installed && updatable && !manualProtected)) {
+    const label = canRepair ? t("修复安装")
+      : updateAvailable ? t("更新到 {0}", latestLabel ?? "")
+      : capability === "auto_managed" ? t("安装到 Agenta 托管目录") : t("安装");
     actions = (
       <>
-        {activeSessions > 0 ? (
+        {activeSessions > 0 && (canRepair || updateAvailable) ? (
           <p className="settings-row-meta runtime-update-guard">
             {t("当前有 {0} 个会话正在运行，更新不会中断当前会话，仅对新会话生效", activeSessions)}
           </p>
         ) : null}
         <div className="runtime-update-actions">
-          <button
-            type="button"
-            className="primary-button"
-            disabled={disabled || busy}
-            onClick={onUpdate}
-          >
+          <button type="button" className="primary-button" disabled={disabled || busy} onClick={onApply}>
             <DownloadIcon size={14} aria-hidden="true" />
-            {t("更新到 {0}", latestLabel ?? "")}
+            {label}
           </button>
         </div>
         {capability === "package_manager" ? commandLine : null}
       </>
     );
-  } else if (capability === "app_external" || capability === "manual") {
+  } else if (!installed || needsRepair || manualProtected || capability === "app_external") {
+    const hint = manualProtected
+      ? needsRepair || !installed
+        ? t("此路径由手动配置，Agenta 不会自动覆盖。请修复原安装，或更换可执行文件路径。")
+        : t("请手动更新，Agenta 不会覆盖此路径")
+      : !installed && installTip ? t(installTip.message)
+      : capability === "app_external" ? t("该运行时由外部应用管理，请在对应应用中更新后重新检测。")
+      : t("请先手动安装此运行时，或在下方指定可执行文件路径。");
     actions = (
       <>
-        <p className="settings-row-meta">
-          {check?.hint ? t(redactSensitiveText(check.hint)) : t("该运行时由外部应用管理，请在对应应用中更新后重新检测。")}
-        </p>
+        <p className="settings-row-meta">{hint}</p>
         <div className="runtime-update-actions">
+          {manualProtected || !installed ? (
+            <button type="button" className="ghost-button" disabled={disabled} onClick={onFocusPath}>
+              {t("自定义路径")}
+            </button>
+          ) : null}
           {openTarget && !disabled && !remote && window.agenta?.openPath ? (
             <button type="button" className="ghost-button" onClick={() => onOpenPath(openTarget)}>
               <ExternalLinkIcon size={14} aria-hidden="true" />
@@ -234,12 +202,12 @@ export function RuntimeUpdateCard({
             </button>
           ) : null}
         </div>
-        {check?.command ? commandLine : null}
+        {!manualProtected && !installed && installTip?.command && !check?.command ? commandLine : null}
       </>
     );
   } else if (upToDate) {
     actions = <p className="settings-row-meta runtime-up-to-date">{t("已是最新版本")}</p>;
-  } else if (check && !check.latestVersion && updatableCapability) {
+  } else if (check && !check.latestVersion && updatable && !manualProtected) {
     actions = <p className="settings-row-meta runtime-up-to-date">{t("未获取到最新版本")}</p>;
   }
 
@@ -256,7 +224,7 @@ export function RuntimeUpdateCard({
       <div className="runtime-version-grid">
         <div className="runtime-metric">
           <span className="runtime-metric-label">{t("当前版本")}</span>
-          <strong>{currentLabel ?? (installed ? t("未知") : t("未安装"))}</strong>
+          <strong>{currentLabel ?? (needsRepair || installed ? t("未知") : t("未安装"))}</strong>
         </div>
         <div className="runtime-metric">
           <span className="runtime-metric-label">{t("最新版本")}</span>
@@ -276,11 +244,19 @@ export function RuntimeUpdateCard({
         {check?.checkedAt ? (
           <span className="settings-row-meta">{t("上次检查 {0}", new Date(check.checkedAt).toLocaleString())}</span>
         ) : null}
-        {check?.updateAvailable ? <span className="runtime-update-available">{t("有可用更新")}</span> : null}
+        {updateAvailable ? <span className="runtime-update-available">{t("有可用更新")}</span> : null}
       </div>
 
-      {check?.error ? (
-        <p role="alert" className="runtime-update-error">{redactSensitiveText(check.error)}</p>
+      {checkErrorMessage ? (
+        <p role="alert" className="runtime-update-error">{checkErrorMessage}</p>
+      ) : null}
+
+      {needsRepair ? (
+        <div className="runtime-broken-summary">
+          <p className="runtime-broken-title">{t("安装已损坏")}</p>
+          {showFailureDetail ? <p className="settings-row-meta">{failureDetail}</p> : null}
+          {failureReason ? <p role="alert" className="runtime-diagnostic-error">{failureReason}</p> : null}
+        </div>
       ) : null}
 
       {disabledRuntime ? (
