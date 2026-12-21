@@ -1,7 +1,7 @@
 use super::*;
 use crate::{new_id, Store};
 use agenta_protocol::{
-    AddMemoryParams, MemoryMode, MemoryScope, Session, Todo, UpdateMemoryParams,
+    AddMemoryParams, Memory, MemoryMode, MemoryScope, Session, Todo, UpdateMemoryParams,
 };
 use chrono::{DateTime, Duration, Utc};
 use std::path::{Path, PathBuf};
@@ -1232,7 +1232,7 @@ async fn failed_cross_scope_move_leaves_source_and_no_duplicate() {
     let old_path = PathBuf::from(&source.file_path);
     let other_path = PathBuf::from(&other.file_path);
 
-    super::disk::fail_next_old_memory_removal();
+    super::disk::fail_next_index_write();
     let failed = update(
         &store,
         update_params(
@@ -1372,6 +1372,165 @@ async fn failed_cross_scope_move_leaves_source_and_no_duplicate() {
     } else {
         let _ = std::fs::remove_file(&probe);
         std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    cleanup(&store, home).await;
+}
+
+#[tokio::test]
+async fn destination_index_directory_blocks_cross_scope_move() {
+    let (store, home) = fixture().await;
+    let t0 = timestamp(1_767_000_000_000);
+    let memory = add(
+        &store,
+        add_params(
+            MemoryScope::Todo,
+            "t-index",
+            Some("手册"),
+            Some(MemoryMode::OnDemand),
+            "正文",
+        ),
+        t0,
+    )
+    .await
+    .unwrap();
+    let old_path = PathBuf::from(&memory.file_path);
+    let global_dir = home.join("memory/global");
+    std::fs::create_dir_all(global_dir.join("index.md")).unwrap();
+    let blocked = update(
+        &store,
+        update_params(
+            &memory.id,
+            "迁移正文",
+            Some("手册"),
+            None,
+            Some(MemoryScope::Global),
+            None,
+        ),
+        t0 + Duration::minutes(1),
+    )
+    .await;
+    assert!(blocked.is_err());
+    assert!(old_path.is_file());
+    let todo = list(&store, MemoryScope::Todo, "t-index").await.unwrap();
+    assert_eq!(todo.len(), 1);
+    assert_eq!(todo[0].content, "正文");
+    let global = list(&store, MemoryScope::Global, "global").await.unwrap();
+    assert!(global.is_empty());
+    let found = get(&store, &memory.id)
+        .await
+        .unwrap()
+        .expect("source memory");
+    assert_eq!(found.scope, MemoryScope::Todo);
+    assert_eq!(found.content, "正文");
+    assert!(global_dir.join("index.md").is_dir());
+    cleanup(&store, home).await;
+}
+
+#[tokio::test]
+async fn case_alias_update_is_in_place_without_data_loss() {
+    let (store, home) = fixture().await;
+    let t0 = timestamp(1_767_000_000_000);
+    let memory = add(
+        &store,
+        add_params(
+            MemoryScope::Global,
+            "global",
+            Some("Foo"),
+            Some(MemoryMode::OnDemand),
+            "旧内容",
+        ),
+        t0,
+    )
+    .await
+    .unwrap();
+    let path = PathBuf::from(&memory.file_path);
+    let dir = path.parent().unwrap().to_path_buf();
+    let probe = dir.join("CaseProbe.tmp");
+    std::fs::write(&probe, "x").unwrap();
+    let case_insensitive = std::fs::metadata(dir.join("caseprobe.tmp")).is_ok();
+    let _ = std::fs::remove_file(&probe);
+    if case_insensitive {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let upper = dir.join(format!("F{}", &name[1..]));
+        std::fs::rename(&path, &upper).unwrap();
+        let updated = update(
+            &store,
+            update_params(&memory.id, "新内容", Some("Foo"), None, None, None),
+            t0 + Duration::minutes(1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(updated.content, "新内容");
+        assert_eq!(updated.scope, MemoryScope::Global);
+        let files: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.ends_with(".md") && name != "index.md")
+            .collect();
+        assert_eq!(files.len(), 1, "files: {files:?}");
+        assert!(std::fs::read_to_string(dir.join(&files[0]))
+            .unwrap()
+            .contains("新内容"));
+        let found = get(&store, &memory.id).await.unwrap().expect("memory");
+        assert_eq!(found.content, "新内容");
+        let hidden = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with('.'))
+            .count();
+        assert_eq!(hidden, 0);
+    } else {
+        // Simulate a case-insensitive alias on a case-sensitive filesystem:
+        // two directory entries for one inode must still be an in-place update.
+        let alias_dir = home.join("alias");
+        std::fs::create_dir_all(&alias_dir).unwrap();
+        let old_path = alias_dir.join("Foo--abcd1234.md");
+        let target_path = alias_dir.join("foo--abcd1234.md");
+        let old_text = "---\nid: alias-id\ntitle: Foo\nmode: on_demand\ncreatedAt: \"2026-01-01T00:00:00Z\"\nupdatedAt: \"2026-01-01T00:00:00Z\"\n---\n\n旧内容\n";
+        std::fs::write(&old_path, old_text).unwrap();
+        std::fs::hard_link(&old_path, &target_path).unwrap();
+        assert!(super::disk::same_file_identity(&old_path, &target_path).await);
+        let alias_memory = Memory {
+            id: "alias-id".into(),
+            scope: MemoryScope::Global,
+            scope_id: GLOBAL_SCOPE_ID.into(),
+            title: "Foo".into(),
+            mode: MemoryMode::OnDemand,
+            file_path: String::new(),
+            content: "新内容".into(),
+            source_session_id: None,
+            created_at: t0,
+            updated_at: t0 + Duration::minutes(1),
+        };
+        let (saved, pending) =
+            super::disk::relocate_memory_unlocked(&store, alias_memory, &old_path, &alias_dir)
+                .await
+                .unwrap();
+        assert!(pending.is_none(), "same inode must update in place");
+        assert_eq!(saved.content, "新内容");
+        assert_eq!(
+            saved.file_path,
+            target_path
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .to_string()
+        );
+        assert!(std::fs::read_to_string(&target_path)
+            .unwrap()
+            .contains("新内容"));
+        assert!(old_path.is_file());
+        assert!(std::fs::read_to_string(&old_path)
+            .unwrap()
+            .contains("旧内容"));
+        let hidden = std::fs::read_dir(&alias_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with('.'))
+            .count();
+        assert_eq!(hidden, 0);
     }
     cleanup(&store, home).await;
 }

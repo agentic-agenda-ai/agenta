@@ -968,67 +968,165 @@ async fn write_memory_unlocked(
 
 #[cfg(test)]
 thread_local! {
-    static FAIL_OLD_MEMORY_REMOVAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_NEXT_INDEX_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
-pub(super) fn fail_next_old_memory_removal() {
-    FAIL_OLD_MEMORY_REMOVAL.with(|flag| flag.set(true));
+pub(super) fn fail_next_index_write() {
+    FAIL_NEXT_INDEX_WRITE.with(|flag| flag.set(true));
 }
 
 #[cfg(test)]
-fn take_injected_old_memory_removal_failure() -> bool {
-    FAIL_OLD_MEMORY_REMOVAL.with(|flag| flag.replace(false))
+fn take_injected_index_write_failure() -> bool {
+    FAIL_NEXT_INDEX_WRITE.with(|flag| flag.replace(false))
 }
 
-async fn remove_old_memory(path: &Path) -> std::io::Result<()> {
-    #[cfg(test)]
-    if take_injected_old_memory_removal_failure() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "injected memory move removal failure",
-        ));
+/// Whether two paths refer to the same file. Case-insensitive volumes can
+/// expose the same inode under different spellings, so path equality alone
+/// must never decide that a rename is a cross-file move.
+pub(super) async fn same_file_identity(first: &Path, second: &Path) -> bool {
+    if first == second {
+        return true;
     }
-    tokio::fs::remove_file(path).await
-}
-
-async fn preflight_source_dir(dir: &Path) -> Result<()> {
-    let probe = dir.join(format!(".agenta-move-probe-{}", new_id()));
-    let file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-        .await
-        .with_context(|| format!("source memory directory is not writable: {}", dir.display()))?;
-    drop(file);
-    if let Err(error) = tokio::fs::remove_file(&probe).await {
-        let _ = tokio::fs::remove_file(&probe).await;
-        return Err(error).with_context(|| {
-            format!(
-                "source memory directory cannot remove files: {}",
-                dir.display()
-            )
-        });
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(first_meta), Ok(second_meta)) = (
+            tokio::fs::symlink_metadata(first).await,
+            tokio::fs::symlink_metadata(second).await,
+        ) else {
+            return false;
+        };
+        first_meta.dev() == second_meta.dev() && first_meta.ino() == second_meta.ino()
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        match (
+            tokio::fs::canonicalize(first).await,
+            tokio::fs::canonicalize(second).await,
+        ) {
+            (Ok(first), Ok(second)) => first == second,
+            _ => false,
+        }
+    }
 }
 
-/// Publish an update that may rename or move the file. A move never leaves two
-/// readable copies: the source directory is proven writable before the target
-/// is published, any pre-existing target is staged, and a failed source
-/// removal rolls the target back.
-async fn relocate_memory_unlocked(
+enum IndexSnapshot {
+    Missing,
+    File(Vec<u8>),
+}
+
+async fn ensure_index_replaceable(dir: &Path) -> Result<()> {
+    let path = dir.join("index.md");
+    match tokio::fs::symlink_metadata(&path).await {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => Ok(()),
+        Ok(_) => bail!("记忆索引路径不是可替换文件: {}", path.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn snapshot_index(dir: &Path) -> Result<IndexSnapshot> {
+    let path = dir.join("index.md");
+    match tokio::fs::symlink_metadata(&path).await {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+            Ok(IndexSnapshot::File(tokio::fs::read(&path).await?))
+        }
+        Ok(_) => bail!("记忆索引路径不是可替换文件: {}", path.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(IndexSnapshot::Missing),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn restore_index(dir: &Path, snapshot: &IndexSnapshot) {
+    let path = dir.join("index.md");
+    match snapshot {
+        IndexSnapshot::File(bytes) => {
+            if let Err(error) = write_atomic(&path, bytes).await {
+                tracing::warn!(path = %path.display(), %error, "failed to restore memory index");
+            }
+        }
+        IndexSnapshot::Missing => {
+            if let Err(error) = tokio::fs::remove_file(&path).await {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(path = %path.display(), %error, "failed to clear memory index");
+                }
+            }
+        }
+    }
+}
+
+pub(super) struct PendingMove {
+    old_path: PathBuf,
+    staged_old: PathBuf,
+    target_path: PathBuf,
+    backup: Option<PathBuf>,
+}
+
+impl PendingMove {
+    async fn commit(self, store: &Store) {
+        invalidate_cache(store, &self.old_path);
+        if let Err(error) = tokio::fs::remove_file(&self.staged_old).await {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    path = %self.staged_old.display(),
+                    %error,
+                    "failed to remove staged memory file"
+                );
+            }
+        }
+        if let Some(backup) = self.backup.as_deref() {
+            if let Err(error) = tokio::fs::remove_file(backup).await {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        path = %backup.display(),
+                        %error,
+                        "failed to remove memory rollback backup"
+                    );
+                }
+            }
+        }
+        invalidate_cache(store, &self.target_path);
+    }
+
+    async fn rollback(self, store: &Store) {
+        invalidate_cache(store, &self.target_path);
+        let _ = tokio::fs::remove_file(&self.target_path).await;
+        if let Some(backup) = self.backup.as_deref() {
+            if let Err(error) = tokio::fs::rename(backup, &self.target_path).await {
+                tracing::warn!(path = %self.target_path.display(), %error, "failed to restore memory target backup");
+            }
+        }
+        if let Err(error) = tokio::fs::rename(&self.staged_old, &self.old_path).await {
+            tracing::warn!(path = %self.old_path.display(), %error, "failed to restore staged memory file");
+        }
+        invalidate_cache(store, &self.old_path);
+        invalidate_cache(store, &self.target_path);
+    }
+}
+
+/// Publish an update that may rename or move the file. Same-file aliases are
+/// updated in place. Real moves stage the source in its own directory, stage
+/// any existing target, and keep the staged state alive until the caller
+/// commits the move after rebuilding indexes; any failure rolls everything
+/// back so a rejected operation never leaves a second readable copy.
+pub(super) async fn relocate_memory_unlocked(
     store: &Store,
     memory: Memory,
     old_path: &Path,
     dir: &Path,
-) -> Result<Memory> {
+) -> Result<(Memory, Option<PendingMove>)> {
     let target_path = resolve_memory_path(dir, &memory.id, &memory.title).await?;
-    if target_path == old_path {
-        return write_memory_at_unlocked(store, memory, &target_path, None, None).await;
+    if same_file_identity(old_path, &target_path).await {
+        let saved = write_memory_at_unlocked(store, memory, &target_path, None, None).await?;
+        invalidate_cache(store, old_path);
+        return Ok((saved, None));
     }
     let old_dir = old_path.parent().context("记忆文件缺少父目录")?;
-    preflight_source_dir(old_dir).await?;
+    ensure_index_replaceable(dir).await?;
+    if old_dir != dir {
+        ensure_index_replaceable(old_dir).await?;
+    }
     let backup_path = dir.join(format!(".agenta-rollback-{}", new_id()));
     let backup = match tokio::fs::symlink_metadata(&target_path).await {
         Ok(meta) => {
@@ -1043,41 +1141,36 @@ async fn relocate_memory_unlocked(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
+    let staged_old = old_dir.join(format!(".agenta-move-{}", new_id()));
+    if let Err(error) = tokio::fs::rename(old_path, &staged_old).await {
+        if let Some(backup) = backup.as_deref() {
+            let _ = tokio::fs::rename(backup, &target_path).await;
+        }
+        return Err(error).with_context(|| format!("stage source memory {}", old_path.display()));
+    }
+    invalidate_cache(store, old_path);
     let saved = match write_memory_at_unlocked(store, memory, &target_path, None, None).await {
         Ok(saved) => saved,
         Err(error) => {
+            if let Err(restore_error) = tokio::fs::rename(&staged_old, old_path).await {
+                tracing::warn!(path = %old_path.display(), %restore_error, "failed to restore staged memory file");
+            }
             if let Some(backup) = backup.as_deref() {
                 let _ = tokio::fs::rename(backup, &target_path).await;
             }
+            invalidate_cache(store, old_path);
             return Err(error);
         }
     };
-    match remove_old_memory(old_path).await {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            let saved_path = PathBuf::from(&saved.file_path);
-            let _ = tokio::fs::remove_file(&saved_path).await;
-            invalidate_cache(store, &saved_path);
-            if let Some(backup) = backup.as_deref() {
-                let _ = tokio::fs::rename(backup, &target_path).await;
-            }
-            return Err(error).with_context(|| format!("remove old memory {}", old_path.display()));
-        }
-    }
-    invalidate_cache(store, old_path);
-    if let Some(backup) = backup.as_deref() {
-        if let Err(error) = tokio::fs::remove_file(backup).await {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(
-                    path = %backup.display(),
-                    %error,
-                    "failed to remove memory rollback backup"
-                );
-            }
-        }
-    }
-    Ok(saved)
+    Ok((
+        saved,
+        Some(PendingMove {
+            old_path: old_path.to_path_buf(),
+            staged_old,
+            target_path,
+            backup,
+        }),
+    ))
 }
 
 fn render_index(scope: MemoryScope, memories: &[Memory]) -> String {
@@ -1115,6 +1208,10 @@ async fn rebuild_index_unlocked(
     root: &Path,
     dir: &Path,
 ) -> Result<()> {
+    #[cfg(test)]
+    if take_injected_index_write_failure() {
+        bail!("injected memory index write failure");
+    }
     let memories = scan_dir(store, root, dir, scope, scope_id).await?;
     let text = render_index(scope, &memories);
     write_atomic(&dir.join("index.md"), text.as_bytes()).await?;
@@ -1181,6 +1278,7 @@ pub(super) async fn add_unlocked(
         !existing.iter().any(|memory| memory.content == content),
         "该作用域下已存在相同内容的记忆"
     );
+    let index_snapshot = snapshot_index(&dir).await?;
     let memory = Memory {
         id: new_id(),
         scope,
@@ -1194,7 +1292,13 @@ pub(super) async fn add_unlocked(
         updated_at: now,
     };
     let memory = write_memory_unlocked(store, memory, &dir, None, None).await?;
-    rebuild_index_unlocked(store, scope, &scope_id, &root, &dir).await?;
+    if let Err(error) = rebuild_index_unlocked(store, scope, &scope_id, &root, &dir).await {
+        let path = PathBuf::from(&memory.file_path);
+        let _ = tokio::fs::remove_file(&path).await;
+        invalidate_cache(store, &path);
+        restore_index(&dir, &index_snapshot).await;
+        return Err(error);
+    }
     Ok(memory)
 }
 
@@ -1222,14 +1326,32 @@ pub(super) async fn remember_unlocked(
         .find(|memory| memory.content == content)
     {
         let old_path = PathBuf::from(&memory.file_path);
+        let original = memory.clone();
+        let index_snapshot = snapshot_index(&dir).await?;
         memory.updated_at = now;
         if source_session_id.is_some() {
             memory.source_session_id = source_session_id;
         }
-        let memory = relocate_memory_unlocked(store, memory, &old_path, &dir).await?;
-        rebuild_index_unlocked(store, scope, &scope_id, &root, &dir).await?;
-        return Ok(memory);
+        let (memory, pending) = relocate_memory_unlocked(store, memory, &old_path, &dir).await?;
+        match rebuild_index_unlocked(store, scope, &scope_id, &root, &dir).await {
+            Ok(()) => {
+                if let Some(pending) = pending {
+                    pending.commit(store).await;
+                }
+                return Ok(memory);
+            }
+            Err(error) => {
+                if let Some(pending) = pending {
+                    pending.rollback(store).await;
+                } else {
+                    let _ = write_memory_at_unlocked(store, original, &old_path, None, None).await;
+                }
+                restore_index(&dir, &index_snapshot).await;
+                return Err(error);
+            }
+        }
     }
+    let index_snapshot = snapshot_index(&dir).await?;
     let memory = Memory {
         id: new_id(),
         scope,
@@ -1243,7 +1365,13 @@ pub(super) async fn remember_unlocked(
         updated_at: now,
     };
     let memory = write_memory_unlocked(store, memory, &dir, None, None).await?;
-    rebuild_index_unlocked(store, scope, &scope_id, &root, &dir).await?;
+    if let Err(error) = rebuild_index_unlocked(store, scope, &scope_id, &root, &dir).await {
+        let path = PathBuf::from(&memory.file_path);
+        let _ = tokio::fs::remove_file(&path).await;
+        invalidate_cache(store, &path);
+        restore_index(&dir, &index_snapshot).await;
+        return Err(error);
+    }
     Ok(memory)
 }
 
@@ -1297,6 +1425,19 @@ pub(super) async fn update_unlocked(
     let old_dir = old_path.parent().map(Path::to_path_buf);
     let old_scope = existing.scope;
     let old_scope_id = existing.scope_id.clone();
+    let old_dir_changed = old_dir.as_deref() != Some(dir.as_path())
+        || old_scope != next_scope
+        || old_scope_id != next_scope_id;
+    let target_index = snapshot_index(&dir).await?;
+    let old_index = if old_dir_changed {
+        match old_dir.as_deref() {
+            Some(old_dir) => Some(snapshot_index(old_dir).await?),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let original = existing.clone();
     let next = Memory {
         id: existing.id.clone(),
         scope: next_scope,
@@ -1309,34 +1450,55 @@ pub(super) async fn update_unlocked(
         created_at: existing.created_at,
         updated_at: now,
     };
-    let saved = relocate_memory_unlocked(store, next, &old_path, &dir).await?;
-    rebuild_index_unlocked(store, next_scope, &next_scope_id, &root, &dir).await?;
-    if let Some(old_dir) = old_dir.as_deref() {
-        let old_dir_changed =
-            old_dir != dir.as_path() || old_scope != next_scope || old_scope_id != next_scope_id;
+    let (saved, pending) = relocate_memory_unlocked(store, next, &old_path, &dir).await?;
+    let index_result: Result<()> = async {
+        rebuild_index_unlocked(store, next_scope, &next_scope_id, &root, &dir).await?;
         if old_dir_changed {
-            if let Ok(meta) = tokio::fs::symlink_metadata(old_dir).await {
-                if meta.is_dir() && !meta.file_type().is_symlink() {
-                    let old_root = check_root(&memory_root(store), false)
-                        .await?
-                        .unwrap_or_else(|| root.clone());
-                    let old_dir_canon = tokio::fs::canonicalize(old_dir)
-                        .await
-                        .unwrap_or_else(|_| old_dir.to_path_buf());
-                    ensure!(old_dir_canon.starts_with(&old_root), "记忆目录超出允许范围");
-                    rebuild_index_unlocked(
-                        store,
-                        old_scope,
-                        &old_scope_id,
-                        &old_root,
-                        &old_dir_canon,
-                    )
-                    .await?;
+            if let Some(old_dir) = old_dir.as_deref() {
+                if let Ok(meta) = tokio::fs::symlink_metadata(old_dir).await {
+                    if meta.is_dir() && !meta.file_type().is_symlink() {
+                        let old_root = check_root(&memory_root(store), false)
+                            .await?
+                            .unwrap_or_else(|| root.clone());
+                        let old_dir_canon = tokio::fs::canonicalize(old_dir)
+                            .await
+                            .unwrap_or_else(|_| old_dir.to_path_buf());
+                        ensure!(old_dir_canon.starts_with(&old_root), "记忆目录超出允许范围");
+                        rebuild_index_unlocked(
+                            store,
+                            old_scope,
+                            &old_scope_id,
+                            &old_root,
+                            &old_dir_canon,
+                        )
+                        .await?;
+                    }
                 }
             }
         }
+        Ok::<(), anyhow::Error>(())
     }
-    Ok(Some(saved))
+    .await;
+    match index_result {
+        Ok(()) => {
+            if let Some(pending) = pending {
+                pending.commit(store).await;
+            }
+            Ok(Some(saved))
+        }
+        Err(error) => {
+            if let Some(pending) = pending {
+                pending.rollback(store).await;
+            } else {
+                let _ = write_memory_at_unlocked(store, original, &old_path, None, None).await;
+            }
+            restore_index(&dir, &target_index).await;
+            if let (Some(old_dir), Some(old_index)) = (old_dir.as_deref(), old_index.as_ref()) {
+                restore_index(old_dir, old_index).await;
+            }
+            Err(error)
+        }
+    }
 }
 
 pub(super) async fn delete_unlocked(store: &Store, id: &str) -> Result<bool> {
@@ -1345,6 +1507,10 @@ pub(super) async fn delete_unlocked(store: &Store, id: &str) -> Result<bool> {
     };
     let path = located.path;
     let memory = located.memory;
+    let Some(dir) = path.parent().map(Path::to_path_buf) else {
+        return Ok(false);
+    };
+    let index_snapshot = snapshot_index(&dir).await?;
     match tokio::fs::remove_file(&path).await {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -1353,22 +1519,33 @@ pub(super) async fn delete_unlocked(store: &Store, id: &str) -> Result<bool> {
         }
     }
     invalidate_cache(store, &path);
-    if let Some(dir) = path.parent() {
-        if let Ok(meta) = tokio::fs::symlink_metadata(dir).await {
-            if meta.is_dir() && !meta.file_type().is_symlink() {
-                if let Some(root) = check_root(&memory_root(store), false).await? {
-                    let dir_canon = tokio::fs::canonicalize(dir)
-                        .await
-                        .unwrap_or_else(|_| dir.to_path_buf());
-                    if dir_canon.starts_with(&root) {
-                        rebuild_index_unlocked(
-                            store,
-                            memory.scope,
-                            &memory.scope_id,
-                            &root,
-                            &dir_canon,
-                        )
-                        .await?;
+    if let Ok(meta) = tokio::fs::symlink_metadata(&dir).await {
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            if let Some(root) = check_root(&memory_root(store), false).await? {
+                let dir_canon = tokio::fs::canonicalize(&dir)
+                    .await
+                    .unwrap_or_else(|_| dir.clone());
+                if dir_canon.starts_with(&root) {
+                    if let Err(error) = rebuild_index_unlocked(
+                        store,
+                        memory.scope,
+                        &memory.scope_id,
+                        &root,
+                        &dir_canon,
+                    )
+                    .await
+                    {
+                        if let Err(restore_error) =
+                            write_memory_at_unlocked(store, memory, &path, None, None).await
+                        {
+                            tracing::warn!(
+                                path = %path.display(),
+                                %restore_error,
+                                "failed to restore memory after index failure"
+                            );
+                        }
+                        restore_index(&dir_canon, &index_snapshot).await;
+                        return Err(error);
                     }
                 }
             }
