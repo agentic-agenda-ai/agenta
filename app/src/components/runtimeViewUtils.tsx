@@ -68,8 +68,9 @@ export function installSourceText(source: RuntimeInstallSource | null | undefine
   return t(INSTALL_SOURCE_LABELS[source] ?? source);
 }
 
-export function updateCapabilityText(capability: RuntimeUpdateCapability | null | undefined): string | undefined {
+export function updateCapabilityText(capability: RuntimeUpdateCapability | null | undefined, source?: RuntimeInstallSource | null): string | undefined {
   if (!capability) return undefined;
+  if (capability === "auto_managed" && source && source !== "managed") return t("可由 Agenta 托管");
   return t(UPDATE_CAPABILITY_LABELS[capability] ?? capability);
 }
 

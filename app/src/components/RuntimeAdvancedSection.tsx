@@ -70,7 +70,7 @@ export function RuntimeAdvancedSection({
     `version: ${formatVersion(runtime.version) ?? "-"}`,
     `path: ${runtime.path ?? "-"}`,
     `installSource: ${installSourceText(runtime.installSource) ?? "-"}`,
-    `updateCapability: ${updateCapabilityText(runtime.updateCapability) ?? "-"}`,
+    `updateCapability: ${updateCapabilityText(runtime.updateCapability, runtime.installSource) ?? "-"}`,
     `probeDurationMs: ${runtime.probeDurationMs ?? "-"}`,
     `checkedAt: ${runtime.checkedAt ?? "-"}`,
     `detail: ${detail}`,
@@ -226,7 +226,7 @@ export function RuntimeAdvancedSection({
           <dt>{t("安装来源")}</dt>
           <dd>{installSourceText(runtime.installSource) ?? t("未识别")}</dd>
           <dt>{t("更新方式")}</dt>
-          <dd>{updateCapabilityText(runtime.updateCapability) ?? "—"}</dd>
+          <dd>{updateCapabilityText(runtime.updateCapability, runtime.installSource) ?? "—"}</dd>
           <dt>{t("生效代理")}</dt>
           <dd>{envProxy}</dd>
           <dt>{t("上次检测")}</dt>

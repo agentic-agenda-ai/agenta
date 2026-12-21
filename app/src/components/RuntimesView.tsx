@@ -230,7 +230,10 @@ export function RuntimesView() {
       void rpc<RuntimeUpdateCheck[]>("runtime.checkUpdate", { runtime: kind }, { quiet: true })
         .then((items) => {
           if (!Array.isArray(items)) return;
-          setChecks((current) => mergeRuntimeUpdateChecks(current, items));
+          // A daemon returning the same obsolete snapshot must not cause a request loop.
+          const entry = runtimes.find((runtime) => runtime.kind === kind);
+          const fresh = items.filter((item) => entry && item?.runtime === kind && !runtimeUpdateCheckStale(entry, item));
+          setChecks((current) => mergeRuntimeUpdateChecks(current, fresh));
         })
         .catch(() => {});
     }

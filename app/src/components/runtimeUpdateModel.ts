@@ -82,8 +82,7 @@ export function runtimeUpdateAction(runtime: Pick<RuntimeInfo, "available">): Ru
   return runtime.available ? "update" : "install";
 }
 
-// Updates and repairs may replace files sessions are running from, so both
-// reuse the active-session confirmation.
+// Running sessions keep their old process until relaunched.
 export function runtimeUpdateNeedsSessionConfirm(
   runtime: Pick<RuntimeInfo, "available" | "adapterReady" | "path">,
 ): boolean {
@@ -184,6 +183,7 @@ export function runtimeUpdateView(
   // recovered; matching versions alone must not hide an error.
   const failureTarget = updateState?.targetVersion ?? latestVersion;
   const staleFailure = Boolean(
+    !(canManage && updateState?.action === "manage") &&
     usable && updateState?.phase === "failed" && runtimeVersionsMatch(runtime.version, failureTarget) &&
     runtimeDetectedAfter(runtime, updateState?.updatedAt),
   );

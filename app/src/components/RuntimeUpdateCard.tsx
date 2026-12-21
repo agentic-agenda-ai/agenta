@@ -240,7 +240,7 @@ export function RuntimeUpdateCard({
         </div>
         <div className="runtime-metric">
           <span className="runtime-metric-label">{t("更新方式")}</span>
-          <span>{updateCapabilityText(capability) ?? "—"}</span>
+          <span>{updateCapabilityText(capability, source) ?? "—"}</span>
         </div>
       </div>
 

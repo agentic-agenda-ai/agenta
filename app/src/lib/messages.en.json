@@ -8,6 +8,7 @@
   "每次验证 API 密钥都需重新输入；网关地址和配置目录随本次登录一并保存。": "Re-enter your API key for each verification. The gateway and configuration directory are saved with this login.",
   "网关地址与独立配置目录随本次登录保存；留空使用默认值。": "The gateway and separate configuration directory are saved with this login. Leave blank for defaults.",
   "Agenta 托管": "Managed by Agenta",
+  "可由 Agenta 托管": "Agenta management available",
   "Agenta 托管更新": "Agenta managed updates",
   "DSH 使用本机 ~/.dsh 凭证；如未检测到，请先在终端完成 DSH 登录。": "DSH uses credentials in ~/.dsh. Sign in from a terminal if no credentials are found.",
   "DSH 凭证": "DSH credentials",

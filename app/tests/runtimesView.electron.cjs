@@ -627,6 +627,7 @@ run(async ({ win, page, click, fill, find, calls, waitFor }) => {
   await press(".settings-entity-row", "DSH");
   await see(".settings-entity-heading h2", "DSH");
   await see(".runtime-source-tag", "T3 托管");
+  await see(".runtime-version-grid", "可由 Agenta 托管");
   await press(".runtime-update-check", "检查更新");
   await waitFor(async () => (await calls(win, "runtime.checkUpdate"))
     .some(({ runtime }) => runtime === "dsh"), "dsh check");

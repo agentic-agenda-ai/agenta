@@ -692,3 +692,12 @@ test("background check results never replace a newer snapshot for the same runti
   assert.equal(withAnother.codex.latestVersion, "2.0.0");
   assert.equal(withAnother.dsh.latestVersion, "3.0.0");
 });
+
+test("rechecking the unchanged external version cannot hide a failed switch", () => {
+  const external = runtime({ installSource: "t3_managed", updateCapability: "auto_managed",
+    available: true, adapterReady: true, version: "1.6.0", checkedAt: "2026-01-02T00:00:00Z" });
+  const view = runtimeUpdateView(external, null, { action: "manage", phase: "failed",
+    targetVersion: "1.6.0", updatedAt: "2026-01-01T00:00:00Z", logs: [], error: "offline" });
+  assert.equal(view.showProgress, true);
+  assert.equal(view.requestAction, "manage");
+});
