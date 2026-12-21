@@ -160,6 +160,19 @@ fn tier_notice_key(event: &SessionEvent) -> Option<String> {
     Some(format!("tier-warning:{}:{}:{model}", event.session_id, tier.trim_matches('`')))
 }
 
+/// Called during queue admission under the session lock. A notice cannot
+/// complete a turn and must never recursively advance that same queue.
+pub(crate) async fn notice_during_admission(
+    state: &AppState,
+    session_id: &str,
+    text: &str,
+) -> anyhow::Result<()> {
+    let mut notice = SessionEvent::new(session_id, 0, SessionEventKind::Notice);
+    notice.text = Some(text.to_owned());
+    persist_locked(state, &mut notice, false).await?;
+    Ok(())
+}
+
 pub(crate) async fn record_locked(
     state: &AppState,
     event: &mut SessionEvent,

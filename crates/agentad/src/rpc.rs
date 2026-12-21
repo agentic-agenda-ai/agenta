@@ -3820,9 +3820,7 @@ async fn notify_mcp_profile_kept(state: &AppState, session: &Session) -> Result<
     if already_notified {
         return Ok(());
     }
-    let mut notice = SessionEvent::new(&session.id, 0, SessionEventKind::Notice);
-    notice.text = Some(MCP_PROFILE_KEPT_NOTICE.to_string());
-    crate::events::record_locked(state, &mut notice, true)
+    crate::events::notice_during_admission(state, &session.id, MCP_PROFILE_KEPT_NOTICE)
         .await
         .map_err(internal)
 }
