@@ -122,9 +122,13 @@ function useAgentModeChoices(
     return choices.length ? choices : undefined;
   }, [bootstrap?.codexAccounts, bootstrap?.runtimes, normalizedAccountId, runtime]);
   const probeAccountId = agent?.codexAccountId?.trim() || null;
-  // A Codex catalog probe resolves the probe Agent's bound account. Never show
-  // another account's modes when the form targets a different account.
-  const accountMatches = runtime !== "codex" || normalizedAccountId === probeAccountId;
+  const capabilities = runtimeCapabilities(
+    runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, normalizedAccountId,
+  );
+  // An account-isolated catalog probe resolves the probe Agent's bound account.
+  // Never show another account's modes when the form targets a different account.
+  const accountMatches = !supportsAccountIsolation(capabilities)
+    || normalizedAccountId === probeAccountId;
   const key = agent && enabled
     ? JSON.stringify([agent.id, runtime, agent.updatedAt, probeAccountId, normalizedAccountId])
     : undefined;
