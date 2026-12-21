@@ -1247,6 +1247,9 @@ pub(super) struct AcpClient {
     pending_context: ContextNotes,
     pending_permissions: VecDeque<PendingApproval>,
     pub(super) native_full_access: bool,
+    // A startup selector can still describe the old (more privileged) mode.
+    // Publish one confirmed snapshot, or none if restoration fails.
+    pending_startup_composer: Option<Map<String, Value>>,
     // Startup can revisit the same saved mode or Agent default; emit one notice per fallback.
     emitted_permission_fallbacks: HashSet<(String, Option<String>, String)>,
     started_tools: HashSet<String>,
@@ -1307,7 +1310,9 @@ impl AcpClient {
                 }
             }
         }
-        if !data.is_empty() {
+        if let Some(startup) = self.pending_startup_composer.as_mut() {
+            startup.extend(data);
+        } else if !data.is_empty() {
             emit(tx, composer_event(session_id, Value::Object(data)));
         }
     }
@@ -3602,6 +3607,8 @@ pub(super) async fn run_inner(
         },
         pending_permissions: VecDeque::new(),
         native_full_access,
+        pending_startup_composer: (!ctx.acp_options.is_empty() || ctx.initial_permission_mode.is_some())
+            .then(Map::new),
         emitted_permission_fallbacks: HashSet::new(),
         started_tools: HashSet::new(),
         tool_meta: HashMap::new(),
@@ -3726,6 +3733,9 @@ pub(super) async fn run_inner(
     client.session_id = Some(acp_session_id.clone());
     client.capabilities = capabilities;
     configure_session(&mut client, &mut msg_rx, &tx, &ctx).await?;
+    if let Some(data) = client.pending_startup_composer.take().filter(|data| !data.is_empty()) {
+        emit(&tx, composer_event(&session_id, Value::Object(data)));
+    }
 
     let mut native = native_session_event(&session_id, &acp_session_id);
     if let Some(value) = options

@@ -987,10 +987,14 @@ async fn waking_with_an_unconfirmed_downgrade_never_becomes_ready() -> Result<()
             "require_resume": true,
         }));
         let (_commands, receiver) = mpsc::channel(4);
-        let (events, _received) = crate::lifecycle::test_channel();
+        let (events, mut received) = crate::lifecycle::test_channel();
         let error = tokio::time::timeout(Duration::from_secs(5), run(ctx, receiver, events, launch))
             .await?
             .unwrap_err();
+        while let Ok(event) = received.try_recv() {
+            assert_ne!(event.status.as_deref(), Some("waiting_input"));
+            assert!(event.data.as_ref().and_then(|v| v.pointer("/composer/permissionMode")).is_none());
+        }
         assert!(format!("{error:#}").contains("权限模式，消息尚未发送"), "{error:#}");
     }
     Ok(())
