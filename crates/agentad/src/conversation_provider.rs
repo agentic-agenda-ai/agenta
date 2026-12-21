@@ -1178,7 +1178,7 @@ async fn configure_antigravity_permission_switch(
     // the provider attaches, then commit the saved mode and startup events.
     let native_id = match real_native_session_id(&previous) {
         Some(id) => id.to_owned(),
-        None if !entering && !has_any_launch_mode(previous.acp_options.as_deref())
+        None if !entering
             && !state.runtime_manager.is_running(&previous.id).await => String::new(),
         None => return Err(conflict("当前会话没有可恢复的原生会话，无法切换原生完全访问")),
     };

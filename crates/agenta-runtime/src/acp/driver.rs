@@ -3120,7 +3120,8 @@ async fn configure_session(
         }
     }
     for selection in &ctx.acp_options {
-        let result = if is_mode_selection(client, selection) {
+        let mode = is_mode_selection(client, selection);
+        let result = if mode {
             let dialect = client.dialect.clone();
             dialect
                 .configure_saved_mode(client, msg_rx, selection, tx, ctx)
@@ -3131,7 +3132,11 @@ async fn configure_session(
                 .await
                 .map(|_| ())
         };
-        if ctx.send_initial_prompt {
+        if mode {
+            // A rejected downgrade on wake-up must never release a queued prompt
+            // to a provider that is still running with its previous privileges.
+            result.context("运行时未确认所选权限模式，消息尚未发送")?;
+        } else if ctx.send_initial_prompt {
             result.with_context(|| {
                 format!(
                     "ACP 会话无法使用指定配置 {}，未发送初始消息",
@@ -3313,6 +3318,9 @@ pub(super) async fn configure_saved_mode_default(
                 confirmed,
             },
         );
+        if ctx.resume_session_id.is_some() && effective.as_deref() != Some(&selection.value) {
+            anyhow::bail!("运行时无法恢复已保存的权限模式，请重新选择");
+        }
         return Ok(());
     }
     client

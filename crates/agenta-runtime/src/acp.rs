@@ -32,10 +32,6 @@ pub use driver::{
 };
 pub use permissions::is_unrestricted_mode;
 
-pub(crate) fn is_permission_selector(id: &str) -> bool {
-    matches!(id, "mode" | DSH_LAUNCH_PERMISSION)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

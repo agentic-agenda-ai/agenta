@@ -29,7 +29,7 @@ pub use interaction::native_permission_choices;
 pub(crate) use interaction::rate_limit_buckets;
 use interaction::{
     context_usage, permission_modes, permission_presets, permission_profile, runtime_limit,
-    UserInputRequest, DEFAULT_PERMISSION_MODE, PERMISSION_MODES,
+    UserInputRequest, PERMISSION_MODES,
 };
 
 pub(crate) const ACCOUNT_RATE_LIMITS_READ: &str = "account/rateLimits/read";
@@ -1996,7 +1996,7 @@ impl CodexClient {
             return Err(anyhow!("请等 /{} 结束后再发送消息。", turn.command.name()));
         }
         let mut params = turn_input_params(&thread_id, text, attachments).await;
-        params["approvalsReviewer"] = json!(approval_reviewer);
+        apply_explicit_reviewer(&mut params, approval_reviewer, options, ctx);
         self.add_skill_inputs(text, &mut params);
         if let Some(options) = options {
             apply_turn_permissions(&mut params, options, ctx)?;
@@ -2040,8 +2040,8 @@ impl CodexClient {
             let mut params = json!({
                 "threadId": thread_id,
                 "input": [],
-                "approvalsReviewer": approval_reviewer,
             });
+            apply_explicit_reviewer(&mut params, approval_reviewer, options, ctx);
             if let Some(options) = options {
                 apply_turn_permissions(&mut params, options, ctx)?;
                 apply_turn_options(&mut params, options, &self.composer, ctx);
@@ -2425,6 +2425,19 @@ fn saved_permission_policy(options: &CodexTurnOptions) -> Option<&str> {
     })
 }
 
+fn apply_explicit_reviewer(
+    params: &mut Value,
+    reviewer: ApprovalReviewer,
+    options: Option<&CodexTurnOptions>,
+    ctx: &RuntimeContext,
+) {
+    if ctx.internal_review || reviewer == ApprovalReviewer::AutoReview
+        || ctx.permission_mode.is_some() || options.and_then(saved_permission_policy).is_some()
+    {
+        params["approvalsReviewer"] = json!(reviewer);
+    }
+}
+
 fn thread_start_params(ctx: &RuntimeContext) -> Value {
     let options = ctx.codex_options.as_ref();
     let model = options
@@ -2439,16 +2452,16 @@ fn thread_start_params(ctx: &RuntimeContext) -> Value {
         "cwd": ctx.cwd,
         "model": model,
         "config": {"model_reasoning_effort": effort},
-        "approvalPolicy": options
-            .and_then(saved_permission_policy)
-            .or(ctx.permission_mode.as_deref())
-            .unwrap_or(DEFAULT_PERMISSION_MODE),
-        "approvalsReviewer": options
-            .and_then(|options| options.permission_preset.map(CodexPermissionPreset::reviewer))
-            .unwrap_or(ctx.approval_reviewer),
         "ephemeral": false,
     });
+    if let Some(policy) = options.and_then(saved_permission_policy).or(ctx.permission_mode.as_deref()) {
+        params["approvalPolicy"] = json!(policy);
+    }
+    let reviewer = options.and_then(|o| o.permission_preset.map(CodexPermissionPreset::reviewer))
+        .unwrap_or(ctx.approval_reviewer);
+    apply_explicit_reviewer(&mut params, reviewer, options, ctx);
     if ctx.internal_review {
+        params["approvalPolicy"] = json!("on-request");
         params["sandbox"] = json!("read-only");
     } else if let Some(preset) = options.and_then(|options| options.permission_preset) {
         params["permissions"] = json!(permission_profile(preset));
@@ -4345,13 +4358,15 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
         let mut ctx = context(&std::env::temp_dir());
         ctx.agent.permissions.can_write = false;
         let mut default = thread_start_params(&ctx);
-        assert_eq!(default["approvalPolicy"], "on-request");
+        assert!(default.get("approvalPolicy").is_none());
+        assert!(default.get("approvalsReviewer").is_none());
         assert!(default.get("sandbox").is_none());
         ctx.internal_review = true;
         assert_eq!(thread_start_params(&ctx)["sandbox"], "read-only");
         ctx.internal_review = false;
         ctx.permission_mode = Some("never".into());
         default["approvalPolicy"] = json!("never");
+        default["approvalsReviewer"] = json!("user");
         assert_eq!(thread_start_params(&ctx), default);
 
         let (mut client, mut wire, _child) = wire_client();
@@ -5228,8 +5243,6 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
                 "cwd": ctx.cwd,
                 "model": "requested-model",
                 "config": {"model_reasoning_effort": "max"},
-                "approvalPolicy": "on-request",
-                "approvalsReviewer": "user",
                 "ephemeral": false,
                 "developerInstructions": "Use the agent persona.",
                 "serviceTier": "priority",
@@ -5251,7 +5264,6 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
                     "model": "requested-model",
                     "effort": "max",
                     "serviceTier": "priority",
-                    "approvalsReviewer": "user",
                     "collaborationMode": {
                         "mode": "plan",
                         "settings": {
@@ -5295,7 +5307,6 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
                         "threadId": "thread",
                         "input": [{"type": "text", "text": "Continue", "text_elements": []}],
                         "serviceTier": "default",
-                        "approvalsReviewer": "user",
                         "collaborationMode": {
                             "mode": "default",
                             "settings": {

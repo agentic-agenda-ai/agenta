@@ -979,6 +979,24 @@ async fn resumed_session_keeps_mcp_reports_effective_mode_and_forwards_approvals
 }
 
 #[tokio::test]
+async fn waking_with_an_unconfirmed_downgrade_never_becomes_ready() -> Result<()> {
+    for modes in [json!(["full-access", "plan"]), json!(["full-access"])] {
+        let ctx = reconnect_context("plan");
+        let launch = startup_provider(json!({
+            "mode": "full-access", "modes": modes, "reject_modes": ["plan"],
+            "require_resume": true,
+        }));
+        let (_commands, receiver) = mpsc::channel(4);
+        let (events, _received) = crate::lifecycle::test_channel();
+        let error = tokio::time::timeout(Duration::from_secs(5), run(ctx, receiver, events, launch))
+            .await?
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("权限模式，消息尚未发送"), "{error:#}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn resumed_native_full_access_rejects_a_replacement_session() -> Result<()> {
     let ctx = reconnect_context(ag::NATIVE_FULL_ACCESS);
     let mut launch = startup_provider(json!({

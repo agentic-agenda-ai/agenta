@@ -836,11 +836,11 @@ async fn stopped_antigravity_session_without_native_id_saves_modes_but_rejects_n
             })),
         )
         .await
-        .unwrap_err();
-        assert_eq!(exit.code, -32009);
-        assert!(exit.message.contains("没有可恢复的原生会话"));
+        .unwrap();
         let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
-        assert_eq!(saved.acp_options, launch_options);
+        assert_eq!(exit["acpOptions"], json!(saved.acp_options));
+        assert!(saved.acp_options.unwrap().iter().any(|s| s.config_id == "mode" && s.value == "default"));
+        assert!(!exit["acpOptions"].to_string().contains("native-full-access"));
         assert!(!state.runtime_manager.is_running(&session.id).await);
     }
     cleanup(state).await;

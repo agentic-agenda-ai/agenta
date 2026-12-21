@@ -1052,7 +1052,7 @@ async fn scenario_05_permission_switch_matrix() {
         assert!(format!("{err:#}").contains("原生 ID"), "{err:#}");
     }
 
-    // DSH LaunchOnly: preset is pinned at launch and runtime mode changes are rejected.
+    // DSH: a pinned launch preset cannot be changed, but a reported ACP mode is live.
     {
         let harness = Harness::new(RuntimeKind::Dsh, "dsh_launch");
         let id = "s5-dsh";
@@ -1083,10 +1083,10 @@ async fn scenario_05_permission_switch_matrix() {
         );
         assert!(
             manager
-                .configure_acp_option(id, "mode".to_string(), "accept-edits".to_string())
+                .configure_acp_option(id, agenta_runtime::acp::DSH_LAUNCH_PERMISSION.into(), "read-only".into())
                 .await
                 .is_err(),
-            "LaunchOnly runtime must reject a live mode switch"
+            "Launch preset must stay pinned"
         );
         assert!(
             captured_requests(&harness.capture, "session/set_config_option")
@@ -1098,6 +1098,8 @@ async fn scenario_05_permission_switch_matrix() {
             .configure_permissions(id, "accept-edits".to_string())
             .await
             .is_err());
+        manager.configure_acp_option(id, "mode".into(), "accept-edits".into()).await.unwrap();
+        assert_eq!(captured_requests(&harness.capture, "session/set_config_option").await.len(), 1);
         manager.stop(id).await.unwrap();
     }
 
