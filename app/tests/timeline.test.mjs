@@ -416,3 +416,78 @@ test("inline compact keeps async question cards visible outside folded work", ()
   assert.equal(question?.requestId, "call_1");
   assert.equal(question?.status, "pending");
 });
+
+test("timeline ignores replayed resolved durable questions but allows a reused rpc id", () => {
+  const durableRequest = event(1, "question_requested", {
+    data: {
+      requestId: "durable", blocking: false, delivery: "steer_or_message",
+      interaction: { id: "durable", durability: "durable", state: "opened" },
+      questions: [{ id: "q", question: "Durable question?" }],
+    },
+  });
+  const durableResolved = event(2, "question_resolved", {
+    data: {
+      requestId: "durable", outcome: "answered", delivery: "steer_or_message", answer: "Yes",
+      interaction: { id: "durable", durability: "durable", state: "resolved", outcome: "answered" },
+    },
+  });
+  const durableReplay = event(3, "question_requested", {
+    data: {
+      requestId: "durable", blocking: false, delivery: "steer_or_message",
+      interaction: { id: "durable", durability: "durable", state: "opened" },
+      questions: [{ id: "q", question: "Replayed durable question?" }],
+    },
+  });
+  const durableTimeline = buildTimeline([durableRequest, durableResolved, durableReplay], "conversation", "waiting_input");
+  const durableEntries = durableTimeline.filter((entry) => entry.kind === "question");
+  assert.equal(durableEntries.length, 1);
+  assert.equal(durableEntries[0].status, "answered");
+  assert.equal(durableEntries[0].answer, "Yes");
+
+  const partialReplay = buildTimeline([
+    event(2, "question_resolved", {
+      data: {
+        requestId: "durable", outcome: "answered", delivery: "steer_or_message",
+        interaction: { id: "durable", durability: "durable", state: "resolved", outcome: "answered" },
+      },
+    }),
+    event(3, "question_requested", {
+      data: {
+        requestId: "durable", blocking: false, delivery: "steer_or_message",
+        questions: [{ id: "q", question: "Replayed from an older page?" }],
+      },
+    }),
+  ], "conversation", "waiting_input");
+  assert.equal(partialReplay.filter((entry) => entry.kind === "question").length, 0);
+
+  const rpcRequest = (seq, question) => event(seq, "question_requested", {
+    data: {
+      requestId: "rpc", blocking: true, delivery: "rpc", turnId: "turn-1",
+      interaction: { id: "rpc", durability: "ephemeral_rpc", state: "opened" },
+      questions: [{ id: "q", question }],
+    },
+  });
+  const rpcResolve = (seq, outcome = "answered") => event(seq, "question_resolved", {
+    data: {
+      requestId: "rpc", outcome, delivery: "rpc",
+      interaction: { id: "rpc", durability: "ephemeral_rpc", state: "resolved", outcome },
+    },
+  });
+  const rpcTimeline = buildTimeline([
+    rpcRequest(1, "First RPC?"),
+    rpcResolve(2),
+    rpcRequest(3, "Reused RPC?"),
+  ], "conversation", "running");
+  const rpcEntries = rpcTimeline.filter((entry) => entry.kind === "question");
+  assert.deepEqual(rpcEntries.map((entry) => [entry.requestId, entry.status, entry.questions[0].prompt]),
+    [["rpc", "answered", "First RPC?"], ["rpc", "pending", "Reused RPC?"]]);
+
+  const secondRpcTimeline = buildTimeline([
+    rpcRequest(1, "First RPC?"),
+    rpcResolve(2),
+    rpcRequest(3, "Reused RPC?"),
+    rpcResolve(4),
+  ], "conversation", "waiting_input");
+  assert.deepEqual(secondRpcTimeline.filter((entry) => entry.kind === "question").map((entry) => entry.status),
+    ["answered", "answered"]);
+});

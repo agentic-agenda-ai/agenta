@@ -701,56 +701,87 @@ function SessionComposer(props: ConversationComposerProps) {
   const recovery = useMemo(() => session && conversationRecovery(session, events), [session, events]);
   const stopping = displayBusy && (stopRequested || recovery?.kind === "stopping");
   const { identity, metadata, modelId } = useConversationDetails({ session, draftAgent: effectiveAgent, events });
-  const [selectedQuestionId, setSelectedQuestionId] = useState<string>();
+  const [selectedBlockingQuestionId, setSelectedBlockingQuestionId] = useState<string>();
+  const [selectedAsyncQuestionId, setSelectedAsyncQuestionId] = useState<string>();
   const [questionFocusToken, setQuestionFocusToken] = useState(0);
-  const questionBannerRef = useRef<HTMLFormElement>(null);
+  const pendingQuestionFocus = useRef<"blocking" | "async">("async");
+  const blockingBannerRef = useRef<HTMLFormElement>(null);
+  const asyncBannerRef = useRef<HTMLFormElement>(null);
   const pendingQuestions = useMemo(
     () => actionableQuestions(events, session),
     [events, session],
   );
-  const selectedQuestion = useMemo(() => {
-    const selected = selectedQuestionId
-      ? pendingQuestions.find((event) => getQuestionRequestId(event) === selectedQuestionId)
-      : undefined;
-    return selected ?? pendingQuestions.find(isBlockingQuestion) ?? pendingQuestions[0];
-  }, [pendingQuestions, selectedQuestionId]);
-  const blockingQuestion = useMemo(
-    () => pendingQuestions.find(isBlockingQuestion),
+  const blockingQuestions = useMemo(
+    () => pendingQuestions.filter(isBlockingQuestion),
     [pendingQuestions],
   );
-  const question = selectedQuestion;
+  const asyncQuestions = useMemo(
+    () => pendingQuestions.filter((event) => !isBlockingQuestion(event)),
+    [pendingQuestions],
+  );
+  const hasBlockingQuestion = blockingQuestions.length > 0;
+  const blockingRpcQuestion = useMemo(
+    () => blockingQuestions.some((event) => getQuestionDelivery(event) === "rpc"),
+    [blockingQuestions],
+  );
+  const mixedQuestions = hasBlockingQuestion && asyncQuestions.length > 0;
+  const selectedBlockingQuestion = useMemo(() => {
+    const selected = selectedBlockingQuestionId
+      ? blockingQuestions.find((event) => getQuestionRequestId(event) === selectedBlockingQuestionId)
+      : undefined;
+    return selected ?? blockingQuestions[0];
+  }, [blockingQuestions, selectedBlockingQuestionId]);
+  const selectedAsyncQuestion = useMemo(() => {
+    const selected = selectedAsyncQuestionId
+      ? asyncQuestions.find((event) => getQuestionRequestId(event) === selectedAsyncQuestionId)
+      : undefined;
+    return selected ?? asyncQuestions[0];
+  }, [asyncQuestions, selectedAsyncQuestionId]);
   const textOnlyQuestion = pendingQuestions.some(isTextOnlyQuestion);
-  const liveQuestionAttention = useRef<{ sessionId: string | undefined; requestIds: Set<string> }>({
+  const liveQuestionAttention = useRef<{ sessionId: string | undefined; questions: Map<string, boolean> }>({
     sessionId: undefined,
-    requestIds: new Set(),
+    questions: new Map(),
   });
   liveQuestionAttention.current = {
     sessionId,
-    requestIds: new Set(pendingQuestions.flatMap((event) => {
+    questions: new Map(pendingQuestions.flatMap((event) => {
       const id = getQuestionRequestId(event);
-      return id ? [id] : [];
+      return id ? [[id, isBlockingQuestion(event)] as const] : [];
     })),
   };
   useEffect(() => subscribeQuestionFocus((detail) => {
     const live = liveQuestionAttention.current;
-    if (!live.sessionId || detail.sessionId !== live.sessionId || !live.requestIds.has(detail.requestId)) return;
-    setSelectedQuestionId(detail.requestId);
+    if (!live.sessionId || detail.sessionId !== live.sessionId) return;
+    const blocking = live.questions.get(detail.requestId);
+    if (blocking === undefined) return;
+    pendingQuestionFocus.current = blocking ? "blocking" : "async";
+    if (blocking) setSelectedBlockingQuestionId(detail.requestId);
+    else setSelectedAsyncQuestionId(detail.requestId);
     setQuestionFocusToken((value) => value + 1);
   }), []);
   useEffect(() => {
     if (!questionFocusToken) return;
-    const form = questionBannerRef.current;
+    const form = pendingQuestionFocus.current === "blocking"
+      ? blockingBannerRef.current : asyncBannerRef.current;
     if (!form) return;
     form.scrollIntoView({ block: "nearest" });
     form.focus({ preventScroll: true });
   }, [questionFocusToken]);
   useEffect(() => {
-    if (selectedQuestionId && !pendingQuestions.some((event) => getQuestionRequestId(event) === selectedQuestionId)) {
-      setSelectedQuestionId(undefined);
+    if (selectedBlockingQuestionId
+      && !blockingQuestions.some((event) => getQuestionRequestId(event) === selectedBlockingQuestionId)) {
+      setSelectedBlockingQuestionId(undefined);
     }
-  }, [pendingQuestions, selectedQuestionId]);
+  }, [blockingQuestions, selectedBlockingQuestionId]);
   useEffect(() => {
-    setSelectedQuestionId(undefined);
+    if (selectedAsyncQuestionId
+      && !asyncQuestions.some((event) => getQuestionRequestId(event) === selectedAsyncQuestionId)) {
+      setSelectedAsyncQuestionId(undefined);
+    }
+  }, [asyncQuestions, selectedAsyncQuestionId]);
+  useEffect(() => {
+    setSelectedBlockingQuestionId(undefined);
+    setSelectedAsyncQuestionId(undefined);
   }, [sessionId]);
   const undeliveredAnswers = useMemo(
     () => readUndeliveredQuestionAnswers(events, session?.id),
@@ -838,7 +869,7 @@ function SessionComposer(props: ConversationComposerProps) {
     reportedModes: metadata.permissionModes,
     capabilities,
   });
-  const acpSetup = useAcpConversation(session, effectiveAgent, events, reviewWorkspaceId, todoId, groupId, connected, preferAgentPreset, effectiveRuntime, Boolean(blockingQuestion));
+  const acpSetup = useAcpConversation(session, effectiveAgent, events, reviewWorkspaceId, todoId, groupId, connected, preferAgentPreset, effectiveRuntime, hasBlockingQuestion);
   const { options: settings } = codexSetup;
   // The per-session override lives outside the session snapshot, so ask the
   // daemon once per session instead of trusting a stale value.
@@ -1109,7 +1140,7 @@ function SessionComposer(props: ConversationComposerProps) {
   const draftAcpCommands = !standalone || acp ? acpSetup.catalog?.commands : undefined;
   const nativeCommands = metadata.commands ?? (nativeTurnOptions ? codexCatalog : draftAcpCommands) ?? noCommands;
   const editingLocked = submitting || switchingTarget || codexSetup.saving || acpSetup.pending ||
-    Boolean(session?.assignment?.cancelledAt);
+    blockingRpcQuestion || Boolean(session?.assignment?.cancelledAt);
   const busy = editingLocked || sending;
   const canChooseModel = unifiedModels.length > 0;
   const canReferenceFile = Boolean(session?.worktreePath && window.agenta?.listSessionFiles);
@@ -1156,7 +1187,7 @@ function SessionComposer(props: ConversationComposerProps) {
     [events, session?.id, session?.runtime, session?.turnId, capabilities],
   );
   const turnInProgress = Boolean(session && (session.status === "running" || session.status === "waiting_approval"));
-  const blockingPermissionInteraction = Boolean(blockingQuestion)
+  const blockingPermissionInteraction = hasBlockingQuestion
     || Boolean(session?.pendingApproval && session.pendingApproval.kind !== "command" && session.pendingApproval.kind !== "file_change");
   const permissionBlocked = nativeTurnOptions && turnInProgress && blockingPermissionInteraction;
   const canAutoRestart = Boolean(
@@ -1213,12 +1244,15 @@ function SessionComposer(props: ConversationComposerProps) {
   }, [metadata.runtimeLimit?.kind, resetAt, quotaClock]);
   const { runningSendBehavior, composerSendKey, shortcuts } = usePreferences();
   const sendKeys = composerShortcuts[composerSendKey];
-  const steerTurnId = useMemo(
+  const rawSteerTurnId = useMemo(
     () => steerableTurnId(session, events, stopping, capabilities),
     [session, events, stopping, capabilities],
   );
+  const steerTurnId = hasBlockingQuestion ? undefined : rawSteerTurnId;
   const canSteerNative = Boolean(steerTurnId && capabilities.midTurnSteer);
   const canSteerAcp = Boolean(steerTurnId && acp);
+  const asyncAnswerQueues = Boolean(session
+    && (canStopConversation(session) || session.pendingApproval) && !canSteerNative);
   const liveSendState = useRef({ steerTurnId, runtimeBusy, queue, status: session?.status, stopping });
   useLayoutEffect(() => {
     liveSendState.current = { steerTurnId, runtimeBusy, queue, status: session?.status, stopping };
@@ -1730,7 +1764,7 @@ function SessionComposer(props: ConversationComposerProps) {
   const showStop = session && !session.assignment?.cancelledAt && displayBusy && (!hasDraft || stopping);
   // A missing native ID can be the reason delivery failed. An explicit
   // retry sends a new user message and lets the daemon recheck ownership.
-  const retryAnswer = hasUndeliveredAnswers && !question && (session?.status === "failed"
+  const retryAnswer = hasUndeliveredAnswers && pendingQuestions.length === 0 && (session?.status === "failed"
     || session?.status === "interrupted" || session?.status === "waiting_input");
   const showResume = !session?.assignment?.cancelledAt && !displayBusy && !hasDraft && !session?.pendingApproval &&
     !sessionAgentNeedsReplacement &&
@@ -1768,6 +1802,7 @@ function SessionComposer(props: ConversationComposerProps) {
     : resuming ? t("正在恢复原会话…")
     : recovery?.kind === "reconnecting" ? t("模型正在重连，发消息将排到下一轮…")
     : recovery?.kind === "retrying" ? t("模型正在重试，发消息将排到下一轮…")
+    : blockingRpcQuestion ? t("请先回答上方提问…")
     : displayBusy ? runningPlaceholder
     : textOnlyQuestion ? t("直接输入文字回答上方提问（或点击上方选项提交）…")
     : session?.status === "interrupted" ? t("在此会话发新消息继续…")
@@ -2688,15 +2723,31 @@ function SessionComposer(props: ConversationComposerProps) {
       <ComposerSurface.Shell contextRow>
         <ComposerBanner.Column>
           {bannerSlot}
-          {session && selectedQuestion ? (
+          {session && selectedBlockingQuestion ? (
             <ConversationInteraction
-              event={selectedQuestion}
-              pendingEvents={pendingQuestions}
-              onSelectQuestion={setSelectedQuestionId}
-              focusRef={questionBannerRef}
+              event={selectedBlockingQuestion}
+              pendingEvents={blockingQuestions}
+              onSelectQuestion={setSelectedBlockingQuestionId}
+              focusRef={blockingBannerRef}
+              compact={mixedQuestions}
+              canCancel={canStopConversation(session)}
+              running={canStopConversation(session)}
+              disabledReason={!connected ? "连接恢复后可用" : stopping ? "正在停止…" : undefined}
+              onAnswer={(requestId, answers) => rpc("session.answerQuestion", { sessionId: session.id, requestId, answers }, { quiet: true })}
+              onDismiss={(requestId) => rpc("session.dismissQuestion", { sessionId: session.id, requestId }, { quiet: true })}
+              onCancel={() => rpc("session.interrupt", { sessionId: session.id }, { quiet: true })} />
+          ) : null}
+          {session && selectedAsyncQuestion ? (
+            <ConversationInteraction
+              event={selectedAsyncQuestion}
+              pendingEvents={asyncQuestions}
+              onSelectQuestion={setSelectedAsyncQuestionId}
+              focusRef={asyncBannerRef}
+              compact={mixedQuestions}
               canCancel={canStopConversation(session)}
               running={canStopConversation(session)}
               steerable={canSteerNative}
+              queues={asyncAnswerQueues}
               disabledReason={!connected ? "连接恢复后可用" : stopping ? "正在停止…" : undefined}
               onAnswer={(requestId, answers) => rpc("session.answerQuestion", { sessionId: session.id, requestId, answers }, { quiet: true })}
               onDismiss={(requestId) => rpc("session.dismissQuestion", { sessionId: session.id, requestId }, { quiet: true })}
@@ -2741,7 +2792,7 @@ function SessionComposer(props: ConversationComposerProps) {
           ) : null}
           {session && queue ? <ConversationQueuePanel session={session} queue={queue} request={queueRequest}
             online={connected} steerTurnId={steerTurnId}
-            stopping={stopping || Boolean(blockingQuestion) || acpSetup.pending}
+            stopping={stopping || hasBlockingQuestion || acpSetup.pending}
             recoverEdit={(edit) => {
               if (draftReady && !hasConversationDraft(getConversationDraft(draftKey))) {
                 setDraft({ text: edit });

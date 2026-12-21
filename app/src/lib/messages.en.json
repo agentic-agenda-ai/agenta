@@ -3051,5 +3051,9 @@
   "聚焦下方答题区": "Focus the answer form below",
   "不选择": "No answer",
   "提交回答": "Submit answers",
-  "跳过": "Skip"
+  "跳过": "Skip",
+  "请先回答上方提问…": "Answer the question above first…",
+  "异步提问 · 提交后排队": "Async question · Queued after submit",
+  "提交并排队": "Submit and queue",
+  "提交后会排入消息队列": "Submitted answers join the message queue"
 }

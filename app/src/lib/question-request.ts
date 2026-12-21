@@ -1,4 +1,4 @@
-import type { QuestionDelivery } from "../protocol";
+import type { QuestionDelivery, SessionEvent } from "../protocol";
 
 export type QuestionOption = {
   label: string;
@@ -62,6 +62,75 @@ export function readQuestionRequestId(data: unknown): string | undefined {
   if (typeof record.requestId === "string" && record.requestId.trim()) return record.requestId;
   const interaction = asRecord(record.interaction);
   return typeof interaction?.id === "string" && interaction.id.trim() ? interaction.id : undefined;
+}
+
+export function readQuestionInteractionId(data: unknown): string | undefined {
+  const interaction = asRecord(asRecord(data)?.interaction);
+  return typeof interaction?.id === "string" && interaction.id.trim() ? interaction.id.trim() : undefined;
+}
+
+export function readQuestionDurable(data: unknown): boolean {
+  const interaction = asRecord(asRecord(data)?.interaction);
+  if (interaction?.durability === "durable") return true;
+  if (interaction?.durability === "ephemeral_rpc") return false;
+  const delivery = readQuestionDelivery(data);
+  return delivery === "steer_or_message" || delivery === "prompt";
+}
+
+// Durable question IDs never become valid again after resolution, while
+// ephemeral RPC IDs may legitimately be reused by a later request.
+export function durableResolvedQuestionIds(events: readonly SessionEvent[], sessionId?: string): Set<string> {
+  const durableRequested = new Set<string>();
+  const durableSteerRequested = new Set<string>();
+  const resolved = new Set<string>();
+  for (const event of events) {
+    if (sessionId && event.sessionId !== sessionId) continue;
+    const record = asRecord(event.data);
+    const requestId = typeof record?.requestId === "string" && record.requestId.trim()
+      ? record.requestId.trim() : undefined;
+    const interaction = asRecord(record?.interaction);
+    const interactionId = readQuestionInteractionId(event.data);
+    if (event.kind === "question_requested") {
+      if (readQuestionDurable(event.data)) {
+        if (requestId) durableRequested.add(requestId);
+        if (interactionId) durableRequested.add(interactionId);
+        if (readQuestionDelivery(event.data) === "steer_or_message") {
+          if (requestId) durableSteerRequested.add(requestId);
+          if (interactionId) durableSteerRequested.add(interactionId);
+        }
+      }
+      continue;
+    }
+    if (event.kind === "user_message") {
+      if (carriesQuestionAnswer(event.data)) {
+        for (const actionId of readQuestionAnswerActionIds(event.data)) {
+          if (durableRequested.has(actionId)) resolved.add(actionId);
+        }
+      } else if (!record?.queueId
+        && record?.delegationFollowup !== true
+        && record?.scheduledFollowup !== true
+        && record?.autoResume !== true) {
+        for (const id of durableSteerRequested) resolved.add(id);
+      }
+      continue;
+    }
+    if (event.kind === "question_resolved") {
+      const durable = readQuestionDurable(event.data)
+        || Boolean(requestId && durableRequested.has(requestId))
+        || Boolean(interactionId && durableRequested.has(interactionId));
+      if (!durable) continue;
+      if (requestId) resolved.add(requestId);
+      if (interactionId) resolved.add(interactionId);
+      continue;
+    }
+    if (interaction?.state === "resolved" && interactionId) {
+      const durable = readQuestionDurable(event.data)
+        || durableRequested.has(interactionId)
+        || Boolean(requestId && durableRequested.has(requestId));
+      if (durable) resolved.add(interactionId);
+    }
+  }
+  return resolved;
 }
 
 export function readQuestionDelivery(data: unknown): QuestionDelivery {

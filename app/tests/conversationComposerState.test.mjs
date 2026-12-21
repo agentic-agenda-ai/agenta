@@ -320,3 +320,92 @@ test("delayed delivery of an older queued message leaves newer questions open", 
   const replay = { sessionId: session.id, seq: 2, kind: "user_message", data: { queueId: "old" } };
   assert.deepEqual(findPendingQuestions([request, replay], idleSession), [request]);
 });
+
+test("resolved durable question ids stay closed on replay while reusable rpc ids reopen", () => {
+  const durableRequested = {
+    id: "durable-1",
+    sessionId: session.id,
+    seq: 1,
+    kind: "question_requested",
+    data: {
+      requestId: "durable-1",
+      blocking: false,
+      delivery: "steer_or_message",
+      interaction: { id: "durable-1", durability: "durable", state: "opened" },
+    },
+  };
+  const durableResolved = {
+    id: "durable-2",
+    sessionId: session.id,
+    seq: 2,
+    kind: "question_resolved",
+    data: {
+      requestId: "durable-1",
+      outcome: "answered",
+      delivery: "steer_or_message",
+      interaction: { id: "durable-1", durability: "durable", state: "resolved", outcome: "answered" },
+    },
+  };
+  const durableReplay = { ...durableRequested, seq: 3 };
+  assert.deepEqual(findPendingQuestions([durableRequested, durableResolved, durableReplay], idleSession), []);
+  assert.deepEqual(findPendingQuestions([durableResolved, durableReplay], idleSession), [],
+    "a replay whose original request is on an older page still stays closed");
+  const ordinary = { sessionId: session.id, seq: 2, kind: "user_message", text: "I replied below." };
+  assert.deepEqual(findPendingQuestions([durableRequested, ordinary, durableReplay], idleSession), [],
+    "a superseded durable question replay stays closed");
+  const targeted = {
+    sessionId: session.id,
+    seq: 2,
+    kind: "user_message",
+    text: "Answer",
+    data: { questionAnswer: { actionId: "durable-1", question: "Q", answer: "A" } },
+  };
+  assert.deepEqual(findPendingQuestions([durableRequested, targeted, durableReplay], idleSession), [],
+    "an answered durable question replay stays closed");
+
+  const rpcRequested = {
+    id: "rpc-1",
+    sessionId: session.id,
+    seq: 1,
+    kind: "question_requested",
+    data: {
+      requestId: "rpc-reuse",
+      turnId: "turn-a",
+      blocking: true,
+      interaction: { id: "rpc-reuse", durability: "ephemeral_rpc", state: "opened" },
+    },
+  };
+  const rpcResolved = {
+    id: "rpc-2",
+    sessionId: session.id,
+    seq: 2,
+    kind: "question_resolved",
+    data: {
+      requestId: "rpc-reuse",
+      outcome: "answered",
+      interaction: { id: "rpc-reuse", durability: "ephemeral_rpc", state: "resolved", outcome: "answered" },
+    },
+  };
+  const rpcReused = {
+    ...rpcRequested,
+    seq: 3,
+    data: { ...rpcRequested.data, turnId: "turn-b" },
+  };
+  assert.deepEqual(
+    findPendingQuestions([rpcRequested, rpcResolved, rpcReused], { id: session.id, turnId: "turn-b" }),
+    [rpcReused],
+  );
+  const durableAfterRpc = {
+    ...rpcRequested,
+    seq: 3,
+    data: {
+      requestId: "rpc-reuse",
+      blocking: false,
+      delivery: "steer_or_message",
+      interaction: { id: "rpc-reuse", durability: "durable", state: "opened" },
+    },
+  };
+  assert.deepEqual(findPendingQuestions([rpcRequested, rpcResolved, durableAfterRpc], idleSession),
+    [durableAfterRpc],
+    "an earlier rpc resolution does not close a later durable question that reuses the id");
+});

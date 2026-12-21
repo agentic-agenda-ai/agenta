@@ -1,5 +1,5 @@
 import { ChevronLeftIcon, ChevronRightIcon, HelpCircleIcon } from "lucide-react";
-import { useId, useRef, useState, type Ref } from "react";
+import { useId, useRef, useState, type CSSProperties, type Ref } from "react";
 import type { PendingAction, SessionEvent } from "../protocol";
 import { dateTime } from "../lib/format";
 import { t } from "../lib/i18n";
@@ -33,6 +33,8 @@ type Actions = {
   disabledReason?: string;
   running?: boolean;
   steerable?: boolean;
+  queues?: boolean;
+  compact?: boolean;
   focusRef?: Ref<HTMLFormElement>;
 };
 
@@ -81,13 +83,15 @@ export function ConversationInteraction({
   const request = readQuestionRequest(event.data);
   const [drafts, setDrafts] = useState<ReadonlyMap<string, ReadonlyMap<string, Choice>>>(() => new Map());
   if (!request) return null;
-  const choices = drafts.get(request.requestId) ?? noChoices;
+  // Include the event sequence so a reused RPC request ID starts with a fresh draft.
+  const draftKey = `${request.requestId}:${event.seq}`;
+  const choices = drafts.get(draftKey) ?? noChoices;
   const setChoices: QuestionDraftUpdater = (updater) => {
     setDrafts((previous) => {
       const next = new Map(previous);
-      const updated = updater(next.get(request.requestId) ?? noChoices);
-      if (updated.size === 0) next.delete(request.requestId);
-      else next.set(request.requestId, updated);
+      const updated = updater(next.get(draftKey) ?? noChoices);
+      if (updated.size === 0) next.delete(draftKey);
+      else next.set(draftKey, updated);
       return next;
     });
   };
@@ -116,7 +120,7 @@ export function ConversationInteraction({
   const blocking = isBlockingQuestion(event);
   return (
     <QuestionForm
-      key={request.requestId}
+      key={draftKey}
       request={request}
       blocking={blocking}
       textOnly={isTextOnlyQuestion(event)}
@@ -144,6 +148,8 @@ function QuestionForm({
   disabledReason,
   running = false,
   steerable = false,
+  queues = false,
+  compact = false,
   focusRef,
 }: Actions & {
   request: QuestionRequest;
@@ -173,13 +179,16 @@ function QuestionForm({
       textOnly
         ? "等待你的回答（请用文字回复，暂不支持图片或文件）"
         : blocking ? "等待你的回答"
+        : queues ? "提交后会排入消息队列"
         : running ? "你可以在回合运行时回答" : "回合已结束，提交后将开启下一轮"
     );
   const asyncHeader = nonBlocking
-    ? running ? "异步提问 · Agent 仍在执行" : "异步提问 · 提交后继续执行"
+    ? queues ? "异步提问 · 提交后排队"
+      : running ? "异步提问 · Agent 仍在执行" : "异步提问 · 提交后继续执行"
     : undefined;
   const submitLabel = failed === "answer" ? "重试提交"
     : blocking ? "提交答案"
+    : queues ? "提交并排队"
     : steerable ? "发送给当前回合" : "提交并继续";
 
   function select(questionId: string, choice: Choice) {
@@ -242,7 +251,11 @@ function QuestionForm({
 
   return (
     <ComposerBanner.Attachment>
-      <ComposerBanner.Root variant="info" density="spacious">
+      <ComposerBanner.Root
+        variant="info"
+        density="spacious"
+        style={compact ? { "--composer-banner-padding-block": "8px" } as CSSProperties : undefined}
+      >
         {switcher ? (
           <div className="conversation-interaction-switcher" role="group" aria-label={t("待答复问题")}>
             <button
@@ -275,7 +288,7 @@ function QuestionForm({
         ) : null}
         <form
           ref={focusRef}
-          className="conversation-interaction"
+          className={`conversation-interaction${compact ? " is-compact" : ""}`}
           aria-label={t("回答问题")}
           data-question-id={request.requestId}
           tabIndex={-1}

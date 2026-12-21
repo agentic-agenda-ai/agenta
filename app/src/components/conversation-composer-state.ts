@@ -2,7 +2,7 @@ import type { ConversationQueue, QuestionDelivery, RuntimeCapabilities, Session,
 // @ts-expect-error This module is loaded directly by Node tests, which require the .ts extension.
 import { automaticMessage } from "../lib/historyPage.ts";
 // @ts-expect-error This module is loaded directly by Node tests, which require the .ts extension.
-import { carriesQuestionAnswer, readQuestionAnswerActionIds, readQuestionBlocking, readQuestionDelivery, readQuestionDismissible, readQuestionRequestId, readQuestionTextOnly } from "../lib/question-request.ts";
+import { carriesQuestionAnswer, durableResolvedQuestionIds, readQuestionAnswerActionIds, readQuestionBlocking, readQuestionDelivery, readQuestionDismissible, readQuestionDurable, readQuestionRequestId, readQuestionTextOnly } from "../lib/question-request.ts";
 // @ts-expect-error This module is loaded directly by Node tests, which require the .ts extension.
 import { runtimeCapabilities, usesAcpConfigOptions } from "../lib/runtimeCapabilities.ts";
 // @ts-expect-error This module is loaded directly by Node tests, which require the .ts extension.
@@ -58,6 +58,7 @@ export function findPendingQuestions(
 ): SessionEvent[] {
   const pending: SessionEvent[] = [];
   const resolved = new Set<string>();
+  const durableResolved = durableResolvedQuestionIds(events, session.id);
   const seen = new Set<string>();
   const skippedMediaTurns = new Set<string>();
   let expiredByRestart = false;
@@ -129,6 +130,8 @@ export function findPendingQuestions(
     if (seen.has(identity)
       || resolved.has(requestId)
       || (interactionId && resolved.has(interactionId))
+      || (readQuestionDurable(event.data)
+        && (durableResolved.has(requestId) || Boolean(interactionId && durableResolved.has(interactionId))))
       || interaction?.state === "resolved") continue;
     const delivery = getQuestionDelivery(event);
     if (delivery === "steer_or_message") {

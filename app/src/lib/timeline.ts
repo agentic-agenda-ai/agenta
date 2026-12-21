@@ -9,6 +9,7 @@ import {
   readQuestionBlocking,
   readQuestionDelivery,
   readQuestionDismissible,
+  readQuestionDurable,
   readQuestionRequest,
   readQuestionTextOnly,
   type QuestionItem,
@@ -1246,6 +1247,8 @@ export function buildTimeline(
   const pendingWatchdogNotices: FeedbackEntry[] = [];
   const questionEntries = new Map<string, QuestionEntry>();
   const questionAliases = new Map<string, QuestionEntry>();
+  const durableQuestionIds = new Set<string>();
+  const durableResolvedIds = new Set<string>();
   const mediaRejectedTurns = new Set<string>();
   for (const event of events) {
     if (event.kind !== "turn_completed") continue;
@@ -1303,6 +1306,12 @@ export function buildTimeline(
         entry.status = questionStatusForOutcome(interaction.outcome);
         if (interaction.outcome) entry.outcome = interaction.outcome;
       }
+      const resolvedRequestId = typeof data.requestId === "string" ? data.requestId : undefined;
+      const durable = readQuestionDurable(event.data)
+        || durableQuestionIds.has(interaction.id)
+        || Boolean(resolvedRequestId && durableQuestionIds.has(resolvedRequestId))
+        || Boolean(entry?.durable);
+      if (durable) durableResolvedIds.add(interaction.id);
     }
     if (inline && event.kind === "turn_started") activeTurnId = turnIdOf(event);
     if (inline && event.kind === "turn_completed" && isForAnotherTurn(event, activeTurnId)) continue;
@@ -1523,7 +1532,17 @@ function questionAnswerFromResolution(data: Record<string, unknown>): string | u
       case "question_requested": {
         if (view === "execution") break;
         const request = readQuestionRequest(event.data);
-        if (!request || questionEntries.has(request.requestId)) break;
+        if (!request) break;
+        const durable = readQuestionDurable(event.data);
+        const interactionId = interaction?.id;
+        if (durable && (durableResolvedIds.has(request.requestId)
+          || Boolean(interactionId && durableResolvedIds.has(interactionId)))) break;
+        const existing = questionEntries.get(request.requestId);
+        if (existing && (existing.status === "pending" || durable)) break;
+        if (durable) {
+          durableQuestionIds.add(request.requestId);
+          if (interactionId) durableQuestionIds.add(interactionId);
+        }
         const keys = new Set<string>();
         if (itemId) keys.add(itemId);
         keys.add(request.requestId);
@@ -1568,6 +1587,14 @@ function questionAnswerFromResolution(data: Record<string, unknown>): string | u
           ? questionEntries.get(requestId) ?? questionAliases.get(requestId)
           : undefined)
           ?? (interaction?.id ? questionAliases.get(interaction.id) ?? questionEntries.get(interaction.id) : undefined);
+        const durable = readQuestionDurable(event.data)
+          || Boolean(rawRequestId && durableQuestionIds.has(rawRequestId))
+          || Boolean(interaction?.id && durableQuestionIds.has(interaction.id))
+          || Boolean(entry?.durable);
+        if (durable) {
+          if (rawRequestId) durableResolvedIds.add(rawRequestId);
+          if (interaction?.id) durableResolvedIds.add(interaction.id);
+        }
         if (entry) {
           const outcome = typeof data.outcome === "string" ? data.outcome : undefined;
           const answer = questionAnswerFromResolution(data);
@@ -1587,12 +1614,16 @@ function questionAnswerFromResolution(data: Record<string, unknown>): string | u
             const entry = questionEntries.get(actionId) ?? questionAliases.get(actionId);
             if (!entry) continue;
             entry.status = "answered";
+            if (entry.durable || durableQuestionIds.has(actionId)) durableResolvedIds.add(actionId);
             if (answer) entry.answer = answer;
           }
         } else if (!notice && !data.queueId) {
           for (const entry of questionEntries.values()) {
             if (entry.status === "pending" && entry.delivery === "steer_or_message") {
               entry.status = "superseded";
+              if (entry.durable || durableQuestionIds.has(entry.requestId)) {
+                durableResolvedIds.add(entry.requestId);
+              }
             }
           }
         }

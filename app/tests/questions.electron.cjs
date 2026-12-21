@@ -66,10 +66,15 @@ function installFixture() {
         action.questionWaitUntil = new Date(Date.now() + milliseconds).toISOString();
         this.emit({ type: "pendingActionUpserted", action });
       };
-      fixture.startTurn = () => {
-        Object.assign(session, { status: "running", turnId: "next", updatedAt: new Date().toISOString() });
+      fixture.startTurn = (turnId = "next") => {
+        Object.assign(session, { status: "running", turnId, updatedAt: new Date().toISOString() });
         this.emit({ type: "sessionUpserted", session });
         fixture.event("turn_started", { turn: { id: session.turnId } });
+      };
+      fixture.syncPendingAsync = (ids) => {
+        if (ids.length) session.pendingAsyncQuestionIds = [...ids];
+        else delete session.pendingAsyncQuestionIds;
+        this.emit({ type: "sessionUpserted", session: { ...session } });
       };
       fixture.endTurn = () => {
         const turnId = session.turnId ?? "next";
@@ -171,6 +176,74 @@ async function run() {
     }, selector, options);
     const calls = (method) => page((method) => window.questionFixture.calls
       .filter((call) => call.method === method).map((call) => call.params), method);
+    const fillComposer = async (text) => {
+      await page(async (text) => {
+        const input = document.querySelector('.todo-composer [data-composer-input="true"]');
+        input.focus();
+        const range = document.createRange();
+        range.selectNodeContents(input);
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        document.dispatchEvent(new Event("selectionchange"));
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        if (input.getAttribute("data-markdown-value")) {
+          input.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true, cancelable: true }));
+          if (input.getAttribute("data-markdown-value")) document.execCommand("delete", false);
+        }
+        if (text) document.execCommand("insertText", false, text);
+      }, text);
+      await until((text) => document.querySelector('.todo-composer [data-composer-input="true"]')
+        ?.getAttribute("data-markdown-value") === text, text);
+    };
+    const inspectQuestionLayout = () => page(() => {
+      const visible = (node) => Boolean(node && node.getClientRects().length);
+      const rect = (node) => {
+        const box = node?.getBoundingClientRect();
+        return box ? { left: box.left, right: box.right, top: box.top, bottom: box.bottom, width: box.width, height: box.height } : null;
+      };
+      const forms = [...document.querySelectorAll("form.conversation-interaction")].filter(visible);
+      const switchers = [...document.querySelectorAll(".conversation-interaction-switcher")].filter(visible);
+      const buttons = forms.flatMap((form) => [...form.querySelectorAll(".conversation-interaction-actions button")].filter(visible))
+        .map((button) => {
+          const box = button.getBoundingClientRect();
+          const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+          return {
+            label: button.innerText.trim(), disabled: button.disabled,
+            ...rect(button), hit: Boolean(hit && (hit === button || button.contains(hit))),
+          };
+        });
+      return {
+        width: innerWidth,
+        height: innerHeight,
+        forms: forms.map((form) => ({
+          id: form.getAttribute("data-question-id"), ...rect(form),
+          overflow: form.scrollWidth - form.clientWidth,
+        })),
+        switchers: switchers.map((node) => ({ ...rect(node), overflow: node.scrollWidth - node.clientWidth })),
+        buttons,
+      };
+    });
+    const assertNarrowLayout = async (expectedForms) => {
+      const layout = await inspectQuestionLayout();
+      assert.equal(layout.forms.length, expectedForms, JSON.stringify(layout));
+      for (const form of layout.forms) {
+        assert.ok(form.left >= 0 && form.right <= layout.width + 1 && form.top >= 0 && form.bottom <= layout.height + 1,
+          `Question form escaped the narrow viewport: ${JSON.stringify(form)}`);
+        assert.ok(form.overflow <= 1, `Question form overflowed horizontally: ${JSON.stringify(form)}`);
+      }
+      for (const switcher of layout.switchers) {
+        assert.ok(switcher.left >= 0 && switcher.right <= layout.width + 1 && switcher.overflow <= 1,
+          `Question switcher overflowed the narrow viewport: ${JSON.stringify(switcher)}`);
+      }
+      assert.ok(layout.buttons.length >= expectedForms, JSON.stringify(layout));
+      for (const button of layout.buttons) {
+        assert.ok(button.width > 0 && button.height > 0 && button.left >= 0 && button.right <= layout.width + 1 &&
+          button.top >= 0 && button.bottom <= layout.height + 1 && (button.disabled || button.hit),
+        `Question action was not reachable in the narrow layout: ${JSON.stringify(button)}`);
+      }
+      return layout;
+    };
 
     const overview = "#todo-action-mcp";
     const mcp = ".pending-question-banner";
@@ -330,6 +403,10 @@ async function run() {
         }],
       });
     });
+    await page(() => window.questionFixture.syncPendingAsync(["async-1", "async-2"]));
+    await shows('[data-todo-id="todo"] .todo-item-team', "2 个待答");
+    assert.equal(await page(() => document.querySelector('[data-todo-id="todo"] .todo-item-team')?.getAttribute("data-tooltip")),
+      "有 2 个待答复问题");
     await shows(".conversation-interaction-kind", "异步提问 · Agent 仍在执行");
     await shows(".conversation-interaction-progress", "待答复 1 / 2");
     await shows(`${native}[data-question-id="async-1"] strong`, "first");
@@ -366,6 +443,18 @@ async function run() {
     await until((selector) => document.querySelector(selector).value === "first-answer",
       `${native}[data-question-id="async-1"] .conversation-interaction-custom`);
 
+    win.setContentSize(410, 770);
+    await delay(100);
+    if (!(await page(() => Boolean(document.querySelector("form.conversation-interaction")?.getClientRects().length)))) {
+      await click(".todo-row", "Question fixture");
+      await shows(native, "Choose the first path.");
+    }
+    const narrowMulti = await assertNarrowLayout(1);
+    assert.equal(narrowMulti.switchers.length, 1);
+    win.setContentSize(1200, 780);
+    await delay(100);
+    await shows(native, "Choose the first path.");
+
     const asyncAnswers = (await calls("session.answerQuestion")).length;
     await click(`${native}[data-question-id="async-1"] button[type=submit]`, "发送给当前回合");
     await until((previous) => window.questionFixture.calls
@@ -381,6 +470,20 @@ async function run() {
     await until(() => !document.querySelector(".conversation-interaction-progress"));
     await shows('.transcript-question-card[data-question-id="async-1"]', "已回答");
     await shows('.transcript-question-card[data-question-id="async-1"] .transcript-question-answer', "first-answer");
+    await page(() => window.questionFixture.syncPendingAsync(["async-2"]));
+    await shows('[data-todo-id="todo"] .todo-item-team', "1 个待答");
+    await page(() => window.questionFixture.event("question_requested", {
+      requestId: "async-1", itemId: "async-1", turnId: "next", blocking: false,
+      delivery: "steer_or_message", allowDismiss: true,
+      interaction: { id: "async-1", durability: "durable", state: "opened" },
+      questions: [{ id: "q", header: "Replay", question: "Must not reopen.", allowCustom: true }],
+    }));
+    await delay(80);
+    assert.equal(await page(() => Boolean(document.querySelector('form.conversation-interaction[data-question-id="async-1"]'))), false,
+      "A resolved durable question replay must not reopen its form");
+    assert.equal(await page(() => document.querySelectorAll('.transcript-question-card[data-question-id="async-1"]').length), 1,
+      "A resolved durable question replay must not add a second timeline card");
+    await shows('.transcript-question-card[data-question-id="async-1"]', "已回答");
 
     const dismissals = (await calls("session.dismissQuestion")).length;
     await click(`${native}[data-question-id="async-2"] button`, "忽略");
@@ -401,6 +504,8 @@ async function run() {
     }));
     await until((selector) => !document.querySelector(selector), native);
     await shows('.transcript-question-card[data-question-id="async-2"]', "已忽略");
+    await page(() => window.questionFixture.syncPendingAsync([]));
+    await until(() => !document.querySelector('[data-todo-id="todo"] .todo-item-team'));
 
     await page(() => window.questionFixture.endTurn());
     await until(() => !document.querySelector(".transcript-working"));
@@ -409,6 +514,8 @@ async function run() {
       allowDismiss: true, interaction: { id: "async-3", durability: "durable", state: "opened" },
       questions: [{ id: "q", question: "After the turn?", allowCustom: true }],
     }));
+    await page(() => window.questionFixture.syncPendingAsync(["async-3"]));
+    await shows('[data-todo-id="todo"] .todo-item-team', "1 个待答");
     await shows(".conversation-interaction-kind", "异步提问 · 提交后继续执行");
     await shows(`${native}[data-question-id="async-3"] [role=status]`, "回合已结束，提交后将开启下一轮");
     await shows(`${native}[data-question-id="async-3"] button[type=submit]`, "提交并继续");
@@ -434,6 +541,8 @@ async function run() {
     await until((selector) => !document.querySelector(selector), native);
     await shows('.transcript-question-card[data-question-id="async-3"]', "已回答");
     await shows('.transcript-question-card[data-question-id="async-3"] .transcript-question-answer', "later-answer");
+    await page(() => window.questionFixture.syncPendingAsync([]));
+    await until(() => !document.querySelector('[data-todo-id="todo"] .todo-item-team'));
 
     await page(() => window.questionFixture.event("question_requested", {
       requestId: "async-4", turnId: "next", blocking: false, delivery: "steer_or_message",
@@ -441,9 +550,172 @@ async function run() {
       questions: [{ id: "q", question: "Answer in the composer?", allowCustom: true }],
     }));
     await shows(native, "Answer in the composer?");
+    await page(() => window.questionFixture.syncPendingAsync(["async-4"]));
+    await shows('[data-todo-id="todo"] .todo-item-team', "1 个待答");
+    await page(() => window.questionFixture.event("user_message", { queueId: "old-queued" }, { text: "Older queued reply." }));
+    await delay(80);
+    assert.equal(await page(() => Boolean(document.querySelector('form.conversation-interaction[data-question-id="async-4"]'))), true,
+      "A delayed older queued message must not retire a newer question");
+    await shows('.transcript-question-card[data-question-id="async-4"]', "待回复");
+    await shows('[data-todo-id="todo"] .todo-item-team', "1 个待答");
     await page(() => window.questionFixture.event("user_message", {}, { text: "I replied directly." }));
     await until((selector) => !document.querySelector(selector), native);
     await shows('.transcript-question-card[data-question-id="async-4"]', "已在下方回复");
+    await page(() => window.questionFixture.syncPendingAsync([]));
+    await until(() => !document.querySelector('[data-todo-id="todo"] .todo-item-team'));
+
+    // Mixed blocking rpc + async: all pending questions gate the composer,
+    // the async card queues, and the blocking card stays visible.
+    await page(() => {
+      const fixture = window.questionFixture;
+      fixture.startTurn("mixed-turn");
+      fixture.event("question_requested", {
+        requestId: "async-mixed", turnId: "mixed-turn", blocking: false, delivery: "steer_or_message",
+        allowDismiss: true, interaction: { id: "async-mixed", durability: "durable", state: "opened" },
+        questions: [{
+          id: "q", header: "Async queued", question: "Async while **blocked**?",
+          options: [{ label: "Queue me", description: "Queued answer." }, { label: "Later" }],
+          allowCustom: true,
+        }],
+      });
+      fixture.syncPendingAsync(["async-mixed"]);
+    });
+    await shows(`${native}[data-question-id="async-mixed"]`, "Async while");
+    await shows(`${native}[data-question-id="async-mixed"] .conversation-interaction-kind`, "异步提问 · Agent 仍在执行");
+    await until(() => document.querySelector('.todo-composer [data-composer-input="true"]')?.getAttribute("contenteditable") === "true");
+    await fillComposer("draft while free");
+    await page(() => window.questionFixture.event("question_requested", {
+      requestId: "blocking-mixed", turnId: "mixed-turn", blocking: true, delivery: "rpc",
+      interaction: { id: "blocking-mixed", durability: "ephemeral_rpc", state: "opened" },
+      questions: [{
+        id: "q", header: "Blocking", question: "Resolve the blocking **RPC** first.",
+        options: [{ label: "Blocked choice" }], allowCustom: true,
+      }],
+    }));
+    await shows(`${native}[data-question-id="blocking-mixed"]`, "Resolve the blocking");
+    await shows(`${native}[data-question-id="async-mixed"]`, "Async while");
+    await shows(`${native}[data-question-id="async-mixed"] .conversation-interaction-kind`, "异步提问 · 提交后排队");
+    await shows(`${native}[data-question-id="async-mixed"] [role=status]`, "提交后会排入消息队列");
+    await shows(`${native}[data-question-id="async-mixed"] button[type=submit]`, "提交并排队");
+    await until(() => {
+      const editor = document.querySelector('.todo-composer [data-composer-input="true"]');
+      const send = document.querySelector('.todo-composer .send-button');
+      return editor?.getAttribute("contenteditable") === "false"
+        && editor.getAttribute("aria-disabled") === "true"
+        && editor.getAttribute("data-placeholder") === "请先回答上方提问…"
+        && send && send.disabled && send.getAttribute("data-action") !== "steer";
+    });
+    assert.equal(await page(() => Boolean(document.querySelector('.todo-composer .send-button[data-action="steer"]'))), false,
+      "Blocking rpc must disable steering");
+
+    await click('.transcript-question-card[data-question-id="async-mixed"]');
+    await until(() => document.activeElement?.matches('form.conversation-interaction[data-question-id="async-mixed"]'));
+    assert.equal(await page(() => Boolean(document.querySelector(`${native}[data-question-id="blocking-mixed"]`)?.getClientRects().length)), true,
+      "The blocking question stays visible when focusing the async card");
+    await click('.transcript-question-card[data-question-id="blocking-mixed"]');
+    await until(() => document.activeElement?.matches('form.conversation-interaction[data-question-id="blocking-mixed"]'));
+
+    win.setContentSize(410, 770);
+    await delay(100);
+    const narrowMixed = await assertNarrowLayout(2);
+    assert.equal(narrowMixed.switchers.length, 0);
+    win.setContentSize(1200, 780);
+    await delay(100);
+    await shows(`${native}[data-question-id="blocking-mixed"]`, "Resolve the blocking");
+
+    await click(`${native}[data-question-id="blocking-mixed"] label`, "Blocked choice");
+    const blockingAnswers = (await calls("session.answerQuestion")).length;
+    await click(`${native}[data-question-id="blocking-mixed"] button[type=submit]`, "提交答案");
+    await until((previous) => window.questionFixture.calls
+      .filter((call) => call.method === "session.answerQuestion").length > previous, blockingAnswers);
+    assert.deepEqual((await calls("session.answerQuestion")).at(-1), {
+      sessionId: "session", requestId: "blocking-mixed", answers: { q: ["Blocked choice"] },
+    });
+    await page(() => window.questionFixture.respond(true));
+    await page(() => window.questionFixture.event("question_resolved", {
+      requestId: "blocking-mixed", outcome: "answered", deliveryUsed: "rpc", answer: "Blocked choice",
+      interaction: { id: "blocking-mixed", durability: "ephemeral_rpc", state: "resolved", outcome: "answered" },
+    }));
+    await until((selector) => !document.querySelector(selector), `${native}[data-question-id="blocking-mixed"]`);
+    await shows(`${native}[data-question-id="async-mixed"] .conversation-interaction-kind`, "异步提问 · Agent 仍在执行");
+    await shows(`${native}[data-question-id="async-mixed"] button[type=submit]`, "发送给当前回合");
+    await until(() => {
+      const editor = document.querySelector('.todo-composer [data-composer-input="true"]');
+      const send = document.querySelector('.todo-composer .send-button');
+      return editor?.getAttribute("contenteditable") === "true" && send && !send.disabled;
+    });
+
+    await click(`${native}[data-question-id="async-mixed"] label`, "Queue me");
+    const mixedAnswers = (await calls("session.answerQuestion")).length;
+    await click(`${native}[data-question-id="async-mixed"] button[type=submit]`, "发送给当前回合");
+    await until((previous) => window.questionFixture.calls
+      .filter((call) => call.method === "session.answerQuestion").length > previous, mixedAnswers);
+    assert.deepEqual((await calls("session.answerQuestion")).at(-1), {
+      sessionId: "session", requestId: "async-mixed", answers: { q: ["Queue me"] },
+    });
+    await page(() => window.questionFixture.respond(true));
+    await page(() => window.questionFixture.event("question_resolved", {
+      requestId: "async-mixed", outcome: "answered", deliveryUsed: "steer", answer: "Queue me",
+    }));
+    await until((selector) => !document.querySelector(selector), `${native}[data-question-id="async-mixed"]`);
+    await page(() => window.questionFixture.syncPendingAsync([]));
+
+    // A prompt-delivered blocking question keeps plain-text input usable.
+    await page(() => window.questionFixture.endTurn());
+    await until(() => !document.querySelector(".transcript-working"));
+    await page(() => window.questionFixture.event("question_requested", {
+      requestId: "prompt-blocking", turnId: "mixed-turn", blocking: true, delivery: "prompt",
+      textOnly: true, allowDismiss: false,
+      interaction: { id: "prompt-blocking", durability: "durable", state: "opened" },
+      questions: [{ id: "q", question: "Reply with plain text." }],
+    }));
+    await shows(native, "Reply with plain text.");
+    await shows(`${native} [role=status]`, "等待你的回答（请用文字回复，暂不支持图片或文件）");
+    await until(() => {
+      const editor = document.querySelector('.todo-composer [data-composer-input="true"]');
+      const send = document.querySelector('.todo-composer .send-button');
+      return editor?.getAttribute("contenteditable") === "true"
+        && editor.getAttribute("data-placeholder") === "直接输入文字回答上方提问（或点击上方选项提交）…"
+        && send && !send.disabled && send.getAttribute("data-action") === "message";
+    });
+    await page(() => window.questionFixture.event("question_resolved", {
+      requestId: "prompt-blocking", outcome: "answered", deliveryUsed: "prompt", answer: "Plain reply",
+      interaction: { id: "prompt-blocking", durability: "durable", state: "resolved", outcome: "answered" },
+    }));
+    await until((selector) => !document.querySelector(selector), native);
+
+    // A reused ephemeral rpc request id opens as a new question in both the banner and timeline.
+    await page(() => {
+      const fixture = window.questionFixture;
+      fixture.startTurn("reuse-turn");
+      fixture.event("question_requested", {
+        requestId: "reuse-rpc", turnId: "reuse-turn", blocking: true, delivery: "rpc",
+        interaction: { id: "reuse-rpc", durability: "ephemeral_rpc", state: "opened" },
+        questions: [{ id: "q", question: "Reusable RPC?", options: [{ label: "Ok" }] }],
+      });
+    });
+    await shows(native, "Reusable RPC?");
+    await shows('.transcript-question-card[data-question-id="reuse-rpc"][data-question-status="pending"]', "待回复");
+    await page(() => window.questionFixture.event("question_resolved", {
+      requestId: "reuse-rpc", outcome: "answered", delivery: "rpc", answer: "Ok",
+      interaction: { id: "reuse-rpc", durability: "ephemeral_rpc", state: "resolved", outcome: "answered" },
+    }));
+    await until((selector) => !document.querySelector(selector), native);
+    await shows('.transcript-question-card[data-question-id="reuse-rpc"][data-question-status="answered"]', "已回答");
+    await page(() => window.questionFixture.event("question_requested", {
+      requestId: "reuse-rpc", turnId: "reuse-turn", blocking: true, delivery: "rpc",
+      interaction: { id: "reuse-rpc", durability: "ephemeral_rpc", state: "opened" },
+      questions: [{ id: "q", question: "Reused RPC?", options: [{ label: "Ok" }] }],
+    }));
+    await shows(native, "Reused RPC?");
+    await shows('.transcript-question-card[data-question-id="reuse-rpc"][data-question-status="pending"]', "待回复");
+    assert.equal(await page(() => document.querySelectorAll('.transcript-question-card[data-question-id="reuse-rpc"]').length), 2,
+      "A reused rpc id appends a fresh timeline card");
+    await page(() => window.questionFixture.event("question_resolved", {
+      requestId: "reuse-rpc", outcome: "answered", delivery: "rpc", answer: "Ok",
+      interaction: { id: "reuse-rpc", durability: "ephemeral_rpc", state: "resolved", outcome: "answered" },
+    }));
+    await until((selector) => !document.querySelector(selector), native);
     console.log("Question UI passed");
   } finally {
     win.destroy();

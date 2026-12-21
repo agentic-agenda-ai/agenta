@@ -12,6 +12,7 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
+  overflow: hidden;
   margin-block-end: 8px;
   padding-block-end: 6px;
   border-bottom: 1px solid var(--t3-contrast-border);
@@ -81,6 +82,10 @@
   overflow-y: auto;
   overscroll-behavior: contain;
   padding-inline: 2px;
+}
+
+.conversation-interaction.is-compact .conversation-interaction-body {
+  max-block-size: min(10vh, 72px);
 }
 
 .conversation-interaction fieldset {
