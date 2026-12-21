@@ -1,7 +1,7 @@
 use crate::elicitation;
 use crate::manager::{
-    attachment_prompt, composer_event, native_session_event, queued_user_message_event, resume_notice,
-    status_event, user_message_event_with_data, ContextNotes, PermissionUpdate, RuntimeAttachment,
+    attachment_prompt, composer_event, native_session_event, resume_notice, status_event,
+    user_message_event_with_data, ContextNotes, PermissionUpdate, RuntimeAttachment,
     RuntimeCommand, RuntimeContext, SteerError,
 };
 use crate::RuntimeEvents;
@@ -2179,6 +2179,7 @@ impl CodexClient {
         text: &str,
         attachments: &[RuntimeAttachment],
         queue_id: Option<&str>,
+        event_data: Option<&Value>,
         reply: oneshot::Sender<Result<Value>>,
     ) {
         match self.send_steer(&expected_turn_id, text, attachments).await {
@@ -2187,7 +2188,13 @@ impl CodexClient {
                     id,
                     PendingSteer {
                         expected_turn_id,
-                        event: queued_user_message_event(session_id, text, attachments, queue_id),
+                        event: user_message_event_with_data(
+                            session_id,
+                            text,
+                            attachments,
+                            queue_id,
+                            event_data,
+                        ),
                         reply,
                     },
                 );
@@ -3697,13 +3704,30 @@ pub async fn run(
                             &ctx,
                         ).await;
                     }
-                    RuntimeCommand::Steer { expected_turn_id, text, attachments, queue_id, reply } => {
+                    RuntimeCommand::Steer {
+                        expected_turn_id,
+                        text,
+                        attachments,
+                        queue_id,
+                        event_data,
+                        reply,
+                    } => {
                         if let Err(error) = client.check_steer_target(&expected_turn_id) {
                             let _ = reply.send(Err(error));
                             continue;
                         }
                         client.discover_mentioned_skills(&text, &mut msg_rx, &tx, &ctx).await;
-                        client.steer(&session_id, expected_turn_id, &text, &attachments, queue_id.as_deref(), reply).await;
+                        client
+                            .steer(
+                                &session_id,
+                                expected_turn_id,
+                                &text,
+                                &attachments,
+                                queue_id.as_deref(),
+                                event_data.as_ref(),
+                                reply,
+                            )
+                            .await;
                     }
                     RuntimeCommand::ConfigureAcpModel { reply, .. } => {
                         let _ = reply.send(Err(anyhow!("只有 ACP 会话支持此模型配置")));
@@ -5286,6 +5310,13 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
         let running = events.try_recv().unwrap();
         assert_eq!(running.status.as_deref(), Some("running"));
         assert_eq!(running.data.unwrap()["turnId"], "active");
+        let question_answer = json!({
+            "questionAnswer": {
+                "actionId": "call_async_question",
+                "question": "Which one?",
+                "answer": "Use A",
+            }
+        });
         client
             .steer(
                 &ctx.session_id,
@@ -5293,6 +5324,7 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
                 "Keep  spacing",
                 &[image(&cwd)],
                 Some("queued-message"),
+                Some(&question_answer),
                 reply,
             )
             .await;
@@ -5351,7 +5383,17 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
         assert_eq!(event.text.as_deref(), Some("Keep  spacing"));
         assert_eq!(
             event.data.unwrap(),
-            json!({"attachments": [{"name": "Example.png", "mimeType": "image/png", "storageKey": "queued-attachment"}], "queueId": "queued-message"})
+            json!({
+                "attachments": [
+                    {"name": "Example.png", "mimeType": "image/png", "storageKey": "queued-attachment"}
+                ],
+                "queueId": "queued-message",
+                "questionAnswer": {
+                    "actionId": "call_async_question",
+                    "question": "Which one?",
+                    "answer": "Use A",
+                },
+            })
         );
         assert!(events.try_recv().is_err());
     }
@@ -5481,7 +5523,17 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
         let (tx, mut events) = crate::lifecycle::test_channel();
         let (reply, acknowledgement) = oneshot::channel();
         client.turn_id = Some("active".into());
-        client.steer(&ctx.session_id, "active".into(), "Follow up", &[], None, reply).await;
+        client
+            .steer(
+                &ctx.session_id,
+                "active".into(),
+                "Follow up",
+                &[],
+                None,
+                None,
+                reply,
+            )
+            .await;
         let request = read_wire(&mut wire).await;
         client.handle_message(json!({"id": request["id"], "result": {"turnId": "different"}}), &tx, &ctx).await.unwrap();
         let error = acknowledgement.await.unwrap().unwrap_err();
@@ -5504,6 +5556,7 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
                 "old".into(),
                 "Keep my draft",
                 &[],
+                None,
                 None,
                 reply,
             )
