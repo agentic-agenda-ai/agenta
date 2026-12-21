@@ -186,7 +186,12 @@ export function ActionTooltips() {
     document.addEventListener("pointerdown", dismiss, options);
     document.addEventListener("focusin", (event) => {
       const el = anchorAt(event.target);
-      if (el?.matches(":focus-visible")) show(el, true);
+      // A native popover may move focus inside showPopover(). Chromium
+      // rejects reentrant opens. Defer until it returns, before the next paint.
+      if (!el?.matches(":focus-visible")) return;
+      queueMicrotask(() => {
+        if (!controller.signal.aborted && el.matches(":focus-visible")) show(el, true);
+      });
     }, options);
     document.addEventListener("focusout", (event) => {
       if (event.target === anchor) hide();
@@ -196,6 +201,9 @@ export function ActionTooltips() {
     }, options);
     document.addEventListener("scroll", (event) => {
       if (anchor && (!anchor.isConnected || (event.target instanceof Node && event.target.contains(anchor)))) dismiss();
+    }, options);
+    document.addEventListener("beforetoggle", (event) => {
+      if (event.target !== bubble && event.newState === "open") dismiss();
     }, options);
     document.addEventListener("toggle", (event) => {
       const el = event.target;

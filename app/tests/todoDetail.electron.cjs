@@ -3756,7 +3756,7 @@ function runTodoFixture(check) {
 }
 
 module.exports = runTodoFixture;
-if (require.main === module) runTodoFixture();
+if (resolve(process.argv[1]) === __filename) runTodoFixture();
 
 function exit(code) {
   rmSync(profile, { recursive: true, force: true });

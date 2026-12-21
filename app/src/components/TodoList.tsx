@@ -261,7 +261,7 @@ export function TodoRow({
         }}
       >
       <span className="todo-item-heading">
-        <span className="todo-title" data-tooltip={title} data-tooltip-overflow="">{title}</span>
+        <span className="todo-title" data-tooltip={todo.title.trim()} data-tooltip-overflow={title === todo.title.trim() ? "" : undefined}>{title}</span>
         {headingStatus}
       </span>
       <span className="todo-item-subline">
