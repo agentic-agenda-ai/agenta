@@ -149,6 +149,7 @@ fn antigravity_entry(configured: &BTreeMap<String, String>) -> Option<(AcpLaunch
 
     Some((
         AcpLaunch {
+            unset_env: &[],
             program: binary.to_string_lossy().into_owned(),
             args: Vec::new(),
             env: Vec::new(),

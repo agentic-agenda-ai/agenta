@@ -46,6 +46,7 @@ async fn fixture() -> (AppState, Session) {
         acp_model_updates: Default::default(),
         broadcast_tx: broadcast::channel(16).0,
         sources: Default::default(),
+        runtime_updates: Default::default(),
         runtime_auth: Default::default(),
         lark_setup: Default::default(),
         lark_bindings: Default::default(),

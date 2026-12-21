@@ -82,6 +82,7 @@ dependencies = [
  "base64",
  "chrono",
  "dirs",
+ "regex",
  "serde",
  "serde_json",
  "serde_yaml",

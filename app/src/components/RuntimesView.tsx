@@ -1,314 +1,270 @@
-import { RuntimeAccess, useRuntimeAuth, authBusy } from "./RuntimeAccess";
-import { PlusIcon, RefreshCwIcon, SearchIcon, Trash2Icon, XIcon, ZapIcon } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { formatEffortLabel, runtimeLabel, runtimeStatusLabel } from "../lib/format";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { FolderOpenIcon, RefreshCwIcon, Trash2Icon } from "lucide-react";
+import { runtimeLabel } from "../lib/format";
 import { t } from "../lib/i18n";
-import type { Bootstrap, RuntimeInfo, RuntimeKind, UpdateSettingsParams } from "../protocol";
-import { runtimeCapabilities, supportsAccountIsolation, usesNativeTurnOptions } from "../lib/runtimeCapabilities";
-import { RUNTIME_ORDER } from "../lib/runtimeRegistry";
+import type {
+  CustomModelConfig,
+  RuntimeInfo,
+  RuntimeKind,
+  RuntimeUpdateCheck,
+  RuntimeUpdateState,
+} from "../protocol";
+import { runtimeCapabilities, supportsAccountIsolation } from "../lib/runtimeCapabilities";
+import { RUNTIME_ORDER, runtimeRegistration } from "../lib/runtimeRegistry";
 import { useApp } from "../state";
 import { RuntimeIcon } from "./RuntimeIcon";
-import { matchesModel } from "../lib/model-favorites";
 import { CodexAccountSelect } from "./CodexAccounts";
-import { RefreshCodexButton } from "./ModelControls";
-import { SearchField } from "./SearchField";
-import { SettingsDisclosure, SettingsEntityPanel, SettingsPage, SettingsStatus } from "./SettingsPage";
-
-const RESERVED_ENV_KEYS = new Set([
-  "AGENTA_RUNTIME_BINARY",
-  "AGENTA_HOME",
-  "AGENTA_SESSION_ID",
-  "AGENTA_PORT",
-  "AGENTA_AUTH_TOKEN",
-  "DSH_HOME",
-  "CODEX_HOME",
-  "ELECTRON_RUN_AS_NODE",
-]);
-
-function runtimeReady(runtime: RuntimeInfo) {
-  return runtime.available && runtime.adapterReady && (runtime.loggedIn || runtime.kind === "fake");
-}
-
-function runtimeStatusTone(runtime: RuntimeInfo): "ok" | "warn" | "off" {
-  if (!runtime.available) return "off";
-  return runtimeReady(runtime) ? "ok" : "warn";
-}
-
-function formatVersion(version: string | null | undefined): string | undefined {
-  const cleaned = version?.replace(/^codex-cli\s+/, "").trim();
-  if (!cleaned) return undefined;
-  return cleaned.startsWith("v") ? cleaned : `v${cleaned}`;
-}
-
-type EnvRow = { id: number; key: string; value: string };
-
-function rowsFromMap(env: Record<string, string | undefined> | undefined, nextId: () => number): EnvRow[] {
-  if (!env) return [];
-  return Object.entries(env)
-    .filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[1] !== "")
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([key, value]) => ({ id: nextId(), key, value }));
-}
-
-function canonicalEnvMap(env: Record<string, string | undefined> | undefined): Record<string, string> {
-  if (!env) return {};
-  const result: Record<string, string> = {};
-  for (const [key, value] of Object.entries(env).sort(([a], [b]) => a.localeCompare(b))) {
-    if (typeof value === "string" && value !== "") {
-      result[key] = value;
-    }
-  }
-  return result;
-}
-
-function sameEnvMap(a: Record<string, string>, b: Record<string, string>): boolean {
-  const keysA = Object.keys(a);
-  const keysB = Object.keys(b);
-  if (keysA.length !== keysB.length) return false;
-  return keysA.every((key, index) => key === keysB[index] && a[key] === b[key]);
-}
-
-function validateEnvRows(
-  rows: EnvRow[],
-): { ok: true; vars: Record<string, string> } | { ok: false; error: string } {
-  const vars: Record<string, string> = {};
-  for (const row of rows) {
-    const key = row.key.trim();
-    const value = row.value.trim();
-    if (!key && !value) continue;
-    if (!key) {
-      return { ok: false, error: t("存在未填写变量名的环境变量行。") };
-    }
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
-      return { ok: false, error: t("环境变量名「{0}」不合法。", key) };
-    }
-    if (RESERVED_ENV_KEYS.has(key)) {
-      return { ok: false, error: t("不允许覆盖内部保留环境变量「{0}」。", key) };
-    }
-    if (Object.hasOwn(vars, key)) {
-      return { ok: false, error: t("存在重复的环境变量「{0}」。", key) };
-    }
-    if (value) {
-      vars[key] = value;
-    }
-  }
-  const sorted: Record<string, string> = {};
-  for (const key of Object.keys(vars).sort()) {
-    sorted[key] = vars[key];
-  }
-  return { ok: true, vars: sorted };
-}
-
-function RuntimeEnvEditor({
-  runtime,
-  savedEnv,
-  detecting,
-  onSave,
-}: {
-  runtime: Exclude<RuntimeKind, "fake">;
-  savedEnv: Record<string, string | undefined> | undefined;
-  detecting: boolean;
-  onSave: (runtime: RuntimeKind, vars: Record<string, string>) => Promise<void>;
-}) {
-  const seqRef = useRef(1);
-  const nextId = () => seqRef.current++;
-  const savedCanonical = useMemo(() => canonicalEnvMap(savedEnv), [savedEnv]);
-  const savedSignature = JSON.stringify(savedCanonical);
-  const [rows, setRows] = useState<EnvRow[]>(() => rowsFromMap(savedCanonical, nextId));
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    setRows(rowsFromMap(savedCanonical, nextId));
-    setError(null);
-  }, [runtime, savedSignature]);
-
-  const busy = saving || detecting;
-  const parsedPreview = validateEnvRows(rows);
-  const dirty = !parsedPreview.ok
-    || rows.some((row) => !row.key.trim() && !row.value.trim())
-    || !sameEnvMap(parsedPreview.vars, savedCanonical);
-  const hasSaved = Object.keys(savedCanonical).length > 0;
-  const hasProxyKey = rows.some((row) => row.key.trim().toUpperCase() === "HTTPS_PROXY");
-
-  function addVariable(key = "", value = "") {
-    setError(null);
-    setRows((current) => [...current, { id: nextId(), key, value }]);
-  }
-
-  function applyProxyTemplate() {
-    setError(null);
-    setRows((current) => {
-      const next = current.filter((row) => row.key.trim() !== "" || row.value.trim() !== "");
-      if (!next.some((row) => row.key.trim().toUpperCase() === "HTTPS_PROXY")) {
-        next.push({ id: nextId(), key: "HTTPS_PROXY", value: "http://127.0.0.1:17890" });
-      }
-      if (!next.some((row) => row.key.trim().toUpperCase() === "NO_PROXY")) {
-        next.push({ id: nextId(), key: "NO_PROXY", value: "127.0.0.1,localhost,::1" });
-      }
-      return next;
-    });
-  }
-
-  async function handleSave() {
-    const validated = validateEnvRows(rows);
-    if (!validated.ok) {
-      setError(validated.error);
-      return;
-    }
-    setError(null);
-    setSaving(true);
-    try {
-      await onSave(runtime, validated.vars);
-    } catch {
-      // handled by rpc
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function handleClear() {
-    setError(null);
-    if (!hasSaved) {
-      setRows([]);
-      return;
-    }
-    setSaving(true);
-    try {
-      await onSave(runtime, {});
-      setRows([]);
-    } catch {
-      // handled by rpc
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  return (
-    <div className="settings-entity-block">
-      <div className="runtime-section-head">
-        <div>
-          <h3>{t("环境变量")}</h3>
-          <p className="settings-row-meta">{t("仅对当前运行时生效；保存后会自动重新检测，新会话立即生效。")}</p>
-        </div>
-        <div className="runtime-section-actions">
-          {!hasProxyKey ? (
-            <button className="ghost-button" type="button" disabled={busy} onClick={applyProxyTemplate}>
-              {t("填入代理模板")}
-            </button>
-          ) : null}
-          <button className="ghost-button" type="button" disabled={busy} onClick={() => addVariable()}>
-            <PlusIcon className="size-3.5" aria-hidden="true" />
-            <span>{t("添加变量")}</span>
-          </button>
-        </div>
-      </div>
-
-      {rows.length > 0 ? (
-        <div className="runtime-kv-list">
-          {rows.map((row) => (
-            <div className="runtime-kv-row" key={row.id}>
-              <input
-                className="text-input runtime-env-input"
-                type="text"
-                aria-label={t("环境变量名")}
-                placeholder="HTTPS_PROXY"
-                value={row.key}
-                disabled={busy}
-                spellCheck={false}
-                autoCapitalize="off"
-                onChange={(event) => {
-                  const key = event.target.value;
-                  setError(null);
-                  setRows((current) => current.map((item) => item.id === row.id ? { ...item, key } : item));
-                }}
-              />
-              <input
-                className="text-input runtime-env-input"
-                type="text"
-                aria-label={t("环境变量值")}
-                placeholder="http://127.0.0.1:17890"
-                value={row.value}
-                disabled={busy}
-                spellCheck={false}
-                autoCapitalize="off"
-                onChange={(event) => {
-                  const value = event.target.value;
-                  setError(null);
-                  setRows((current) => current.map((item) => item.id === row.id ? { ...item, value } : item));
-                }}
-              />
-              <button
-                className="ghost-button runtime-kv-remove"
-                type="button"
-                aria-label={t("移除变量")}
-                disabled={busy}
-                onClick={() => {
-                  setError(null);
-                  setRows((current) => current.filter((item) => item.id !== row.id));
-                }}
-              >
-                <XIcon className="size-3.5" aria-hidden="true" />
-              </button>
-            </div>
-          ))}
-        </div>
-      ) : (
-        <p className="settings-row-meta runtime-kv-empty">{t("尚未配置自定义环境变量。")}</p>
-      )}
-
-      {error ? <p className="runtime-env-error">{error}</p> : null}
-
-      <div className="settings-actions runtime-env-actions">
-        <button
-          className="ghost-button"
-          type="button"
-          disabled={busy || (!hasSaved && rows.length === 0)}
-          onClick={() => void handleClear()}
-        >
-          {t("清空")}
-        </button>
-        <button
-          className="primary-button"
-          type="button"
-          disabled={busy || !dirty}
-          onClick={() => void handleSave()}
-        >
-          {saving ? t("保存并检测中…") : t("保存并重新检测")}
-        </button>
-      </div>
-    </div>
-  );
-}
+import { RuntimeAccess, useRuntimeAuth, authBusy } from "./RuntimeAccess";
+import { RuntimeUpdateCard } from "./RuntimeUpdateCard";
+import { RuntimeModelsSection } from "./RuntimeModelsSection";
+import { RuntimeAdvancedSection } from "./RuntimeAdvancedSection";
+import { SettingsEntityPanel, SettingsPage, SettingsStatus } from "./SettingsPage";
+import { ToggleSwitch } from "./ChoiceControls";
+import { copyTextWithFeedback } from "../lib/clipboard";
+import {
+  dshConfigDir,
+  formatVersion,
+  mergeCustomModels,
+  redactSensitiveText,
+  runtimeDisplayStatus,
+  runtimeEnabled,
+  runtimeReady,
+  settingsParams,
+} from "./runtimeViewUtils";
+import "./model-controls.css";
+import "./RuntimesView.css";
 
 export function RuntimesView() {
-  const { bootstrap, rpc, refresh, toast, connection } = useApp();
-  const runtimes = useMemo(
-    () =>
-      [...(bootstrap?.runtimes ?? [])].sort(
-        (a, b) => RUNTIME_ORDER.indexOf(a.kind) - RUNTIME_ORDER.indexOf(b.kind),
-      ),
-    [bootstrap?.runtimes],
-  );
+  const { bootstrap, rpc, toast, connection, runtimeUpdates } = useApp();
+  const runtimes = useMemo(() => {
+    const effectiveEnabled = (runtime: RuntimeInfo) => {
+      const configEnabled = bootstrap?.settings.runtimeConfig?.[runtime.kind]?.enabled;
+      return configEnabled != null ? configEnabled !== false : runtimeEnabled(runtime);
+    };
+    return [...(bootstrap?.runtimes ?? [])].sort((a, b) => {
+      const enabledA = effectiveEnabled(a);
+      const enabledB = effectiveEnabled(b);
+      if (enabledA !== enabledB) return enabledA ? -1 : 1;
+      return RUNTIME_ORDER.indexOf(a.kind) - RUNTIME_ORDER.indexOf(b.kind);
+    });
+  }, [bootstrap?.runtimes, bootstrap?.settings.runtimeConfig]);
   const [selectedKind, setSelectedKind] = useState<RuntimeKind>("codex");
-  const [detecting, setDetecting] = useState(false);
-
   const [accountId, setAccountId] = useState("");
   const [removing, setRemoving] = useState(false);
-  const [search, setSearch] = useState("");
+  const [detectingKind, setDetectingKind] = useState<RuntimeKind | null>(null);
+  const [checks, setChecks] = useState<Partial<Record<RuntimeKind, RuntimeUpdateCheck>>>({});
+  const [checkingKind, setCheckingKind] = useState<RuntimeKind | null>(null);
+  const [startingUpdate, setStartingUpdate] = useState<RuntimeKind | null>(null);
+  const [cancellingUpdate, setCancellingUpdate] = useState<RuntimeKind | null>(null);
+  const [togglingEnabled, setTogglingEnabled] = useState(false);
+  const [dirtySections, setDirtySections] = useState<Record<string, boolean>>({});
+  const pathInputRef = useRef<HTMLInputElement>(null);
+  const handledUpdatesRef = useRef<Set<string>>(new Set());
+  const activeUpdateKindsRef = useRef<Set<RuntimeKind>>(new Set());
+  const requestedUpdateKindsRef = useRef<Set<RuntimeKind>>(new Set());
+
   const base = runtimes.find((entry) => entry.kind === selectedKind) ?? runtimes[0];
   const accounts = bootstrap?.codexAccounts ?? [];
-  const account = base && supportsAccountIsolation(runtimeCapabilities(base.kind, runtimes, bootstrap?.codexAccounts))
+  const account = base && supportsAccountIsolation(runtimeCapabilities(base.kind, runtimes, accounts))
     ? accounts.find((entry) => entry.id === accountId) : undefined;
   const selected = account?.runtime ?? base;
+  const selectedConfig = selected ? bootstrap?.settings.runtimeConfig?.[selected.kind] : undefined;
+  const selectedEnv = selected ? bootstrap?.settings.runtimeEnv?.[selected.kind] : undefined;
+  const selectedSensitiveKeys = selectedConfig?.sensitiveEnvKeys ?? [];
+  const selectedConfigEnabled = selectedConfig?.enabled;
+  const selectedEnabled = selectedConfigEnabled != null
+    ? selectedConfigEnabled !== false
+    : base ? runtimeEnabled(base) : selected ? runtimeEnabled(selected) : true;
+  const selectedStatus = selected ? runtimeDisplayStatus(selected, selectedEnabled) : null;
+  const selectedModels = useMemo(
+    () => (selected ? mergeCustomModels(selected.models, selectedConfig?.customModels) : []),
+    [selected, selectedConfig?.customModels],
+  );
   const agents = bootstrap?.agents.filter((agent) =>
     agent.runtime === selected?.kind && (agent.codexAccountId || "") === (account?.id ?? "")) ?? [];
-  const linked = agents.length > 0 || (account && bootstrap?.sessions.some((s) => s.codexAccountId === account.id));
-  const models = selected?.models.filter((model) => matchesModel(search, model.name, model.id, selected.name)) ?? [];
+  const linked = agents.length > 0 || Boolean(account && bootstrap?.sessions.some((session) => session.codexAccountId === account.id));
   const offline = connection !== "online";
+  const remote = Boolean(window.agenta?.remoteId);
+  const dshDir = dshConfigDir(bootstrap?.home);
+  const updateState = selected ? runtimeUpdates?.[selected.kind] : undefined;
+  const check = selected ? checks[selected.kind] : undefined;
+  const activeSessions = useMemo(
+    () => (bootstrap?.sessions ?? []).filter((session) =>
+      session.runtime === selected?.kind && (session.status === "starting" || session.status === "running")).length,
+    [bootstrap?.sessions, selected?.kind],
+  );
 
   const auth = useRuntimeAuth();
   const signingIn = Object.values(auth).some(authBusy);
+
+  const markDirty = useCallback((section: string, dirty: boolean) => {
+    setDirtySections((current) => current[section] === dirty ? current : { ...current, [section]: dirty });
+  }, []);
+  const markAuthDirty = useCallback((dirty: boolean) => markDirty("auth", dirty), [markDirty]);
+  const markModelsDirty = useCallback((dirty: boolean) => markDirty("models", dirty), [markDirty]);
+  const markAdvancedDirty = useCallback((dirty: boolean) => markDirty("advanced", dirty), [markDirty]);
+  const anyDirty = Object.values(dirtySections).some(Boolean);
+
+  const copy = useCallback((text: string, confirmation: string) => {
+    void copyTextWithFeedback(text, toast, confirmation);
+  }, [toast]);
+
+  async function openLocalPath(target: string) {
+    try {
+      await window.agenta?.openPath?.(target);
+    } catch {
+      toast(t("无法打开路径"), "error");
+    }
+  }
+
+  function selectRuntime(nextId: string) {
+    const next = nextId as RuntimeKind;
+    if (next === selectedKind) return;
+    if (anyDirty && !window.confirm(t("当前运行时存在未保存的修改，切换后将丢失。确定切换吗？"))) return;
+    setDirtySections({});
+    setSelectedKind(next);
+    setAccountId("");
+  }
+
+  async function detectOne(
+    kind: RuntimeKind,
+    targetAccountId: string | null,
+    options?: { quiet?: boolean },
+  ): Promise<RuntimeInfo | null> {
+    if (connection !== "online") return null;
+    setDetectingKind(kind);
+    let info: RuntimeInfo | null = null;
+    try {
+      const result = await rpc<RuntimeInfo>(
+        "runtime.detectOne",
+        { runtime: kind, ...(targetAccountId ? { accountId: targetAccountId } : {}) },
+        options?.quiet ? { quiet: true } : undefined,
+      );
+      if (result && typeof result === "object" && "kind" in result) info = result;
+      if (!options?.quiet && info) {
+        toast(t("检测完成：{0} 个可用", runtimeReady(info) ? 1 : 0), "success");
+      }
+    } catch {
+      // The RPC client displays failures unless the probe was quiet.
+    } finally {
+      setDetectingKind((current) => current === kind ? null : current);
+    }
+    return info;
+  }
+
+  async function checkUpdate(kind: RuntimeKind, options?: { force?: boolean; announce?: boolean }) {
+    if (connection !== "online") return undefined;
+    setCheckingKind(kind);
+    let found: RuntimeUpdateCheck | undefined;
+    try {
+      const results = await rpc<RuntimeUpdateCheck[]>(
+        "runtime.checkUpdate",
+        options?.force ? { runtime: kind, force: true } : { runtime: kind },
+        options?.announce ? undefined : { quiet: true },
+      );
+      if (Array.isArray(results)) {
+        found = results.find((item) => item && item.runtime === kind);
+        setChecks((current) => {
+          const next = { ...current };
+          for (const item of results) {
+            if (item && typeof item === "object" && item.runtime) next[item.runtime] = item;
+          }
+          return next;
+        });
+      }
+      if (options?.announce) {
+        const updatable = found?.updateCapability === "auto_managed"
+          || found?.updateCapability === "package_manager";
+        if (found?.error) {
+          toast(redactSensitiveText(found.error), "warning");
+        } else if (found?.updateAvailable && found.latestVersion) {
+          toast(t("发现新版本 {0}", formatVersion(found.latestVersion) ?? found.latestVersion), "info");
+        } else if (found && updatable && found.latestVersion) {
+          toast(t("已是最新版本"), "success");
+        } else if (found?.hint) {
+          toast(redactSensitiveText(found.hint), "info");
+        }
+      }
+    } catch {
+      // The RPC client displays failures unless quiet.
+    } finally {
+      setCheckingKind((current) => current === kind ? null : current);
+    }
+    return found;
+  }
+
+  useEffect(() => {
+    if (connection !== "online") return;
+    let cancelled = false;
+    void rpc<RuntimeUpdateCheck[]>("runtime.checkUpdate", {}, { quiet: true }).then((items) => {
+      if (cancelled || !Array.isArray(items)) return;
+      setChecks((current) => {
+        const next = { ...current };
+        for (const item of items) {
+          if (item && typeof item === "object" && item.runtime) next[item.runtime] = item;
+        }
+        return next;
+      });
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [connection, rpc]);
+
+  useEffect(() => {
+    const updates = (runtimeUpdates ?? {}) as Partial<Record<RuntimeKind, RuntimeUpdateState>>;
+    for (const [kind, state] of Object.entries(updates) as Array<[RuntimeKind, RuntimeUpdateState]>) {
+      if (!state) continue;
+      if (state.phase === "updating" || state.phase === "verifying" || state.phase === "checking") {
+        activeUpdateKindsRef.current.add(kind);
+        continue;
+      }
+      if (state.phase !== "succeeded" && state.phase !== "failed" && state.phase !== "cancelled") continue;
+      const token = `${kind}:${state.updatedAt}:${state.phase}`;
+      if (handledUpdatesRef.current.has(token)) continue;
+      const observed = activeUpdateKindsRef.current.has(kind) || requestedUpdateKindsRef.current.has(kind);
+      if (!observed) continue;
+      handledUpdatesRef.current.add(token);
+      activeUpdateKindsRef.current.delete(kind);
+      requestedUpdateKindsRef.current.delete(kind);
+      if (state.phase === "succeeded") {
+        toast(t("「{0}」更新完成", runtimeLabel[kind]), "success");
+        setChecks((current) => {
+          const existing = current[kind];
+          if (!existing) return current;
+          return {
+            ...current,
+            [kind]: {
+              ...existing,
+              currentVersion: state.targetVersion ?? existing.latestVersion ?? existing.currentVersion ?? null,
+              updateAvailable: false,
+              checkedAt: new Date().toISOString(),
+              error: null,
+            },
+          };
+        });
+        const extraAccountId = kind === selected?.kind ? account?.id ?? null : null;
+        if (extraAccountId) void detectOne(kind, extraAccountId, { quiet: true });
+        void checkUpdate(kind, { force: true, announce: false });
+      } else if (state.phase === "failed") {
+        toast(redactSensitiveText(state.error || t("更新失败")), "error");
+      } else {
+        toast(t("已取消更新"), "info");
+      }
+    }
+  }, [runtimeUpdates]);
+
+  async function toggleEnabled(kind: RuntimeKind, next: boolean) {
+    if (togglingEnabled || offline) return;
+    setTogglingEnabled(true);
+    try {
+      await rpc("settings.update", settingsParams({ runtimeConfig: { [kind]: { enabled: next } } }));
+      toast(t(next ? "已启用 {0}" : "已停用 {0}", runtimeLabel[kind]), "success");
+      void detectOne(kind, null, { quiet: true });
+    } catch {
+      // The RPC client displays the error.
+    } finally {
+      setTogglingEnabled(false);
+    }
+  }
 
   async function removeAccount() {
     if (!account || linked || removing || !window.confirm(t("移除「{0}」？原目录和登录状态会保留。", account.name))) return;
@@ -316,7 +272,6 @@ export function RuntimesView() {
     try {
       await rpc("codexAccount.remove", { accountId: account.id });
       setAccountId("");
-      setSearch("");
       toast(t("已移除账号"), "success");
     } catch {
       // The RPC client displays any conflicting Agent or session.
@@ -325,49 +280,65 @@ export function RuntimesView() {
     }
   }
 
-  async function detectRuntimes() {
-    setDetecting(true);
+  async function saveRuntimeEnv(kind: RuntimeKind, vars: Record<string, string>, sensitiveKeys: string[]) {
+    await rpc("settings.update", settingsParams({
+      runtimeEnv: { [kind]: vars },
+      runtimeConfig: { [kind]: { sensitiveEnvKeys: sensitiveKeys } },
+    }));
+    await detectOne(kind, kind === selected?.kind ? account?.id ?? null : null, { quiet: true });
+    toast(t("代理与环境变量已保存并重新检测"), "success");
+  }
+
+  async function saveBinaryPath(kind: RuntimeKind, value: string) {
+    await rpc("settings.update", settingsParams({ runtimeConfig: { [kind]: { binaryPath: value.trim() || null } } }));
+    await detectOne(kind, kind === selected?.kind ? account?.id ?? null : null, { quiet: true });
+    toast(t("可执行文件路径已保存并重新检测"), "success");
+  }
+
+  async function saveCustomModels(kind: RuntimeKind, models: CustomModelConfig[]) {
+    await rpc("settings.update", settingsParams({ runtimeConfig: { [kind]: { customModels: models } } }));
+    toast(t("自定义模型已保存"), "success");
+    const info = runtimes.find((entry) => entry.kind === kind);
+    if (info && runtimeEnabled(info)) void detectOne(kind, null, { quiet: true });
+  }
+
+  async function runUpdate(kind: RuntimeKind, action: "install" | "update") {
+    if (offline) return;
+    if (action === "update" && activeSessions > 0) {
+      const message = t("当前有 {0} 个会话正在运行，更新不会中断当前会话，仅对新会话生效", activeSessions);
+      if (!window.confirm(message)) return;
+    }
+    const latest = checks[kind]?.latestVersion ?? null;
+    requestedUpdateKindsRef.current.add(kind);
+    setStartingUpdate(kind);
     try {
-      const [detected] = await Promise.all([
-        rpc<Bootstrap["runtimes"]>("app.detectRuntimes", {}),
-        ...accounts.map(({ id }) => rpc("runtime.refreshCodex", { accountId: id })),
-      ]);
-      toast(t("检测完成：{0} 个可用", detected.filter(runtimeReady).length), "success");
-      await refresh();
+      await rpc<RuntimeUpdateState>("runtime.update", {
+        runtime: kind,
+        action,
+        ...(latest ? { targetVersion: latest } : {}),
+      });
     } catch {
-      // handled by rpc
+      requestedUpdateKindsRef.current.delete(kind);
     } finally {
-      setDetecting(false);
+      setStartingUpdate((current) => current === kind ? null : current);
     }
   }
 
-  async function saveRuntimeEnv(runtime: RuntimeKind, vars: Record<string, string>) {
-    const params: UpdateSettingsParams = {
-      defaultAgentId: null,
-      defaultGroupId: null,
-      routerAgentId: null,
-      defaultWorkspaceId: null,
-      clearDefaultWorkspace: null,
-      theme: null,
-      captureShortcut: null,
-      weeklyReview: null,
-      chiefReview: null,
-      runtimeEnv: { [runtime]: vars },
-    };
-    await rpc("settings.update", params);
-    await Promise.all([
-      rpc("app.detectRuntimes", {}),
-      ...(supportsAccountIsolation(runtimeCapabilities(runtime, runtimes, bootstrap?.codexAccounts))
-        ? accounts.map(({ id }) => rpc("runtime.refreshCodex", { accountId: id })) : []),
-    ]);
-    await refresh();
-    toast(t("代理与环境变量已保存并重新检测"), "success");
+  async function cancelUpdate(kind: RuntimeKind) {
+    setCancellingUpdate(kind);
+    try {
+      await rpc<RuntimeUpdateState>("runtime.update.cancel", { runtime: kind });
+    } catch {
+      // The RPC client displays the error.
+    } finally {
+      setCancellingUpdate((current) => current === kind ? null : current);
+    }
   }
 
   const selectedVersion = formatVersion(selected?.version);
   const selectedSubtitle = selected
     ? [selectedVersion, selected.authStatus === "authentication_required"
-      ? null : t("{0} 个模型", selected.models.length)].filter(Boolean).join(" · ")
+      ? null : t("{0} 个模型", selectedModels.length)].filter(Boolean).join(" · ")
     : undefined;
 
   return (
@@ -375,47 +346,105 @@ export function RuntimesView() {
       wide
       title={t("运行时与账号")}
       subtitle={t("检查模型和登录状态。在 Agent 库为不同 Agent 指定账号。")}
-      action={
-        <button className="ghost-button" type="button" disabled={detecting || signingIn || offline} onClick={() => void detectRuntimes()}>
-          <RefreshCwIcon size={14} aria-hidden="true" />
-          {detecting ? t("检测中…") : t("重新检测运行时")}
-        </button>
-      }
     >
       {selected ? (
         <SettingsEntityPanel
           listLabel={t("运行时列表")}
           items={runtimes.map((runtime) => {
             const version = formatVersion(runtime.version);
+            const configEnabled = bootstrap?.settings.runtimeConfig?.[runtime.kind]?.enabled;
+            const enabled = configEnabled != null ? configEnabled !== false : runtimeEnabled(runtime);
+            const status = runtimeDisplayStatus(runtime, enabled);
+            const mergedModels = mergeCustomModels(
+              runtime.models,
+              bootstrap?.settings.runtimeConfig?.[runtime.kind]?.customModels,
+            );
+            const hasUpdate = Boolean(checks[runtime.kind]?.updateAvailable);
             return {
               id: runtime.kind,
               name: runtimeLabel[runtime.kind],
               subtitle: version ?? (runtime.authStatus === "authentication_required"
-                ? "" : t("{0} 个模型", runtime.models.length)),
-              icon: <RuntimeIcon runtime={runtime.kind} size={20} />,
+                ? "" : t("{0} 个模型", mergedModels.length)),
+              icon: (
+                <span className="runtime-row-icon" data-runtime-disabled={enabled ? undefined : ""}>
+                  <RuntimeIcon runtime={runtime.kind} size={20} />
+                </span>
+              ),
               badge: (
-                <SettingsStatus tone={runtimeStatusTone(runtime)}>
-                  {t(runtimeStatusLabel(runtime))}
-                </SettingsStatus>
+                <span className="runtime-row-badges">
+                  {hasUpdate ? (
+                    <span className="runtime-update-badge" data-tooltip={t("有可用更新")}>{t("有更新")}</span>
+                  ) : null}
+                  <SettingsStatus tone={status.tone}>{t(status.label)}</SettingsStatus>
+                </span>
               ),
             };
           })}
           selectedId={selected.kind}
-          onSelect={(id) => { setSelectedKind(id as RuntimeKind); setSearch(""); }}
+          onSelect={selectRuntime}
           title={runtimeLabel[selected.kind]}
           subtitle={selectedSubtitle}
-          action={
-            <SettingsStatus tone={runtimeStatusTone(selected)}>
-              {t(runtimeStatusLabel(selected))}
-            </SettingsStatus>
-          }
+          action={selectedStatus ? (
+            <div className="runtime-heading-actions">
+              <SettingsStatus tone={selectedStatus.tone}>{t(selectedStatus.label)}</SettingsStatus>
+              <label className="runtime-enable-toggle">
+                <ToggleSwitch
+                  checked={selectedEnabled}
+                  disabled={offline || togglingEnabled}
+                  aria-label={t("启用 {0}", runtimeLabel[selected.kind])}
+                  onChange={(checked) => void toggleEnabled(selected.kind, checked)}
+                />
+                <span>{t("启用")}</span>
+              </label>
+              <button
+                type="button"
+                className="ghost-button"
+                disabled={offline || detectingKind === selected.kind || signingIn}
+                onClick={() => void detectOne(selected.kind, account?.id ?? null)}
+              >
+                <RefreshCwIcon
+                  size={14}
+                  aria-hidden="true"
+                  className={detectingKind === selected.kind ? "runtime-spin" : undefined}
+                />
+                {detectingKind === selected.kind ? t("检测中…") : t("重新检测")}
+              </button>
+            </div>
+          ) : undefined}
         >
-          {supportsAccountIsolation(runtimeCapabilities(selected.kind, runtimes, bootstrap?.codexAccounts)) ? (
+          <RuntimeUpdateCard
+            runtime={selected}
+            check={check}
+            checking={checkingKind === selected.kind}
+            updateState={updateState}
+            starting={startingUpdate === selected.kind}
+            cancelling={cancellingUpdate === selected.kind}
+            activeSessions={activeSessions}
+            disabled={offline || !selectedEnabled}
+            installTip={runtimeRegistration(selected.kind)?.installTip}
+            onCheck={() => void checkUpdate(selected.kind, { force: true, announce: true })}
+            onInstall={() => void runUpdate(selected.kind, "install")}
+            onUpdate={() => void runUpdate(selected.kind, "update")}
+            onCancel={() => void cancelUpdate(selected.kind)}
+            onOpenPath={(target) => void openLocalPath(target)}
+            onFocusPath={() => {
+              pathInputRef.current?.focus();
+              pathInputRef.current?.scrollIntoView({ block: "center", behavior: "smooth" });
+            }}
+            onCopy={copy}
+          />
+
+          {supportsAccountIsolation(runtimeCapabilities(selected.kind, runtimes, accounts)) ? (
             <div className="settings-entity-block codex-account-block">
               <div className="account-identity">
                 <h3>{t("Codex 账号")}</h3>
                 <CodexAccountSelect value={account?.id ?? ""} showAdd disabled={removing}
-                  onChange={(id) => { setAccountId(id); setSearch(""); }} />
+                  onChange={(id) => {
+                    if (id === (account?.id ?? "")) return;
+                    if (anyDirty && !window.confirm(t("当前存在未保存的修改，切换账号后将丢失。确定切换吗？"))) return;
+                    setDirtySections({});
+                    setAccountId(id);
+                  }} />
                 {account ? (
                   <button type="button" className="catalog-refresh" disabled={removing || offline || linked || signingIn}
                     aria-label={t("移除账号")} data-tooltip={linked ? t("仍有关联的 Agent 或会话") : t("移除账号")} onClick={() => void removeAccount()}>
@@ -430,61 +459,72 @@ export function RuntimesView() {
               {account ? <code className="settings-row-meta">{account.home}</code> : null}
             </div>
           ) : null}
-          <RuntimeAccess key={selected.kind + (account?.id ?? "")} runtime={selected}
-            accountId={account?.id} accountName={account?.name} config={bootstrap?.settings.runtimeConfig?.[selected.kind]}
-            auth={auth[selected.kind]} disabled={offline || detecting || removing} detect={detectRuntimes} />
-          {selected.kind !== "fake" ? (
-            <SettingsDisclosure label={t("环境变量与代理")}
-              summary={t("已设置 {0} 项", Object.keys(bootstrap?.settings.runtimeEnv?.[selected.kind] ?? {}).length)}>
-              <RuntimeEnvEditor runtime={selected.kind} savedEnv={bootstrap?.settings.runtimeEnv?.[selected.kind]}
-                detecting={detecting || signingIn || offline} onSave={saveRuntimeEnv} />
-            </SettingsDisclosure>
+
+          <RuntimeAccess
+            key={"auth-" + selected.kind + (account?.id ?? "")}
+            runtime={selected}
+            accountId={account?.id}
+            accountName={account?.name}
+            config={selectedConfig}
+            auth={auth[selected.kind]}
+            disabled={offline || detectingKind === selected.kind || removing}
+            detect={async () => { await detectOne(selected.kind, account?.id ?? null); }}
+            showBinaryPath={false}
+            onDirtyChange={markAuthDirty}
+          />
+
+          {selected.kind === "dsh" ? (
+            <section className="settings-entity-block runtime-dsh-block">
+              <div className="runtime-section-head">
+                <div>
+                  <h3>{t("DSH 凭证")}</h3>
+                  <p className="settings-row-meta">{t("DSH 使用本机 ~/.dsh 凭证；如未检测到，请先在终端完成 DSH 登录。")}</p>
+                </div>
+                <div className="runtime-section-actions">
+                  <SettingsStatus tone={selected.loggedIn ? "ok" : "warn"}>
+                    {selected.loggedIn ? t("已检测到凭证") : t("未检测到凭证")}
+                  </SettingsStatus>
+                  <button
+                    type="button"
+                    className="ghost-button"
+                    disabled={!dshDir || !window.agenta?.openPath}
+                    data-tooltip={dshDir ? t("打开配置目录") : t("无法定位 ~/.dsh 目录")}
+                    onClick={() => { if (dshDir) void openLocalPath(dshDir); }}
+                  >
+                    <FolderOpenIcon size={14} aria-hidden="true" />
+                    {t("打开配置目录")}
+                  </button>
+                </div>
+              </div>
+              <code className="runtime-binary-path">~/.dsh/.credentials.yaml</code>
+            </section>
           ) : null}
-          <SettingsDisclosure label={t("连接诊断")} summary={selectedVersion}>
-            <div className="settings-detail-text">{t(selected.detail)}</div>
-            {selected.checkedAt && <div className="settings-row-meta">{t("上次检测 {0}", new Date(selected.checkedAt).toLocaleString())}</div>}
-            {selected.path ? <code className="runtime-binary-path">{selected.path}</code> : null}
-          </SettingsDisclosure>
-          <div className="settings-entity-block runtime-catalog">
-            <div className="runtime-catalog-heading">
-              <h3>{t("模型目录")}</h3>
-              <span className="settings-row-meta" aria-live="polite">{selected.authStatus === "authentication_required" ? null : search ? `${models.length} / ${selected.models.length}` : selected.models.length}</span>
-              {usesNativeTurnOptions(runtimeCapabilities(selected.kind, runtimes, bootstrap?.codexAccounts)) ? <>
-                {selected.modelSource === "live" ? <span className="runtime-source">{t("实时查询")}</span> : null}
-                {selected.modelSource === "cache" ? <span className="catalog-warning">{t("本地缓存")}</span> : null}
-                <RefreshCodexButton accountId={account?.id} disabled={detecting || removing} withLabel />
-              </> : null}
-            </div>
-            {!runtimeReady(selected) || (selected.modelSource && selected.modelSource !== "live")
-              ? <p className="catalog-warning">{t(selected.detail)}</p> : null}
-            <SearchField className="runtime-search" inputClassName="text-input"
-              label={t("按名称或模型 ID 搜索")} value={search} onChange={setSearch} clearOnEscape>
-              <SearchIcon size={14} aria-hidden="true" />
-            </SearchField>
-            {selected.authStatus === "authentication_required" ? (
-              <p className="settings-row-meta">{t("登录后可检测可用模型。")}</p>
-            ) : models.length ? (
-              <ul className="runtime-model-list">
-                {models.map((model) => (
-                  <li className="runtime-model-row" key={model.id}>
-                    <div className="runtime-model-title">
-                      <strong>{model.name}</strong>
-                      {model.isDefault ? <span className="runtime-model-default">{t("默认")}</span> : null}
-                      {model.codexFast ? <ZapIcon size={13} aria-label={t("支持快速模式")} /> : null}
-                    </div>
-                    {model.efforts.length > 0 ? (
-                      <span className="runtime-model-meta" data-tooltip={model.efforts.map(formatEffortLabel).join(" / ")}>
-                        {model.efforts.map(formatEffortLabel).join(" · ")}
-                      </span>
-                    ) : null}
-                    {model.id.toLowerCase() !== model.name.toLowerCase() ? <code>{model.id}</code> : null}
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p className="settings-row-meta">{t(search ? "没有匹配的模型" : "暂无可用模型。")}</p>
-            )}
-          </div>
+
+          <RuntimeModelsSection
+            key={"models-" + selected.kind + (account?.id ?? "")}
+            runtime={selected}
+            config={selectedConfig}
+            disabled={offline || detectingKind === selected.kind || removing}
+            detecting={detectingKind === selected.kind}
+            onRefresh={() => void detectOne(selected.kind, account?.id ?? null)}
+            onSaveCustomModels={(models) => saveCustomModels(selected.kind, models)}
+            onDirtyChange={markModelsDirty}
+          />
+
+          <RuntimeAdvancedSection
+            key={selected.kind}
+            runtime={selected}
+            config={selectedConfig}
+            savedEnv={selectedEnv}
+            savedSensitiveKeys={selectedSensitiveKeys}
+            disabled={offline || detectingKind === selected.kind || signingIn}
+            onSaveBinaryPath={(value) => saveBinaryPath(selected.kind, value)}
+            onSaveEnv={(vars, sensitiveKeys) => saveRuntimeEnv(selected.kind, vars, sensitiveKeys)}
+            onCopy={copy}
+            onOpenPath={(target) => void openLocalPath(target)}
+            onDirtyChange={markAdvancedDirty}
+            pathInputRef={pathInputRef}
+          />
         </SettingsEntityPanel>
       ) : (
         <div className="settings-panel">

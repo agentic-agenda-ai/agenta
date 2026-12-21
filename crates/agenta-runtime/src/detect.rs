@@ -1,5 +1,6 @@
-use crate::acp;
 use crate::runtime_env::{resolve_runtime_env, ResolvedRuntimeEnv};
+use crate::{acp, runtime_install};
+use agenta_protocol::RuntimeSettings;
 use agenta_protocol::{
     ModelCatalogSource, ModelInfo, RuntimeAuthStatus, RuntimeCapabilities, RuntimeInfo, RuntimeKind,
 };
@@ -15,13 +16,92 @@ use tokio::process::Command;
 pub async fn detect_runtimes(
     home: &Path,
     runtime_env: &BTreeMap<String, BTreeMap<String, String>>,
+    config: &BTreeMap<String, RuntimeSettings>,
 ) -> Vec<RuntimeInfo> {
-    let empty = BTreeMap::new();
-    let (codex, acp) = tokio::join!(
-        detect_codex(runtime_env.get("codex").unwrap_or(&empty), None),
-        acp::detect_all(home, runtime_env),
-    );
-    build_detected_runtimes(codex, acp, fake_runtime_enabled())
+    let mut probes = tokio::task::JoinSet::new();
+    for kind in detected_kinds(fake_runtime_enabled()) {
+        let home = home.to_owned();
+        let env = runtime_env.get(kind.as_str()).cloned().unwrap_or_default();
+        let cfg = config.get(kind.as_str()).cloned().unwrap_or_default();
+        probes.spawn(async move { detect_one(&home, kind, &env, &cfg, None).await });
+    }
+    let mut results = Vec::new();
+    while let Some(result) = probes.join_next().await {
+        match result {
+            Ok(info) => results.push(info),
+            Err(error) => tracing::warn!(%error, "runtime probe task failed"),
+        }
+    }
+    results.sort_by_key(|info| info.kind);
+    results
+}
+
+pub async fn detect_one(
+    home: &Path,
+    kind: RuntimeKind,
+    env: &BTreeMap<String, String>,
+    cfg: &RuntimeSettings,
+    account_home: Option<&Path>,
+) -> RuntimeInfo {
+    if cfg.enabled == Some(false) {
+        return RuntimeInfo {
+            kind,
+            name: kind.display_name().into(),
+            enabled: false,
+            available: false,
+            logged_in: false,
+            adapter_ready: false,
+            auth_status: None,
+            path: None,
+            version: None,
+            detail: "已停用".into(),
+            models: vec![],
+            capabilities: kind.capabilities(),
+            account_label: None,
+            checked_at: None,
+            model_source: None,
+            install_source: None,
+            update_capability: None,
+            probe_duration_ms: None,
+            diagnostic_error: None,
+        };
+    }
+    let start = std::time::Instant::now();
+    let mut info = match kind {
+        RuntimeKind::Codex => detect_codex(env, account_home).await,
+        RuntimeKind::Fake => fake_runtime_info(),
+        _ => acp::detect_one(home, kind, env).await,
+    };
+    let (source, capability) = runtime_install::classify(home, kind, info.path.as_deref(), cfg);
+    info.install_source = Some(source);
+    info.update_capability = Some(capability);
+    info.probe_duration_ms = Some(start.elapsed().as_millis() as u64);
+    info.detail = crate::runtime_env::redact_diagnostic(&info.detail, env, cfg);
+    info.diagnostic_error = info
+        .diagnostic_error
+        .map(|error| crate::runtime_env::redact_diagnostic(&error, env, cfg))
+        .or_else(|| (!info.available || !info.adapter_ready).then(|| info.detail.clone()));
+    merge_custom_models(&mut info, cfg);
+    info
+}
+
+pub fn merge_custom_models(info: &mut RuntimeInfo, cfg: &RuntimeSettings) {
+    info.models.retain(|model| !model.custom);
+    let mut seen: HashSet<_> = info.models.iter().map(|model| model.id.clone()).collect();
+    for model in &cfg.custom_models {
+        if seen.insert(model.id.clone()) {
+            info.models.push(ModelInfo {
+                id: model.id.clone(),
+                name: model.name.clone().unwrap_or_else(|| model.id.clone()),
+                custom: true,
+                description: String::new(),
+                is_default: false,
+                efforts: vec![],
+                default_effort: None,
+                codex_fast: false,
+            });
+        }
+    }
 }
 
 pub fn fake_runtime_enabled() -> bool {
@@ -35,21 +115,19 @@ fn fake_runtime_enabled_value(value: Option<&str>) -> bool {
     )
 }
 
-fn build_detected_runtimes(
-    codex: RuntimeInfo,
-    acp: Vec<RuntimeInfo>,
-    include_fake: bool,
-) -> Vec<RuntimeInfo> {
-    let mut runtimes = vec![codex];
-    runtimes.extend(acp);
-    if include_fake {
-        runtimes.push(fake_runtime_info());
-    }
-    runtimes
+fn detected_kinds(include_fake: bool) -> impl Iterator<Item = RuntimeKind> {
+    RuntimeKind::ALL
+        .into_iter()
+        .filter(move |kind| include_fake || *kind != RuntimeKind::Fake)
 }
 
 fn fake_runtime_info() -> RuntimeInfo {
     RuntimeInfo {
+        enabled: true,
+        install_source: None,
+        update_capability: None,
+        probe_duration_ms: None,
+        diagnostic_error: None,
         account_label: None,
         checked_at: Some(chrono::Utc::now()),
         model_source: None,
@@ -64,6 +142,7 @@ fn fake_runtime_info() -> RuntimeInfo {
         detail: "本地脚本运行时，用于开发、测试和演示，不消耗 token。".to_string(),
         models: vec![
             ModelInfo {
+                custom: false,
                 id: "fake-smart".to_string(),
                 name: "Fake Smart".to_string(),
                 description: "会模拟计划、工具调用和审批的演示模型。".to_string(),
@@ -73,6 +152,7 @@ fn fake_runtime_info() -> RuntimeInfo {
                 codex_fast: false,
             },
             ModelInfo {
+                custom: false,
                 id: "fake-fast".to_string(),
                 name: "Fake Fast".to_string(),
                 description: "更短的演示输出。".to_string(),
@@ -184,6 +264,11 @@ pub async fn detect_codex(
 ) -> RuntimeInfo {
     let Some(path) = codex_binary(configured) else {
         return RuntimeInfo {
+            enabled: true,
+            install_source: None,
+            update_capability: None,
+            probe_duration_ms: None,
+            diagnostic_error: None,
             account_label: None,
             checked_at: Some(chrono::Utc::now()),
             model_source: Some(ModelCatalogSource::Unavailable),
@@ -223,13 +308,18 @@ pub async fn detect_codex(
         "未检测到登录状态，请检查此账号的 Codex 登录。".to_string()
     };
     let mut account_label = None;
+    let mut diagnostic_error = None;
     let (model_source, models) = match result {
         Ok((models, label)) => {
             account_label = label;
             (ModelCatalogSource::Live, models)
         }
         Err(error) => {
-            tracing::warn!(%error, "failed to query codex models");
+            diagnostic_error = Some(crate::runtime_env::redact_diagnostic(
+                &format!("{error:#}"),
+                configured,
+                &RuntimeSettings::default(),
+            ));
             let home = account_home
                 .map(Path::to_owned)
                 .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
@@ -248,6 +338,11 @@ pub async fn detect_codex(
         }
     };
     RuntimeInfo {
+        enabled: true,
+        install_source: None,
+        update_capability: None,
+        probe_duration_ms: None,
+        diagnostic_error,
         account_label,
         checked_at: Some(chrono::Utc::now()),
         model_source: Some(model_source),
@@ -428,6 +523,7 @@ fn append_models(models: &mut Vec<ModelInfo>, data: &[Value], cached: bool) {
             .map(str::to_owned)
             .collect();
         models.push(ModelInfo {
+            custom: false,
             id: id.into(),
             name: field("displayName", "display_name")
                 .as_str()
@@ -490,6 +586,7 @@ pub(crate) async fn detect_dsh(home: &Path, configured: &BTreeMap<String, String
         .map(|home| home.join(".dsh/.credentials.yaml").exists())
         .unwrap_or(false);
     let fallback = vec![ModelInfo {
+        custom: false,
         id: "deepseek-v4.1-flash".to_string(),
         name: "DeepSeek-V4.1-Flash".to_string(),
         description: "DSH 默认模型。".to_string(),
@@ -500,6 +597,11 @@ pub(crate) async fn detect_dsh(home: &Path, configured: &BTreeMap<String, String
     }];
     let Some(path) = path else {
         return RuntimeInfo {
+            enabled: true,
+            install_source: None,
+            update_capability: None,
+            probe_duration_ms: None,
+            diagnostic_error: None,
             account_label: None,
             checked_at: Some(chrono::Utc::now()),
             model_source: None,
@@ -562,6 +664,11 @@ pub(crate) async fn detect_dsh(home: &Path, configured: &BTreeMap<String, String
     let detail = append_proxy_detail(detail, &resolved);
 
     RuntimeInfo {
+        enabled: true,
+        install_source: None,
+        update_capability: None,
+        probe_duration_ms: None,
+        diagnostic_error: None,
         account_label: None,
         checked_at: Some(chrono::Utc::now()),
         model_source: None,
@@ -585,6 +692,7 @@ pub(crate) async fn detect_antigravity(
 ) -> RuntimeInfo {
     let path = crate::runtime_env::configured_binary(configured).or_else(acp::antigravity_binary);
     let fallback = vec![ModelInfo {
+        custom: false,
         id: "gemini-pro".to_string(),
         name: "Gemini Pro".to_string(),
         description: "Antigravity 默认模型。".to_string(),
@@ -595,6 +703,11 @@ pub(crate) async fn detect_antigravity(
     }];
     let resolved = resolve_runtime_env(RuntimeKind::Antigravity, configured);
     let mut info = RuntimeInfo {
+        enabled: true,
+        install_source: None,
+        update_capability: None,
+        probe_duration_ms: None,
+        diagnostic_error: None,
         account_label: None,
         checked_at: Some(chrono::Utc::now()),
         model_source: None,
@@ -775,43 +888,8 @@ mod tests {
 
     #[test]
     fn detected_runtimes_only_include_fake_when_requested() {
-        let runtime = |kind| RuntimeInfo {
-            kind,
-            ..fake_runtime_info()
-        };
-        let real = build_detected_runtimes(
-            runtime(RuntimeKind::Codex),
-            vec![
-                runtime(RuntimeKind::Dsh),
-                runtime(RuntimeKind::Antigravity),
-                runtime(RuntimeKind::Claude),
-            ],
-            false,
-        );
-        assert_eq!(
-            real.iter().map(|entry| entry.kind).collect::<Vec<_>>(),
-            [
-                RuntimeKind::Codex,
-                RuntimeKind::Dsh,
-                RuntimeKind::Antigravity,
-                RuntimeKind::Claude
-            ]
-        );
-        assert!(!real.iter().any(|entry| entry.kind == RuntimeKind::Fake));
-
-        let with_fake = build_detected_runtimes(
-            runtime(RuntimeKind::Codex),
-            vec![
-                runtime(RuntimeKind::Dsh),
-                runtime(RuntimeKind::Antigravity),
-                runtime(RuntimeKind::Claude),
-            ],
-            true,
-        );
-        assert_eq!(with_fake.len(), RuntimeKind::ALL.len());
-        assert_eq!(
-            with_fake.last().map(|entry| entry.kind),
-            Some(RuntimeKind::Fake)
-        );
+        assert_eq!(detected_kinds(true).collect::<Vec<_>>(), RuntimeKind::ALL);
+        assert_eq!(detected_kinds(false).count(), RuntimeKind::ALL.len() - 1);
+        assert!(!detected_kinds(false).any(|kind| kind == RuntimeKind::Fake));
     }
 }

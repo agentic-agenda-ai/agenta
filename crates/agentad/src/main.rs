@@ -16,6 +16,7 @@ mod feishu;
 mod pr_watch;
 mod rpc;
 mod runtime_auth;
+mod runtime_update;
 mod sources;
 mod spaces;
 mod todo_copies;

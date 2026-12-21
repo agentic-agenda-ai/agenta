@@ -5,7 +5,7 @@
 //! permission, tool, context, and auth helpers in their own modules.
 
 mod registered;
-pub(crate) use registered::{adapters, detect_all};
+pub(crate) use registered::{adapters, detect_one};
 mod agenta_tools;
 mod auth;
 mod context;
@@ -22,6 +22,7 @@ pub(crate) use dialects::antigravity::{
 pub use dialects::antigravity::{
     antigravity_binary, antigravity_launch_access_supported, antigravity_question_prompts,
 };
+pub(crate) use dialects::claude::claude_auth_launch;
 pub use dialects::dsh::{
     dsh_binary, dsh_descriptor, is_dsh_preset, prepare_dsh_home, DSH_LAUNCH_PERMISSION,
 };
@@ -1473,6 +1474,7 @@ done
             value: ag::NATIVE_FULL_ACCESS.into(),
         }];
         let launch = AcpLaunch {
+            unset_env: &[],
             program: native.to_string_lossy().into_owned(),
             args: vec!["acp".into()],
             env: Vec::new(),
@@ -1961,6 +1963,7 @@ done
         std::fs::create_dir_all(&root)?;
         let result = async {
             let mut launch = AcpLaunch {
+                unset_env: &[],
                 program:
                     "/Users/test/.t3/tools/antigravity-acp/darwin-arm64/versions/1.0/antigravity"
                         .into(),

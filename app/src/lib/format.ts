@@ -44,6 +44,7 @@ export const approvalReviewerLabel: Record<ApprovalReviewer, string> = {
 };
 
 export function runtimeStatusLabel(runtime: RuntimeInfo): string {
+  if (runtime.enabled === false) return "已停用";
   if (!runtime.available) return "未安装";
   if (runtime.authStatus === "authentication_required") return "未登录";
   if (runtime.authStatus === "unverified") return "登录状态未确认";

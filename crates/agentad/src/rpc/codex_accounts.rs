@@ -1,5 +1,5 @@
 use super::*;
-use agenta_runtime::detect::detect_codex;
+use agenta_runtime::detect::{detect_one, merge_custom_models};
 use std::path::PathBuf;
 
 async fn lookup(state: &AppState, id: &str) -> Result<CodexAccount, RpcError> {
@@ -47,7 +47,10 @@ pub(crate) async fn catalog(
     id: Option<&str>,
 ) -> Result<Option<RuntimeInfo>, RpcError> {
     if let (RuntimeKind::Codex, Some(id)) = (runtime, id) {
-        return Ok(Some(lookup(state, id).await?.runtime));
+        let mut info = lookup(state, id).await?.runtime;
+        let settings = state.store.settings(&state.home.to_string_lossy()).await.map_err(internal)?;
+        merge_custom_models(&mut info, &settings.runtime_config.get(runtime.as_str()).cloned().unwrap_or_default());
+        return Ok(Some(info));
     }
     Ok(state
         .runtimes
@@ -145,7 +148,9 @@ pub(super) async fn add(
     };
     check_duplicate(state.store.list_codex_accounts().await.map_err(internal)?)?;
     let env = state.runtime_env_for(RuntimeKind::Codex).await;
-    let runtime = detect_codex(&env, Some(Path::new(home))).await;
+    let settings = state.store.settings(&state.home.to_string_lossy()).await.map_err(internal)?;
+    let cfg = settings.runtime_config.get("codex").cloned().unwrap_or_default();
+    let runtime = detect_one(&state.home, RuntimeKind::Codex, &env, &cfg, Some(Path::new(home))).await;
     if !params.create_profile && !runtime.logged_in {
         return Err(conflict(
             "未检测到有效的 Codex 登录，请确认 CLI 与账号目录后重试",
@@ -195,38 +200,24 @@ pub(crate) async fn refresh(
     state: &AppState,
     params: CodexAccountParams,
 ) -> Result<Value, RpcError> {
-    let env = state.runtime_env_for(RuntimeKind::Codex).await;
-    let id = params.account_id.as_deref();
-    let home = match id {
-        Some(id) => profile_home(state, id).await?,
-        None => state.codex_source_home.clone(),
-    };
-    let runtime = detect_codex(&env, id.map(|_| home.as_path())).await;
-    if let Some(id) = id {
-        let _lock = state.session_updates.lock().await;
-        // A simultaneous removal must not be undone by a late probe.
-        let mut account = lookup(state, id).await?;
-        account.runtime = runtime.clone();
-        account.checked_at = Utc::now();
-        state
-            .store
-            .save_codex_account(&account)
-            .await
-            .map_err(internal)?;
-        publish(state).await?;
-    } else {
-        let mut runtimes = state.runtimes.write().await;
-        if let Some(info) = runtimes
-            .iter_mut()
-            .find(|entry| entry.kind == RuntimeKind::Codex)
-        {
-            *info = runtime.clone();
-        } else {
-            runtimes.push(runtime.clone());
-        }
-        state.broadcast(ServerEvent::Runtimes {
-            runtimes: runtimes.clone(),
-        });
-    }
-    to_value(runtime)
+    to_value(state.detect_one(RuntimeKind::Codex, params.account_id.as_deref()).await?)
+}
+
+pub(crate) async fn publish_runtime(
+    state: &AppState,
+    id: &str,
+    runtime: &RuntimeInfo,
+) -> Result<(), RpcError> {
+    let _lock = state.session_updates.lock().await;
+    // A simultaneous removal must not be undone by a late probe.
+    let mut account = lookup(state, id).await?;
+    account.runtime = runtime.clone();
+    account.checked_at = Utc::now();
+    state
+        .store
+        .save_codex_account(&account)
+        .await
+        .map_err(internal)?;
+    publish(state).await?;
+    Ok(())
 }

@@ -515,6 +515,11 @@ for line in sys.stdin:
     .await
     .unwrap();
     *state.runtimes.write().await = vec![RuntimeInfo {
+        enabled: true,
+        install_source: None,
+        update_capability: None,
+        probe_duration_ms: None,
+        diagnostic_error: None,
         account_label: None,
         checked_at: Some(chrono::Utc::now()),
         model_source: None,
@@ -529,6 +534,7 @@ for line in sys.stdin:
         detail: String::new(),
         models: vec![
             ModelInfo {
+                custom: false,
                 id: "gemini-4-neon".into(),
                 name: "Gemini 4 Neon".into(),
                 description: String::new(),
@@ -538,6 +544,7 @@ for line in sys.stdin:
                 codex_fast: false,
             },
             ModelInfo {
+                custom: false,
                 id: "gemini-pro-orchestrator-neon".into(),
                 name: "Orchestrator (Neon)".into(),
                 description: String::new(),
@@ -1264,6 +1271,11 @@ for line in sys.stdin:
     .await
     .unwrap();
     *state.runtimes.write().await = vec![RuntimeInfo {
+        enabled: true,
+        install_source: None,
+        update_capability: None,
+        probe_duration_ms: None,
+        diagnostic_error: None,
         account_label: None,
         checked_at: Some(chrono::Utc::now()),
         model_source: None,
@@ -1277,6 +1289,7 @@ for line in sys.stdin:
         version: None,
         detail: String::new(),
         models: vec![ModelInfo {
+            custom: false,
             id: "gemini-4-neon".into(),
             name: "Gemini 4 Neon".into(),
             description: String::new(),

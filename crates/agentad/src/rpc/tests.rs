@@ -21,6 +21,8 @@ mod queue;
 mod resume;
 mod reviewer;
 mod router;
+#[cfg(unix)]
+mod runtime_update;
 mod spaces;
 mod standalone_session;
 mod todo;
@@ -53,6 +55,7 @@ pub(crate) async fn fixture_with_events() -> (AppState, mpsc::UnboundedReceiver<
         acp_model_updates: Default::default(),
         broadcast_tx: broadcast::channel(32).0,
         sources: Default::default(),
+        runtime_updates: Default::default(),
         runtime_auth: Default::default(),
         lark_setup: Default::default(),
         lark_bindings: Default::default(),
@@ -134,6 +137,11 @@ async fn check_runtime_auth_rejection(kind: RuntimeKind, other: RuntimeKind) {
     session.native_session_id = Some("original".into());
     state.store.save_session(&session).await.unwrap();
     state.runtimes.write().await.push(RuntimeInfo {
+        enabled: true,
+        install_source: None,
+        update_capability: None,
+        probe_duration_ms: None,
+        diagnostic_error: None,
         account_label: None,
         checked_at: Some(chrono::Utc::now()),
         kind,

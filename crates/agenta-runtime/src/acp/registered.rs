@@ -12,28 +12,12 @@ pub(crate) fn adapters() -> impl Iterator<Item = Arc<dyn RuntimeAdapter>> {
     dialects::registered().map(|dialect| Arc::new(AcpAdapter(dialect)) as Arc<dyn RuntimeAdapter>)
 }
 
-pub(crate) async fn detect_all(
+pub(crate) async fn detect_one(
     home: &Path,
-    env: &BTreeMap<String, BTreeMap<String, String>>,
-) -> Vec<RuntimeInfo> {
-    let mut probes = tokio::task::JoinSet::new();
-    for dialect in dialects::registered() {
-        let home = home.to_owned();
-        let configured = env
-            .get(dialect.runtime().as_str())
-            .cloned()
-            .unwrap_or_default();
-        probes.spawn(async move { dialect.detect(&home, &configured).await });
-    }
-    let mut results = Vec::new();
-    while let Some(result) = probes.join_next().await {
-        match result {
-            Ok(info) => results.push(info),
-            Err(error) => tracing::warn!(%error, "ACP probe task failed"),
-        }
-    }
-    results.sort_by_key(|info| info.kind);
-    results
+    kind: RuntimeKind,
+    env: &BTreeMap<String, String>,
+) -> RuntimeInfo {
+    dialects::for_runtime(kind).detect(home, env).await
 }
 
 struct AcpAdapter(Arc<dyn AcpDialect>);

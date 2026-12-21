@@ -119,6 +119,9 @@ impl Effort {
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct ModelInfo {
+    #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
+    pub custom: bool,
     pub id: String,
     pub name: String,
     pub description: String,
@@ -352,10 +355,150 @@ fn legacy_capabilities_decode_without_new_flags() {
     assert_eq!(old, RuntimeCapabilities::default());
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct CustomModelConfig {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum RuntimeInstallSource {
+    Managed,
+    NpmGlobal,
+    Homebrew,
+    AppBundle,
+    T3Managed,
+    Path,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum RuntimeUpdateCapability {
+    AutoManaged,
+    PackageManager,
+    AppExternal,
+    Manual,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum RuntimeUpdatePhase {
+    Idle,
+    Checking,
+    Updating,
+    Verifying,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RuntimeUpdateCheck {
+    pub runtime: RuntimeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub current_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub install_source: RuntimeInstallSource,
+    pub update_capability: RuntimeUpdateCapability,
+    pub checked_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RuntimeUpdateState {
+    pub runtime: RuntimeKind,
+    pub phase: RuntimeUpdatePhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub target_version: Option<String>,
+    #[serde(default)]
+    pub logs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub error: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RuntimeDetectOneParams {
+    pub runtime: RuntimeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub account_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RuntimeCheckUpdateParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub runtime: Option<RuntimeKind>,
+    #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct RuntimeUpdateParams {
+    pub runtime: RuntimeKind,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub target_version: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct RuntimeSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    #[ts(as = "Option<Vec<CustomModelConfig>>", optional)]
+    pub custom_models: Vec<CustomModelConfig>,
+    #[serde(default)]
+    #[ts(as = "Option<Vec<String>>", optional)]
+    pub sensitive_env_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub anthropic_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub config_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub binary_path: Option<String>,
@@ -420,6 +563,21 @@ pub enum RuntimeAuthStatus {
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct RuntimeInfo {
+    #[serde(default = "default_true")]
+    #[ts(as = "Option<bool>", optional)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub install_source: Option<RuntimeInstallSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub update_capability: Option<RuntimeUpdateCapability>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(as = "Option<f64>", optional)]
+    pub probe_duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub diagnostic_error: Option<String>,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub account_label: Option<String>,
@@ -2766,6 +2924,7 @@ pub enum ServerEvent {
     GroupUpserted { group: Group },
     WorkspaceUpserted { workspace: Workspace },
     RuntimeAuthUpdated { auth: RuntimeAuthState },
+    RuntimeUpdateUpdated { state: RuntimeUpdateState },
     Runtimes { runtimes: Vec<RuntimeInfo> },
     Sources { sources: Vec<SourceInfo> },
     LarkSetupChanged { id: Id },
@@ -3806,6 +3965,12 @@ pub struct RuntimeAuthStatusParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct RuntimeAuthLoginParams {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub anthropic_base_url: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub config_dir: Option<String>,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub account_id: Option<String>,

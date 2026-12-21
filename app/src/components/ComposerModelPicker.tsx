@@ -452,6 +452,7 @@ export function ComposerModelPicker({
           <div className="picker-rail-divider" aria-hidden="true" />
           {RUNTIME_ORDER.map((kind) => {
             const info = runtimeByKind.get(kind);
+            if (info?.enabled === false) return null;
             const usable = runtimeIsUsable(info);
             const selected = railTab === kind && !query;
             return (

@@ -1,4 +1,4 @@
-import type { CodexAccount, ModelInfo, RuntimeInfo, RuntimeKind } from "../protocol";
+import type { CodexAccount, CustomModelConfig, ModelInfo, RuntimeInfo, RuntimeKind } from "../protocol";
 // @ts-expect-error This module is loaded directly by Node tests, which require the .ts extension.
 import { RUNTIME_ORDER } from "./runtimeRegistry.ts";
 // @ts-expect-error This module is loaded directly by Node tests, which require the .ts extension.
@@ -125,8 +125,38 @@ export function configuredEffort(
   return normalizeEffort(target?.reasoningEffort) ?? normalizeEffort(target?.effort);
 }
 
+export function mergeCustomModels(
+  runtimeModels: readonly ModelInfo[],
+  customModels: readonly CustomModelConfig[] | null | undefined,
+): ModelInfo[] {
+  const result: ModelInfo[] = [];
+  const seen = new Set<string>();
+  for (const model of runtimeModels) {
+    if (!model || model.custom || seen.has(model.id)) continue;
+    seen.add(model.id);
+    result.push(model);
+  }
+  for (const custom of customModels ?? []) {
+    const id = custom.id.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const name = custom.name?.trim();
+    result.push({
+      id,
+      name: name || id,
+      custom: true,
+      description: "",
+      isDefault: false,
+      efforts: [],
+      defaultEffort: null,
+      codexFast: false,
+    });
+  }
+  return result;
+}
+
 export function runtimeIsUsable(info: RuntimeInfo | undefined): boolean {
-  if (!info) return false;
+  if (!info || info.enabled === false) return false;
   return info.kind === "fake" || (info.available && info.adapterReady);
 }
 
@@ -138,7 +168,8 @@ export function runtimesForAccount(
   // Never substitute the default account's models during a profile change or removal.
   const other = runtimes.filter((item) =>
     !supportsAccountIsolation(runtimeCapabilities(item.kind, runtimes, accounts)));
-  return account ? [account.runtime, ...other] : other;
+  if (!account || runtimes.some((item) => item.kind === account.runtime.kind && item.enabled === false)) return other;
+  return [account.runtime, ...other];
 }
 
 export function matchesModel(query: string, ...fields: (string | undefined)[]): boolean {

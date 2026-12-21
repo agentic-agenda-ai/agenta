@@ -402,6 +402,8 @@ function AgentDetails({ agent, editSkills, editBot, editGroups }: {
             <span className="agent-runtime-inline">
               <RuntimeIcon runtime={agent.runtime} size={14} />
               <span>{runtimeLabel[agent.runtime]}</span>
+              {bootstrap?.runtimes.some((entry) => entry.kind === agent.runtime && entry.enabled === false)
+                && <span className="muted">{t("已停用")}</span>}
             </span>
           </dd>
           {supportsAccountIsolation(capabilities) ? <>
@@ -648,7 +650,7 @@ export function AgentFormModal({
   const fieldId = useId();
   const skillLabelId = useId();
   const runtimes = (bootstrap?.runtimes ?? []).filter(
-    (runtime) => runtime.available && runtime.adapterReady,
+    (runtime) => runtime.enabled !== false && runtime.available && runtime.adapterReady,
   );
   const [templateId, setTemplateId] = useState<string | null>(null);
   const [name, setName] = useState(agent?.name ?? "");
@@ -720,8 +722,10 @@ export function AgentFormModal({
     : runtimes.find((entry) => entry.kind === runtime);
   const runtimeOptions: { value: RuntimeKind; label: string; disabled?: boolean }[] =
     runtimes.map((entry) => ({ value: entry.kind, label: runtimeLabel[entry.kind] }));
-  if (agent && runtime === agent.runtime && !selectedRuntime) {
-    runtimeOptions.unshift({ value: runtime, label: t("{0}（当前不可用）", runtimeLabel[runtime]) });
+  if (agent && runtime === agent.runtime && !runtimeOptions.some((option) => option.value === runtime)) {
+    const disabled = bootstrap?.runtimes.some((entry) => entry.kind === runtime && entry.enabled === false);
+    runtimeOptions.unshift({ value: runtime, label: disabled
+      ? t("{0}（已停用）", runtimeLabel[runtime]) : t("{0}（当前不可用）", runtimeLabel[runtime]) });
   }
   if (!agent && runtimeOptions.length === 0) {
     runtimeOptions.push({ value: runtime, label: t("未检测到可用运行时"), disabled: true });

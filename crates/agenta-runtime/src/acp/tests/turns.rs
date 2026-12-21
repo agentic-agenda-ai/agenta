@@ -81,6 +81,7 @@ for line in sys.stdin:
         raise AssertionError(method)
 "#;
     AcpLaunch {
+        unset_env: &[],
         program: "python3".into(),
         args: vec![
             "-I".into(),

@@ -5,6 +5,7 @@ import {
   decodeModelIdentity,
   loadFavoriteModels,
   matchesModel,
+  mergeCustomModels,
   normalizeEffort,
   pickEffortForModel,
   resolveModelChoice,
@@ -256,4 +257,19 @@ test("stored favorites are validated and deduplicated independently of catalog a
   assert.deepEqual(loadFavoriteModels([], storage), [absent, sameId, ...extras.slice(0, 16)]);
   saveFavoriteModels([], storage);
   assert.deepEqual(loadFavoriteModels(resolveRuntimeModels(sampleRuntimes), storage), []);
+});
+
+test("runtime settings merge custom IDs per account and hide disabled profiles", () => {
+  const [base] = sampleRuntimes;
+  const models = mergeCustomModels([base.models[1]], [
+    { id: base.models[1].id, name: "ignored" },
+    { id: "org/test", name: "Custom" }, { id: "org/test" },
+  ]);
+  const profiles = [{ id: "profile", runtime: { ...base, models } }];
+  const choices = resolveRuntimeModels(runtimesForAccount([base], profiles, "profile"));
+  assert.deepEqual(choices.map((choice) => choice.id), [base.models[1].id, "org/test"]);
+  assert.equal(choices[0].rawName, base.models[1].name);
+  assert.equal(choices[1].rawName, "Custom");
+  assert.deepEqual(mergeCustomModels(models, []), [base.models[1]]);
+  assert.deepEqual(runtimesForAccount([{ ...base, enabled: false }], profiles, "profile"), []);
 });

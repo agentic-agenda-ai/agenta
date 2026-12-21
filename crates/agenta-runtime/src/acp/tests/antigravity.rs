@@ -3,6 +3,7 @@ use crate::acp::dialects::antigravity as ag;
 
 fn provider() -> AcpLaunch {
     AcpLaunch {
+        unset_env: &[],
         program: "python3".into(),
         args: vec!["-u".into(), "-c".into(), r#"
 import json, sys
@@ -931,6 +932,7 @@ async fn antigravity_launch_access_supported_checks_native_entry_help_and_permis
         value: ag::NATIVE_FULL_ACCESS.into(),
     }];
     let mut launch = AcpLaunch {
+        unset_env: &[],
         program: native.to_string_lossy().into_owned(),
         args: vec!["acp".into()],
         env: Vec::new(),

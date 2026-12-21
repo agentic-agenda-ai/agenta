@@ -22,6 +22,47 @@ use tokio::sync::{mpsc, watch};
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
+pub const CLAUDE_API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
+pub const CLAUDE_AUTH_TOKEN_ENV: &str = "ANTHROPIC_AUTH_TOKEN";
+pub const CLAUDE_OAUTH_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+pub const CLAUDE_BASE_URL_ENV: &str = "ANTHROPIC_BASE_URL";
+pub const CLAUDE_CONFIG_DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
+
+fn clean_env_value(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty() && !value.chars().any(char::is_control))
+}
+
+/// Apply the Claude credential settings that are stored in runtimeConfig.
+/// An explicit login-method selection replaces credentials and endpoints
+/// inherited from `runtime_env` so stale tokens or gateway URLs cannot redirect
+/// the verified configuration: local login ignores API keys, and API-key login
+/// injects the Keychain key after this step.
+pub fn apply_claude_config(env: &mut BTreeMap<String, String>, settings: &RuntimeSettings) {
+    if matches!(settings.auth_method.as_deref(), Some("local" | "api-key")) {
+        for key in [
+            CLAUDE_API_KEY_ENV,
+            CLAUDE_AUTH_TOKEN_ENV,
+            CLAUDE_OAUTH_TOKEN_ENV,
+            CLAUDE_BASE_URL_ENV,
+        ] {
+            env.remove(key);
+        }
+    }
+    if let Some(url) = clean_env_value(settings.anthropic_base_url.as_deref()) {
+        env.insert(CLAUDE_BASE_URL_ENV.to_string(), url.to_string());
+    }
+    if let Some(dir) = clean_env_value(settings.config_dir.as_deref()) {
+        env.insert(CLAUDE_CONFIG_DIR_ENV.to_string(), dir.to_string());
+    }
+}
+
+pub fn apply_claude_api_key(env: &mut BTreeMap<String, String>, api_key: &str) {
+    if let Some(key) = clean_env_value(Some(api_key)) {
+        env.insert(CLAUDE_API_KEY_ENV.to_string(), key.to_string());
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AuthCancelled;
 
@@ -193,6 +234,14 @@ pub async fn login_runtime(
     if let Some(path) = &settings.binary_path {
         env.insert(BINARY_OVERRIDE.into(), path.clone());
     }
+    if runtime == RuntimeKind::Claude {
+        apply_claude_config(&mut env, settings);
+        if method_id == "api-key" {
+            if let Some(key) = api_key {
+                apply_claude_api_key(&mut env, key);
+            }
+        }
+    }
     let configured_env = &env;
     match runtime {
         RuntimeKind::Antigravity => {
@@ -220,9 +269,8 @@ pub async fn login_runtime(
             )
             .await
         }
-        RuntimeKind::Dsh | RuntimeKind::Claude => {
-            Err(anyhow!("{} 暂不支持在应用内登录", runtime.display_name()))
-        }
+        RuntimeKind::Claude => login_claude(method_id, api_key, progress_tx, &mut cancel_rx).await,
+        RuntimeKind::Dsh => Err(anyhow!("{} 暂不支持在应用内登录", runtime.display_name())),
         RuntimeKind::Fake => Ok(()),
     }
 }
@@ -237,15 +285,136 @@ pub async fn logout_runtime(
     if let Some(path) = &settings.binary_path {
         env.insert(BINARY_OVERRIDE.into(), path.clone());
     }
+    if runtime == RuntimeKind::Claude {
+        apply_claude_config(&mut env, settings);
+    }
     let configured_env = &env;
-    match runtime {
+    let result = match runtime {
         RuntimeKind::Antigravity => logout_antigravity(home, configured_env, settings).await,
         RuntimeKind::Codex => logout_codex(configured_env, settings).await,
-        RuntimeKind::Dsh | RuntimeKind::Claude => Err(anyhow!(
+        RuntimeKind::Claude => logout_claude(home, configured_env, settings).await,
+        RuntimeKind::Dsh => Err(anyhow!(
             "{} 暂不支持在应用内退出登录",
             runtime.display_name()
         )),
         RuntimeKind::Fake => Ok(()),
+    };
+    result.map_err(|error| {
+        anyhow!(
+            "{}",
+            crate::runtime_env::redact_diagnostic(&format!("{error:#}"), &env, settings)
+        )
+    })
+}
+
+async fn login_claude(
+    method_id: &str,
+    api_key: Option<&str>,
+    progress_tx: mpsc::UnboundedSender<RuntimeAuthProgress>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<()> {
+    if *cancel_rx.borrow() {
+        return Err(anyhow::Error::new(AuthCancelled));
+    }
+    match method_id {
+        "api-key" => {
+            let key = api_key
+                .map(str::trim)
+                .filter(|key| !key.is_empty())
+                .ok_or_else(|| anyhow!("请输入 Anthropic API 密钥"))?;
+            if key.chars().any(char::is_control) {
+                return Err(anyhow!("Anthropic API 密钥格式不正确"));
+            }
+            emit_progress(
+                &progress_tx,
+                RuntimeAuthPhase::Verifying,
+                None,
+                Some("正在保存 Claude API 密钥…".to_string()),
+            );
+            Ok(())
+        }
+        "local" => {
+            emit_progress(
+                &progress_tx,
+                RuntimeAuthPhase::Verifying,
+                None,
+                Some("正在检查本机 Claude 登录态…".to_string()),
+            );
+            Ok(())
+        }
+        _ => Err(anyhow!("不支持的 Claude 登录方式")),
+    }
+}
+
+async fn logout_claude(
+    home: &Path,
+    configured_env: &BTreeMap<String, String>,
+    settings: &RuntimeSettings,
+) -> Result<()> {
+    // An API key lives in the Keychain; runtime_auth clears it without touching
+    // the user's native Claude CLI login.
+    if settings.auth_method.as_deref() == Some("api-key") {
+        return Ok(());
+    }
+    let launch = crate::acp::claude_auth_launch(home, configured_env)?;
+    let auth_cwd = home.join("runtimes/claude-sessions/auth");
+    tokio::fs::create_dir_all(&auth_cwd).await?;
+    let mut child = launch
+        .command()
+        .current_dir(&auth_cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("启动 {} 失败", launch.label))?;
+
+    let mut stdin = child.stdin.take().context("Claude stdin 不可用")?;
+    let stdout = child.stdout.take().context("Claude stdout 不可用")?;
+    let mut lines = BufReader::new(stdout).lines();
+
+    let init = rpc_call(
+        &mut stdin,
+        &mut lines,
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
+            "clientInfo": {"name": "agenta", "title": "Agenta", "version": env!("CARGO_PKG_VERSION")}
+        }),
+        CONTROL_TIMEOUT,
+        None,
+        None,
+    )
+    .await?;
+    if let Err(err) = init {
+        let _ = child.kill().await;
+        return Err(anyhow!(
+            "Claude Code ACP 初始化失败：{}",
+            rpc_error_text(&err)
+        ));
+    }
+
+    let logout_res = rpc_call(
+        &mut stdin,
+        &mut lines,
+        2,
+        "logout",
+        json!({}),
+        CONTROL_TIMEOUT,
+        None,
+        None,
+    )
+    .await;
+    let _ = child.kill().await;
+    match logout_res {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(err)) => Err(anyhow!(
+            "Claude Code 退出登录失败：{}",
+            rpc_error_text(&err)
+        )),
+        Err(error) => Err(anyhow!("Claude Code 退出登录失败：{}", error.to_string())),
     }
 }
 
@@ -988,6 +1157,304 @@ done
         let _ = std::fs::remove_dir_all(&root);
         assert!(logged.contains(r#""method":"account/login/cancel""#));
         assert!(logged.contains(r#""method":"account/logout""#));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn claude_local_logout_uses_adapter_and_forwards_gateway_env() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("agenta-auth-claude-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root)?;
+        let log_file = root.join("claude.log");
+        let bin = write_executable(
+            &root,
+            "claude-agent-acp",
+            &format!(
+                r#"#!/bin/sh
+echo "ARGS:$*" >> "{log}"
+echo "BASE:${{ANTHROPIC_BASE_URL:-}}" >> "{log}"
+echo "CONFIG:${{CLAUDE_CONFIG_DIR:-}}" >> "{log}"
+echo "KEY:${{ANTHROPIC_API_KEY:-}}" >> "{log}"
+while IFS= read -r req; do
+    echo "REQ:$req" >> "{log}"
+    id=${{req#*'"id":'}}
+    id=${{id%%,*}}
+    case "$req" in
+        *'"method":"initialize"'*)
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id"
+            ;;
+        *'"method":"logout"'*)
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+            ;;
+        *) exit 1 ;;
+    esac
+done
+"#,
+                log = log_file.display()
+            ),
+        )?;
+        let config_dir = root.join("claude-config");
+        let settings = RuntimeSettings {
+            binary_path: Some(bin.to_string_lossy().into_owned()),
+            auth_method: Some("local".to_string()),
+            anthropic_base_url: Some("https://gateway.example.test".to_string()),
+            config_dir: Some(config_dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let mut configured = BTreeMap::new();
+        configured.insert(
+            CLAUDE_API_KEY_ENV.to_string(),
+            "sk-ant-should-not-leak-123".to_string(),
+        );
+
+        logout_runtime(&root, RuntimeKind::Claude, &configured, &settings).await?;
+
+        let log = tokio::fs::read_to_string(&log_file).await?;
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(log.lines().any(|line| line == "ARGS:--hide-claude-auth"));
+        assert!(log.contains("BASE:https://gateway.example.test"));
+        assert!(log.contains(&format!("CONFIG:{}", config_dir.display())));
+        assert!(log.lines().any(|line| line == "KEY:"));
+        assert!(!log.contains("sk-ant-should-not-leak-123"));
+        let methods: Vec<String> = log
+            .lines()
+            .filter_map(|line| line.strip_prefix("REQ:"))
+            .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
+            .filter_map(|val| val["method"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(methods, ["initialize", "logout"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn claude_api_key_logout_does_not_touch_the_local_cli_login() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("agenta-auth-claude-key-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root)?;
+        let settings = RuntimeSettings {
+            binary_path: Some(
+                root.join("missing-claude-agent-acp")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            auth_method: Some("api-key".to_string()),
+            ..Default::default()
+        };
+
+        logout_runtime(&root, RuntimeKind::Claude, &BTreeMap::new(), &settings).await?;
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn claude_login_selection_validates_key_without_spawning() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("agenta-auth-claude-login-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root)?;
+        let settings = RuntimeSettings::default();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        login_runtime(
+            &root,
+            RuntimeKind::Claude,
+            &BTreeMap::new(),
+            &settings,
+            "local",
+            false,
+            None,
+            tx,
+            cancel_rx,
+        )
+        .await?;
+        let progress = rx.try_recv().expect("Claude local selection progress");
+        assert_eq!(progress.phase, RuntimeAuthPhase::Verifying);
+
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let (_cancel_tx2, cancel_rx2) = watch::channel(false);
+        login_runtime(
+            &root,
+            RuntimeKind::Claude,
+            &BTreeMap::new(),
+            &settings,
+            "api-key",
+            false,
+            Some("sk-ant-valid-fixture-key"),
+            tx2,
+            cancel_rx2,
+        )
+        .await?;
+
+        let (tx3, _rx3) = mpsc::unbounded_channel();
+        let (_cancel_tx3, cancel_rx3) = watch::channel(false);
+        let missing = login_runtime(
+            &root,
+            RuntimeKind::Claude,
+            &BTreeMap::new(),
+            &settings,
+            "api-key",
+            false,
+            None,
+            tx3,
+            cancel_rx3,
+        )
+        .await
+        .unwrap_err();
+        assert!(missing.to_string().contains("Anthropic API 密钥"));
+
+        let bad_key = "sk-ant-bad\nsecret";
+        let (tx4, _rx4) = mpsc::unbounded_channel();
+        let (_cancel_tx4, cancel_rx4) = watch::channel(false);
+        let bad = login_runtime(
+            &root,
+            RuntimeKind::Claude,
+            &BTreeMap::new(),
+            &settings,
+            "api-key",
+            false,
+            Some(bad_key),
+            tx4,
+            cancel_rx4,
+        )
+        .await
+        .unwrap_err();
+        assert!(!bad.to_string().contains("sk-ant-bad"));
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn claude_env_helpers_inject_trimmed_values_and_select_local() {
+        let stale_env = |env: &mut BTreeMap<String, String>| {
+            env.insert(CLAUDE_API_KEY_ENV.to_string(), "from-env".to_string());
+            env.insert(
+                CLAUDE_AUTH_TOKEN_ENV.to_string(),
+                "stale-auth-token".to_string(),
+            );
+            env.insert(
+                CLAUDE_OAUTH_TOKEN_ENV.to_string(),
+                "stale-oauth-token".to_string(),
+            );
+            env.insert(
+                CLAUDE_BASE_URL_ENV.to_string(),
+                "https://stale.example.test".to_string(),
+            );
+        };
+
+        let mut env = BTreeMap::new();
+        stale_env(&mut env);
+        let local = RuntimeSettings {
+            auth_method: Some("local".to_string()),
+            anthropic_base_url: Some(" https://gateway.example.test ".to_string()),
+            config_dir: Some(" /tmp/claude-profile ".to_string()),
+            ..Default::default()
+        };
+        apply_claude_config(&mut env, &local);
+        assert!(!env.contains_key(CLAUDE_API_KEY_ENV));
+        assert!(!env.contains_key(CLAUDE_AUTH_TOKEN_ENV));
+        assert!(!env.contains_key(CLAUDE_OAUTH_TOKEN_ENV));
+        assert_eq!(
+            env.get(CLAUDE_BASE_URL_ENV).map(String::as_str),
+            Some("https://gateway.example.test")
+        );
+        assert_eq!(
+            env.get(CLAUDE_CONFIG_DIR_ENV).map(String::as_str),
+            Some("/tmp/claude-profile")
+        );
+
+        let mut api_env = BTreeMap::new();
+        stale_env(&mut api_env);
+        let api_key = RuntimeSettings {
+            auth_method: Some("api-key".to_string()),
+            anthropic_base_url: Some("https://gateway.example.test".to_string()),
+            config_dir: None,
+            ..Default::default()
+        };
+        apply_claude_config(&mut api_env, &api_key);
+        assert!(!api_env.contains_key(CLAUDE_API_KEY_ENV));
+        assert!(!api_env.contains_key(CLAUDE_AUTH_TOKEN_ENV));
+        assert!(!api_env.contains_key(CLAUDE_OAUTH_TOKEN_ENV));
+        assert_eq!(
+            api_env.get(CLAUDE_BASE_URL_ENV).map(String::as_str),
+            Some("https://gateway.example.test")
+        );
+        assert!(!api_env.contains_key(CLAUDE_CONFIG_DIR_ENV));
+        apply_claude_api_key(&mut api_env, " sk-ant-test-key ");
+        assert_eq!(
+            api_env.get(CLAUDE_API_KEY_ENV).map(String::as_str),
+            Some("sk-ant-test-key")
+        );
+        apply_claude_api_key(&mut api_env, "   ");
+        assert_eq!(
+            api_env.get(CLAUDE_API_KEY_ENV).map(String::as_str),
+            Some("sk-ant-test-key")
+        );
+    }
+
+    #[test]
+    fn claude_auth_launch_does_not_fall_back_from_a_stale_override() {
+        let root =
+            std::env::temp_dir().join(format!("agenta-auth-claude-bin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let bin = write_executable(&root, "claude-agent-acp", "#!/bin/sh\n").unwrap();
+        let mut configured = BTreeMap::new();
+        configured.insert(
+            BINARY_OVERRIDE.to_string(),
+            bin.to_string_lossy().into_owned(),
+        );
+        let launch = acp::claude_auth_launch(&root, &configured).unwrap();
+        assert_eq!(launch.program, bin.to_string_lossy().to_string());
+        assert!(launch.args.iter().any(|arg| arg == "--hide-claude-auth"));
+
+        let mut stale = BTreeMap::new();
+        stale.insert(
+            BINARY_OVERRIDE.to_string(),
+            root.join("missing-claude-agent-acp")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        assert!(acp::claude_auth_launch(&root, &stale).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn claude_logout_errors_are_redacted() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("agenta-auth-claude-err-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root)?;
+        let bin = write_executable(
+            &root,
+            "claude-agent-acp",
+            r#"#!/bin/sh
+while IFS= read -r req; do
+    id=${req#*'"id":'}
+    id=${id%%,*}
+    case "$req" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+            ;;
+        *'"method":"logout"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"logout failed sk-ant-leak-fixture-123"}}\n' "$id"
+            ;;
+    esac
+done
+"#,
+        )?;
+        let settings = RuntimeSettings {
+            binary_path: Some(bin.to_string_lossy().into_owned()),
+            auth_method: Some("local".to_string()),
+            anthropic_base_url: Some("https://gateway.example.test".to_string()),
+            ..Default::default()
+        };
+
+        let error = logout_runtime(&root, RuntimeKind::Claude, &BTreeMap::new(), &settings)
+            .await
+            .unwrap_err();
+        let _ = std::fs::remove_dir_all(&root);
+        let message = format!("{error:#}");
+        assert!(message.contains("Claude Code 退出登录失败"), "{message}");
+        assert!(!message.contains("sk-ant-leak-fixture-123"), "{message}");
+        assert!(message.contains("***"), "{message}");
         Ok(())
     }
 }

@@ -24,7 +24,9 @@ fn binary(home: &Path, configured: &Env) -> Option<PathBuf> {
         return path.is_absolute().then_some(path).filter(|p| p.is_file());
     }
     let managed = home.join("tools/claude-acp/node_modules/.bin").join(BINARY);
-    std::iter::once(managed)
+    crate::runtime_install::managed_claude(home)
+        .into_iter()
+        .chain(std::iter::once(managed))
         .chain(
             std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
                 .filter(|dir| dir.is_absolute())
@@ -36,6 +38,12 @@ fn binary(home: &Path, configured: &Env) -> Option<PathBuf> {
 
 fn command(path: &Path, configured: &Env) -> AcpLaunch {
     let mut launch = AcpLaunch {
+        unset_env: &[
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ],
         program: path.to_string_lossy().into_owned(),
         args: vec!["--hide-claude-auth".into()],
         env: vec![("CLAUDE_AGENT_ACP_PROTOCOL".into(), "v1".into())],
@@ -45,9 +53,13 @@ fn command(path: &Path, configured: &Env) -> AcpLaunch {
     launch
 }
 
+pub(crate) fn claude_auth_launch(home: &Path, configured: &Env) -> Result<AcpLaunch> {
+    let path = binary(home, configured).ok_or_else(|| anyhow!(MISSING))?;
+    Ok(command(&path, configured))
+}
+
 async fn session_launch(ctx: &RuntimeContext, root: &Path) -> Result<AcpLaunch> {
-    let path = binary(&ctx.agenta_home, &ctx.runtime_env).ok_or_else(|| anyhow!(MISSING))?;
-    let mut launch = command(&path, &ctx.runtime_env);
+    let mut launch = claude_auth_launch(&ctx.agenta_home, &ctx.runtime_env)?;
     if ctx.agent.skill_isolation {
         // Keep native transcripts across resumes. Rebuild only Agenta's skill
         // directory, never link or overwrite the user's config or credentials.
@@ -144,6 +156,11 @@ impl AcpDialect for ClaudeDialect {
     async fn detect(&self, home: &Path, configured: &Env) -> RuntimeInfo {
         let path = binary(home, configured);
         let mut info = RuntimeInfo {
+            enabled: true,
+            install_source: None,
+            update_capability: None,
+            probe_duration_ms: None,
+            diagnostic_error: None,
             kind: self.runtime(),
             name: self.display_name().into(),
             available: path.is_some(),
@@ -194,7 +211,10 @@ impl AcpDialect for ClaudeDialect {
                 info.auth_status = Some(RuntimeAuthStatus::AuthenticationRequired);
                 "Claude Code 需要授权。请配置可用的 API 凭据后重新检测。"
             }
-            Err(_) => "Claude Code ACP 探测失败，请检查适配器路径、Node.js 和版本兼容性。",
+            Err(error) => {
+                info.diagnostic_error = Some(format!("{error:#}"));
+                "Claude Code ACP 探测失败，请检查适配器路径、Node.js 和版本兼容性。"
+            }
         };
         let env = runtime_env::resolve_runtime_env(self.runtime(), configured);
         info.detail = crate::detect::append_proxy_detail(detail.into(), &env);

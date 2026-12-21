@@ -82,6 +82,7 @@ pub async fn dsh_descriptor(
 
 pub(crate) fn dsh_command(binary: &Path, home: &Path) -> AcpLaunch {
     AcpLaunch {
+        unset_env: &[],
         program: binary.to_string_lossy().to_string(),
         args: vec!["--profile".to_string(), "acp".to_string()],
         env: vec![("DSH_HOME".to_string(), home.to_string_lossy().to_string())],

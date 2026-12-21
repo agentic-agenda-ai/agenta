@@ -35,6 +35,7 @@ pub struct AppState {
     pub acp_model_updates: Arc<Mutex<()>>,
     pub broadcast_tx: broadcast::Sender<ServerEvent>,
     pub sources: Arc<RwLock<Vec<SourceInfo>>>,
+    pub runtime_updates: Arc<crate::runtime_update::Updates>,
     pub runtime_auth: Arc<crate::runtime_auth::RuntimeAuthManager>,
     pub lark_setup: Arc<crate::feishu::SetupManager>,
     pub lark_bindings: Arc<Mutex<()>>,
@@ -73,7 +74,7 @@ impl AppState {
             }
         }
         let runtime_env = crate::runtime_auth::environments(&home, &settings, None).await;
-        let runtimes = detect_runtimes(&home, &runtime_env).await;
+        let runtimes = detect_runtimes(&home, &runtime_env, &settings.runtime_config).await;
         for runtime in &runtimes {
             tracing::info!(
                 kind = runtime.kind.as_str(),
@@ -111,6 +112,7 @@ impl AppState {
             acp_model_updates: Default::default(),
             broadcast_tx,
             sources: Arc::new(RwLock::new(Vec::new())),
+            runtime_updates: Default::default(),
             runtime_auth: Default::default(),
             lark_setup: Default::default(),
             lark_bindings: Default::default(),
@@ -157,6 +159,19 @@ impl AppState {
             &self.home.to_string_lossy(),
         )
         .await?;
+        // Account snapshots keep their own live catalog. Runtime-wide overrides are
+        // applied on read so deleting a custom model never requires probing every account.
+        for account in &mut bootstrap.codex_accounts {
+            let kind = account.runtime.kind;
+            let cfg = bootstrap
+                .settings
+                .runtime_config
+                .get(kind.as_str())
+                .cloned()
+                .unwrap_or_default();
+            account.runtime.enabled = cfg.enabled != Some(false);
+            agenta_runtime::detect::merge_custom_models(&mut account.runtime, &cfg);
+        }
         bootstrap.asset_token = Some(self.asset_token.clone());
         bootstrap.sources = self.sources.read().await.clone();
         Ok(bootstrap)
@@ -252,12 +267,75 @@ impl AppState {
         Ok(())
     }
 
-    pub async fn refresh_runtimes(&self) -> Vec<RuntimeInfo> {
-        let runtime_env = match self.store.settings(&self.home.to_string_lossy()).await {
-            Ok(settings) => crate::runtime_auth::environments(&self.home, &settings, None).await,
-            Err(_) => BTreeMap::new(),
+    pub async fn detect_one(
+        &self,
+        kind: RuntimeKind,
+        account_id: Option<&str>,
+    ) -> Result<RuntimeInfo, agenta_protocol::RpcError> {
+        use crate::rpc::{codex_accounts, internal, invalid_params};
+        let profile = if let Some(id) = account_id {
+            if !kind.capabilities().isolated_account() {
+                return Err(invalid_params("此运行时不支持多账号"));
+            }
+            Some(codex_accounts::profile_home(self, id).await?)
+        } else {
+            None
         };
-        let runtimes = detect_runtimes(&self.home, &runtime_env).await;
+        let settings = self
+            .store
+            .settings(&self.home.to_string_lossy())
+            .await
+            .map_err(internal)?;
+        let cfg = settings
+            .runtime_config
+            .get(kind.as_str())
+            .cloned()
+            .unwrap_or_default();
+        let env = if cfg.enabled == Some(false) {
+            BTreeMap::new()
+        } else {
+            crate::runtime_auth::environments(&self.home, &settings, Some(kind))
+                .await
+                .remove(kind.as_str())
+                .unwrap_or_default()
+        };
+        let info =
+            agenta_runtime::detect::detect_one(&self.home, kind, &env, &cfg, profile.as_deref())
+                .await;
+        let current = self
+            .store
+            .settings(&self.home.to_string_lossy())
+            .await
+            .map_err(internal)?;
+        if settings.runtime_config.get(kind.as_str()) != current.runtime_config.get(kind.as_str())
+            || settings.runtime_env.get(kind.as_str()) != current.runtime_env.get(kind.as_str())
+        {
+            return Err(crate::rpc::conflict("检测期间配置已变更，请重新检测"));
+        }
+        if let Some(id) = account_id {
+            if info.enabled {
+                codex_accounts::publish_runtime(self, id, &info).await?;
+            }
+        } else {
+            let mut runtimes = self.runtimes.write().await;
+            if let Some(existing) = runtimes.iter_mut().find(|entry| entry.kind == kind) {
+                *existing = info.clone();
+            } else {
+                runtimes.push(info.clone());
+            }
+            self.broadcast(ServerEvent::Runtimes {
+                runtimes: runtimes.clone(),
+            });
+        }
+        Ok(info)
+    }
+
+    pub async fn refresh_runtimes(&self) -> Vec<RuntimeInfo> {
+        let Ok(settings) = self.store.settings(&self.home.to_string_lossy()).await else {
+            return self.runtimes.read().await.clone();
+        };
+        let env = crate::runtime_auth::environments(&self.home, &settings, None).await;
+        let runtimes = detect_runtimes(&self.home, &env, &settings.runtime_config).await;
         *self.runtimes.write().await = runtimes.clone();
         let _ = self.broadcast_tx.send(ServerEvent::Runtimes {
             runtimes: runtimes.clone(),
@@ -293,10 +371,26 @@ impl AppState {
         let Ok(settings) = self.store.settings(&self.home.to_string_lossy()).await else {
             return BTreeMap::new();
         };
-        crate::runtime_auth::environments(&self.home, &settings, Some(runtime)).await
+        let mut env = crate::runtime_auth::environments(&self.home, &settings, Some(runtime))
+            .await
+            .remove(runtime.as_str())
+            .unwrap_or_default();
+        if let Some(cfg) = settings
+            .runtime_config
             .get(runtime.as_str())
-            .cloned()
-            .unwrap_or_default()
+            .filter(|cfg| !cfg.custom_models.is_empty())
+        {
+            let ids = cfg
+                .custom_models
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>();
+            env.insert(
+                agenta_runtime::runtime_env::CUSTOM_MODELS.into(),
+                ids.join("\n"),
+            );
+        }
+        env
     }
 
     pub async fn subscription_quotas(
@@ -306,7 +400,12 @@ impl AppState {
         let settings = self.store.settings(&self.home.to_string_lossy()).await?;
         Ok(self
             .runtime_manager
-            .subscription_quotas(runtime, &self.home, &self.codex_source_home, &crate::runtime_auth::environments(&self.home, &settings, runtime).await)
+            .subscription_quotas(
+                runtime,
+                &self.home,
+                &self.codex_source_home,
+                &crate::runtime_auth::environments(&self.home, &settings, runtime).await,
+            )
             .await)
     }
 
@@ -315,11 +414,13 @@ impl AppState {
     }
 
     pub fn mcp_bridge(&self, member: bool) -> Option<agenta_runtime::McpBridge> {
-        self.mcp_bin.as_ref().map(|command| agenta_runtime::McpBridge {
-            member,
-            command: command.clone(),
-            port: self.port,
-        })
+        self.mcp_bin
+            .as_ref()
+            .map(|command| agenta_runtime::McpBridge {
+                member,
+                command: command.clone(),
+                port: self.port,
+            })
     }
 
     pub async fn environment_id(&self) -> Result<String> {
@@ -361,7 +462,9 @@ async fn load_environment_id(store: &Store) -> Result<String> {
         .bind(uuid::Uuid::new_v4().to_string())
         .execute(store.pool())
         .await?;
-    Ok(sqlx::query_scalar(SELECT_ID).fetch_one(store.pool()).await?)
+    Ok(sqlx::query_scalar(SELECT_ID)
+        .fetch_one(store.pool())
+        .await?)
 }
 
 pub fn find_lark_cli() -> Option<PathBuf> {
@@ -422,7 +525,8 @@ mod tests {
 
     #[tokio::test]
     async fn environment_id_survives_reopening_and_is_database_scoped() {
-        let root = std::env::temp_dir().join(format!("agenta-environment-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("agenta-environment-{}", uuid::Uuid::new_v4()));
         tokio::fs::create_dir_all(&root).await.unwrap();
         let path = root.join("a.db");
         let store = Store::open(&path).await.unwrap();

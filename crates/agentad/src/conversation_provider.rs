@@ -364,6 +364,9 @@ pub(crate) async fn conversation_catalog(
             "此运行时不使用 ACP。",
         ));
     }
+    if state.runtimes.read().await.iter().any(|rt| rt.kind == runtime && !rt.enabled) {
+        return Ok(empty_catalog(runtime, "unavailable", "运行时已停用"));
+    }
     let key = catalog_cache_key(state, &scope, runtime)?;
     let slot = {
         let mut entries = CATALOGS.get_or_init(Default::default).lock().await;
@@ -494,7 +497,7 @@ async fn probe_catalog(state: &AppState, scope: SessionScope) -> Result<Value> {
     builder.create(&dir).await?;
     let runtime = scope.agent.runtime;
     let runtime_env = state.runtime_env_for(runtime).await;
-    let result = async {
+    let result: Result<Value> = async {
         let dir = tokio::fs::canonicalize(&dir).await?;
         let cwd = probe_cwd(&scope, &dir).await?;
         let codex_source_home = crate::rpc::codex_accounts::source_home(
@@ -532,7 +535,7 @@ async fn probe_catalog(state: &AppState, scope: SessionScope) -> Result<Value> {
             codex_options: None,
             effort_override: None,
             permission_mode: None,
-            runtime_env,
+            runtime_env: runtime_env.clone(),
         };
         if runtime.capabilities().native_turn_options() {
             let presets = tokio::time::timeout(PROBE_TIMEOUT, agenta_runtime::codex::probe_permission_presets(&ctx, &dir))
@@ -548,7 +551,14 @@ async fn probe_catalog(state: &AppState, scope: SessionScope) -> Result<Value> {
     if let Err(error) = tokio::fs::remove_dir_all(&dir).await {
         tracing::warn!(%error, probe = %dir.display(), "could not remove provider probe directory");
     }
-    result
+    match result {
+        Ok(data) => Ok(data),
+        Err(error) => {
+            let settings = state.store.settings(&state.home.to_string_lossy()).await?;
+            let cfg = settings.runtime_config.get(runtime.as_str()).cloned().unwrap_or_default();
+            Err(anyhow!(agenta_runtime::runtime_env::redact_diagnostic(&format!("{error:#}"), &runtime_env, &cfg)))
+        }
+    }
 }
 
 async fn probe_cwd(scope: &SessionScope, dir: &Path) -> Result<PathBuf> {

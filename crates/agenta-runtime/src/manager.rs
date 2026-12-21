@@ -1703,6 +1703,7 @@ mod tests {
 
     fn eof_launch(close_after: &str) -> acp::AcpLaunch {
         acp::AcpLaunch {
+            unset_env: &[],
             program: "/bin/sh".into(),
             args: vec![
                 "-c".into(),
@@ -1741,6 +1742,7 @@ done
 
     fn hanging_startup_launch(pid_file: &Path, release_file: &Path) -> acp::AcpLaunch {
         acp::AcpLaunch {
+            unset_env: &[],
             program: "/bin/sh".into(),
             args: vec![
                 "-c".into(),
@@ -1782,6 +1784,7 @@ done
 
     fn delayed_turn_launch(delay: &str) -> acp::AcpLaunch {
         acp::AcpLaunch {
+            unset_env: &[],
             program: "/bin/sh".into(),
             args: vec![
                 "-c".into(),
@@ -1965,6 +1968,7 @@ done
     #[tokio::test]
     async fn strict_resume_auth_error_fails_send_without_dropping_command_or_emitting_failed_status() {
         let launch = acp::AcpLaunch {
+            unset_env: &[],
             program: "/bin/sh".into(),
             args: vec![
                 "-c".into(),
@@ -2031,6 +2035,7 @@ done
     #[tokio::test]
     async fn slow_acp_cold_wake_tracks_is_ready_and_skips_pre_turn_running_status() {
         let launch = acp::AcpLaunch {
+            unset_env: &[],
             program: "/bin/sh".into(),
             args: vec![
                 "-c".into(),
@@ -2119,6 +2124,7 @@ done
     #[tokio::test]
     async fn stop_unblocks_wait_ready_on_cold_acp_wake() {
         let launch = acp::AcpLaunch {
+            unset_env: &[],
             program: "/bin/sh".into(),
             args: vec![
                 "-c".into(),
@@ -2361,6 +2367,7 @@ done
     #[tokio::test]
     async fn restart_attach_loads_original_context_without_starting_a_turn() {
         let launch = acp::AcpLaunch {
+            unset_env: &[],
             program: "/bin/sh".into(),
             args: vec!["-c".into(), r#"
 while IFS= read -r request; do
@@ -2446,6 +2453,7 @@ done
     #[tokio::test]
     async fn cold_wake_auth_error_fails_wait_ready_without_failed_status() {
         let launch = acp::AcpLaunch {
+            unset_env: &[],
             program: "/bin/sh".into(),
             args: vec![
                 "-c".into(),
@@ -2509,6 +2517,7 @@ done
         let trigger = std::env::temp_dir().join(format!("agenta-acp-command-{unique}.go"));
         let finish = std::env::temp_dir().join(format!("agenta-acp-command-{unique}.done"));
         let launch = acp::AcpLaunch {
+            unset_env: &[],
             program: "/bin/sh".into(),
             args: vec![
                 "-c".into(),
@@ -2610,6 +2619,7 @@ done
 
     fn permission_switch_launch(scenario: &str) -> acp::AcpLaunch {
         acp::AcpLaunch {
+            unset_env: &[],
             program: "/bin/sh".into(),
             args: vec![
                 "-c".into(),

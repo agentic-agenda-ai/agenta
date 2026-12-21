@@ -174,6 +174,11 @@ async fn codex_worktree_before_turn(state: &AppState) -> Session {
         let mut runtimes = state.runtimes.write().await;
         runtimes.retain(|runtime| runtime.kind != RuntimeKind::Codex);
         runtimes.push(agenta_protocol::RuntimeInfo {
+            enabled: true,
+            install_source: None,
+            update_capability: None,
+            probe_duration_ms: None,
+            diagnostic_error: None,
             account_label: None,
             checked_at: Some(chrono::Utc::now()),
             kind: RuntimeKind::Codex,
@@ -189,6 +194,7 @@ async fn codex_worktree_before_turn(state: &AppState) -> Session {
             models: ["test-codex", "next-model"]
                 .into_iter()
                 .map(|id| agenta_protocol::ModelInfo {
+                    custom: false,
                     id: id.into(),
                     name: id.into(),
                     description: String::new(),

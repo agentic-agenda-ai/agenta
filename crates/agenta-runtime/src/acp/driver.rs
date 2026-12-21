@@ -184,6 +184,7 @@ pub struct AcpLaunch {
     pub program: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    pub unset_env: &'static [&'static str],
     pub label: String,
 }
 
@@ -191,6 +192,9 @@ impl AcpLaunch {
     pub(crate) fn command(&self) -> Command {
         let mut command = Command::new(&self.program);
         command.args(&self.args);
+        for key in self.unset_env {
+            command.env_remove(key);
+        }
         for (key, value) in &self.env {
             command.env(key, value);
         }
@@ -388,9 +392,7 @@ pub(super) async fn probe_inner(
         if let Some(meta) = meta {
             params["_meta"] = meta;
         }
-        let (session, updates) = probe
-            .request(2, "session/new", params)
-            .await?;
+        let (session, updates) = probe.request(2, "session/new", params).await?;
         Ok::<_, anyhow::Error>((init, session, updates, auth_status))
     })
     .await
@@ -589,6 +591,7 @@ pub(super) fn models_from_config(config_options: &[Value]) -> (Vec<ModelInfo>, V
                     continue;
                 }
                 models.push(ModelInfo {
+                    custom: false,
                     id: value.clone(),
                     name: entry
                         .get("name")
@@ -1411,7 +1414,11 @@ impl AcpClient {
         let (_, transport) = self
             .composer
             .selector(config_id)
-            .filter(|(option, _)| has_config_choice(option, value))
+            .filter(|(option, _)| {
+                has_config_choice(option, value)
+                    || (is_model_option(option)
+                        && crate::runtime_env::is_custom_model(&ctx.runtime_env, value))
+            })
             .ok_or_else(|| anyhow!("ACP 会话没有提供所选配置值"))?;
         let session_id = self
             .session_id
@@ -1572,7 +1579,10 @@ impl AcpClient {
         let option = self
             .composer
             .model()
-            .filter(|option| has_config_choice(option, model_id))
+            .filter(|option| {
+                has_config_choice(option, model_id)
+                    || crate::runtime_env::is_custom_model(&ctx.runtime_env, model_id)
+            })
             .ok_or_else(|| anyhow!("ACP 会话没有提供所选模型"))?;
         if option["currentValue"].as_str() == Some(model_id) {
             return Ok(());
@@ -3321,7 +3331,8 @@ pub(super) async fn configure_saved_mode_default(
     let available = selector
         .as_ref()
         .is_some_and(|option| has_config_choice(option, &selection.value));
-    let allowed = permissions::mode_allowed_for(ctx.agent.runtime, &selection.value, &ctx.agent.permissions);
+    let allowed =
+        permissions::mode_allowed_for(ctx.agent.runtime, &selection.value, &ctx.agent.permissions);
     if selector.is_none() || !available || !allowed {
         let (reason, detail) = if !allowed {
             ("restricted", "受 Agent 或小组权限限制")
@@ -3414,10 +3425,9 @@ async fn ensure_session_permission_ceiling(
             Ok(_) => {
                 client.drain_updates(msg_rx, tx, ctx).await?;
                 let confirmed = client.effective_permission_mode();
-                if confirmed
-                    .as_deref()
-                    .is_some_and(|mode| permissions::mode_allowed_for(ctx.agent.runtime, mode, &ctx.agent.permissions))
-                {
+                if confirmed.as_deref().is_some_and(|mode| {
+                    permissions::mode_allowed_for(ctx.agent.runtime, mode, &ctx.agent.permissions)
+                }) {
                     emit_permission_ceiling_fallback_notice(
                         tx,
                         ctx,

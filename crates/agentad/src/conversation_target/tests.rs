@@ -12,6 +12,11 @@ use tokio::sync::{broadcast, mpsc};
 fn runtime_catalog() -> Vec<RuntimeInfo> {
     vec![
         RuntimeInfo {
+            enabled: true,
+            install_source: None,
+            update_capability: None,
+            probe_duration_ms: None,
+            diagnostic_error: None,
             account_label: None,
             checked_at: Some(chrono::Utc::now()),
             model_source: None,
@@ -26,6 +31,7 @@ fn runtime_catalog() -> Vec<RuntimeInfo> {
             detail: String::new(),
             models: vec![
                 ModelInfo {
+                    custom: false,
                     id: "gpt-6.2-sol".into(),
                     name: "GPT-6.2-Sol".into(),
                     description: String::new(),
@@ -35,6 +41,7 @@ fn runtime_catalog() -> Vec<RuntimeInfo> {
                     codex_fast: true,
                 },
                 ModelInfo {
+                    custom: false,
                     id: "ferry/ferry-deepseek-v4-1-flash".into(),
                     name: "Ferry DeepSeek-V4.1-Flash".into(),
                     description: String::new(),
@@ -47,6 +54,11 @@ fn runtime_catalog() -> Vec<RuntimeInfo> {
             capabilities: RuntimeCapabilities::default(),
         },
         RuntimeInfo {
+            enabled: true,
+            install_source: None,
+            update_capability: None,
+            probe_duration_ms: None,
+            diagnostic_error: None,
             account_label: None,
             checked_at: Some(chrono::Utc::now()),
             model_source: None,
@@ -61,6 +73,7 @@ fn runtime_catalog() -> Vec<RuntimeInfo> {
             detail: String::new(),
             models: vec![
                 ModelInfo {
+                    custom: false,
                     id: "gemini-4-neon".into(),
                     name: "Gemini 4 Neon".into(),
                     description: String::new(),
@@ -70,6 +83,7 @@ fn runtime_catalog() -> Vec<RuntimeInfo> {
                     codex_fast: false,
                 },
                 ModelInfo {
+                    custom: false,
                     id: "gemini-pro-orchestrator-neon".into(),
                     name: "Orchestrator (Neon)".into(),
                     description: String::new(),
@@ -82,6 +96,11 @@ fn runtime_catalog() -> Vec<RuntimeInfo> {
             capabilities: RuntimeCapabilities::default(),
         },
         RuntimeInfo {
+            enabled: true,
+            install_source: None,
+            update_capability: None,
+            probe_duration_ms: None,
+            diagnostic_error: None,
             account_label: None,
             checked_at: Some(chrono::Utc::now()),
             model_source: None,
@@ -95,6 +114,7 @@ fn runtime_catalog() -> Vec<RuntimeInfo> {
             version: None,
             detail: String::new(),
             models: vec![ModelInfo {
+                custom: false,
                 id: "fake-smart".into(),
                 name: "Fake Smart".into(),
                 description: String::new(),
@@ -130,6 +150,7 @@ async fn test_state() -> AppState {
         acp_model_updates: Default::default(),
         broadcast_tx: broadcast::channel(32).0,
         sources: Default::default(),
+        runtime_updates: Default::default(),
         runtime_auth: Default::default(),
         lark_setup: Default::default(),
         lark_bindings: Default::default(),

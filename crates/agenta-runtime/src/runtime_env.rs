@@ -17,7 +17,8 @@ fn configurable(key: &str) -> bool {
         .any(|kind| kind != RuntimeKind::Fake && kind.as_str() == key)
 }
 
-const RESERVED_ENV_KEYS: [&str; 9] = [
+const RESERVED_ENV_KEYS: [&str; 10] = [
+    CUSTOM_MODELS,
     BINARY_OVERRIDE,
     "AGENTA_HOME",
     "AGENTA_SESSION_ID",
@@ -107,6 +108,7 @@ pub fn is_valid_auth_method(runtime: &str, method: &str) -> bool {
             "oauth-personal" | "oauth-business" | "gemini-api-key" | "agent-platform"
         ),
         "codex" => matches!(method, "chatgpt" | "apiKey"),
+        "claude" => matches!(method, "local" | "api-key"),
         _ => false,
     }
 }
@@ -129,17 +131,66 @@ pub fn normalize_runtime_config_patch(
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                if path.metadata().map_err(|e| e.to_string())?.permissions().mode() & 0o111 == 0 {
+                if path
+                    .metadata()
+                    .map_err(|e| e.to_string())?
+                    .permissions()
+                    .mode()
+                    & 0o111
+                    == 0
+                {
                     return Err("所选文件没有执行权限".into());
                 }
             }
         }
+        let config_dir = clean_setting_field("configDir", raw.config_dir)?;
+        if config_dir
+            .as_ref()
+            .is_some_and(|dir| !std::path::Path::new(dir).is_absolute())
+        {
+            return Err("请填写配置目录的绝对路径".into());
+        }
+        let anthropic_base_url = clean_setting_field("anthropicBaseUrl", raw.anthropic_base_url)?;
+        if let Some(value) = &anthropic_base_url {
+            if !url::Url::parse(value).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.has_host()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+            }) {
+                return Err("网关地址必须是无凭证、查询参数和片段的 HTTP(S) 地址".into());
+            }
+        }
+        let mut custom_models = raw.custom_models;
+        let mut ids = std::collections::HashSet::new();
+        for model in &mut custom_models {
+            model.id = model.id.trim().to_owned();
+            if model.id.is_empty()
+                || model.id.len() > 512
+                || model.id.starts_with('-')
+                || model
+                    .id
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace())
+                || !ids.insert(model.id.clone())
+            {
+                return Err("自定义模型 ID 无效或重复".into());
+            }
+            model.name = clean_setting_field("name", model.name.take())?;
+        }
+        if !raw
+            .sensitive_env_keys
+            .iter()
+            .all(|key| is_valid_env_key(key))
+        {
+            return Err("敏感环境变量名无效".into());
+        }
         let auth_method = clean_setting_field("authMethod", raw.auth_method)?;
         if let Some(method) = auth_method.as_deref() {
             if !is_valid_auth_method(runtime_key, method) {
-                return Err(format!(
-                    "运行时「{runtime_key}」不支持登录方式「{method}」"
-                ));
+                return Err(format!("运行时「{runtime_key}」不支持登录方式「{method}」"));
             }
         }
         let gcp_project = clean_setting_field("gcpProject", raw.gcp_project)?;
@@ -147,6 +198,11 @@ pub fn normalize_runtime_config_patch(
         normalized.insert(
             runtime_key.to_string(),
             RuntimeSettings {
+                enabled: raw.enabled,
+                custom_models,
+                sensitive_env_keys: raw.sensitive_env_keys,
+                anthropic_base_url,
+                config_dir,
                 binary_path,
                 auth_method,
                 gcp_project,
@@ -157,7 +213,43 @@ pub fn normalize_runtime_config_patch(
     Ok(normalized)
 }
 
+/// Scrub at the daemon boundary, before diagnostics reach snapshots or broadcasts.
+pub fn redact_diagnostic(
+    input: &str,
+    env: &BTreeMap<String, String>,
+    cfg: &RuntimeSettings,
+) -> String {
+    use std::sync::OnceLock;
+    static SECRETS: OnceLock<regex::Regex> = OnceLock::new();
+    let pattern = SECRETS.get_or_init(|| regex::Regex::new(
+        r"(?i)([a-z][a-z0-9+.-]*://)[^/\s?#]*@|(?:sk-|AIza|Bearer\s+|(?:token|password|secret|api[_-]?key|_auth)\s*[:=]\s*(?:Bearer\s+)?)[^\s,;]+"
+    ).unwrap());
+    let mut text = input.to_owned();
+    for (key, value) in env {
+        let upper = key.to_ascii_uppercase();
+        if !value.is_empty()
+            && (cfg.sensitive_env_keys.contains(key)
+                || ["KEY", "TOKEN", "SECRET", "PASSWORD", "AUTH"]
+                    .iter()
+                    .any(|s| upper.contains(s)))
+        {
+            text = text.replace(value, "***");
+        }
+    }
+    pattern
+        .replace_all(&text, "${1}***")
+        .chars()
+        .take(2048)
+        .collect()
+}
+
 // Internal launch metadata never becomes a process environment variable.
+pub const CUSTOM_MODELS: &str = "AGENTA_CUSTOM_MODELS";
+pub fn is_custom_model(env: &BTreeMap<String, String>, id: &str) -> bool {
+    env.get(CUSTOM_MODELS)
+        .is_some_and(|ids| ids.lines().any(|value| value == id))
+}
+
 pub const BINARY_OVERRIDE: &str = "AGENTA_RUNTIME_BINARY";
 
 pub fn configured_binary(env: &BTreeMap<String, String>) -> Option<std::path::PathBuf> {
@@ -430,7 +522,10 @@ mod tests {
         assert_eq!(plain.proxy_display, None);
 
         let mut with_proxy = BTreeMap::new();
-        with_proxy.insert("HTTPS_PROXY".to_string(), "http://127.0.0.1:8080".to_string());
+        with_proxy.insert(
+            "HTTPS_PROXY".to_string(),
+            "http://127.0.0.1:8080".to_string(),
+        );
         let merged = resolve_runtime_env_with_env(
             RuntimeKind::Codex,
             &with_proxy,
@@ -499,4 +594,20 @@ mod tests {
             "http://127.0.0.1:17890"
         );
     }
+}
+
+#[test]
+fn redact_diagnostic_handles_bearer_fields_and_manual_secrets() {
+    let cfg = RuntimeSettings {
+        sensitive_env_keys: vec!["X".into()],
+        ..Default::default()
+    };
+    let safe = redact_diagnostic(
+        "token=Bearer sample123 https://me:pw@example.test custom_value",
+        &BTreeMap::from([("X".into(), "custom_value".into())]),
+        &cfg,
+    );
+    assert!(
+        !safe.contains("sample123") && !safe.contains("me:pw") && !safe.contains("custom_value")
+    );
 }

@@ -29,7 +29,7 @@ function pickDefaultRuntime(runtimes: RuntimeInfo[]): RuntimeInfo | undefined {
 export function Onboarding() {
   const { bootstrap, rpc, refresh, toast } = useApp();
   const runtimes = useMemo(
-    () => [...(bootstrap?.runtimes ?? [])].sort(
+    () => (bootstrap?.runtimes ?? []).filter((item) => item.enabled !== false).sort(
       (a, b) => RUNTIME_ORDER.indexOf(a.kind) - RUNTIME_ORDER.indexOf(b.kind),
     ),
     [bootstrap?.runtimes],
@@ -180,7 +180,7 @@ export function Onboarding() {
         runtimeEnv: { [selected.kind]: vars },
       };
       await rpc("settings.update", params);
-      await rpc("app.detectRuntimes", {});
+      await rpc("runtime.detectOne", { runtime: selected.kind });
       await refresh();
       setProxyValue(proxy);
       toast(t("代理与环境变量已保存并重新检测"), "success");
@@ -275,7 +275,7 @@ export function Onboarding() {
                   config={bootstrap?.settings.runtimeConfig?.[selected.kind]}
                   auth={auth[selected.kind]}
                   disabled={submitting || detecting}
-                  detect={detectRuntimes}
+                  detect={async () => { await rpc("runtime.detectOne", { runtime: selected.kind }); }}
                 />
                 <SettingsDisclosure label={t("代理设置")} summary={savedProxy ? t("已配置") : t("可选")}>
                   <div className="runtime-access-row">

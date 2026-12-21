@@ -245,6 +245,20 @@ async fn dispatch_inner(
         "codexAccount.add" => Box::pin(codex_accounts::add(state, parse(params)?)).await,
         "codexAccount.remove" => Box::pin(codex_accounts::remove(state, parse(params)?)).await,
         "runtime.refreshCodex" => Box::pin(codex_accounts::refresh(state, parse(params)?)).await,
+        "runtime.detectOne" => {
+            let p: RuntimeDetectOneParams = parse(params)?;
+            to_value(Box::pin(state.detect_one(p.runtime, p.account_id.as_deref())).await?)
+        }
+        "runtime.checkUpdate" => to_value(Box::pin(crate::runtime_update::check(state, parse(params)?)).await?),
+        "runtime.update" => to_value(Box::pin(crate::runtime_update::start(state, parse(params)?)).await?),
+        "runtime.update.cancel" => {
+            let p: RuntimeModelsParams = parse(params)?;
+            to_value(state.runtime_updates.cancel(p.runtime).await?)
+        }
+        "runtime.update.status" => {
+            let p: RuntimeAuthStatusParams = parse(params)?;
+            to_value(state.runtime_updates.status(p.runtime).await)
+        }
         "runtime.auth.status" => {
             let params: RuntimeAuthStatusParams = parse(params)?;
             to_value(state.runtime_auth.status(params.runtime).await)
@@ -1852,6 +1866,8 @@ async fn dispatch_inner(
         "membership.update" => Box::pin(handle_membership_update(state, params)).await,
         "group.delete" => Box::pin(handle_group_delete(state, params)).await,
         "settings.update" => {
+            // Preserve absent fields for clients patching just one setting. Explicit null clears it.
+            let fields = params.as_ref().and_then(|p| p.get("runtimeConfig")).cloned().unwrap_or_default();
             let params: UpdateSettingsParams = parse(params)?;
             let mut settings = state
                 .store
@@ -1902,7 +1918,19 @@ async fn dispatch_inner(
                     .map_err(invalid_params)?;
                 for (kind, cfg) in normalized {
                     // Changing a binary must never change credential selection.
-                    settings.runtime_config.entry(kind).or_default().binary_path = cfg.binary_path;
+                    let keys = &fields[&kind];
+                    let saved = settings.runtime_config.entry(kind).or_default();
+                    if keys.get("binaryPath").is_some() { saved.binary_path = cfg.binary_path; }
+                    if keys.get("enabled").is_some() { saved.enabled = cfg.enabled; }
+                    if keys.get("customModels").is_some() { saved.custom_models = cfg.custom_models; }
+                    if keys.get("sensitiveEnvKeys").is_some() { saved.sensitive_env_keys = cfg.sensitive_env_keys; }
+                    if saved.auth_method.as_deref() == Some("api-key")
+                        && ((keys.get("anthropicBaseUrl").is_some() && saved.anthropic_base_url != cfg.anthropic_base_url)
+                        || (keys.get("configDir").is_some() && saved.config_dir != cfg.config_dir)) {
+                        return Err(invalid_params("请重新输入密钥并验证新网关"));
+                    }
+                    if keys.get("anthropicBaseUrl").is_some() { saved.anthropic_base_url = cfg.anthropic_base_url; }
+                    if keys.get("configDir").is_some() { saved.config_dir = cfg.config_dir; }
                 }
             }
             if let Some(patch) = params.runtime_env {
@@ -3592,6 +3620,8 @@ pub(crate) async fn create_scoped_session_locked(
     }
 
     let runtime_env = state.runtime_env_for(agent.runtime).await;
+    let require_acp_model = require_acp_model || (agent.runtime.capabilities().acp_options()
+        && agenta_runtime::runtime_env::is_custom_model(&runtime_env, &agent.model));
     let initial_antigravity_permission_mode = agent.antigravity_permission_mode.filter(|_| {
         agent.runtime.capabilities().permission_preset == PermissionPreset::Antigravity
             && !shared

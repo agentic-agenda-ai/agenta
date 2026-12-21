@@ -1,0 +1,467 @@
+.runtime-heading-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.runtime-heading-actions .ghost-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.runtime-enable-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 0.9rem;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.runtime-row-icon {
+  display: inline-grid;
+  place-items: center;
+}
+
+.settings-entity-row:has([data-runtime-disabled]) {
+  opacity: 0.58;
+}
+
+.runtime-row-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.runtime-update-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--text-accent-strong);
+  font-size: 0.74rem;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.runtime-update-badge::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.runtime-spin {
+  animation: runtime-spin 1s linear infinite;
+}
+
+@keyframes runtime-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .runtime-spin {
+    animation: none;
+  }
+}
+
+.runtime-update-card {
+  display: grid;
+  gap: 10px;
+}
+
+.runtime-update-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.runtime-version-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.runtime-metric {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+}
+
+.runtime-metric-label {
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.runtime-metric strong {
+  font-size: 0.96rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.runtime-source-tag {
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  max-width: 100%;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--text-accent-strong);
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
+
+.runtime-check-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-height: 20px;
+}
+
+.runtime-update-available {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--text-accent-strong);
+  font-size: 0.82rem;
+}
+
+.runtime-path-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.runtime-path-value {
+  flex: 1;
+  min-width: 0;
+  color: var(--muted);
+  font: 0.86rem/1.45 var(--mono);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.runtime-path-missing {
+  margin: 0;
+}
+
+.runtime-icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  inline-size: 30px;
+  min-inline-size: 30px;
+  block-size: 30px;
+  padding: 0;
+}
+
+.runtime-command-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+  color: var(--muted);
+}
+
+.runtime-command-line code {
+  flex: 1;
+  min-width: 0;
+  color: var(--text);
+  font: 0.84rem/1.45 var(--mono);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.runtime-update-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.runtime-update-actions .primary-button,
+.runtime-update-actions .ghost-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.runtime-update-guard,
+.runtime-up-to-date {
+  margin: 0;
+}
+
+.runtime-update-error {
+  margin: 6px 0 0;
+  color: var(--text-danger);
+  font-size: 0.88rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.runtime-update-progress {
+  display: grid;
+  gap: 8px;
+  margin-top: 4px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+}
+
+.runtime-update-progress-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.runtime-update-phase {
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.runtime-update-phase[data-phase="updating"],
+.runtime-update-phase[data-phase="verifying"],
+.runtime-update-phase[data-phase="checking"] {
+  color: var(--text-accent);
+}
+
+.runtime-update-phase[data-phase="succeeded"] {
+  color: var(--text-success);
+}
+
+.runtime-update-phase[data-phase="failed"] {
+  color: var(--text-danger);
+}
+
+.runtime-update-phase[data-phase="cancelled"] {
+  color: var(--text-warning);
+}
+
+.runtime-update-logs {
+  margin: 0;
+  max-height: 200px;
+  overflow: auto;
+  padding: 8px 10px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-deep);
+  font: 0.82rem/1.5 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.runtime-model-custom {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--purple) 16%, var(--panel));
+  color: var(--text-purple);
+  font-size: 0.76rem;
+}
+
+.runtime-custom-models {
+  display: grid;
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.runtime-custom-models h4,
+.runtime-env-editor h4,
+.runtime-advanced h4 {
+  margin: 0;
+  font-size: 0.95rem;
+  font-weight: 550;
+}
+
+.runtime-custom-model-list {
+  display: grid;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.runtime-custom-model-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+
+.runtime-env-editor {
+  display: grid;
+  gap: 10px;
+}
+
+.runtime-env-value {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.runtime-env-value .text-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.runtime-env-actions-group {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.runtime-env-sensitive[aria-pressed="true"] {
+  color: var(--text-warning);
+  background: color-mix(in srgb, var(--orange) 14%, transparent);
+}
+
+.runtime-advanced {
+  display: grid;
+  gap: 12px;
+}
+
+.runtime-advanced-subsection {
+  display: grid;
+  gap: 8px;
+}
+
+.runtime-advanced-subsection + .runtime-advanced-subsection {
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.runtime-subsection-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.runtime-subsection-head .ghost-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.runtime-path-status {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--panel-3);
+  color: var(--muted);
+  font-size: 0.8rem;
+  white-space: nowrap;
+}
+
+.runtime-path-status[data-state="override"] {
+  background: color-mix(in srgb, var(--green) 14%, var(--panel));
+  color: var(--text-success);
+}
+
+.runtime-path-status[data-state="invalid"] {
+  background: color-mix(in srgb, var(--red) 14%, var(--panel));
+  color: var(--text-danger);
+}
+
+.runtime-effective-path {
+  display: grid;
+  gap: 4px;
+}
+
+.runtime-effective-path .runtime-path-line {
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+}
+
+.runtime-diagnostics-data {
+  margin-top: 4px;
+}
+
+.runtime-diagnostic-error {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--red) 32%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--red) 9%, transparent);
+  color: var(--text-danger);
+  font-size: 0.88rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.runtime-dsh-block .runtime-binary-path {
+  margin-top: 4px;
+}
+
+.runtime-claude-config {
+  display: grid;
+  gap: 8px;
+}
+
+.runtime-config-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 8px;
+}
+
+.runtime-config-field {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 0.84rem;
+}
+
+.runtime-config-field .text-input {
+  width: 100%;
+}
+
+.runtime-config-actions {
+  justify-content: flex-start;
+}
+
+.runtime-claude-config p {
+  margin: 0;
+}
+
+@media (max-width: 720px) {
+  .runtime-heading-actions {
+    justify-content: flex-start;
+  }
+
+  .runtime-custom-model-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

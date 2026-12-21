@@ -185,6 +185,7 @@ function installFixture(scenario) {
       const emit = (value) => this.onmessage?.({ data: JSON.stringify(value) });
       const reply = (result) => emit({ jsonrpc: "2.0", id, result });
       fixture.calls.push({ method, params });
+      if (fixture.handle?.(method, params, reply)) return;
       switch (method) {
         case "app.bootstrap":
           return reply(snapshot);
@@ -214,7 +215,6 @@ function installFixture(scenario) {
               return emit({ jsonrpc: "2.0", id, error: { code: -32000, message: "Save failed" } });
             }
             snapshot.settings.quietHours = params.clearQuietHours ? null : params.quietHours;
-            fixture.emit({ type: "settingsUpdated", settings: snapshot.settings });
           }
           if (params.runtimeEnv) {
             for (const [runtime, vars] of Object.entries(params.runtimeEnv)) {
@@ -230,6 +230,7 @@ function installFixture(scenario) {
               };
             }
           }
+          fixture.emit({ type: "settingsUpdated", settings: snapshot.settings });
           return reply(snapshot.settings);
         }
         default:
@@ -239,7 +240,7 @@ function installFixture(scenario) {
   };
 }
 
-async function run() {
+async function run(check) {
   await app.whenReady();
   app.dock?.hide();
   const { createServer } = await import("vite");
@@ -287,7 +288,7 @@ async function run() {
       assert.fail("Timed out waiting for " + label);
     };
     const find = async (win, selector, label, click = false) => {
-      for (let attempt = 0; attempt < 250; attempt += 1) {
+      if (process.env.AGENTA_TEST_TRACE) console.log(selector, label);      for (let attempt = 0; attempt < 250; attempt += 1) {
         if (await page(win, (selector, label, click) => {
           const element = [...document.querySelectorAll(selector)].find((node) =>
             node.getClientRects().length && (!label || node.textContent.trim().includes(label)));
@@ -327,6 +328,13 @@ async function run() {
     }, selector, value);
     const calls = (win, method) => page(win, (method) => window.onboardingFixture.calls
       .filter((entry) => entry.method === method).map((entry) => entry.params), method);
+
+    if (check) {
+      const win = await open("main");
+      await find(win, ".side-settings");
+      await check({ win, page, click, fill, find, calls, waitFor });
+      return;
+    }
 
     // A fresh install with only unavailable real runtimes can still switch
     // between all real runtimes, view install guidance, path and proxy setup,
@@ -584,7 +592,8 @@ async function run() {
   }
 }
 
-run().catch((error) => {
+module.exports = run;
+if (resolve(process.argv[1]) === __filename) run().catch((error) => {
   console.error(error);
   app.exit(1);
 });

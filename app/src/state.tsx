@@ -1,3 +1,4 @@
+import type { RuntimeInfo } from "./protocol";
 import { AssetEndpoint } from "./components/MarkdownImage";
 import { t } from "./lib/i18n";
 import {
@@ -16,6 +17,8 @@ import type {
   Group,
   InboxItem,
   ServerEvent,
+  RuntimeKind,
+  RuntimeUpdateState,
   Session,
   SessionEvent,
   SessionEventsResult,
@@ -25,6 +28,7 @@ import type {
 import { RpcClient, type ConnectionStatus } from "./lib/rpc";
 import { historyRequest, mergeEvents, readOlder, type HistoryTarget } from "./lib/historyPage";
 import { hideTodos, latestWorkRecord, mergeWorkSnapshot } from "./lib/workSnapshot";
+import { mergeCustomModels } from "./lib/model-favorites";
 import { normalizeBootstrapCapabilities, normalizeRuntimeInfo } from "./lib/runtimeCapabilities";
 
 export type ToastLevel = "info" | "success" | "warning" | "error";
@@ -42,6 +46,7 @@ type AppContextValue = {
   loading: boolean;
   error: string | null;
   connection: ConnectionStatus;
+  runtimeUpdates: Partial<Record<RuntimeKind, RuntimeUpdateState>>;
   toasts: Toast[];
   eventsBySession: Record<string, SessionEvent[]>;
   rpc: <T>(method: string, params?: unknown, options?: RpcOptions) => Promise<T>;
@@ -225,6 +230,28 @@ export function AppProvider({ children }: { children: ReactNode }) {
     },
     [toast],
   );
+
+  const [runtimeUpdates, setRuntimeUpdates] = useState<AppContextValue["runtimeUpdates"]>({});
+  const updateRevision = useRef<Partial<Record<RuntimeKind, number>>>({});
+  useEffect(() => {
+    if (connection !== "online") return;
+    const revision = { ...updateRevision.current };
+    let closed = false;
+    void rpc<RuntimeUpdateState[]>("runtime.update.status", {}, { quiet: true }).then((jobs) => {
+      if (closed || !Array.isArray(jobs)) return;
+      const snapshot = Object.fromEntries(jobs.map((job) => [job.runtime, job]));
+      // A streaming event can overtake the status reply on reconnect.
+      const received = { ...updateRevision.current };
+      setRuntimeUpdates((current) => {
+        const merged = { ...snapshot };
+        for (const kind of Object.keys(received) as RuntimeKind[]) {
+          if (revision[kind] !== received[kind] && current[kind]) merged[kind] = current[kind];
+        }
+        return merged;
+      });
+    }).catch(() => { /* Older daemons have no update jobs. */ });
+    return () => { closed = true; };
+  }, [connection, rpc]);
 
   const onEvent = useCallback((listener: (event: ServerEvent) => void) => {
     return clientRef.current?.onEvent(listener) ?? (() => {});
@@ -414,6 +441,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
               : current,
           );
           break;
+        case "runtimeUpdateUpdated":
+          updateRevision.current[event.state.runtime] = (updateRevision.current[event.state.runtime] ?? 0) + 1;
+          setRuntimeUpdates((current) => ({ ...current, [event.state.runtime]: event.state }));
+          break;
         case "runtimes":
           setBootstrap((current) =>
             current ? { ...current, runtimes: event.runtimes.map(normalizeRuntimeInfo) } : current,
@@ -425,9 +456,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
           );
           break;
         case "settingsUpdated":
-          setBootstrap((current) =>
-            current ? { ...current, settings: event.settings } : current,
-          );
+          setBootstrap((current) => {
+            if (!current) return current;
+            // A targeted probe only refreshes one account. Retain every other
+            // profile's native catalog while syncing the shared configuration.
+            const settings = event.settings;
+            const sync = (runtime: RuntimeInfo) => {
+              const cfg = settings.runtimeConfig?.[runtime.kind];
+              const prev = current.settings.runtimeConfig?.[runtime.kind];
+              if (prev?.enabled === cfg?.enabled &&
+                  JSON.stringify(prev?.customModels) === JSON.stringify(cfg?.customModels)) return runtime;
+              return { ...runtime, enabled: cfg?.enabled !== false,
+                models: mergeCustomModels(runtime.models, cfg?.customModels) };
+            };
+            return { ...current, settings, runtimes: current.runtimes.map(sync),
+              codexAccounts: current.codexAccounts?.map((entry) => ({ ...entry, runtime: sync(entry.runtime) })) };
+          });
           break;
         case "toast":
           toast(event.message, event.level as ToastLevel);
@@ -469,6 +513,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     loading,
     error,
     connection,
+    runtimeUpdates,
     toasts,
     eventsBySession,
     rpc,
