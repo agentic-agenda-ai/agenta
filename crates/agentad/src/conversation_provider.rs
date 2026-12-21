@@ -6,22 +6,16 @@ use agenta_protocol::{
     AcpOptionSelection, Agent, CodexPermissionPreset, ConfigureAcpOptionParams,
     ConversationCatalogParams, CreateSessionParams, Group, Membership, RpcError, RuntimeKind,
     ServerEvent, Session, SessionCheckoutMode, SessionEvent, SessionEventKind, SessionStatus,
-    Todo, Workspace, WorkspaceKind,
+    Todo, Workspace,
 };
 use agenta_runtime::{acp, RuntimeContext};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use chrono::Utc;
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::ffi::{OsStr, OsString};
+use crate::catalog_cache::{CommandKey, Env, Key};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use std::time::Duration;
 
-const CATALOG_TTL: Duration = Duration::from_secs(45);
-const UNAVAILABLE_TTL: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(18);
 const PERMISSION_SWITCH_TIMEOUT: Duration = Duration::from_secs(40);
 
@@ -319,14 +313,6 @@ pub(crate) fn merge_skill_grants(
     agent.skills.dedup();
 }
 
-struct CachedCatalog {
-    value: Value,
-    expires: Instant,
-}
-
-type CatalogSlot = Arc<Mutex<Option<CachedCatalog>>>;
-static CATALOGS: OnceLock<Mutex<HashMap<String, CatalogSlot>>> = OnceLock::new();
-
 pub(crate) async fn conversation_catalog(
     state: &AppState,
     params: ConversationCatalogParams,
@@ -363,74 +349,62 @@ pub(crate) async fn conversation_catalog(
     if state.runtimes.read().await.iter().any(|rt| rt.kind == runtime && !rt.enabled) {
         return Ok(empty_catalog(runtime, "unavailable", "运行时已停用"));
     }
-    let key = catalog_cache_key(state, &scope, runtime)?;
-    let slot = {
-        let mut entries = CATALOGS.get_or_init(Default::default).lock().await;
-        entries.retain(|_, slot| {
-            slot.try_lock().ok().is_none_or(|entry| {
-                Arc::strong_count(slot) > 1
-                    || entry
-                        .as_ref()
-                        .is_some_and(|item| item.expires > Instant::now())
-            })
-        });
-        entries.entry(key).or_default().clone()
-    };
-    let state = state.clone();
-    // Finish closing the provider and removing the probe directory if the UI disconnects.
-    tokio::spawn(async move {
-        let mut entry = slot.lock().await;
-        if let Some(cached) = entry
-            .as_ref()
-            .filter(|cached| cached.expires > Instant::now())
-        {
-            return cached.value.clone();
-        }
-        let (value, ttl) = match probe_catalog(&state, scope).await {
-            Ok(data) => (data, CATALOG_TTL),
-            Err(error) => (
-                empty_catalog(runtime, "unavailable", &format!("{error:#}")),
-                UNAVAILABLE_TTL,
-            ),
-        };
-        *entry = Some(CachedCatalog {
-            value: value.clone(),
-            expires: Instant::now() + ttl,
-        });
-        value
-    })
-    .await
-    .map_err(internal)
+    cached_catalog(state, scope, params.include_commands.unwrap_or(true)).await
 }
 
-pub(crate) fn catalog_cache_key(
-    state: &AppState,
-    scope: &SessionScope,
-    runtime: RuntimeKind,
-) -> Result<String, RpcError> {
-    serde_json::to_string(&(
-        &state.home,
-        &state.codex_source_home,
-        agenta_runtime::runtime_install::managed_override(&state.home, runtime),
-        (
-            &scope.agent.id,
-            runtime,
-            &scope.agent.model,
-            scope.agent.effort,
-            scope.agent.skill_isolation,
-            &scope.agent.skills,
-            scope.agent.updated_at,
-            (
-                &scope.agent.codex_account_id,
-                &scope.agent.permissions.allowed_machines,
-            ),
-        ),
-        (&scope.group_id, &scope.membership_id),
-        scope.todo.as_ref().map(|todo| &todo.id),
-        &scope.workspace,
-        &scope.cwd_override,
-    ))
-    .map_err(internal)
+pub(crate) async fn catalog_cache_key(state: &AppState, agent: &Agent, env: &Env) -> Key {
+    let runtime = agent.runtime;
+    let runtimes = state.runtimes.read().await;
+    let path = runtimes.iter().find(|rt| rt.kind == runtime).and_then(|rt| rt.path.as_deref());
+    Key {
+        runtime,
+        fingerprint: crate::catalog_cache::fingerprint(runtime, path, env),
+        account: agent.codex_account_id.clone().filter(|_| runtime.capabilities().isolated_account()),
+    }
+}
+
+async fn cached_catalog(state: &AppState, scope: SessionScope, commands: bool) -> Result<Value, RpcError> {
+    let runtime = scope.agent.runtime;
+    let env = state.runtime_env_for(runtime).await;
+    let key = catalog_cache_key(state, &scope.agent, &env).await;
+    let source = crate::rpc::codex_accounts::source_home(state, key.account.as_deref()).await?;
+    let account = key.account.clone();
+    let app = state.clone();
+    let mut data = state.catalogs.runtime.capabilities(key.clone(), async move {
+        probe_catalog(&app, runtime, account, env, source).await
+            .map_err(|error| empty_catalog(runtime, "unavailable", &format!("{error:#}")))
+    }).await;
+    if is_acp(runtime) && data["status"] == "ready" {
+        data["configuredModelChoiceId"] = json!(acp::catalog_model(&data["modelChoices"], &scope.agent.model));
+        if commands {
+            let cwd = scope.cwd_override.or_else(|| scope.workspace.map(|w| w.path)).map(PathBuf::from);
+            let command_key = CommandKey {
+                provider: key,
+                cwd: cwd.clone(),
+                isolated: scope.agent.skill_isolation,
+                skills: scope.agent.skills.clone(),
+            };
+            let additional = state.catalogs.commands.get(command_key, Duration::from_secs(45),
+                Duration::from_secs(90), async move {
+                    tokio::task::spawn_blocking(move || {
+                        json!(agenta_runtime::skill_catalog::workspace_commands(&scope.agent, cwd.as_deref()))
+                    }).await.map_err(|_| json!([]))
+                }).await;
+            for command in additional.as_array().into_iter().flatten() {
+                if data["commands"].is_null() {
+                    data["commands"] = json!([]);
+                }
+                if let Some(list) = data["commands"].as_array_mut() {
+                    if !list.iter().any(|c| c["name"] == command["name"]) {
+                        list.push(command.clone());
+                    }
+                }
+            }
+        } else {
+            data["commands"] = Value::Null;
+        }
+    }
+    Ok(data)
 }
 
 pub(crate) async fn codex_permission_presets(
@@ -459,19 +433,14 @@ pub(crate) async fn codex_permission_presets(
         resolve_session_scope(state, draft).await?
     };
     scope.agent.runtime = agenta_runtime::adapter::PRESET_PROVIDER;
-    let state = state.clone();
-    // Keep probe cleanup running if the draft or requested session is closed.
-    tokio::spawn(async move {
-        match probe_catalog(&state, scope).await {
-            Ok(catalog) => serde_json::from_value(catalog["permissionPresets"].clone()).map_err(internal),
-            Err(error) => {
-                tracing::debug!(%error, "Codex permission profiles unavailable");
-                Ok(Vec::new())
-            }
-        }
-    })
-    .await
-    .map_err(internal)?
+    if state.runtimes.read().await.iter().any(|rt| rt.kind == scope.agent.runtime && !rt.enabled) {
+        return Ok(Vec::new());
+    }
+    let data = cached_catalog(state, scope, false).await?;
+    if data["permissionPresets"].is_null() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_value(data["permissionPresets"].clone()).map_err(internal)
 }
 
 fn empty_catalog(runtime: RuntimeKind, status: &str, detail: &str) -> Value {
@@ -481,7 +450,10 @@ fn empty_catalog(runtime: RuntimeKind, status: &str, detail: &str) -> Value {
     })
 }
 
-async fn probe_catalog(state: &AppState, scope: SessionScope) -> Result<Value> {
+async fn probe_catalog(
+    state: &AppState, runtime: RuntimeKind, account: Option<String>,
+    runtime_env: Env, codex_source_home: PathBuf,
+) -> Result<Value> {
     let session_id = uuid::Uuid::new_v4().to_string();
     let parent = state.home.join("runtimes/conversation-probes");
     tokio::fs::create_dir_all(&parent).await?;
@@ -490,26 +462,21 @@ async fn probe_catalog(state: &AppState, scope: SessionScope) -> Result<Value> {
     #[cfg(unix)]
     builder.mode(0o700);
     builder.create(&dir).await?;
-    let runtime = scope.agent.runtime;
-    let runtime_env = state.runtime_env_for(runtime).await;
     let result: Result<Value> = async {
         let dir = tokio::fs::canonicalize(&dir).await?;
-        let cwd = probe_cwd(&scope, &dir).await?;
-        let codex_source_home = crate::rpc::codex_accounts::source_home(
-            state,
-            scope
-                .agent
-                .codex_account_id
-                .as_deref()
-                .filter(|_| runtime.capabilities().isolated_account()),
-        )
-        .await
-        .map_err(|error| anyhow!(error.message))?;
+        let cwd = dir.join("workspace");
+        tokio::fs::create_dir(&cwd).await?;
+        // A shared probe must never inherit a caller's model, grants or project instructions.
+        let mut agent = agenta_core::service::default_agent(runtime, "", agenta_protocol::Effort::Medium, "Catalog");
+        agent.system_prompt.clear();
+        agent.codex_account_id = account;
+        agent.skill_isolation = true;
+        agent.skills.clear();
         let ctx = RuntimeContext {
             session_id,
-            agent: scope.agent,
+            agent,
             kickoff: None,
-            workspace: scope.workspace,
+            workspace: None,
             cwd: cwd.to_string_lossy().into_owned(),
             // A capability probe never sends a turn, so the reviewer is moot.
             approval_reviewer: Default::default(),
@@ -561,74 +528,6 @@ async fn probe_catalog(state: &AppState, scope: SessionScope) -> Result<Value> {
             Err(anyhow!(agenta_runtime::runtime_env::redact_diagnostic(&format!("{error:#}"), &runtime_env, &cfg)))
         }
     }
-}
-
-async fn probe_cwd(scope: &SessionScope, dir: &Path) -> Result<PathBuf> {
-    if let Some(cwd) = &scope.cwd_override {
-        return Ok(tokio::fs::canonicalize(cwd).await?);
-    }
-    let scratch = dir.join("workspace");
-    let Some(workspace) = &scope.workspace else {
-        tokio::fs::create_dir(&scratch).await?;
-        return Ok(scratch);
-    };
-    let root = tokio::fs::canonicalize(&workspace.path)
-        .await
-        .context("无法读取工作区目录")?;
-    if workspace.kind != WorkspaceKind::Repo || scope.todo.is_none() {
-        return Ok(root);
-    }
-    // A Todo runs from its base commit. A private checkout reads that same tree
-    // without creating a branch or worktree registration in the source repository.
-    let base = format!(
-        "{}^{{commit}}",
-        workspace.default_branch.as_deref().unwrap_or("HEAD")
-    );
-    let commit = git(&root, ["rev-parse", "--verify", "--end-of-options", &base]).await?;
-    git(
-        dir,
-        [
-            OsString::from("clone"),
-            "--quiet".into(),
-            "--local".into(),
-            "--shared".into(),
-            "--no-checkout".into(),
-            "--".into(),
-            root.into_os_string(),
-            scratch.clone().into_os_string(),
-        ],
-    )
-    .await?;
-    git(
-        &scratch,
-        ["checkout", "--quiet", "--detach", commit.trim(), "--"],
-    )
-    .await?;
-    Ok(scratch)
-}
-
-async fn git(cwd: &Path, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<String> {
-    let mut command = tokio::process::Command::new("git");
-    command
-        .args(["-c", "core.hooksPath=/dev/null"])
-        .args(args)
-        .current_dir(cwd)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env("GIT_LFS_SKIP_SMUDGE", "1")
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    let result = tokio::time::timeout(Duration::from_secs(10), command.output())
-        .await
-        .context("准备 ACP 预览目录超时")??;
-    if !result.status.success() {
-        return Err(anyhow!(
-            "准备 ACP 预览目录失败：{}",
-            String::from_utf8_lossy(&result.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8(result.stdout)?)
 }
 
 fn is_acp(runtime: RuntimeKind) -> bool {
@@ -1510,77 +1409,5 @@ mod tests {
         assert!(validate_initial_acp_options(&agent, false, Some(&[preset("read-only")])).is_ok());
         agent.runtime = RuntimeKind::Antigravity;
         assert!(validate_initial_acp_options(&agent, false, Some(&[preset("read-only")])).is_err());
-    }
-
-    #[tokio::test]
-    async fn todo_probe_checks_out_the_selected_base_without_mutating_source() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("agenta-provider-{}", uuid::Uuid::new_v4()));
-        let repo = root.join("source repo");
-        let probe = root.join("probe");
-        tokio::fs::create_dir_all(&repo).await?;
-        tokio::fs::create_dir(&probe).await?;
-        let result = async {
-            git(&repo, ["init", "--quiet", "-b", "base"]).await?;
-            let file = repo.join("AGENTS.md");
-            tokio::fs::write(&file, "tracked provider config").await?;
-            git(&repo, ["add", "--", "AGENTS.md"]).await?;
-            git(
-                &repo,
-                [
-                    "-c",
-                    "user.name=Agenta Test",
-                    "-c",
-                    "user.email=test@example.invalid",
-                    "-c",
-                    "commit.gpgSign=false",
-                    "commit",
-                    "--quiet",
-                    "-m",
-                    "Fixture",
-                ],
-            )
-            .await?;
-            git(&repo, ["checkout", "--quiet", "-b", "working"]).await?;
-            tokio::fs::write(&file, "uncommitted changes").await?;
-            let worktrees = git(&repo, ["worktree", "list", "--porcelain"]).await?;
-
-            let scope = SessionScope {
-                agent: service::default_agent(RuntimeKind::Dsh, "base", Effort::Medium, "Fixture"),
-                todo: Some(Todo::new("Todo fixture")),
-                group_id: None,
-                inherited_project_group: false,
-                membership_id: None,
-                workspace: Some(Workspace {
-                    id: "repo".into(),
-                    name: "Repo".into(),
-                    path: repo.to_string_lossy().into_owned(),
-                    kind: WorkspaceKind::Repo,
-                    git_remote: None,
-                    default_branch: Some("base".into()),
-                    default_group_id: None,
-                    created_at: Utc::now(),
-                }),
-                cwd_override: None,
-                default_checkout_mode: SessionCheckoutMode::Worktree,
-            };
-            let cwd = probe_cwd(&scope, &probe).await?;
-            assert!(cwd.starts_with(&probe));
-            assert_eq!(
-                tokio::fs::read_to_string(cwd.join("AGENTS.md")).await?,
-                "tracked provider config"
-            );
-            assert_eq!(
-                tokio::fs::read_to_string(&file).await?,
-                "uncommitted changes"
-            );
-            assert_eq!(
-                git(&repo, ["worktree", "list", "--porcelain"]).await?,
-                worktrees
-            );
-            Ok(())
-        }
-        .await;
-        tokio::fs::remove_dir_all(root).await?;
-        result
     }
 }

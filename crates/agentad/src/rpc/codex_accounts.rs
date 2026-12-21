@@ -77,6 +77,7 @@ pub(super) async fn binding(
 }
 
 async fn publish(state: &AppState) -> Result<(), RpcError> {
+    state.catalogs.invalidate(RuntimeKind::Codex);
     let bootstrap = state.bootstrap().await.map_err(internal)?;
     state.broadcast(ServerEvent::Bootstrap { bootstrap });
     Ok(())
@@ -171,6 +172,8 @@ pub(super) async fn add(
         .save_codex_account(&account)
         .await
         .map_err(internal)?;
+    state.catalogs.remember(&state.home, &std::collections::BTreeMap::from([("codex".into(), env)]),
+        &settings.runtime_config, Some(&account.id), &mut [account.runtime.clone()]).await;
     publish(state).await?;
     to_value(account)
 }
@@ -192,6 +195,7 @@ pub(super) async fn remove(
     {
         return Err(conflict("仍有 Agent 或会话使用此账号，暂时无法移除"));
     }
+    state.catalogs.forget_account(&state.home, &id).await;
     publish(state).await?;
     Ok(json!(true))
 }

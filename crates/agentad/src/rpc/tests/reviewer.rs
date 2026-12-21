@@ -1564,7 +1564,7 @@ async fn composer_reported_safe_mode_replaces_saved_legacy_full_access() {
 }
 
 #[tokio::test]
-async fn catalog_cache_key_tracks_agent_catalog_fields_not_group_permission_switches() {
+async fn catalog_cache_key_is_independent_of_agent_and_group_defaults() {
     let state = fixture().await;
     let (mut group, membership) = team(&state, "Cache", vec![]).await;
     let scope = crate::conversation_provider::resolve_session_scope(
@@ -1579,8 +1579,7 @@ async fn catalog_cache_key_tracks_agent_catalog_fields_not_group_permission_swit
     .await
     .unwrap();
     let before =
-        crate::conversation_provider::catalog_cache_key(&state, &scope, scope.agent.runtime)
-            .unwrap();
+        crate::conversation_provider::catalog_cache_key(&state, &scope.agent, &Default::default()).await;
     group.permissions.can_write = false;
     state.store.save_group(&group).await.unwrap();
     let scope_after = crate::conversation_provider::resolve_session_scope(
@@ -1594,12 +1593,7 @@ async fn catalog_cache_key_tracks_agent_catalog_fields_not_group_permission_swit
     )
     .await
     .unwrap();
-    let after = crate::conversation_provider::catalog_cache_key(
-        &state,
-        &scope_after,
-        scope_after.agent.runtime,
-    )
-    .unwrap();
+    let after = crate::conversation_provider::catalog_cache_key(&state, &scope_after.agent, &Default::default()).await;
     assert_eq!(before, after);
     assert!(scope_after.agent.permissions.can_write);
 
@@ -1623,13 +1617,13 @@ async fn catalog_cache_key_tracks_agent_catalog_fields_not_group_permission_swit
     )
     .await
     .unwrap();
-    let after_agent = crate::conversation_provider::catalog_cache_key(
-        &state,
-        &scope_after_agent,
-        scope_after_agent.agent.runtime,
-    )
-    .unwrap();
-    assert_ne!(before, after_agent);
+    let after_agent = crate::conversation_provider::catalog_cache_key(&state, &scope_after_agent.agent, &Default::default()).await;
+    assert_eq!(before, after_agent);
+    let mut other = scope_after_agent.agent;
+    other.runtime = RuntimeKind::Codex;
+    let default = crate::conversation_provider::catalog_cache_key(&state, &other, &Default::default()).await;
+    other.codex_account_id = Some("separate".into());
+    assert_ne!(default, crate::conversation_provider::catalog_cache_key(&state, &other, &Default::default()).await);
     cleanup(state).await;
 }
 
@@ -2691,4 +2685,72 @@ for line in sys.stdin:
             (RuntimeKind::Dsh, Some("dsh-native"), default));
         cleanup(state).await;
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shared_catalog_probes_once_across_three_todos_and_two_agents() {
+    use std::os::unix::fs::PermissionsExt;
+    let state = fixture().await;
+    let bin = state.home.join("claude-agent-acp");
+    std::fs::write(&bin, r#"#!/usr/bin/env python3
+import json, pathlib, sys
+for line in sys.stdin:
+    msg=json.loads(line)
+    if "id" not in msg: continue
+    if msg.get("method") == "initialize":
+        result={"protocolVersion":1}
+    elif msg.get("method") == "session/new":
+        cwd=pathlib.Path(msg["params"]["cwd"])
+        assert cwd.name=="workspace" and not list(cwd.iterdir())
+        with pathlib.Path(__file__).with_suffix(".log").open("a") as f:
+            print("probe",file=f)
+        result={"sessionId":"preview","configOptions":[{"id":"model","category":"model","name":"Model","currentValue":"a","options":[{"value":x,"name":x} for x in ["a","b"]]}]}
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"preview","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"help","description":"Help"}]}}}),flush=True)
+    else:
+        result={}
+    print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":result}),flush=True)
+"#).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut settings = state.store.settings(&state.home.to_string_lossy()).await.unwrap();
+    settings.runtime_config.entry("claude".into()).or_default().binary_path = Some(bin.to_string_lossy().into_owned());
+    state.store.save_settings(&settings).await.unwrap();
+    let agents = ["a", "b"].map(|name| service::default_agent(RuntimeKind::Claude, name, Effort::Medium, name));
+    for agent in &agents {
+        state.store.save_agent(agent).await.unwrap();
+    }
+    for index in 0..3 {
+        let workspace = workspace(&state, &format!("project-{index}")).await;
+        let root = std::path::Path::new(&workspace.path).join(".claude/commands");
+        std::fs::create_dir_all(&root).unwrap();
+        let name = format!("local-{index}");
+        std::fs::write(root.join(format!("{name}.md")), "local").unwrap();
+        let mut todo = Todo::new(&name);
+        todo.workspace_ids = vec![workspace.id];
+        state.store.save_todo(&todo).await.unwrap();
+        for agent in &agents {
+            for commands in [false, true] {
+                let params = serde_json::from_value(json!({
+                    "agentId":agent.id, "todoId":todo.id, "includeCommands":commands
+                })).unwrap();
+                let data = crate::conversation_provider::conversation_catalog(&state, params).await.unwrap();
+                assert_eq!(data["status"], "ready", "{data}");
+                assert_eq!(data["configuredModelChoiceId"], agent.model);
+                if commands {
+                    let local = data["commands"].as_array().unwrap().iter()
+                        .filter_map(|c| c["name"].as_str()).filter(|s| s.starts_with("local-")).collect::<Vec<_>>();
+                    assert_eq!(local, [name.as_str()]);
+                } else {
+                    assert!(data["commands"].is_null());
+                }
+            }
+        }
+    }
+    assert_eq!(std::fs::read_to_string(bin.with_extension("log")).unwrap(), "probe\n");
+    state.catalogs.invalidate(RuntimeKind::Claude);
+    let params = serde_json::from_value(json!({"agentId":agents[0].id})).unwrap();
+    let data = crate::conversation_provider::conversation_catalog(&state, params).await.unwrap();
+    assert_eq!(data["status"], "ready", "{data}");
+    assert_eq!(std::fs::read_to_string(bin.with_extension("log")).unwrap().lines().count(), 2);
+    cleanup(state).await;
 }

@@ -57,6 +57,7 @@ pub(crate) async fn fixture_with_events() -> (AppState, mpsc::UnboundedReceiver<
         acp_model_updates: Default::default(),
         broadcast_tx: broadcast::channel(32).0,
         sources: Default::default(),
+        catalogs: Default::default(),
         runtime_updates: Default::default(),
         runtime_auth: Default::default(),
         lark_setup: Default::default(),

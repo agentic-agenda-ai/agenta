@@ -352,6 +352,7 @@ mod tests {
             acp_model_updates: Default::default(),
             broadcast_tx: tokio::sync::broadcast::channel(16).0,
             sources: Default::default(),
+            catalogs: Default::default(),
             runtime_updates: Default::default(),
             runtime_auth: Default::default(),
             lark_setup: Default::default(),

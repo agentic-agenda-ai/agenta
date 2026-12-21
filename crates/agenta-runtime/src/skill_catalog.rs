@@ -517,3 +517,35 @@ mod tests {
         Ok(())
     }
 }
+
+/// Drafts never start a provider in a repository. List only local command names;
+/// the live session remains authoritative for availability and descriptions.
+pub fn workspace_commands(agent: &Agent, cwd: Option<&Path>) -> Vec<serde_json::Value> {
+    let roots: &[&str] = match agent.runtime {
+        RuntimeKind::Claude => &[".claude/commands"],
+        RuntimeKind::Antigravity => &[".agents/workflows", ".agent/workflows"],
+        _ => return vec![],
+    };
+    let Some(cwd) = cwd.and_then(|p| p.canonicalize().ok()) else { return vec![] };
+    let mut names = std::collections::BTreeSet::new();
+    for root in roots {
+        let root = cwd.join(root);
+        if root.canonicalize().ok().as_ref() != Some(&root) {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(root) else { continue };
+        for file in files.flatten().take(512) {
+            if !file.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            let path = file.path();
+            let Some(name) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+            if path.extension().is_some_and(|ext| ext == "md")
+                && !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c))
+                && (!agent.skill_isolation || agent.skills.iter().any(|s| s == name)) {
+                names.insert(name.to_owned());
+            }
+        }
+    }
+    names.into_iter().map(|name| serde_json::json!({"name": name, "description": ""})).collect()
+}

@@ -1941,11 +1941,13 @@ async fn dispatch_inner(
             if let Some(value) = params.chief_review {
                 settings.chief_review = value;
             }
+            let mut changed_runtimes = std::collections::BTreeSet::new();
             if let Some(patch) = params.runtime_config {
                 let normalized = agenta_runtime::runtime_env::normalize_runtime_config_patch(patch)
                     .map_err(invalid_params)?;
                 for (kind, cfg) in normalized {
                     // Changing a binary must never change credential selection.
+                    changed_runtimes.insert(kind.clone());
                     let keys = &fields[&kind];
                     let saved = settings.runtime_config.entry(kind).or_default();
                     if keys.get("binaryPath").is_some() { saved.binary_path = cfg.binary_path; }
@@ -1965,6 +1967,7 @@ async fn dispatch_inner(
                 let normalized = agenta_runtime::runtime_env::normalize_runtime_env_patch(patch)
                     .map_err(invalid_params)?;
                 for (runtime, vars) in normalized {
+                    changed_runtimes.insert(runtime.clone());
                     if vars.is_empty() {
                         settings.runtime_env.remove(&runtime);
                     } else {
@@ -1978,6 +1981,16 @@ async fn dispatch_inner(
                 state.store.save_settings_with_limit_change(&settings).await.map_err(internal)?;
             } else {
                 state.store.save_settings(&settings).await.map_err(internal)?;
+            }
+            for name in changed_runtimes {
+                if let Ok(kind) = name.parse() {
+                    state.catalogs.forget(&state.home, kind).await;
+                    let mut runtimes = state.runtimes.write().await;
+                    if let Some(info) = runtimes.iter_mut().find(|info| info.kind == kind) {
+                        info.permission_mode_option = None;
+                        state.broadcast(ServerEvent::Runtimes { runtimes: runtimes.clone() });
+                    }
+                }
             }
             state.broadcast(ServerEvent::SettingsUpdated {
                 settings: settings.clone(),
@@ -4801,6 +4814,8 @@ async fn handle_agent_update(state: &AppState, params: Option<Value>) -> Result<
             agent.color = color;
         }
     }
+    let previous_account = agent.codex_account_id.clone();
+    let previous_runtime = agent.runtime;
     let runtime_changed = params.runtime.is_some_and(|runtime| runtime != agent.runtime);
     if let Some(runtime) = params.runtime {
         agent.runtime = runtime;
@@ -4874,6 +4889,12 @@ async fn handle_agent_update(state: &AppState, params: Option<Value>) -> Result<
     }
     agent.updated_at = Utc::now();
     state.store.save_agent(&agent).await.map_err(internal)?;
+    if previous_account != agent.codex_account_id {
+        state.catalogs.invalidate(previous_runtime);
+        if previous_runtime != agent.runtime {
+            state.catalogs.invalidate(agent.runtime);
+        }
+    }
     state.broadcast(ServerEvent::AgentUpserted {
         agent: agent.clone(),
     });

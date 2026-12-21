@@ -370,6 +370,7 @@ async fn restore_method(
 }
 
 async fn publish_runtime_info(state: &AppState, info: RuntimeInfo) {
+    state.catalogs.forget(&state.home, info.kind).await;
     let mut runtimes = state.runtimes.write().await;
     if let Some(existing) = runtimes.iter_mut().find(|entry| entry.kind == info.kind) {
         *existing = info;
@@ -675,6 +676,7 @@ impl RuntimeAuthManager {
                     .await
                     .map_err(internal)?;
             }
+            state.catalogs.forget(&state.home, runtime).await;
             let info = verify(state, &auth).await?;
             if info.logged_in && strict_logout {
                 return Err(invalid_params("仍检测到登录凭据，请检查运行时环境变量"));

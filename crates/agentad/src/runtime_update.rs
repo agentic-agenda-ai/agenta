@@ -527,6 +527,7 @@ async fn run(
                     runtimes: runtimes.clone(),
                 });
                 drop(runtimes);
+                app.catalogs.forget(&app.home, kind).await;
                 app.runtime_updates.checks.lock().await.remove(&kind);
                 Ok::<_, anyhow::Error>(())
             }

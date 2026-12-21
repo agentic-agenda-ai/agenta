@@ -1,3 +1,4 @@
+mod catalog_cache;
 mod agent_tools;
 mod attachments;
 mod chief_review;

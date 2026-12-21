@@ -39,6 +39,7 @@ pub struct AppState {
     pub acp_model_updates: Arc<Mutex<()>>,
     pub broadcast_tx: broadcast::Sender<ServerEvent>,
     pub sources: Arc<RwLock<Vec<SourceInfo>>>,
+    pub catalogs: Arc<crate::catalog_cache::Catalogs>,
     pub runtime_updates: Arc<crate::runtime_update::Updates>,
     pub runtime_auth: Arc<crate::runtime_auth::RuntimeAuthManager>,
     pub lark_setup: Arc<crate::feishu::SetupManager>,
@@ -78,7 +79,17 @@ impl AppState {
             }
         }
         let runtime_env = crate::runtime_auth::environments(&home, &settings, None).await;
-        let runtimes = detect_runtimes(&home, &runtime_env, &settings.runtime_config).await;
+        let catalogs = Arc::new(crate::catalog_cache::Catalogs::default());
+        let cached = catalogs.restore(&home, &runtime_env, &settings.runtime_config).await;
+        let warm = cached.is_some();
+        let runtimes = match cached {
+            Some(runtimes) => runtimes,
+            None => {
+                let mut runtimes = detect_runtimes(&home, &runtime_env, &settings.runtime_config).await;
+                catalogs.remember(&home, &runtime_env, &settings.runtime_config, None, &mut runtimes).await;
+                runtimes
+            }
+        };
         for runtime in &runtimes {
             tracing::info!(
                 kind = runtime.kind.as_str(),
@@ -117,6 +128,7 @@ impl AppState {
             acp_model_updates: Default::default(),
             broadcast_tx,
             sources: Arc::new(RwLock::new(Vec::new())),
+            catalogs,
             runtime_updates: Default::default(),
             runtime_auth: Default::default(),
             lark_setup: Default::default(),
@@ -142,6 +154,10 @@ impl AppState {
             source_status_rx,
         ));
         state.refresh_sources().await?;
+        if warm {
+            let app = state.clone();
+            tokio::spawn(async move { app.redetect(false).await; });
+        }
         Ok(state)
     }
 
@@ -310,7 +326,8 @@ impl AppState {
                 .remove(kind.as_str())
                 .unwrap_or_default()
         };
-        let info =
+        self.catalogs.invalidate(kind);
+        let mut info =
             agenta_runtime::detect::detect_one(&self.home, kind, &env, &cfg, profile.as_deref())
                 .await;
         let current = self
@@ -323,6 +340,12 @@ impl AppState {
         {
             return Err(crate::rpc::conflict("检测期间配置已变更，请重新检测"));
         }
+        if managed != agenta_runtime::runtime_install::managed_override(&self.home, kind) {
+            return Err(crate::rpc::conflict("检测期间运行时入口已变更，请重新检测"));
+        }
+        self.catalogs.invalidate(kind);
+        self.catalogs.remember(&self.home, &BTreeMap::from([(kind.as_str().into(), env)]),
+            &settings.runtime_config, account_id, std::slice::from_mut(&mut info)).await;
         if let Some(id) = account_id {
             if info.enabled {
                 codex_accounts::publish_runtime(self, id, &info).await?;
@@ -346,6 +369,10 @@ impl AppState {
     }
 
     pub async fn refresh_runtimes(&self) -> Vec<RuntimeInfo> {
+        self.redetect(true).await
+    }
+
+    async fn redetect(&self, explicit: bool) -> Vec<RuntimeInfo> {
         let Ok(settings) = self.store.settings(&self.home.to_string_lossy()).await else {
             return self.runtimes.read().await.clone();
         };
@@ -353,17 +380,23 @@ impl AppState {
         let before = self.runtimes.read().await.iter()
             .map(|r| (r.kind, managed(r.kind)))
             .collect::<Vec<_>>();
+        if explicit {
+            for (kind, _) in &before {
+                self.catalogs.invalidate(*kind);
+            }
+        }
         let env = crate::runtime_auth::environments(&self.home, &settings, None).await;
         let mut runtimes = detect_runtimes(&self.home, &env, &settings.runtime_config).await;
+        let latest = self.store.settings(&self.home.to_string_lossy()).await;
         let mut current = self.runtimes.write().await;
-        for (kind, previous) in before {
-            if previous != managed(kind) {
-                if let (Some(probe), Some(active)) = (
-                    runtimes.iter_mut().find(|r| r.kind == kind),
-                    current.iter().find(|r| r.kind == kind),
-                ) {
-                    *probe = active.clone();
-                }
+        if !latest.is_ok_and(|new| new.runtime_config == settings.runtime_config && new.runtime_env == settings.runtime_env)
+            || before.iter().any(|(kind, previous)| *previous != managed(*kind)) {
+            return current.clone();
+        }
+        self.catalogs.remember(&self.home, &env, &settings.runtime_config, None, &mut runtimes).await;
+        if explicit {
+            for info in &runtimes {
+                self.catalogs.invalidate(info.kind);
             }
         }
         *current = runtimes.clone();
@@ -384,6 +417,7 @@ impl AppState {
         if runtime.auth_status == Some(auth_status) {
             return;
         }
+        self.catalogs.forget(&self.home, kind).await;
         runtime.auth_status = Some(auth_status);
         runtime.logged_in = auth_status == RuntimeAuthStatus::Authenticated;
         runtime.adapter_ready = true;
