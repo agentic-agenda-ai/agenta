@@ -374,6 +374,61 @@ async function run() {
       assert.deepEqual(unexpectedErrors, []);
     });
 
+    await check("long Markdown returns to the same table row across tabs, remount and late layout changes", async () => {
+      const file = externalFile("/docs/Infra-RSI.md", "~/Infra-RSI.md", "markdown");
+      const other = externalFile("/archive/Infra-RSI.md", "~/archive/Infra-RSI.md", "markdown");
+      const rows = Array.from({ length: 90 }, (_, n) => `| entry ${n} |${" data |".repeat(30)}`);
+      const content = ["# Infrastructure", "", "Background. ".repeat(70), "",
+        "| Title |" + " Detail |".repeat(30), "|" + " --- |".repeat(31), ...rows].join("\n");
+      const open = async (target) => {
+        await page((file, content) => {
+          window.externalFileFixture.setPreview(file.path, { content, truncated: false });
+          window.externalFileFixture.openFileTab(file);
+        }, target, content);
+        await until((selector, path) => {
+          const el = document.querySelector(selector);
+          return el?.innerText.includes(path) && el.querySelectorAll("tbody tr").length === 90;
+        }, VISIBLE_PREVIEW, target.displayPath);
+      };
+      const position = (op) => page(async (selector, op) => {
+        const view = document.querySelector(selector + " .conversation-artifact-content");
+        const table = view.querySelector(".md-table-scroll");
+        const row = table.querySelectorAll("tbody tr")[36];
+        const offset = () => row.getBoundingClientRect().top - view.getBoundingClientRect().top;
+        if (op === "read") {
+          view.scrollTop += offset() + 3;
+          table.scrollLeft = 140;
+        }
+        if (op === "grow") view.querySelector(".md > p").style.paddingTop = "240px";
+        if (op === "reflow") view.querySelector(".md").style.paddingBottom = "90px";
+        if (op === "user") {
+          view.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: 120 }));
+          view.scrollTop += 120;
+        }
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        return { top: view.scrollTop, left: table.scrollLeft, offset: Math.round(offset()) };
+      }, VISIBLE_PREVIEW, op);
+      await open(file);
+      const before = await position("read");
+      assert.ok(before.top > 500 && before.left > 0 && Math.abs(before.offset + 3) <= 1, JSON.stringify(before));
+      await open(other);
+      assert.equal((await position()).top, 0);
+      await open(file);
+      const tab = await position();
+      await page(() => window.externalFileFixture.remount());
+      await until(() => !document.querySelector("[data-external-file]"));
+      await open(file);
+      const after = await position();
+      const grown = await position("grow");
+      console.log("READER", JSON.stringify({ before, tab, after, grown }));
+      assert.deepEqual(tab, before);
+      assert.deepEqual(after, before);
+      assert.ok(Math.abs(grown.offset - before.offset) <= 1);
+      const manual = await position("user");
+      assert.equal(manual.top, grown.top + 120);
+      assert.deepEqual(await position("reflow"), manual, "a delayed resize must not undo manual scrolling");
+    });
+
     await check("legacy workspace opens ExternalFileView tabs and returns to chat", async () => {
       await page(() => {
         window.externalFileFixture.setLegacy(true);

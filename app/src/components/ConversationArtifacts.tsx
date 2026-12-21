@@ -1,4 +1,5 @@
 import { htmlPreviewUrl } from "../lib/html-preview";
+import { useDocumentScroll } from "./useDocumentScroll";
 import { AssetEndpoint, MarkdownImage } from "./MarkdownImage";
 import {
   createContext,
@@ -1963,12 +1964,19 @@ function PreviewBody({
   frame?: ReactNode;
   streamedImage?: ReactNode;
 }) {
+  // Explicit source links own their line jump. Never look inside sandboxed HTML.
+  const scrollRef = useDocumentScroll(
+    documentContext,
+    active && !!preview && !showPage && !line && format !== "file" && format !== "image",
+    format === "markdown",
+  );
   const unavailable = documentContext.mode === "external" ? "无法预览文件" : "无法预览产物";
   if (format === "file") {
     return <p className="conversation-artifact-unavailable">{t("此文件格式暂无应用内预览。")}</p>;
   }
   return (
     <div
+      ref={scrollRef}
       className="conversation-artifact-content"
       aria-busy={!streamedImage && !preview && !error && connection === "online"}
     >
@@ -2174,7 +2182,7 @@ export function ExternalFilePreview({
   const lineCount =
     format !== "image" && preview?.content ? preview.content.split("\n").length : undefined;
   const documentContext = useMemo<MarkdownDocumentContext>(() => ({
-    mode: "external",
+    mode: "external", documentPath: file.path,
     onOpenFile: onOpenFile
       ? (target: string) => onOpenFile(target, undefined, sessionId, file.path)
       : undefined,
