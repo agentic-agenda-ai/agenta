@@ -2134,7 +2134,7 @@ def options():
              "options": [{"value": v, "name": v} for v in vals]} for cid, cur, vals in rows]
 args = sys.argv[1:]
 if "--help" in args:
-    flag = not marker("no-flag")
+    flag = True
     print("  --dangerously-skip-permissions    Skip prompts" if flag else "Usage: antigravity acp")
     log("help", args=args, supported=flag)
     sys.exit(0)
@@ -2443,9 +2443,13 @@ for line in sys.stdin:
         .await;
         state.store.save_session(&before).await.unwrap();
 
-        tokio::fs::write(fixture.marker("no-flag"), b"1")
-            .await
-            .unwrap();
+        // Help flags are capabilities of an executable version. Simulate
+        // replacing the CLI in place, leaving the live session untouched.
+        let binary = fixture.marker("antigravity");
+        let supported = tokio::fs::read_to_string(&binary).await.unwrap();
+        let unsupported = supported.replace("flag = True", "flag = False");
+        assert_ne!(supported.len(), unsupported.len());
+        tokio::fs::write(&binary, unsupported).await.unwrap();
         assert_rejected(
             &state,
             &fixture,
@@ -2456,9 +2460,7 @@ for line in sys.stdin:
             1,
         )
         .await;
-        tokio::fs::remove_file(fixture.marker("no-flag"))
-            .await
-            .unwrap();
+        tokio::fs::write(&binary, supported).await.unwrap();
 
         // Legacy group/Agent permission switches no longer block native full access.
         set_group_network(&state, &fixture.group_id, false).await;
