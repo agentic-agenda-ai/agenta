@@ -470,6 +470,7 @@ function GroupDetails({ group }: { group: Group }) {
               <Avatar name={agent?.name ?? "?"} color={agent?.color} />
               <div className="settings-member-copy">
                 <strong>{agent?.name ?? membership.agentId}</strong>
+                {agent?.archived && <span className="chip dim">{t("已归档")}</span>}
                 <div className="settings-row-meta">{membership.duty?.trim() || t("未配置组内职责（组长仅按名称与模型派工）")}</div>
                 {renderDutyEditor(membership)}
                 {membership.extraSkills.length > 0 ? (
@@ -492,7 +493,7 @@ function GroupDetails({ group }: { group: Group }) {
                     <button
                       className="ghost-button"
                       type="button"
-                      disabled={memberDisabled}
+                      disabled={memberDisabled || !agent || agent.archived}
                       onClick={() => void setLead(membership)}
                     >
                       {t(action === "lead" ? "处理中…" : "设为组长")}
@@ -601,8 +602,8 @@ export function GroupFormModal({
 }) {
   const { bootstrap, rpc, refresh, toast } = useApp();
   const [creatingAgentFor, setCreatingAgentFor] = useState<"lead" | "member" | null>(null);
-  const availableAgents = bootstrap?.agents ?? [];
-  const agents = initialAgent && !availableAgents.some((agent) => agent.id === initialAgent.id)
+  const availableAgents = (bootstrap?.agents ?? []).filter((agent) => !agent.archived);
+  const agents = initialAgent && !initialAgent.archived && !availableAgents.some((agent) => agent.id === initialAgent.id)
     ? [...availableAgents, initialAgent]
     : availableAgents;
   const { canAddDirectory, addingDirectory, addWorkspace, mergeWorkspaces } = useAddWorkspace();
@@ -614,7 +615,7 @@ export function GroupFormModal({
   const [name, setName] = useState(group?.name ?? (initialAgent ? t("{0}小组", initialAgent.name) : ""));
   const [emoji, setEmoji] = useState(group?.emoji ?? "🧠");
   const [description, setDescription] = useState(group?.description ?? "");
-  const [leadId, setLeadId] = useState(group?.leadAgentId ?? initialAgent?.id ?? agents[0]?.id ?? "");
+  const [leadId, setLeadId] = useState(group?.leadAgentId ?? (initialAgent?.archived ? undefined : initialAgent?.id) ?? agents[0]?.id ?? "");
   const [memberIds, setMemberIds] = useState<string[]>(
     initialAgent
       ? [initialAgent.id]
@@ -651,7 +652,7 @@ export function GroupFormModal({
   const [allowAll, setAllowAll] = useState(false);
   const restrictedEmpty = group?.restrictWorkspaces && !group.allowedWorkspaceIds.length && !workspaceIds.length;
   const [saving, setSaving] = useState(false);
-  const nonLeadMemberIds = memberIds.filter((id) => id !== leadId);
+  const nonLeadMemberIds = memberIds.filter((id) => id !== leadId && agents.some((agent) => agent.id === id));
   const agentOptions = agents.map((agent) => {
     const namesakes = agents.filter((entry) => entry.id !== agent.id && entry.name === agent.name);
     const detail = agent.title || runtimeLabel[agent.runtime];

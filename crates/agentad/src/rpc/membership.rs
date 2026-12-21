@@ -524,6 +524,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn group_update_preserves_hidden_members_until_explicit_removal() {
+        let (state, _runtime_events) = fixture_with_events().await;
+        let (group, _) = team(&state, "Lead").await;
+        let (agent, membership) = member(&state, &group, "Reviewer", "Review").await;
+        dispatch(
+            &state,
+            "agent.setArchived",
+            Some(json!({"agentId":agent.id,"archived":true})),
+        )
+        .await
+        .unwrap();
+        dispatch(
+            &state,
+            "group.update",
+            Some(json!({"groupId":group.id,"name":"Edited","members":[]})),
+        )
+        .await
+        .unwrap();
+        let memberships = state.store.list_memberships().await.unwrap();
+        assert!(memberships
+            .iter()
+            .any(|m| m.id == membership.id && m.duty == "Review"));
+        dispatch(
+            &state,
+            "group.removeMember",
+            Some(json!({"groupId":group.id,"agentId":agent.id})),
+        )
+        .await
+        .unwrap();
+        assert!(!state
+            .store
+            .list_memberships()
+            .await
+            .unwrap()
+            .iter()
+            .any(|m| m.id == membership.id));
+        cleanup(state).await;
+    }
+
+    #[tokio::test]
     async fn remove_member_only_deletes_this_groups_membership() {
         let (state, _runtime_events) = fixture_with_events().await;
         let (group, lead) = team(&state, "Lead").await;

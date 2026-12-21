@@ -491,6 +491,7 @@ class FixtureSocket {
     try {
       switch (method) {
         case "app.bootstrap": return reply(clone(snapshot));
+        case "skills.list": return reply([]);
         case "runtime.update.status": return reply([]);
         case "delivery.due": return reply([]);
         case "app.storageStats": return reply({ sizeBytes: 1024, reclaimableBytes: 0, busy: false });

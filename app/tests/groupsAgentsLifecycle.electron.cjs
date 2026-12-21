@@ -422,6 +422,17 @@ async function run() {
     await find(".settings-heading h1", "小组");
     await click(".settings-entity-row", "混合评测组");
     await find(".settings-entity-heading h2", "混合评测组");
+    await click(".settings-entity-actions button", "编辑");
+    await find('[role="dialog"] h2', "编辑小组");
+    const leadOptions = await page(() => Array.from(
+      document.querySelectorAll('[role="dialog"] select[aria-labelledby="group-lead-label"] option'),
+      (option) => option.value,
+    ));
+    assert.ok(leadOptions.includes("agent-builder"));
+    assert.ok(!leadOptions.includes("agent-archived"));
+    await click('[role="dialog"] .modal-foot button', "取消");
+    await modalClosed();
+    verify("full group editor only offers active Agents");
     const membersHeader = await page(() => {
       const heading = document.querySelector(".settings-block-heading");
       const title = heading.querySelector("h3");

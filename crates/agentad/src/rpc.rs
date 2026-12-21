@@ -5084,9 +5084,15 @@ async fn handle_group_update(state: &AppState, params: Option<Value>) -> Result<
         }).collect()
     }));
     if let Some(inputs) = inputs {
+        // Archived members are absent from the full editor. Keep their duty
+        // and skills until explicitly removed with group.removeMember.
+        let archived: HashSet<_> = state.store.list_agents().await.map_err(internal)?
+            .into_iter().filter(|agent| agent.archived).map(|agent| agent.id).collect();
         let wanted: HashSet<_> = inputs.iter().map(|m| &m.agent_id).collect();
         for m in &memberships {
-            if m.agent_id != group.lead_agent_id && !wanted.contains(&m.agent_id) {
+            if m.agent_id != group.lead_agent_id && !wanted.contains(&m.agent_id)
+                && !archived.contains(&m.agent_id)
+            {
                 membership::check_removal(state, &group.id, &m.agent_id).await?;
                 removed.push(m.id.clone());
             }

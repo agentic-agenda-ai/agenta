@@ -180,14 +180,20 @@ async fn lifecycle_on(
             }
         }
     }
-    let mut sessions: Vec<Session> = entities(conn, "session").await?;
-    sessions.retain(|s| {
-        if agent {
-            s.agent_id == id
-        } else {
-            s.group_id.as_deref() == Some(id)
-        }
-    });
+    // Filter before decoding. In particular, leave unrelated session payloads
+    // out of the writer's transaction on large historical installations.
+    let session_query = if agent {
+        "SELECT data FROM entities WHERE kind='session' AND json_extract(data,'$.agentId')=? ORDER BY updated_at DESC"
+    } else {
+        "SELECT data FROM entities WHERE kind='session' AND json_extract(data,'$.groupId')=? ORDER BY updated_at DESC"
+    };
+    let sessions: Vec<Session> = sqlx::query_scalar::<_, String>(session_query)
+        .bind(id)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .map(|row| serde_json::from_str(&row))
+        .collect::<serde_json::Result<_>>()?;
     for session in &sessions {
         if busy(session) || options.awaiting_input.contains(&session.id) {
             impact.running_sessions.push(session.clone());
