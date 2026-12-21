@@ -346,6 +346,43 @@ async fn dismissing_first_async_question_after_restart_keeps_remaining_todo_hold
 }
 
 #[tokio::test]
+async fn confirmed_free_reply_closes_persisted_prompt_without_driver_memory() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    // Use the stdio responder only as a transport: the fresh driver has no
+    // knowledge of the durable prompt left by the previous process.
+    let mut session = codex_worktree_before_turn(&state).await;
+    let id = &session.id;
+    session.status = SessionStatus::Running;
+    session.turn_id = Some("old".into());
+    state.store.save_session(&session).await.unwrap();
+    record(
+        &state,
+        id,
+        Kind::QuestionRequested,
+        json!({"requestId":"persisted","delivery":"prompt","blocking":true,"turnId":"old",
+            "questions":[{"id":"q","question":"Color?"}]}),
+    )
+    .await;
+    service::recover_active_sessions(&state.store).await.unwrap();
+    assert_eq!(pending(&state.store, id).await.unwrap()[0].id, "persisted");
+    let mut updates = state.broadcast_tx.subscribe();
+    dispatch(
+        &state,
+        "session.send",
+        Some(json!({"sessionId": id, "text": "blue"})),
+    )
+    .await
+    .unwrap();
+    wait_for_approval(&mut updates, id).await;
+    assert_eq!(resolution(&state, id, "persisted").await["outcome"], "answered");
+    assert!(pending(&state.store, id).await.unwrap().is_empty());
+    state.runtime_manager.stop_for_history(id).await.unwrap();
+    consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
 async fn answer_after_restart_resumes_thread_and_followup_during_approval_queues() {
     let (state, events) = fixture_with_events().await;
     let consumer = tokio::spawn(crate::events::consume(state.clone(), events));

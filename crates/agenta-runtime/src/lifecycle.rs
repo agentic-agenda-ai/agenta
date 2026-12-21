@@ -501,18 +501,13 @@ impl RuntimeEvents {
         if a.retired {
             return;
         }
-        if let Some((id, _)) = &a.delivery_receipt {
-            let data = event.data.as_ref();
-            let result = match event.kind {
-                SessionEventKind::UserMessage if data.is_some_and(|d| d["questionReceipt"] == *id) => Some(Ok(())),
-                SessionEventKind::Error if !data.is_some_and(|d| d["willRetry"] == true) =>
-                    Some(Err(event.text.clone().unwrap_or_else(|| "运行时未接受回答".into()))),
-                _ => None,
-            };
-            if let Some(result) = result {
-                if let Some((_, reply)) = a.delivery_receipt.take() {
-                    let _ = reply.send(result);
-                }
+        if event.kind == SessionEventKind::UserMessage
+            && a.delivery_receipt.as_ref().is_some_and(|(id, _)| {
+                event.data.as_ref().is_some_and(|data| data["questionReceipt"] == *id)
+            })
+        {
+            if let Some((_, reply)) = a.delivery_receipt.take() {
+                let _ = reply.send(Ok(()));
             }
         }
         match event.kind {
@@ -648,6 +643,20 @@ impl RuntimeEvents {
         let (tx, rx) = oneshot::channel();
         self.activity.lock().unwrap().delivery_receipt = Some((id, tx));
         rx
+    }
+
+    // Only the adapter handling this exact send can reject it. A generic
+    // Error may belong to an older turn, or precede a successful retry.
+    pub(crate) fn reject_delivery(&self, data: Option<&serde_json::Value>, reason: &str) {
+        let Some(id) = data.and_then(|d| d["questionReceipt"].as_str()) else {
+            return;
+        };
+        let mut activity = self.activity.lock().unwrap();
+        if activity.delivery_receipt.as_ref().is_some_and(|(expected, _)| expected == id) {
+            if let Some((_, reply)) = activity.delivery_receipt.take() {
+                let _ = reply.send(Err(reason.to_owned()));
+            }
+        }
     }
 
     pub(crate) fn reserve_send(&self) -> bool {
@@ -870,6 +879,12 @@ mod tests {
         let mut rejected = plain(SessionEventKind::Error);
         rejected.text = Some("send failed".into());
         send(&events, &mut receiver, rejected);
+        events.reject_delivery(Some(&serde_json::json!({"questionReceipt": "older"})), "stale");
+        assert!(matches!(
+            receipt.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        events.reject_delivery(Some(&serde_json::json!({"questionReceipt": "current"})), "send failed");
         assert_eq!(receipt.try_recv().unwrap(), Err("send failed".into()));
 
         let mut receipt = events.expect_delivery("next".into());

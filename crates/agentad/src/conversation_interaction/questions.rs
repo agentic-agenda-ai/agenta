@@ -70,22 +70,33 @@ pub(crate) async fn dismiss_question(
 
 // Only requests visible *before* the explicit user action may be superseded.
 // Generated follow-ups, queue replays and replies to a different card never enter here.
-pub(crate) async fn supersede(
+pub(crate) async fn resolve_free_reply(
     state: &AppState,
     id: &str,
     before: &[Question],
+    direct_reply: bool,
 ) -> anyhow::Result<()> {
-    if !before.iter().any(Question::asynchronous) {
+    let applies = |q: &Question| {
+        q.asynchronous() || (direct_reply && q.delivery == QuestionDelivery::Prompt)
+    };
+    if !before.iter().any(applies) {
         return Ok(());
     }
     let _update = state.session_updates.for_session(id).await;
     for q in pending(&state.store, id).await? {
-        if q.asynchronous()
+        if applies(&q)
             && before
                 .iter()
                 .any(|prior| prior.event.seq == q.event.seq && prior.id == q.id)
         {
-            resolve_locked(state, &q, "superseded_by_user_message", json!({}))
+            // A reattached ACP client has no in-memory pending question. Its
+            // confirmed free-text send still answers the persisted prompt.
+            let (outcome, data) = if q.delivery == QuestionDelivery::Prompt {
+                ("answered", json!({"deliveryUsed": "message"}))
+            } else {
+                ("superseded_by_user_message", json!({}))
+            };
+            resolve_locked(state, &q, outcome, data)
                 .await
                 .map_err(|error| anyhow::anyhow!(error.message))?;
         }

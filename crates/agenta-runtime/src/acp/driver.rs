@@ -1787,7 +1787,9 @@ impl AcpClient {
                                         + acp_retry_backoff(active.retry_count),
                                 );
                                 active.retry_count += 1;
-                                self.accept_queued_prompt(tx, &ctx.session_id);
+                                // Scheduling a retry is not provider acceptance:
+                                // keep the queued message pending until actual
+                                // activity or a successful response confirms it.
                             }
                             let event =
                                 SessionEvent::new(&ctx.session_id, 0, SessionEventKind::Error)
@@ -2767,6 +2769,11 @@ impl AcpClient {
     fn accept_queued_prompt(&mut self, tx: &RuntimeEvents, session_id: &str) {
         self.pending_queued_deadline = None;
         if let Some(message) = self.pending_queued_message.take() {
+            // The daemon resolves confirmed direct replies from its durable
+            // question log, including after a client was reattached.
+            if message.data.as_ref().is_some_and(|d| d["questionReceipt"].is_string()) {
+                self.pending_question = None;
+            }
             emit(tx, message);
             let turn_id = self
                 .active_prompt
@@ -2844,7 +2851,8 @@ impl AcpClient {
         self.pending_queued_deadline = None;
         let active = self.active_prompt.take();
         // An immediate queue rejection has no accepted user message or TurnStarted.
-        if self.pending_queued_message.take().is_some() {
+        if let Some(message) = self.pending_queued_message.take() {
+            tx.reject_delivery(message.data.as_ref(), "ACP 未接受回答，请检查会话后重试");
             return if stop == "cancelled" {
                 SessionStatus::Interrupted
             } else {
@@ -3866,11 +3874,13 @@ pub(super) async fn run_inner(
                             || !client.pending_permissions.is_empty()
                         {
                             tx.reject_send();
+                            tx.reject_delivery(event_data.as_ref(), "当前 ACP 回合仍在运行或等待审批，消息尚未发送");
                             simple_event(&tx, &session_id, SessionEventKind::Error, "当前 ACP 回合仍在运行或等待审批，消息尚未发送");
                             continue;
                         }
                         if client.pending_question.is_some() && !attachments.is_empty() {
                             tx.reject_send();
+                            tx.reject_delivery(event_data.as_ref(), "请先用纯文字回答当前提问");
                             simple_event(
                                 &tx,
                                 &session_id,
@@ -3886,10 +3896,14 @@ pub(super) async fn run_inner(
                             client.pending_context.merge_pending(notes);
                         }
                         if let Err(error) = client.prompt(&text, &attachments, Some(message), &tx, &ctx).await {
+                            tx.reject_delivery(event_data.as_ref(), &format!("发送失败：{error:#}"));
                             simple_event(&tx, &session_id, SessionEventKind::Error, format!("发送失败：{error:#}"));
                             if client.pending_prompt_id.is_none() {
                                 emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
                             }
+                        } else if event_data.as_ref().is_some_and(|d| d["questionReceipt"].is_string()) {
+                            // Keep the question until accept_queued_prompt, even on retries.
+                            continue;
                         } else if let Some(pending) = client.pending_question.take() {
                             if !answers_pending_question(event_data.as_ref(), &pending.request_id) {
                                 let mut resolved = SessionEvent::new(

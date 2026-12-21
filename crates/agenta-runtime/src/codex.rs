@@ -588,9 +588,18 @@ impl CodexClient {
         }
     }
 
-    fn confirm_queued(&mut self, id: Option<u64>, accepted: bool, tx: &RuntimeEvents) {
-        if self.queued_message.as_ref().is_some_and(|(request, _)| id.is_none_or(|id| id == *request)) {
-            if let Some((_, event)) = self.queued_message.take().filter(|_| accepted) {
+    fn confirm_queued(&mut self, id: Option<u64>, rejection: Option<&str>, tx: &RuntimeEvents) {
+        let Some((request, message)) = &self.queued_message else { return };
+        // A turn/started notification alone cannot identify a specific answer.
+        if id.is_some_and(|id| id != *request)
+            || (id.is_none() && message.data.as_ref().is_some_and(|d| d["questionReceipt"].is_string()))
+        {
+            return;
+        }
+        if let Some((_, event)) = self.queued_message.take() {
+            if let Some(reason) = rejection {
+                tx.reject_delivery(event.data.as_ref(), reason);
+            } else {
                 emit(tx, event);
             }
         }
@@ -677,7 +686,11 @@ impl CodexClient {
                 return Ok(());
             }
             let is_initial_turn = self.initial_turn_request == Some(id);
-            self.confirm_queued(Some(id), message.get("error").is_none(), tx);
+            let rejection = message.get("error").map(|error| {
+                error["message"].as_str().unwrap_or("Codex 拒绝启动回合")
+            }).or_else(|| message.pointer("/result/turn/id").and_then(Value::as_str)
+                .is_none_or(str::is_empty).then_some("Codex 未确认回合 ID，请检查会话后再决定是否重试"));
+            self.confirm_queued(Some(id), rejection, tx);
             if is_initial_turn {
                 self.initial_turn_request = None;
             }
@@ -806,7 +819,7 @@ impl CodexClient {
                 }
             }
             "turn/started" => {
-                self.confirm_queued(None, true, tx);
+                self.confirm_queued(None, None, tx);
                 let turn_id = params.pointer("/turn/id").and_then(Value::as_str);
                 if let Some(turn_id) = turn_id {
                     if self
@@ -3658,6 +3671,7 @@ pub async fn run(
                     } => {
                         if !client.idle() {
                             tx.reject_send();
+                            tx.reject_delivery(event_data.as_ref(), "当前 Codex 回合仍在运行或等待审批，消息尚未发送");
                             simple_event(&tx, &session_id, SessionEventKind::Error, "当前 Codex 回合仍在运行或等待审批，消息尚未发送");
                             continue;
                         }
@@ -3682,6 +3696,7 @@ pub async fn run(
                                 }
                             }
                             Err(error) => {
+                                tx.reject_delivery(event_data.as_ref(), &format!("发送失败：{error:#}"));
                                 simple_event(&tx, &session_id, SessionEventKind::Error, format!("发送失败：{error:#}"));
                                 emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
                             }

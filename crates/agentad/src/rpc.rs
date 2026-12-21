@@ -95,9 +95,13 @@ async fn dispatch_serialized(state: &AppState, method: &str, params: Option<Valu
     };
     let submitted = (message_session.is_some() || method == "session.create").then(Utc::now);
     // Keep the large method-dispatch future off caller stacks, including concurrent RPCs.
-    let result = Box::pin(dispatch_inner(state, method, params, prior.iter().any(questions::Question::asynchronous))).await?;
+    let direct_reply = method == "session.send";
+    let confirm = direct_reply && prior.iter().any(|q| {
+        q.asynchronous() || q.delivery == QuestionDelivery::Prompt
+    });
+    let result = Box::pin(dispatch_inner(state, method, params, confirm)).await?;
     if let Some(id) = message_session.as_deref() {
-        if let Err(error) = Box::pin(questions::supersede(state, id, &prior)).await {
+        if let Err(error) = Box::pin(questions::resolve_free_reply(state, id, &prior, direct_reply)).await {
             tracing::warn!(%error, session_id = id, "could not retire prior questions after user input");
         }
     }

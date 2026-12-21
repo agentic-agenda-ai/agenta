@@ -16,6 +16,7 @@ def reply(text):
         "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}})
 
 expected_retry = None
+receipt_attempts = {}
 pending = False
 for line in sys.stdin:
     request = json.loads(line)
@@ -69,6 +70,19 @@ for line in sys.stdin:
             continue
         elif text == "exhaust":
             fail(rid, "503 Service Unavailable")
+            continue
+        elif text.startswith("receipt-"):
+            attempt = receipt_attempts.get(text, 0) + 1
+            receipt_attempts[text] = attempt
+            if text == "receipt-exhaust" or attempt == 1:
+                fail(rid, "503 Service Unavailable")
+            elif text == "receipt-retry-activity":
+                reply("recovered")
+                send(id=rid, result={"stopReason": "end_turn"})
+            elif text == "receipt-retry-result":
+                send(id=rid, result={"stopReason": "end_turn"})
+            else:
+                raise AssertionError(text)
             continue
         elif text == "reject":
             fail(rid, "invalid params")
@@ -236,6 +250,157 @@ async fn rejected_exhausted_and_truncated_prompts_are_terminal_failures() -> Res
         .find(|e| e.kind == SessionEventKind::TurnCompleted)
         .unwrap();
     assert_eq!(end.data.as_ref().unwrap()["stopReason"], "max_tokens");
+    Ok(())
+}
+
+#[tokio::test]
+async fn transient_retry_waits_for_activity_or_success_before_confirming_question_receipt() -> Result<()> {
+    let mut ctx = composer_context(std::env::temp_dir());
+    ctx.send_initial_prompt = false;
+    ctx.context_notes = None;
+    ctx.history_context = None;
+    let (commands, rx) = mpsc::channel(4);
+    let (sink, mut events) = crate::lifecycle::test_channel();
+    let task = tokio::spawn(run(ctx, rx, sink.clone(), provider()));
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while events.recv().await.unwrap().status.as_deref() != Some("waiting_input") {}
+        for text in ["receipt-retry-activity", "receipt-retry-result"] {
+            let receipt_id = format!("{text}-receipt");
+            let mut receipt = sink.expect_delivery(receipt_id.clone());
+            assert!(sink.reserve_send());
+            commands
+                .send(RuntimeCommand::Send {
+                    text: text.into(),
+                    attachments: vec![],
+                    codex_options: None,
+                    queue_id: None,
+                    approval_reviewer: Default::default(),
+                    event_data: Some(json!({
+                        "questionAnswer": {
+                            "actionId": text,
+                            "question": "Color?",
+                            "answer": "blue",
+                        },
+                        "questionReceipt": receipt_id,
+                    })),
+                    context_notes: None,
+                })
+                .await?;
+            let mut turn = Vec::new();
+            loop {
+                let event = events.recv().await.unwrap();
+                let done = event.kind == SessionEventKind::Status
+                    && event.status.as_deref() == Some("waiting_input");
+                turn.push(event);
+                if done {
+                    break;
+                }
+            }
+            let retry_index = turn
+                .iter()
+                .position(|event| {
+                    event.kind == SessionEventKind::Error
+                        && event
+                            .data
+                            .as_ref()
+                            .is_some_and(|data| data["willRetry"] == true)
+                })
+                .expect("transient retry error");
+            let users: Vec<_> = turn
+                .iter()
+                .filter(|event| event.kind == SessionEventKind::UserMessage)
+                .collect();
+            assert_eq!(users.len(), 1);
+            let user_index = turn
+                .iter()
+                .position(|event| event.kind == SessionEventKind::UserMessage)
+                .unwrap();
+            assert!(
+                user_index > retry_index,
+                "receipt must wait for retry activity or success, not retry scheduling"
+            );
+            let data = users[0].data.as_ref().unwrap();
+            assert_eq!(data["questionReceipt"], receipt_id.as_str());
+            assert_eq!(data["questionAnswer"]["actionId"], text);
+            assert_eq!(receipt.try_recv().unwrap(), Ok(()));
+        }
+        commands.send(RuntimeCommand::Stop).await?;
+        task.await??;
+        Ok(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn exhausted_transient_retries_never_confirm_question_receipt() -> Result<()> {
+    let mut ctx = composer_context(std::env::temp_dir());
+    ctx.send_initial_prompt = false;
+    ctx.context_notes = None;
+    ctx.history_context = None;
+    let (commands, rx) = mpsc::channel(4);
+    let (sink, mut events) = crate::lifecycle::test_channel();
+    let task = tokio::spawn(run(ctx, rx, sink.clone(), provider()));
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while events.recv().await.unwrap().status.as_deref() != Some("waiting_input") {}
+        let mut receipt = sink.expect_delivery("receipt-exhaust".into());
+        assert!(sink.reserve_send());
+        commands
+            .send(RuntimeCommand::Send {
+                text: "receipt-exhaust".into(),
+                attachments: vec![],
+                codex_options: None,
+                queue_id: None,
+                approval_reviewer: Default::default(),
+                event_data: Some(json!({
+                    "questionAnswer": {
+                        "actionId": "exhaust-question",
+                        "question": "Color?",
+                        "answer": "blue",
+                    },
+                    "questionReceipt": "receipt-exhaust",
+                })),
+                context_notes: None,
+            })
+            .await?;
+        let mut turn = Vec::new();
+        loop {
+            let event = events.recv().await.unwrap();
+            let done = event.kind == SessionEventKind::Status
+                && event.status.as_deref() == Some("waiting_input");
+            turn.push(event);
+            if done {
+                break;
+            }
+        }
+        assert!(!turn.iter().any(|event| matches!(
+            event.kind,
+            SessionEventKind::UserMessage | SessionEventKind::TurnStarted
+        )));
+        let errors: Vec<_> = turn
+            .iter()
+            .filter(|event| event.kind == SessionEventKind::Error)
+            .collect();
+        assert_eq!(errors.len(), usize::from(ACP_MAX_PROMPT_RETRIES) + 1);
+        for (i, error) in errors.iter().enumerate() {
+            assert_eq!(
+                error.data.as_ref().unwrap()["willRetry"],
+                i < usize::from(ACP_MAX_PROMPT_RETRIES)
+            );
+        }
+        if let Ok(result) = receipt.try_recv() {
+            assert!(
+                result.is_err(),
+                "terminal failure must reject the question receipt instead of confirming it"
+            );
+        }
+        commands.send(RuntimeCommand::Stop).await?;
+        task.await??;
+        Ok(())
+    })
+    .await??;
     Ok(())
 }
 
