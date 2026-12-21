@@ -208,6 +208,7 @@ const snapshot = {
   home: "/fixture",
 };
 
+const initialAgents = clone(snapshot.agents);
 const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
 const unexpected: string[] = [];
 let agentSequence = 0;
@@ -230,10 +231,22 @@ function catalogReply(params: Record<string, unknown>) {
   };
 }
 
-const fixture = { calls, snapshot, unexpected };
+let socket: FixtureSocket;
+const fixture = {
+  calls,
+  snapshot,
+  unexpected,
+  keepOnlyAgents(ids: string[]) {
+    snapshot.agents = snapshot.agents.filter((agent) => ids.includes(agent.id));
+    socket.emit({ type: "bootstrap", bootstrap: clone(snapshot) });
+  },
+  restoreAgents() {
+    snapshot.agents = clone(initialAgents);
+    socket.emit({ type: "bootstrap", bootstrap: clone(snapshot) });
+  },
+};
 Object.assign(window, { agentPermissionModesFixture: fixture });
 
-let socket: FixtureSocket;
 class FixtureSocket {
   static CONNECTING = 0;
   static OPEN = 1;
@@ -248,6 +261,10 @@ class FixtureSocket {
   }
 
   close() { this.readyState = 3; }
+
+  emit(payload: unknown) {
+    this.onmessage?.({ data: JSON.stringify(payload) });
+  }
 
   send(message: string) {
     const { id, method, params = {} } = JSON.parse(message);
@@ -269,16 +286,14 @@ class FixtureSocket {
           const agent = snapshot.agents.find((entry) => entry.id === params.agentId);
           if (!agent) return reject("Agent 不存在");
           for (const [key, value] of Object.entries(params)) {
-            if (key === "agentId" || value === undefined) continue;
-            if (value === null) {
-              delete (agent as Record<string, unknown>)[key];
-            } else {
-              (agent as Record<string, unknown>)[key] = value;
-            }
+            if (key === "agentId" || value === undefined || value === null) continue;
+            (agent as Record<string, unknown>)[key] = value;
           }
-          if (Object.hasOwn(params, "defaultPermissionMode") && params.defaultPermissionMode === null) {
-            // Explicit clearing also retires the historical per-runtime fallbacks.
-            delete (agent as Record<string, unknown>).defaultPermissionMode;
+          if (Object.hasOwn(params, "defaultPermissionMode")) {
+            // Sending the mode field (including explicit null) retires the historical
+            // per-runtime fallbacks, matching the daemon's update semantics.
+            if (params.defaultPermissionMode === null) delete (agent as Record<string, unknown>).defaultPermissionMode;
+            else (agent as Record<string, unknown>).defaultPermissionMode = params.defaultPermissionMode;
             delete (agent as Record<string, unknown>).antigravityPermissionMode;
             delete (agent as Record<string, unknown>).dshPermissionMode;
             agent.approvalReviewer = "user";
@@ -312,9 +327,8 @@ class FixtureSocket {
           const group = snapshot.groups.find((entry) => entry.id === params.groupId);
           if (!group) return reject("小组不存在");
           for (const [key, value] of Object.entries(params)) {
-            if (key === "groupId" || value === undefined) continue;
-            if (value === null) delete (group as Record<string, unknown>)[key];
-            else (group as Record<string, unknown>)[key] = value;
+            if (key === "groupId" || value === undefined || value === null) continue;
+            (group as Record<string, unknown>)[key] = value;
           }
           group.updatedAt = now();
           return reply(clone(group));

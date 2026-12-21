@@ -70,6 +70,12 @@ async function run() {
       .filter((entry) => entry.method === method).map((entry) => entry.params), method);
     const lastCall = async (method) => (await calls(method)).at(-1);
     const modalClosed = () => until(() => !document.querySelector(".modal-backdrop"));
+    const waitOption = (selector, value) => until((selector, value) => {
+      const select = document.querySelector(selector);
+      return Boolean(select && [...select.options].some((option) => option.value === value));
+    }, selector, value);
+    const waitValue = (selector, value) => until((selector, value) =>
+      document.querySelector(selector)?.value === value, selector, value);
     const setField = async (selector, value) => {
       await until((selector) => Boolean(document.querySelector(selector)), selector);
       await page((selector, value) => {
@@ -145,7 +151,7 @@ async function run() {
     await click(".settings-entity-actions button", "编辑");
     await find('[role="dialog"] h2', "编辑 Agent");
     const antigravitySelect = 'select[aria-labelledby="antigravity-permission-label"]';
-    await until(() => Boolean(document.querySelector(antigravitySelect + ' option[value="native-full-access"]')));
+    await waitOption(antigravitySelect, "native-full-access");
     const initialAntigravity = await selectInfo(antigravitySelect);
     assert.equal(initialAntigravity.value, "auto");
     assert.deepEqual(initialAntigravity.options.map((option) => option.value), [
@@ -159,7 +165,7 @@ async function run() {
       assert.equal(modalText.includes(removed), false, `Agent form must not show ${removed}`);
     }
     await setField(antigravitySelect, "native-full-access");
-    await until(() => document.querySelector(antigravitySelect)?.value === "native-full-access");
+    await waitValue(antigravitySelect, "native-full-access");
     await find('[role="dialog"] [data-agent-mode-risk]', "高风险模式");
     assert.ok(await page(() => Boolean(document.querySelector('[role="dialog"] [data-agent-mode-risk] svg'))),
       "Selected elevated mode renders a risk icon");
@@ -198,9 +204,9 @@ async function run() {
     // Clearing the selector sends explicit null.
     await click(".settings-entity-actions button", "编辑");
     await find('[role="dialog"] h2', "编辑 Agent");
-    await until(() => document.querySelector(antigravitySelect)?.value === "native-full-access");
+    await waitValue(antigravitySelect, "native-full-access");
     await setField(antigravitySelect, "");
-    await until(() => document.querySelector(antigravitySelect)?.value === "");
+    await waitValue(antigravitySelect, "");
     assert.equal(await present('[role="dialog"] [data-agent-mode-risk]'), false);
     await click('[role="dialog"] .modal-foot button', "保存");
     await modalClosed();
@@ -219,7 +225,7 @@ async function run() {
     await click(".settings-entity-actions button", "编辑");
     await find('[role="dialog"] h2', "编辑 Agent");
     const dshSelect = 'select[aria-labelledby="dsh-permission-label"]';
-    await until(() => Boolean(document.querySelector(dshSelect + ' option[value="team-sandbox"]')));
+    await waitOption(dshSelect, "team-sandbox");
     assert.equal((await selectInfo(dshSelect)).value, "team-sandbox");
     const updateCountBeforeUntouched = (await calls("agent.update")).length;
     await click('[role="dialog"] .modal-foot button', "保存");
@@ -239,12 +245,13 @@ async function run() {
     await click(".settings-entity-actions button", "编辑");
     await find('[role="dialog"] h2', "编辑 Agent");
     const claudeSelect = 'select[aria-labelledby="claude-permission-label"]';
-    await until(() => Boolean(document.querySelector(claudeSelect + ' option[value="bypassPermissions"]')));
+    await waitOption(claudeSelect, "bypassPermissions");
     assert.equal((await selectInfo(claudeSelect)).value, "bypassPermissions");
-    await setField('select[aria-labelledby="agent-runtime-label"]', "codex");
+    const runtimeSelect = 'select[aria-labelledby="agent-runtime-label"]';
+    await setField(runtimeSelect, "codex");
     const codexSelect = 'select[aria-labelledby="codex-permission-label"]';
-    await until(() => Boolean(document.querySelector(codexSelect + ' option[value="full-access"]')));
-    await until(() => document.querySelector(codexSelect)?.value === "");
+    await waitOption(codexSelect, "full-access");
+    await waitValue(codexSelect, "");
     const codexInfo = await selectInfo(codexSelect);
     assert.deepEqual(codexInfo.options.map((option) => option.value), [
       "", "ask-for-approval", "auto-accept-edits", "approve-for-me", "full-access", "read-only",
@@ -263,21 +270,76 @@ async function run() {
     assert.equal(await text('[data-agent-default-mode=""]'), "跟随运行时默认");
     verify("runtime switch clears the default permission mode");
 
-    // Create Agent: catalog is probed through the default Agent and chosen mode is saved.
+    // Create Agent: catalog is probed through any existing Agent even when no
+    // same-runtime Agent exists, so all four runtimes expose their modes.
+    await page(() => window.agentPermissionModesFixture.keepOnlyAgents(["agent-antigravity"]));
+    await find(".settings-entity-heading h2", "Antigravity 历史");
+    assert.deepEqual(
+      await page(() => window.agentPermissionModesFixture.snapshot.agents.map((agent) => agent.id)),
+      ["agent-antigravity"],
+    );
+    const catalogCalls = () => calls("runtime.conversationCatalog");
+    const catalogCountBeforeCreate = (await catalogCalls()).length;
     await click(".settings-heading .primary-button", "新建 Agent");
     await find('[role="dialog"] h2', "新建 Agent");
     await setField('[role="dialog"] input[id$="-name"]', "新建模式助手");
-    await until(() => Boolean(document.querySelector(codexSelect + ' option[value="full-access"]')));
+    const expectCatalogFor = async (
+      runtime, previousCount, expectedAgentId = "agent-antigravity",
+      expectedOverride = runtime === "antigravity" ? null : runtime,
+    ) => {
+      await until((previousCount, runtime, expectedAgentId, expectedOverride) => {
+        const entries = window.agentPermissionModesFixture.calls
+          .filter((entry) => entry.method === "runtime.conversationCatalog");
+        const latest = entries.at(-1);
+        return entries.length > previousCount && latest?.params.agentId === expectedAgentId
+          && latest?.params.runtimeOverride === expectedOverride;
+      }, previousCount, runtime, expectedAgentId, expectedOverride);
+      const latest = (await catalogCalls()).at(-1);
+      assert.equal(latest.agentId, expectedAgentId);
+      assert.equal(latest.runtimeOverride, expectedOverride);
+    };
+    await waitOption(codexSelect, "full-access");
+    await expectCatalogFor("codex", catalogCountBeforeCreate);
     const createInfo = await selectInfo(codexSelect);
     assert.equal(createInfo.value, "");
-    assert.ok(createInfo.options.some((option) => option.value === "full-access"));
+    assert.deepEqual(createInfo.options.map((option) => option.value), [
+      "", "ask-for-approval", "auto-accept-edits", "approve-for-me", "full-access", "read-only",
+    ]);
     assert.equal(createInfo.options.some((option) => option.disabled), false);
-    const createModalText = await bodyText('[role="dialog"]');
-    for (const removed of ["命令审批方式", "允许写文件", "允许执行命令", "允许访问网络"]) {
-      assert.equal(createModalText.includes(removed), false, `Create Agent form must not show ${removed}`);
+    const createFormControls = await page(() => {
+      const dialog = document.querySelector('[role="dialog"]');
+      return {
+        labels: [...dialog.querySelectorAll(".field-label")].map((element) => element.textContent.trim()),
+        switches: [...dialog.querySelectorAll("label.skill-row")].map((element) => element.innerText),
+      };
+    });
+    assert.equal(createFormControls.labels.includes("命令审批方式"), false,
+      "Create Agent form must not show the Codex command approval selector");
+    assert.equal(createFormControls.switches.some((text) =>
+      ["允许写文件", "允许执行命令", "允许访问网络"].some((removed) => text.includes(removed))), false,
+    "Create Agent form must not show the three permission switches");
+    for (const [runtime, selector, expectedValue] of [
+      ["antigravity", antigravitySelect, "native-full-access"],
+      ["claude", claudeSelect, "bypassPermissions"],
+      ["dsh", dshSelect, "team-sandbox"],
+    ]) {
+      const before = (await catalogCalls()).length;
+      await setField(runtimeSelect, runtime);
+      await waitOption(selector, expectedValue);
+      await expectCatalogFor(runtime, before);
+      const info = await selectInfo(selector);
+      assert.equal(info.value, "");
+      assert.ok(info.options.some((option) => option.value === expectedValue),
+        `${runtime} catalog options are selectable without a same-runtime Agent`);
+      assert.equal(info.options.some((option) => option.disabled), false);
     }
+    const beforeBackToCodex = (await catalogCalls()).length;
+    await setField(runtimeSelect, "codex");
+    await waitOption(codexSelect, "full-access");
+    await expectCatalogFor("codex", beforeBackToCodex);
+    await waitValue(codexSelect, "");
     await setField(codexSelect, "full-access");
-    await until(() => document.querySelector(codexSelect)?.value === "full-access");
+    await waitValue(codexSelect, "full-access");
     await find('[role="dialog"] [data-agent-mode-risk]', "高风险模式");
     const createCallsBefore = (await calls("agent.create")).length;
     await click('[role="dialog"] .modal-foot button', "创建");
@@ -296,6 +358,33 @@ async function run() {
     await until(() => Boolean(document.querySelector('[data-agent-default-mode="full-access"]')));
     await find(".settings-entity-body [data-agent-mode-risk]", "高风险模式");
     verify("create Agent probes catalog and saves selected elevated default mode");
+
+    // A single Codex Agent can still probe Antigravity when no same-runtime Agent exists,
+    // including when the configured default Agent has been removed.
+    const createdId = await page(() => window.agentPermissionModesFixture.snapshot.agents
+      .find((agent) => agent.name === "新建模式助手")?.id);
+    assert.ok(createdId, "Created Agent exists in the fixture snapshot");
+    await page((id) => window.agentPermissionModesFixture.keepOnlyAgents([id]), createdId);
+    await find(".settings-entity-heading h2", "新建模式助手");
+    const catalogCountBeforeReverseCreate = (await catalogCalls()).length;
+    await click(".settings-heading .primary-button", "新建 Agent");
+    await find('[role="dialog"] h2', "新建 Agent");
+    await waitOption(codexSelect, "full-access");
+    await expectCatalogFor("codex", catalogCountBeforeReverseCreate, createdId, null);
+    const beforeReverseAntigravity = (await catalogCalls()).length;
+    await setField(runtimeSelect, "antigravity");
+    await waitOption(antigravitySelect, "native-full-access");
+    await expectCatalogFor("antigravity", beforeReverseAntigravity, createdId, "antigravity");
+    const reverseInfo = await selectInfo(antigravitySelect);
+    assert.equal(reverseInfo.value, "");
+    assert.ok(reverseInfo.options.some((option) => option.value === "native-full-access"));
+    assert.equal(reverseInfo.options.some((option) => option.disabled), false);
+    await click('[role="dialog"] .modal-foot button', "取消");
+    await modalClosed();
+    verify("create Agent probes all four runtimes through any existing Agent");
+
+    await page(() => window.agentPermissionModesFixture.restoreAgents());
+    await find(".settings-entity-heading h2", "Antigravity 历史");
 
     // Groups: permission ceiling switches and effective permission display are retired.
     await click('[data-view="groups"]');
