@@ -73,9 +73,9 @@ pub fn todo_prompt(todo: &Todo, cwd: &str) -> String {
 /// publish parameters, so keep this short and focused on cross-tool policy.
 pub fn agent_tools_hint(is_lead: bool, capabilities: RuntimeCapabilities) -> String {
     let question_rule = if capabilities.native_async_question {
-        "- 需用户决定优先用运行时原生异步提问工具；仅需跨会话挂单到「需要我」且原生提问不适用时才用 ask_user；禁止用普通文本提问替代。"
+        "- 需用户决定优先用运行时原生异步提问工具；仅需持久挂单到 Todo「需要我」队列（跨会话/离线待办）时才用 ask_user；禁止用普通文本提问替代。"
     } else if capabilities.native_blocking_question {
-        "- 需用户决定且可边做边问用 ask_user(mode=continue) 存「需要我」；必须等待答复时优先用运行时原生提问工具，禁止用普通文本提问替代。"
+        "- 需用户决定且可边做边问用 ask_user(mode=continue) 存「需要我」；必须暂停等待答复时优先使用运行时原生提问工具，禁止用普通文本提问替代。"
     } else {
         "- 需用户决定用 ask_user 存「需要我」，禁止用普通文本提问替代；可并行 mode=continue，否则 mode=await。"
     };
@@ -217,11 +217,23 @@ mod tests {
         assert!(!dsh.contains("原生 schedule"));
         assert!(dsh.contains("mode=await"));
         assert!(lead.contains("原生异步提问"));
+        assert!(lead.contains("持久挂单到 Todo「需要我」队列（跨会话/离线待办）"));
+        assert!(!lead.contains("45 秒") && !lead.contains("ACP"));
         assert!(ag.contains("原生提问工具") && ag.contains("mode=continue"));
-        let blocking = agent_tools_hint(false, RuntimeCapabilities {
-            native_blocking_question: true, ..Default::default()
-        });
+        assert!(ag.contains("必须暂停等待答复时优先使用运行时原生提问工具"));
+        assert!(!ag.contains("原生异步提问"));
+        let blocking = agent_tools_hint(
+            false,
+            RuntimeCapabilities {
+                native_blocking_question: true,
+                ..Default::default()
+            },
+        );
         assert!(blocking.contains("原生提问工具") && !blocking.contains("原生 schedule"));
+        assert!(dsh.contains("mode=await") && !dsh.contains("原生提问"));
+        let claude = agent_tools_hint(true, agenta_protocol::RuntimeKind::Claude.capabilities());
+        assert!(claude.contains("必须暂停等待答复时优先使用运行时原生提问工具"));
+        assert!(!claude.contains("原生 schedule"));
     }
 
     #[test]

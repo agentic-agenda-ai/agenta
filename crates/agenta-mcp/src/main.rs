@@ -5,6 +5,10 @@
 //! durable state. Its requests go to `agentad`, which owns the clock, the policy and the
 //! credentials for external writes. Member sessions hide leader-only delegation
 //! tools from `tools/list` and reject direct calls to them.
+//!
+//! Tool visibility and wording come from a static process-start profile so the
+//! same session always serves byte-identical `tools/list` responses. That keeps
+//! provider prompt caches stable and avoids cross-runtime tool descriptions.
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -21,6 +25,8 @@ const QUESTION_READ_TIMEOUT: Duration = Duration::from_secs(125);
 const RECALL_SNIPPET_CHARS: usize = 160;
 // Only "1" marks a member session; the runtime injects this value.
 const SESSION_MEMBER_ENV: &str = "AGENTA_SESSION_MEMBER";
+// Static capability profile injected by the runtime once at process start.
+const PROFILE_ENV: &str = "AGENTA_MCP_PROFILE";
 const LEADER_TOOLS: [&str; 5] = [
     "delegate",
     "check_delegations",
@@ -28,14 +34,120 @@ const LEADER_TOOLS: [&str; 5] = [
     "accept_delegation",
     "cancel_delegation",
 ];
+const TODO_TOOLS: [&str; 11] = [
+    "get_todo_context",
+    "ask_user",
+    "schedule_followup",
+    "cancel_followup",
+    "request_approval",
+    "delegate",
+    "check_delegations",
+    "steer_delegation",
+    "accept_delegation",
+    "cancel_delegation",
+    "link_pull_request",
+];
 
 mod delegation_query;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct McpToolProfile {
+    member: bool,
+    has_todo: bool,
+    native_async_question: bool,
+    native_blocking_question: bool,
+    native_schedule: bool,
+    supports_long_mcp_tool_timeout: bool,
+}
+
+impl Default for McpToolProfile {
+    fn default() -> Self {
+        Self {
+            member: false,
+            has_todo: true,
+            native_async_question: false,
+            native_blocking_question: false,
+            native_schedule: false,
+            supports_long_mcp_tool_timeout: false,
+        }
+    }
+}
+
+impl McpToolProfile {
+    fn from_env() -> Self {
+        let legacy_member =
+            std::env::var(SESSION_MEMBER_ENV).is_ok_and(|value| value.trim() == "1");
+        Self::resolve(std::env::var(PROFILE_ENV).ok().as_deref(), legacy_member)
+    }
+
+    fn resolve(profile_env: Option<&str>, legacy_member: bool) -> Self {
+        let Some(mut profile) = profile_env.and_then(Self::from_json) else {
+            return Self::todo(legacy_member);
+        };
+        if legacy_member {
+            profile.member = true;
+        }
+        profile
+    }
+
+    fn from_json(raw: &str) -> Option<Self> {
+        let value: Value = serde_json::from_str(raw).ok()?;
+        let object = value.as_object()?;
+        let flag = |key: &str| object.get(key).and_then(Value::as_bool).unwrap_or(false);
+        let has_todo = object
+            .get("has_todo")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        Some(Self {
+            member: flag("member"),
+            has_todo,
+            native_async_question: flag("native_async_question"),
+            native_blocking_question: flag("native_blocking_question"),
+            native_schedule: flag("native_schedule"),
+            supports_long_mcp_tool_timeout: flag("supports_long_mcp_tool_timeout"),
+        })
+    }
+
+    fn todo(member: bool) -> Self {
+        Self {
+            member,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    fn standalone(member: bool) -> Self {
+        Self {
+            member,
+            has_todo: false,
+            ..Self::default()
+        }
+    }
+
+    fn shows_tool(&self, name: &str) -> bool {
+        if !self.has_todo && TODO_TOOLS.contains(&name) {
+            return false;
+        }
+        if self.member && LEADER_TOOLS.contains(&name) {
+            return false;
+        }
+        true
+    }
+
+    fn await_timeout_seconds(&self) -> u64 {
+        if self.supports_long_mcp_tool_timeout {
+            120
+        } else {
+            45
+        }
+    }
+}
 
 struct Bridge {
     session_id: String,
     token: String,
     addr: SocketAddr,
-    member: bool,
+    profile: McpToolProfile,
 }
 
 struct QuestionReceipt {
@@ -69,12 +181,12 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let member = std::env::var(SESSION_MEMBER_ENV).is_ok_and(|value| value.trim() == "1");
+    let profile = McpToolProfile::from_env();
     let bridge = Bridge {
         session_id,
         token,
         addr: SocketAddr::from(([127, 0, 0, 1], port)),
-        member,
+        profile,
     };
     let stdin = io::stdin();
     let mut stdout = io::stdout().lock();
@@ -155,7 +267,7 @@ impl Bridge {
                 "serverInfo": {"name": "agenta", "version": env!("CARGO_PKG_VERSION")},
             }),
             "ping" => json!({}),
-            "tools/list" => json!({"tools": scoped_tools(self.member)}),
+            "tools/list" => json!({"tools": scoped_tools(&self.profile)}),
             "tools/call" => return self.call_tool(params),
             other => {
                 return Err(RpcFailure::Protocol(
@@ -172,8 +284,13 @@ impl Bridge {
             .get("name")
             .and_then(Value::as_str)
             .ok_or_else(|| RpcFailure::Protocol(-32602, "missing tool name".into()))?;
-        if is_leader_tool(name) && self.member {
-            return Err(RpcFailure::Daemon("仅组长会话可使用分工管理工具。".into()));
+        if !self.profile.shows_tool(name) {
+            let message = if is_leader_tool(name) && self.profile.member {
+                "仅组长会话可使用分工管理工具。"
+            } else {
+                "独立会话不可使用 Todo 专属工具。"
+            };
+            return Err(RpcFailure::Daemon(message.into()));
         }
         let args = params
             .get("arguments")
@@ -630,8 +747,13 @@ impl Bridge {
         }
         let todo = self.rpc("todo.createFromSession", params)?;
         let id = todo.get("id").and_then(Value::as_str).unwrap_or("");
+        let relation = if self.profile.has_todo {
+            "，和当前 Todo 同一个组。"
+        } else {
+            "。"
+        };
         Ok(format!(
-            "已创建 Todo「{title}」（{id}），和当前 Todo 同一个组。它不会自动开始，等用户安排。"
+            "已创建 Todo「{title}」（{id}）{relation}它不会自动开始，等用户安排。"
         ))
     }
 
@@ -1069,7 +1191,37 @@ fn is_leader_tool(name: &str) -> bool {
     LEADER_TOOLS.contains(&name)
 }
 
-fn tools() -> Value {
+fn ask_user_description(profile: &McpToolProfile) -> String {
+    let timeout = profile.await_timeout_seconds();
+    if profile.native_async_question {
+        format!(
+            "向用户提问并持久保存到「需要我」。仅用于需要持久挂单到 Todo「需要我」队列（跨会话/离线待办）的场景；会话内实时提问请直接使用运行时原生异步提问工具，不要用 ask_user(mode=continue) 替代原生提问。await 在当前工具调用中等待答复（最多 {timeout} 秒）。若返回保存回执，答复会由 Agenta 送回原会话，重启后仍可处理。"
+        )
+    } else if profile.native_blocking_question {
+        format!(
+            "向用户提问并持久保存到「需要我」。边干活边留单用 mode=continue；必须暂停等待答复时优先使用运行时原生提问工具，禁止用普通文本提问替代。await 在当前工具调用中等待答复（最多 {timeout} 秒）。若返回保存回执，答复会由 Agenta 送回原会话，重启后仍可处理。"
+        )
+    } else {
+        format!(
+            "向用户提问并持久保存到「需要我」。continue（默认）立即返回，适合后台或可继续做其他工作的提问；可并行 mode=continue，否则 mode=await。await 在当前工具调用中等待答复（最多 {timeout} 秒）。若返回保存回执，答复会由 Agenta 送回原会话，重启后仍可处理。禁止用普通文本提问替代。"
+        )
+    }
+}
+
+fn schedule_followup_description(profile: &McpToolProfile) -> String {
+    let mut description = String::from(
+        "为当前 Todo 安排一次跨回合/跨重启的自动跟进。适合较长时间等待（如 30 分钟以上、跨天或等外部回复）。",
+    );
+    if profile.native_schedule {
+        description.push_str("短时等待优先用原生 schedule 保持运行态；");
+    }
+    description.push_str(
+        "调用 schedule_followup 后会先结束当前回合，到点入队，原会话空闲且没有阻塞时派发。再次调用只替换同一会话未到期的跟进。",
+    );
+    description
+}
+
+fn tools(profile: &McpToolProfile) -> Value {
     let assignment_id = json!({
         "type": "string", "minLength": 1,
         "description": "分工 ID，即 delegate 或 check_delegations 返回的成员会话 ID。不要传共享 Todo ID。"
@@ -1078,6 +1230,8 @@ fn tools() -> Value {
         "type": "string", "minLength": 1,
         "description": "兼容旧版委派，填写旧子 Todo ID。与 assignment_id 二选一。"
     });
+    let ask_user_description = ask_user_description(profile);
+    let schedule_followup_description = schedule_followup_description(profile);
     json!([
         {
             "name": "get_todo_context",
@@ -1086,7 +1240,7 @@ fn tools() -> Value {
         },
         {
             "name": "ask_user",
-            "description": "向用户提问并持久保存到「需要我」。continue（默认）立即返回，适合后台或可继续做其他工作的提问。await 在当前工具调用中等待答复（Codex 最多 120 秒，ACP 最多 45 秒）。若返回保存回执，答复会由 Agenta 送回原会话，重启后仍可处理。前台在线交互优先使用运行时提供的原生提问工具。",
+            "description": ask_user_description,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1098,7 +1252,7 @@ fn tools() -> Value {
         },
         {
             "name": "schedule_followup",
-            "description": "为当前 Todo 安排一次跨回合/跨重启的自动跟进。适合较长时间等待（如 30 分钟以上、跨天或等外部回复）；若运行时具备原生会中 schedule 工具且仅需几分钟短时等待，优先用原生 schedule 保持运行态。调用 schedule_followup 后会先结束当前回合，到点入队，原会话空闲且没有阻塞时派发。再次调用只替换同一会话未到期的跟进。",
+            "description": schedule_followup_description,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1283,12 +1437,10 @@ fn tools() -> Value {
     ])
 }
 
-fn scoped_tools(member: bool) -> Value {
-    let mut tools = tools();
-    if member {
-        if let Some(items) = tools.as_array_mut() {
-            items.retain(|tool| !is_leader_tool(tool["name"].as_str().unwrap_or_default()));
-        }
+fn scoped_tools(profile: &McpToolProfile) -> Value {
+    let mut tools = tools(profile);
+    if let Some(items) = tools.as_array_mut() {
+        items.retain(|tool| profile.shows_tool(tool["name"].as_str().unwrap_or_default()));
     }
     tools
 }
@@ -1349,9 +1501,9 @@ mod tests {
             session_id: "leader".into(),
             token: "test".into(),
             addr: "127.0.0.1:0".parse().unwrap(),
-            member: false,
+            profile: McpToolProfile::todo(false),
         };
-        let schemas = tools();
+        let schemas = tools(&McpToolProfile::todo(false));
         for name in [
             "check_delegations",
             "steer_delegation",
@@ -1580,7 +1732,7 @@ mod tests {
 
     #[test]
     fn tools_are_well_formed() {
-        let tools = tools();
+        let tools = tools(&McpToolProfile::todo(false));
         let tools = tools.as_array().unwrap();
         assert_eq!(tools.len(), 15);
         assert!(!tools
@@ -1626,7 +1778,7 @@ mod tests {
 
     #[test]
     fn member_tool_list_hides_only_leader_tools() {
-        let member: std::collections::BTreeSet<_> = scoped_tools(true)
+        let member: std::collections::BTreeSet<_> = scoped_tools(&McpToolProfile::todo(true))
             .as_array()
             .unwrap()
             .iter()
@@ -1650,7 +1802,231 @@ mod tests {
         ] {
             assert!(member.contains(name), "member lost shared tool {name}");
         }
-        assert_eq!(scoped_tools(false).as_array().unwrap().len(), 15);
+        assert_eq!(
+            scoped_tools(&McpToolProfile::todo(false))
+                .as_array()
+                .unwrap()
+                .len(),
+            15
+        );
+    }
+
+    fn tool_by_name<'a>(tools: &'a Value, name: &str) -> &'a Value {
+        tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
+            .unwrap_or_else(|| panic!("missing tool {name}"))
+    }
+
+    fn tool_names(tools: &Value) -> Vec<String> {
+        tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn codex_profile() -> McpToolProfile {
+        McpToolProfile {
+            native_async_question: true,
+            native_blocking_question: true,
+            supports_long_mcp_tool_timeout: true,
+            ..McpToolProfile::todo(false)
+        }
+    }
+
+    fn blocking_profile(native_schedule: bool) -> McpToolProfile {
+        McpToolProfile {
+            native_blocking_question: true,
+            native_schedule,
+            ..McpToolProfile::todo(false)
+        }
+    }
+
+    #[test]
+    fn todo_tool_descriptions_follow_runtime_capabilities_without_crosstalk() {
+        let codex = scoped_tools(&codex_profile());
+        assert_eq!(codex.as_array().unwrap().len(), 15);
+        let ask = tool_by_name(&codex, "ask_user")["description"]
+            .as_str()
+            .unwrap();
+        assert!(ask.contains("仅用于需要持久挂单到 Todo「需要我」队列（跨会话/离线待办）的场景"));
+        assert!(ask.contains("会话内实时提问请直接使用运行时原生异步提问工具"));
+        assert!(ask.contains("不要用 ask_user(mode=continue) 替代原生提问"));
+        assert!(ask.contains("最多 120 秒"));
+        assert!(!ask.contains("45 秒") && !ask.contains("ACP") && !ask.contains("Codex"));
+        let schedule = tool_by_name(&codex, "schedule_followup")["description"]
+            .as_str()
+            .unwrap();
+        assert!(schedule.contains("跨回合/跨重启"));
+        assert!(
+            !schedule.contains("原生")
+                && !schedule.contains("`schedule`")
+                && !schedule.contains("会中")
+        );
+
+        let antigravity = scoped_tools(&blocking_profile(true));
+        assert_eq!(antigravity.as_array().unwrap().len(), 15);
+        let ask = tool_by_name(&antigravity, "ask_user")["description"]
+            .as_str()
+            .unwrap();
+        assert!(ask.contains("边干活边留单用 mode=continue"));
+        assert!(ask.contains("必须暂停等待答复时优先使用运行时原生提问工具"));
+        assert!(ask.contains("最多 45 秒"));
+        assert!(!ask.contains("120 秒") && !ask.contains("ACP") && !ask.contains("Codex"));
+        let schedule = tool_by_name(&antigravity, "schedule_followup")["description"]
+            .as_str()
+            .unwrap();
+        assert!(schedule.contains("短时等待优先用原生 schedule"));
+
+        let claude = scoped_tools(&blocking_profile(false));
+        assert_eq!(claude.as_array().unwrap().len(), 15);
+        assert!(tool_by_name(&claude, "ask_user")["description"]
+            .as_str()
+            .unwrap()
+            .contains("边干活边留单用 mode=continue"));
+        let schedule = tool_by_name(&claude, "schedule_followup")["description"]
+            .as_str()
+            .unwrap();
+        assert!(!schedule.contains("原生") && !schedule.contains("`schedule`"));
+
+        let dsh = scoped_tools(&McpToolProfile::todo(false));
+        assert_eq!(dsh.as_array().unwrap().len(), 15);
+        let ask = tool_by_name(&dsh, "ask_user")["description"]
+            .as_str()
+            .unwrap();
+        assert!(ask.contains("continue（默认）立即返回"));
+        assert!(ask.contains("可并行 mode=continue，否则 mode=await"));
+        assert!(ask.contains("最多 45 秒"));
+        assert!(!ask.contains("120 秒") && !ask.contains("ACP") && !ask.contains("Codex"));
+        assert!(!ask.contains("原生提问"));
+        let schedule = tool_by_name(&dsh, "schedule_followup")["description"]
+            .as_str()
+            .unwrap();
+        assert!(!schedule.contains("原生") && !schedule.contains("`schedule`"));
+    }
+
+    #[test]
+    fn standalone_sessions_expose_only_todo_independent_tools() {
+        for member in [false, true] {
+            let profile = McpToolProfile::standalone(member);
+            let tools = scoped_tools(&profile);
+            assert_eq!(
+                tool_names(&tools),
+                vec![
+                    "recall".to_string(),
+                    "read_memory".to_string(),
+                    "register_artifact".to_string(),
+                    "create_todo".to_string(),
+                ]
+            );
+            let bridge = Bridge {
+                session_id: "solo".into(),
+                token: "test".into(),
+                addr: "127.0.0.1:0".parse().unwrap(),
+                profile,
+            };
+            for name in TODO_TOOLS {
+                let error = match bridge.call_tool(json!({"name": name, "arguments": {}})) {
+                    Err(error) => error,
+                    Ok(_) => panic!("{name} was not intercepted"),
+                };
+                let expected = if member && is_leader_tool(name) {
+                    "仅组长会话"
+                } else {
+                    "独立会话不可使用"
+                };
+                assert!(
+                    matches!(&error, RpcFailure::Daemon(message) if message.contains(expected)),
+                    "{name} was not intercepted as {expected}: {error:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn standalone_session_can_call_generic_tools() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bridge = Bridge {
+            session_id: "solo".into(),
+            token: "test".into(),
+            addr: listener.local_addr().unwrap(),
+            profile: McpToolProfile::standalone(false),
+        };
+        let server = std::thread::spawn(move || {
+            let request = reply_once(&listener, json!([]));
+            assert_eq!(request["method"], "memory.recall");
+            assert_eq!(request["params"]["sessionId"], "solo");
+            let request = reply_once(&listener, json!({"id": "todo-new", "title": "记一下"}));
+            assert_eq!(request["method"], "todo.createFromSession");
+            assert_eq!(
+                request["params"],
+                json!({"sessionId": "solo", "title": "记一下"})
+            );
+        });
+        let (recalled, _) = bridge
+            .call_tool(json!({"name": "recall", "arguments": {}}))
+            .ok()
+            .unwrap();
+        assert_eq!(recalled["isError"], json!(false));
+        let (created, _) = bridge
+            .call_tool(json!({"name": "create_todo", "arguments": {"title": "记一下"}}))
+            .ok()
+            .unwrap();
+        assert_eq!(created["isError"], json!(false));
+        let text = created["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("todo-new"), "{text}");
+        assert!(!text.contains("当前 Todo"), "{text}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn tools_list_is_byte_stable_for_a_session_profile() {
+        let bridge = Bridge {
+            session_id: "stable".into(),
+            token: "test".into(),
+            addr: "127.0.0.1:0".parse().unwrap(),
+            profile: codex_profile(),
+        };
+        let (first, _) = bridge.handle("tools/list", json!({})).ok().unwrap();
+        let first = serde_json::to_string(&first).unwrap();
+        for _ in 0..5 {
+            let (next, _) = bridge.handle("tools/list", json!({})).ok().unwrap();
+            assert_eq!(first, serde_json::to_string(&next).unwrap());
+        }
+    }
+
+    #[test]
+    fn profile_resolution_matches_runtime_json_and_legacy_member_marker() {
+        let runtime_json = r#"{"member":false,"has_todo":false,"native_async_question":true,"native_blocking_question":true,"native_schedule":false,"supports_long_mcp_tool_timeout":true}"#;
+        let parsed = McpToolProfile::from_json(runtime_json).unwrap();
+        assert!(!parsed.member);
+        assert!(!parsed.has_todo);
+        assert!(parsed.native_async_question);
+        assert!(parsed.native_blocking_question);
+        assert!(!parsed.native_schedule);
+        assert!(parsed.supports_long_mcp_tool_timeout);
+        assert!(!parsed.shows_tool("get_todo_context"));
+        assert!(parsed.shows_tool("recall"));
+
+        let parsed = McpToolProfile::from_json(
+            r#"{"member":false,"has_todo":true,"native_async_question":false,"native_blocking_question":false,"native_schedule":true,"supports_long_mcp_tool_timeout":false}"#,
+        )
+        .unwrap();
+        assert!(!parsed.member && parsed.has_todo && parsed.native_schedule);
+
+        let legacy = McpToolProfile::resolve(None, true);
+        assert!(legacy.member && legacy.has_todo);
+        assert!(!legacy.native_async_question);
+        assert_eq!(legacy.await_timeout_seconds(), 45);
+        let malformed = McpToolProfile::resolve(Some("not-json"), false);
+        assert_eq!(malformed, McpToolProfile::todo(false));
+        let merged = McpToolProfile::resolve(Some(runtime_json), true);
+        assert!(merged.member);
+        assert!(!merged.has_todo);
     }
 
     #[test]
@@ -1659,7 +2035,7 @@ mod tests {
             session_id: "member".into(),
             token: "test".into(),
             addr: "127.0.0.1:0".parse().unwrap(),
-            member: true,
+            profile: McpToolProfile::todo(true),
         };
         let (listed, _) = bridge.handle("tools/list", json!({})).ok().unwrap();
         assert_eq!(listed["tools"].as_array().unwrap().len(), 10);
@@ -1682,7 +2058,7 @@ mod tests {
             session_id: "member".into(),
             token: "test".into(),
             addr: listener.local_addr().unwrap(),
-            member: true,
+            profile: McpToolProfile::todo(true),
         };
         let server = std::thread::spawn(move || {
             let request = reply_once(&listener, json!({"title": "Shared goal"}));
@@ -1773,7 +2149,7 @@ mod tests {
             session_id: "lead".into(),
             token: "test".into(),
             addr: listener.local_addr().unwrap(),
-            member: false,
+            profile: McpToolProfile::todo(false),
         };
         let server = std::thread::spawn(move || {
             let work = json!({
@@ -1852,7 +2228,7 @@ mod tests {
             session_id: "lead".into(),
             token: "test".into(),
             addr: listener.local_addr().unwrap(),
-            member: false,
+            profile: McpToolProfile::todo(false),
         };
         let server = std::thread::spawn(move || {
             let request = reply_once(
@@ -1893,7 +2269,7 @@ mod tests {
             session_id: "lead".into(),
             token: "test".into(),
             addr: listener.local_addr().unwrap(),
-            member: false,
+            profile: McpToolProfile::todo(false),
         };
         let server = std::thread::spawn(move || {
             let request = reply_once(
@@ -1981,7 +2357,7 @@ mod tests {
             session_id: "lead".into(),
             token: "test".into(),
             addr: listener.local_addr().unwrap(),
-            member: false,
+            profile: McpToolProfile::todo(false),
         };
         let server = std::thread::spawn(move || {
             let request = reply_once(
@@ -2061,7 +2437,7 @@ mod tests {
             session_id: "bound-session".into(),
             token: "test".into(),
             addr: listener.local_addr().unwrap(),
-            member: false,
+            profile: McpToolProfile::todo(false),
         };
         for name in ["get_todo_context", "ask_user"] {
             for key in ["todo_id", "todoId", "session_id", "sessionId"] {
@@ -2153,7 +2529,7 @@ mod tests {
             session_id: "leader".into(),
             token: "test".into(),
             addr: "127.0.0.1:0".parse().unwrap(),
-            member: false,
+            profile: McpToolProfile::todo(false),
         };
         for bad in [
             json!({}),
@@ -2200,7 +2576,7 @@ mod tests {
             session_id: "member".into(),
             token: "test".into(),
             addr: listener.local_addr().unwrap(),
-            member: true,
+            profile: McpToolProfile::todo(true),
         };
         let server = std::thread::spawn(move || {
             let request = reply_once(
@@ -2260,7 +2636,7 @@ mod tests {
 
     #[test]
     fn check_delegations_schema_exposes_scope_and_limit() {
-        let tools = tools();
+        let tools = tools(&McpToolProfile::todo(false));
         let tool = tools
             .as_array()
             .unwrap()
@@ -2291,7 +2667,7 @@ mod tests {
             session_id: "lead".into(),
             token: "test".into(),
             addr: listener.local_addr().unwrap(),
-            member: false,
+            profile: McpToolProfile::todo(false),
         };
         for invalid in [
             json!({"scope":"bogus"}),
@@ -2371,7 +2747,7 @@ mod tests {
             session_id: "member".into(),
             token: "test".into(),
             addr: "127.0.0.1:0".parse().unwrap(),
-            member: true,
+            profile: McpToolProfile::todo(true),
         };
         for args in [
             json!({}),
@@ -2392,7 +2768,7 @@ mod tests {
             session_id: "member".into(),
             token: "test".into(),
             addr: listener.local_addr().unwrap(),
-            member: true,
+            profile: McpToolProfile::todo(true),
         };
         let long_body = format!("开头 {}\n结尾标记TAIL", "长".repeat(300));
         let memory = json!({
