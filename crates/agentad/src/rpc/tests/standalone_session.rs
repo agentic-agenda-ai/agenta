@@ -1815,9 +1815,10 @@ async fn promoting_fresh_standalone_session_refreshes_before_first_turn() {
     );
 
     let _todo: Todo = call(&state, "session.promote", json!({"sessionId": session.id})).await;
-    assert!(
-        state.runtime_manager.live_mcp_profile(&session.id).await.is_none(),
-        "promoting must release the stale idle runtime"
+    assert_eq!(
+        state.runtime_manager.live_mcp_profile(&session.id).await,
+        Some(Some(old)),
+        "promotion itself must leave the idle runtime untouched"
     );
 
     dispatch(
@@ -1850,7 +1851,7 @@ async fn promoting_idle_standalone_session_refreshes_mcp_profile_on_next_turn() 
     let mut updates = state.broadcast_tx.subscribe();
     let session = standalone_with_mcp(&state).await;
     wait_for_input(&mut updates, &session.id).await;
-    wait_for_mcp_profile(&state, &session.id, false).await;
+    let old = wait_for_mcp_profile(&state, &session.id, false).await;
 
     dispatch(
         &state,
@@ -1866,9 +1867,10 @@ async fn promoting_idle_standalone_session_refreshes_mcp_profile_on_next_turn() 
     state.store.save_session(&saved).await.unwrap();
 
     let _todo: Todo = call(&state, "session.promote", json!({"sessionId": session.id})).await;
-    assert!(
-        state.runtime_manager.live_mcp_profile(&session.id).await.is_none(),
-        "promoting must release the stale idle runtime"
+    assert_eq!(
+        state.runtime_manager.live_mcp_profile(&session.id).await,
+        Some(Some(old)),
+        "promotion itself must leave the idle runtime untouched"
     );
     let linked = state.store.get_session(&session.id).await.unwrap().unwrap();
     assert_eq!(

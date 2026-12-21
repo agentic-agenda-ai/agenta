@@ -1176,30 +1176,12 @@ async fn dispatch_inner(
             let todo = service::promote_session(&state.store, &params.session_id)
                 .await
                 .map_err(internal)?;
-            let mut session = state
+            let session = state
                 .store
                 .get_session(&params.session_id)
                 .await
                 .map_err(internal)?
                 .ok_or_else(|| not_found("会话不存在"))?;
-            match retire_stale_mcp_runtime(state, &session).await {
-                Ok(McpProfileRefresh::Retired) => {
-                    if !session_has_user_turn(state, &session.id).await?
-                        && session.native_session_id.is_some()
-                    {
-                        session.native_session_id = None;
-                        state.store.save_session(&session).await.map_err(internal)?;
-                    }
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(
-                        error = %error.message,
-                        session_id = session.id,
-                        "could not refresh promoted session runtime"
-                    );
-                }
-            }
             state.broadcast(ServerEvent::TodoUpserted { todo: todo.clone() });
             state.broadcast(ServerEvent::SessionUpserted { session });
             to_value(todo)
@@ -3839,19 +3821,76 @@ pub(crate) async fn retire_stale_mcp_runtime(
         .await)
 }
 
-async fn reusable_runtime(state: &AppState, session: &Session) -> Result<bool, RpcError> {
-    match retire_stale_mcp_runtime(state, session).await? {
-        McpProfileRefresh::Current => {
-            if session.runtime.capabilities().acp_options() {
-                crate::conversation_provider::validate_acp_scope(state, session).await?;
-            }
-            Ok(true)
-        }
-        McpProfileRefresh::NotRunning | McpProfileRefresh::Retired => Ok(false),
-        McpProfileRefresh::Busy => Err(conflict(
-            "会话正在运行，当前回合结束后会使用最新工具配置",
-        )),
+const MCP_PROFILE_KEPT_NOTICE: &str =
+    "当前运行时无法安全重启，已保留现有会话继续；新的工具配置会在会话重新启动后生效。";
+
+enum SendRuntime {
+    Reuse,
+    Start { skip_empty_resume: bool },
+}
+
+async fn notify_mcp_profile_kept(state: &AppState, session: &Session) -> Result<(), RpcError> {
+    let events = state
+        .store
+        .list_events(&session.id, None)
+        .await
+        .map_err(internal)?;
+    if events.iter().any(|event| {
+        event.kind == SessionEventKind::Notice
+            && event.text.as_deref() == Some(MCP_PROFILE_KEPT_NOTICE)
+    }) {
+        return Ok(());
     }
+    let mut notice = SessionEvent::new(&session.id, 0, SessionEventKind::Notice);
+    notice.text = Some(MCP_PROFILE_KEPT_NOTICE.to_string());
+    crate::events::record_locked(state, &mut notice, true)
+        .await
+        .map_err(internal)
+}
+
+async fn prepare_runtime_for_send(
+    state: &AppState,
+    session: &Session,
+) -> Result<SendRuntime, RpcError> {
+    let refresh = retire_stale_mcp_runtime(state, session).await?;
+    let plan = match refresh {
+        McpProfileRefresh::Current => SendRuntime::Reuse,
+        McpProfileRefresh::NotRunning => SendRuntime::Start {
+            skip_empty_resume: false,
+        },
+        McpProfileRefresh::Busy => {
+            return Err(conflict(
+                "会话正在运行，当前回合结束后会使用最新工具配置",
+            ));
+        }
+        McpProfileRefresh::Retired => SendRuntime::Start {
+            skip_empty_resume: !session_has_user_turn(state, &session.id).await?,
+        },
+        McpProfileRefresh::IdleUnhibernated => {
+            if session_has_user_turn(state, &session.id).await? {
+                notify_mcp_profile_kept(state, session).await?;
+                SendRuntime::Reuse
+            } else if state.runtime_manager.retire_idle_runtime(&session.id).await {
+                SendRuntime::Start {
+                    skip_empty_resume: true,
+                }
+            } else {
+                notify_mcp_profile_kept(state, session).await?;
+                SendRuntime::Reuse
+            }
+        }
+    };
+    if matches!(plan, SendRuntime::Reuse) && session.runtime.capabilities().acp_options() {
+        crate::conversation_provider::validate_acp_scope(state, session).await?;
+    }
+    Ok(plan)
+}
+
+async fn reusable_runtime(state: &AppState, session: &Session) -> Result<bool, RpcError> {
+    Ok(matches!(
+        prepare_runtime_for_send(state, session).await?,
+        SendRuntime::Reuse
+    ))
 }
 
 pub(crate) async fn ensure_runtime_started_with_resume(
@@ -3859,28 +3898,16 @@ pub(crate) async fn ensure_runtime_started_with_resume(
     session: &Session,
     require_original: bool,
 ) -> Result<(), RpcError> {
-    let refresh = retire_stale_mcp_runtime(state, session).await?;
-    match refresh {
-        McpProfileRefresh::Current => {
-            if session.runtime.capabilities().acp_options() {
-                crate::conversation_provider::validate_acp_scope(state, session).await?;
-            }
-            return Ok(());
-        }
-        McpProfileRefresh::Busy => {
-            return Err(conflict(
-                "会话正在运行，当前回合结束后会使用最新工具配置",
-            ));
-        }
-        McpProfileRefresh::NotRunning | McpProfileRefresh::Retired => {}
-    }
+    let skip_empty_resume = match prepare_runtime_for_send(state, session).await? {
+        SendRuntime::Reuse => return Ok(()),
+        SendRuntime::Start { skip_empty_resume } => skip_empty_resume,
+    };
     let require_original =
         require_original && session.runtime.capabilities().requires_native_session_id;
     let mut ctx = Box::pin(runtime_recovery_context(state, session)).await?;
-    if refresh == McpProfileRefresh::Retired
-        && !session_has_user_turn(state, &session.id).await?
-    {
-        // A brand-new runtime may not have a resumable native thread yet.
+    if skip_empty_resume {
+        // A brand-new runtime may not have a resumable native thread yet;
+        // keep the stored id untouched and start this fresh process cleanly.
         ctx.resume_session_id = None;
     }
     let has_native_session = ctx

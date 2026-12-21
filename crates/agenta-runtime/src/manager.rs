@@ -172,8 +172,10 @@ pub enum McpProfileRefresh {
     NotRunning,
     /// The live runtime already serves the current session profile.
     Current,
-    /// A stale idle runtime was released so the caller can resume natively.
+    /// A stale idle runtime was hibernated so the caller can resume natively.
     Retired,
+    /// The stale runtime is idle but refused to hibernate; keep it intact.
+    IdleUnhibernated,
     /// The stale runtime still has an active turn or pending interaction.
     Busy,
 }
@@ -1328,9 +1330,9 @@ impl RuntimeManager {
             .and_then(|h| h.events.quiet_turn())
     }
 
-    /// Release a runtime whose static MCP profile no longer matches the session.
-    /// Running turns and pending interactions are never interrupted; callers
-    /// retry at the next safe turn boundary.
+    /// Check a live runtime's static MCP profile without interrupting it.
+    /// Idle stale runtimes are hibernated first; if the provider cannot
+    /// hibernate they stay untouched for the caller to preserve or replace.
     pub async fn refresh_mcp_profile(
         &self,
         session_id: &str,
@@ -1352,47 +1354,46 @@ impl RuntimeManager {
                 return McpProfileRefresh::Busy;
             }
         }
-        let (reply, ack) = oneshot::channel();
-        let mut sessions = self.sessions.write().await;
-        let tx = {
-            let Some(handle) = sessions.get(session_id) else {
-                return McpProfileRefresh::NotRunning;
-            };
-            if handle.events.retired() || handle.join.is_finished() || handle.tx.is_closed() {
-                return McpProfileRefresh::NotRunning;
-            }
-            if handle.mcp_profile == expected {
-                return McpProfileRefresh::Current;
-            }
-            if !handle.events.idle() {
-                return McpProfileRefresh::Busy;
-            }
-            handle.tx.clone()
-        };
-        let sent = tx
-            .try_send(RuntimeCommand::Hibernate { native_id, reply })
-            .is_ok();
-        if sent && matches!(tokio::time::timeout(Duration::from_millis(100), ack).await, Ok(Ok(()))) {
-            if let Some(retired) = sessions.remove(session_id) {
-                let _ = retired.join.await;
-            }
+        if self.hibernate_if_idle(session_id, native_id).await {
             return McpProfileRefresh::Retired;
         }
-        if !sessions
-            .get(session_id)
-            .is_some_and(|handle| handle.events.idle())
-        {
-            return McpProfileRefresh::Busy;
+        let sessions = self.sessions.read().await;
+        let Some(handle) = sessions.get(session_id) else {
+            return McpProfileRefresh::NotRunning;
+        };
+        if handle.events.retired() || handle.join.is_finished() || handle.tx.is_closed() {
+            return McpProfileRefresh::NotRunning;
         }
-        if let Some(retired) = sessions.remove(session_id) {
-            // An empty Codex thread cannot hibernate yet; it is idle, so retire
-            // it without publishing a terminal status and let the caller start
-            // a fresh context at the same turn boundary.
-            retired.events.retire();
-            retired.join.abort();
-            let _ = retired.join.await;
+        if handle.mcp_profile == expected {
+            return McpProfileRefresh::Current;
         }
-        McpProfileRefresh::Retired
+        if handle.events.idle() {
+            McpProfileRefresh::IdleUnhibernated
+        } else {
+            McpProfileRefresh::Busy
+        }
+    }
+
+    /// Gracefully stop an idle runtime when the caller can replace it without
+    /// native recovery (for example a brand-new session with no user turn).
+    /// The stored native id stays untouched everywhere else.
+    pub async fn retire_idle_runtime(&self, session_id: &str) -> bool {
+        let mut sessions = self.sessions.write().await;
+        let Some(handle) = sessions.get(session_id) else {
+            return false;
+        };
+        if !handle.events.idle() {
+            return false;
+        }
+        let tx = handle.tx.clone();
+        let events = handle.events.clone();
+        events.retire();
+        let _ = tx.send(RuntimeCommand::Stop).await;
+        let Some(retired) = sessions.remove(session_id) else {
+            return false;
+        };
+        let _ = retired.join.await;
+        true
     }
 
     pub async fn hibernate_if_idle(&self, session_id: &str, native_id: Option<String>) -> bool {
@@ -3382,6 +3383,48 @@ done
         );
         manager.stop_all().await;
         let _ = std::fs::remove_file(&log);
+    }
+
+    #[tokio::test]
+    async fn mcp_profile_refresh_preserves_an_idle_runtime_that_cannot_hibernate() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let manager = RuntimeManager::new(tx, std::env::temp_dir())
+            .with_acp_launch(delayed_turn_launch("0.05"));
+        let id = "mcp-profile-unhibernated";
+        let mut ctx = acp_context(id, Some("first"));
+        ctx.mcp = Some(McpBridge {
+            member: false,
+            has_todo: false,
+            command: PathBuf::from("/tmp/agenta-mcp"),
+            port: 4719,
+        });
+        let old_profile = ctx.mcp.as_ref().unwrap().profile(&ctx);
+        manager.start(ctx).await.unwrap();
+        drain_until_waiting_input(&mut rx).await;
+
+        let new_profile =
+            McpToolProfile::for_session(false, true, RuntimeKind::Dsh.capabilities());
+        assert_eq!(
+            manager
+                .refresh_mcp_profile(id, Some(new_profile), Some("native-1".into()))
+                .await,
+            McpProfileRefresh::IdleUnhibernated
+        );
+        assert_eq!(
+            manager.live_mcp_profile(id).await,
+            Some(Some(old_profile))
+        );
+        assert!(manager.is_running(id).await);
+        assert!(manager.retire_idle_runtime(id).await);
+        assert_eq!(manager.live_mcp_profile(id).await, None);
+        assert!(!manager.is_running(id).await);
+        while let Ok(delivery) = rx.try_recv() {
+            assert_ne!(
+                delivery.event.status.as_deref(),
+                Some("interrupted"),
+                "graceful empty-session replacement must not emit interruption"
+            );
+        }
     }
 
     #[tokio::test]

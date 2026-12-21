@@ -145,32 +145,6 @@ pub(crate) async fn apply_delivery(
         // A waiting_input event is durable now. Mark it applied before the
         // queue checks whether the old process can be safely retired.
         delivery.applied();
-        if let Some((session, current_turn)) = projection.as_ref() {
-            let at_turn_boundary = *current_turn
-                && delivery.event.kind == SessionEventKind::Status
-                && delivery.event.status.as_deref() == Some("waiting_input");
-            if at_turn_boundary {
-                match crate::rpc::session_has_user_turn(state, &session.id).await {
-                    Ok(true) => {
-                        if let Err(error) =
-                            crate::rpc::retire_stale_mcp_runtime(state, session).await
-                        {
-                            tracing::warn!(
-                                error = %error.message,
-                                session_id = session.id,
-                                "could not refresh MCP profile at turn boundary"
-                            );
-                        }
-                    }
-                    Ok(false) => {}
-                    Err(error) => tracing::warn!(
-                        error = %error.message,
-                        session_id = session.id,
-                        "could not inspect session turns for MCP profile refresh"
-                    ),
-                }
-            }
-        }
         advance_queue(state, &delivery.event, projection).await;
     }
     Ok(())
