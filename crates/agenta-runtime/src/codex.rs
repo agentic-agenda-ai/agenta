@@ -3904,7 +3904,7 @@ mod composer_tests {
                 .split(", ")
                 .map(|entry| entry.strip_suffix(" = {}").unwrap())
                 .collect();
-            assert_eq!(registered.len(), if member { 9 } else { 14 });
+            assert_eq!(registered.len(), if member { 10 } else { 15 });
             for tool in [
                 "delegate",
                 "check_delegations",

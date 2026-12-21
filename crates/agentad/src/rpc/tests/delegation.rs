@@ -2094,10 +2094,9 @@ async fn attaching_group_to_todo_syncs_open_lead_session_and_enables_delegation(
     .await
     .unwrap();
     wait_for_input(&mut updates, &leader.id).await;
-    assert!(crate::rpc::pending_context_notes(&state, &updated)
-        .await
-        .unwrap()
-        .is_none());
+    let refresh = crate::rpc::pending_context_notes(&state, &updated)
+        .await.unwrap().unwrap();
+    assert!(refresh.is_empty() && refresh.receipt.is_none());
 
     let assigned = assign(&state, &updated, &worker.id, "Check details").await;
     assert_eq!(assigned["todo"]["id"], todo.id);

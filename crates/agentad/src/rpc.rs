@@ -2395,19 +2395,12 @@ async fn admit_send_locked(
     let staged = attachments::stage(&state.home, &session.id, uploads)
         .await
         .map_err(internal)?;
-    let context_notes = match Box::pin(pending_context_notes(state, &session)).await {
-        Ok(notes) => notes,
-        Err(error) => {
-            attachments::remove_turn(&staged).await;
-            return Err(error);
-        }
-    };
     Box::pin(admit_turn_locked(
         state,
         session,
         TurnInput::Message {
             text: params.text,
-            context_notes,
+            context_notes: None,
             event_data,
         },
         staged,
@@ -2418,7 +2411,7 @@ async fn admit_send_locked(
 async fn admit_turn_locked(
     state: &AppState,
     session: Session,
-    input: TurnInput,
+    mut input: TurnInput,
     staged: Vec<agenta_runtime::manager::RuntimeAttachment>,
 ) -> Result<AdmittedSend, RpcError> {
     let resuming = matches!(input, TurnInput::Resume { .. });
@@ -2470,6 +2463,9 @@ async fn admit_turn_locked(
         return Err(error);
     }
     let setup = async {
+        if let TurnInput::Message { context_notes, .. } = &mut input {
+            *context_notes = Box::pin(pending_context_notes(state, &session)).await?;
+        }
         if resuming {
             if !reusable_runtime(state, &session).await? {
                 // Use the strict attach path. Its idle setup status must not

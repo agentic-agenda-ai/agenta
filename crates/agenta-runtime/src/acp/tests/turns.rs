@@ -43,7 +43,7 @@ for line in sys.stdin:
             assert len(params["prompt"]) == 2
             root = ET.fromstring(text)
             assert [(e.tag, e.get("kind"), e.text.strip()) for e in root] == [
-                ("agenta_group", "background", "Group rules"),
+                ("agenta_group", "group", "Group rules"),
                 ("agenta_history", "background", "Saved history")]
             assert params["prompt"][1] == {"type": "text", "text": "<user_message>\nretry\n</user_message>"}
             expected_retry = params
@@ -187,6 +187,8 @@ async fn retry_keeps_enriched_payload_and_turn_id_until_native_reattach() -> Res
         );
 
         ctx.resume_session_id = Some("native".into());
+        // Daemon found matching receipts, so attach without a fresh delta.
+        ctx.context_notes = None;
         let loaded = exercise(ctx, &["partial"]).await?;
         assert_ne!(
             id,
