@@ -3379,7 +3379,7 @@ pub(crate) async fn create_scoped_session_locked(
         }
     }
     let uploads =
-        attachments::decode(params.attachments.unwrap_or_default()).map_err(invalid_params)?;
+        attachments::decode(params.attachments.take().unwrap_or_default()).map_err(invalid_params)?;
     let runtime_changed = params
         .runtime_override
         .is_some_and(|runtime| runtime != agent.runtime);
