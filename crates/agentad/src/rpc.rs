@@ -2419,15 +2419,7 @@ async fn admit_send_locked(
     conversation_queue::ensure_no_delivery(state, &session.id).await?;
     attach_failed_answers(state, &session, &mut params, &mut event_data).await?;
     let uploads = message_uploads(&params.text, params.attachments)?;
-    if !uploads.is_empty() && questions::pending(&state.store, &session.id)
-        .await.map_err(internal)?.iter().any(|q| q.text_only())
-    {
-        return Err(RpcError {
-            code: -32009,
-            message: "当前 Agent 正在等待你回答提问，不支持附带图片或文件；请先用纯文字回复（或点击上方选项提交），再发送图片。".to_owned(),
-            data: None,
-        });
-    }
+    questions::validate_media(state, &session.id, !uploads.is_empty()).await?;
     let staged = attachments::stage(&state.home, &session.id, uploads)
         .await
         .map_err(internal)?;

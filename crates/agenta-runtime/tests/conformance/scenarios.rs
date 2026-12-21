@@ -942,7 +942,7 @@ async fn scenario_04_interaction_lifecycle() {
     // question channel and must not leave interactions open.
     for kind in std::iter::once(RuntimeKind::Fake).chain(
         acp_runtimes()
-            .filter(|kind| kind.capabilities().question_protocol == QuestionProtocol::None),
+            .filter(|kind| !kind.capabilities().native_blocking_question),
     ) {
         let harness = Harness::new(kind, "normal");
         let id = format!("s4-{}-no-question", kind.as_str());
@@ -1814,4 +1814,20 @@ async fn scenario_10_claude_launch_contract() {
         .iter()
         .any(|block| block.contains("launch contract")));
     manager.stop(id).await.unwrap();
+}
+
+#[test]
+fn interaction_capabilities_are_independent() {
+    use RuntimeKind::*;
+    for (runtime, expected) in [
+        (Codex, [true, true, false, true, true]),
+        (Antigravity, [true, false, true, true, false]),
+        (Claude, [true, false, false, true, false]),
+        (Dsh, [false, false, false, true, false]),
+        (Fake, [false; 5]),
+    ] {
+        let c = runtime.capabilities();
+        assert_eq!([c.native_blocking_question, c.native_async_question, c.native_schedule,
+            c.supports_elicitation, c.supports_long_mcp_tool_timeout], expected, "{runtime:?}");
+    }
 }

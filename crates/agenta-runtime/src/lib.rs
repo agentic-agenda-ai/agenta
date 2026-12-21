@@ -23,3 +23,32 @@ pub use manager::{
 };
 
 pub mod skill_catalog;
+
+/// Include the prompt so delayed answers remain unambiguous across turns.
+pub fn format_question_answers(
+    prompts: &[(String, String)],
+    answers: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Option<String> {
+    if prompts.is_empty() || prompts.len() != answers.len() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for (i, (id, prompt)) in prompts.iter().enumerate() {
+        let values = answers.get(id)?;
+        if values.is_empty() || values.iter().any(|s| s.trim().is_empty()) {
+            return None;
+        }
+        let answer = values
+            .iter()
+            .map(|s| s.trim())
+            .collect::<Vec<_>>()
+            .join("、");
+        if prompts.len() == 1 {
+            let title: String = prompt.chars().take(120).collect();
+            parts.push(format!("关于「{title}」：{answer}"));
+        } else {
+            parts.push(format!("{}. {prompt}\n答：{answer}", i + 1));
+        }
+    }
+    Some(parts.join("\n\n"))
+}

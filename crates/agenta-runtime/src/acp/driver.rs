@@ -3034,41 +3034,6 @@ fn emit_approval_request(tx: &RuntimeEvents, session_id: &str, request: Approval
     emit(tx, status_event(session_id, SessionStatus::WaitingApproval));
 }
 
-pub fn format_acp_question_answers(
-    questions: &[(String, String)],
-    answers: &BTreeMap<String, Vec<String>>,
-) -> String {
-    let mut parts = Vec::new();
-    let multi = questions.len() > 1;
-    for (index, (id, prompt)) in questions.iter().enumerate() {
-        let Some(values) = answers.get(id) else {
-            continue;
-        };
-        let joined = values
-            .iter()
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty())
-            .collect::<Vec<_>>()
-            .join("、");
-        if joined.is_empty() {
-            continue;
-        }
-        if multi {
-            parts.push(format!("{}. {}\n答复：{}", index + 1, prompt, joined));
-        } else {
-            parts.push(joined);
-        }
-    }
-    if parts.is_empty() {
-        return answers
-            .values()
-            .flat_map(|values| values.iter().map(|v| v.trim()).filter(|v| !v.is_empty()))
-            .collect::<Vec<_>>()
-            .join("、");
-    }
-    parts.join("\n\n")
-}
-
 fn is_pending_question_media_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     lower.contains("media attachments can't answer") && lower.contains("pending question")
@@ -4069,7 +4034,7 @@ pub(super) async fn run_inner(
                             let _ = reply.send(Err(anyhow!("当前 ACP 回合仍在运行或等待审批")));
                             continue;
                         }
-                        let answer_text = format_acp_question_answers(&pending.questions, &answers);
+                        let answer_text = crate::format_question_answers(&pending.questions, &answers).unwrap_or_default();
                         if answer_text.trim().is_empty() {
                             let _ = reply.send(Err(anyhow!("请为每个问题提供有效答案")));
                             continue;

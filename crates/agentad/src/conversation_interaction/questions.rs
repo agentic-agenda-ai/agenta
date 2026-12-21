@@ -139,33 +139,6 @@ async fn lookup(state: &AppState, session_id: &str, id: &str) -> Result<Question
         .ok_or_else(|| rpc_error(-32009, "问题已结束或不存在"))
 }
 
-fn format_answers(
-    prompts: &[(String, String)],
-    answers: &BTreeMap<String, Vec<String>>,
-) -> Result<String, RpcError> {
-    if prompts.is_empty() || prompts.len() != answers.len() {
-        return Err(rpc_error(-32602, "请为每个问题提供有效答案"));
-    }
-    let mut parts = Vec::new();
-    for (i, (id, prompt)) in prompts.iter().enumerate() {
-        let values = answers
-            .get(id)
-            .ok_or_else(|| rpc_error(-32602, "缺少问题的答案"))?;
-        let answer = values
-            .iter()
-            .map(|s| s.trim())
-            .collect::<Vec<_>>()
-            .join("、");
-        if prompts.len() == 1 {
-            let title: String = prompt.chars().take(120).collect();
-            parts.push(format!("关于「{title}」：{answer}"));
-        } else {
-            parts.push(format!("{}. {prompt}\n答：{answer}", i + 1));
-        }
-    }
-    Ok(parts.join("\n\n"))
-}
-
 async fn resolve_locked(
     state: &AppState,
     q: &Question,
@@ -251,7 +224,8 @@ pub(crate) async fn answer_question(
             .map_err(|error| rpc_error(-32009, error));
     }
     let prompts = q.prompts();
-    let text = format_answers(&prompts, &answers)?;
+    let text = agenta_runtime::format_question_answers(&prompts, &answers)
+        .ok_or_else(|| rpc_error(-32602, "请为每个问题提供有效答案"))?;
     let answer = if prompts.len() == 1 {
         answers[&prompts[0].0].join("、")
     } else {
@@ -344,4 +318,25 @@ async fn deliver(
     )
     .await?;
     Ok("message")
+}
+
+pub(crate) async fn validate_media(
+    state: &AppState,
+    id: &str,
+    has_media: bool,
+) -> Result<(), RpcError> {
+    if has_media
+        && pending(&state.store, id)
+            .await
+            .map_err(crate::rpc::internal)?
+            .iter()
+            .any(|q| q.text_only())
+    {
+        return Err(RpcError {
+            code: -32009,
+            message: "当前 Agent 正在等待你回答提问，不支持附带图片或文件；请先用纯文字回复（或点击上方选项提交），再发送图片。".to_owned(),
+            data: None,
+        });
+    }
+    Ok(())
 }

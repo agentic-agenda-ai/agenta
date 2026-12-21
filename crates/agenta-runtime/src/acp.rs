@@ -28,7 +28,7 @@ pub(crate) use dialects::dsh::selector as dsh_permission_option;
 pub use dialects::dsh::{dsh_binary, dsh_descriptor, prepare_dsh_home, DSH_LAUNCH_PERMISSION};
 pub(crate) use driver::runtime_mode_option_from_json;
 pub use driver::{
-    conversation_catalog, format_acp_question_answers, probe, run, AcpLaunch,
+    conversation_catalog, probe, run, AcpLaunch,
     AcpOptionConfirmation, AcpProbe,
 };
 pub use permissions::is_unrestricted_mode;
@@ -2268,6 +2268,7 @@ done
                     && event.text.as_deref() == Some("Idle steered prompt")
                 {
                     steered_user = Some(event);
+                    continue;
                 }
                 if event.kind == SessionEventKind::Status
                     && event.status.as_deref() == Some("waiting_input")

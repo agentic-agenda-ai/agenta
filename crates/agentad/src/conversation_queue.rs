@@ -221,6 +221,7 @@ pub(crate) async fn enqueue_member(
         return Err(conflict("消息队列已满"));
     }
     let uploads = message_uploads(&params.text, params.attachments)?;
+    crate::conversation_interaction::questions::validate_media(state, &session.id, !uploads.is_empty()).await?;
     let staged = attachments::stage(&state.home, &session.id, uploads)
         .await
         .map_err(internal)?;
@@ -675,6 +676,11 @@ async fn begin_delivery(
 async fn deliver_prompt(state: &AppState, session: &Session, queue: &mut Queue, index: usize) -> Result<(), RpcError> {
     if let Some(reason) = crate::rpc::session_dependency_block(state, session).await? {
         return pause_with_error(state, &session.id, queue, reason).await;
+    }
+    if let Err(error) = crate::conversation_interaction::questions::validate_media(
+        state, &session.id, !queue.entries[index].attachments.is_empty(),
+    ).await {
+        return pause_with_error(state, &session.id, queue, error.message).await;
     }
     let context_notes = match Box::pin(crate::rpc::pending_context_notes(state, session)).await {
         Ok(notes) => notes,

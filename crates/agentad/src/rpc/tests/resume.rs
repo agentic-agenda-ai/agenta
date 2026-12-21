@@ -3,6 +3,7 @@ use std::os::unix::fs::PermissionsExt;
 use tokio::{fs, time::Duration};
 
 mod network;
+mod native_questions;
 
 const CODEX: &str = r#"#!/bin/sh
 fixture_dir=${0%/*}

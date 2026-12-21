@@ -34,6 +34,16 @@ for path in (ROOT / "app/src").rglob("*.ts*"):
     if path.name != "RuntimeIcon.tsx":
         check(path, r'''\bruntime\s*[!=]==\s*["'](?:codex|antigravity|dsh|claude|fake)["']''')
 
+for crate in ("agentad", "agenta-runtime", "agenta-core"):
+    for path in (ROOT / "crates" / crate / "src").rglob("*.rs"):
+        check(path, r"\bquestion_protocol\b|\bQuestionProtocol::", rust=True)
+
+for path in (ROOT / "app/src").rglob("*.ts*"):
+    if "protocol" not in path.parts and path.name not in {"runtimeCapabilities.ts", "runtimeRegistry.ts"}:
+        check(path, r"\bquestionProtocol\b")
+    else:
+        check(path, r"\bquestionProtocol\s*[!=]=")
+
 if violations:
     print("Use capabilities, a runtime adapter, or a session decision:", *violations, sep="\n")
     sys.exit(1)
