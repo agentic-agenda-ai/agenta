@@ -42,6 +42,7 @@ pub async fn detect_runtimes(
 /// Placeholder for a disabled or invalidated runtime during a warm start.
 pub fn pending_runtime(kind: RuntimeKind, enabled: bool) -> RuntimeInfo {
     RuntimeInfo {
+        protocol_diagnostics: Vec::new(),
         kind,
         name: kind.display_name().into(),
         enabled,
@@ -132,6 +133,7 @@ pub fn detected_kinds(include_fake: bool) -> impl Iterator<Item = RuntimeKind> {
 
 fn fake_runtime_info() -> RuntimeInfo {
     RuntimeInfo {
+        protocol_diagnostics: Vec::new(),
         enabled: true,
         install_source: None,
         update_capability: None,
@@ -301,6 +303,7 @@ pub async fn detect_codex(
 ) -> RuntimeInfo {
     let Some(path) = codex_binary(configured) else {
         return RuntimeInfo {
+            protocol_diagnostics: Vec::new(),
             enabled: true,
             install_source: None,
             update_capability: None,
@@ -396,6 +399,7 @@ pub async fn detect_codex(
         diagnostic_error = Some(detail.clone());
     }
     RuntimeInfo {
+        protocol_diagnostics: Vec::new(),
         enabled: true,
         install_source: None,
         update_capability: None,
@@ -671,6 +675,7 @@ pub(crate) async fn detect_dsh(home: &Path, configured: &BTreeMap<String, String
     }];
     let Some(path) = path else {
         return RuntimeInfo {
+            protocol_diagnostics: Vec::new(),
             enabled: true,
             install_source: None,
             update_capability: None,
@@ -746,6 +751,7 @@ pub(crate) async fn detect_dsh(home: &Path, configured: &BTreeMap<String, String
     let detail = append_proxy_detail(detail, &resolved);
 
     RuntimeInfo {
+        protocol_diagnostics: Vec::new(),
         enabled: true,
         install_source: None,
         update_capability: None,
@@ -786,6 +792,7 @@ pub(crate) async fn detect_antigravity(
     }];
     let resolved = resolve_runtime_env(RuntimeKind::Antigravity, configured);
     let mut info = RuntimeInfo {
+        protocol_diagnostics: Vec::new(),
         enabled: true,
         install_source: None,
         update_capability: None,

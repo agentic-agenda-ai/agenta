@@ -33,6 +33,12 @@ pub use driver::{
 };
 pub use permissions::is_unrestricted_mode;
 
+/// Expose the exact production ACP `initialize` params for a runtime so the
+/// managed-upgrade preflight exercises the same handshake as live sessions.
+pub(crate) fn initialize_params_for(runtime: agenta_protocol::RuntimeKind) -> serde_json::Value {
+    driver::initialize_params(dialects::for_runtime(runtime).as_ref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,25 +188,44 @@ mod tests {
             let mut ctx = composer_context(std::env::temp_dir());
             ctx.agent.runtime = runtime;
             for member in [true, false] {
-                ctx.mcp = Some(crate::manager::McpBridge {
-                    member,
-                    command: PathBuf::from("/tmp/agenta-mcp"),
-                    port: 4719,
-                });
-                let servers = mcp_servers(&ctx);
-                let env = servers[0]["env"].as_array().unwrap();
-                let role = env
-                    .iter()
-                    .find(|item| item["name"].as_str() == Some("AGENTA_SESSION_MEMBER"));
-                if member {
-                    assert_eq!(role.and_then(|item| item["value"].as_str()), Some("1"));
-                } else {
-                    assert!(role.is_none());
+                for has_todo in [true, false] {
+                    ctx.mcp = Some(crate::manager::McpBridge {
+                        member,
+                        has_todo,
+                        command: PathBuf::from("/tmp/agenta-mcp"),
+                        port: 4719,
+                    });
+                    let servers = mcp_servers(&ctx);
+                    let env = servers[0]["env"].as_array().unwrap();
+                    let role = env
+                        .iter()
+                        .find(|item| item["name"].as_str() == Some("AGENTA_SESSION_MEMBER"));
+                    if member {
+                        assert_eq!(role.and_then(|item| item["value"].as_str()), Some("1"));
+                    } else {
+                        assert!(role.is_none());
+                    }
+                    assert!(env.iter().any(|item| {
+                        item["name"].as_str() == Some("AGENTA_SESSION_ID")
+                            && item["value"].as_str() == Some("agenta-session")
+                    }));
+                    let raw = env
+                        .iter()
+                        .find(|item| item["name"].as_str() == Some("AGENTA_MCP_PROFILE"))
+                        .and_then(|item| item["value"].as_str())
+                        .expect("AGENTA_MCP_PROFILE env");
+                    let profile: crate::manager::McpToolProfile =
+                        serde_json::from_str(raw).expect("profile JSON");
+                    assert_eq!(
+                        profile,
+                        crate::manager::McpToolProfile::for_session(
+                            member,
+                            has_todo,
+                            runtime.capabilities(),
+                        ),
+                        "{runtime:?} member={member} has_todo={has_todo}"
+                    );
                 }
-                assert!(env.iter().any(|item| {
-                    item["name"].as_str() == Some("AGENTA_SESSION_ID")
-                        && item["value"].as_str() == Some("agenta-session")
-                }));
             }
         }
     }

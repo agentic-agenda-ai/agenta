@@ -2260,7 +2260,7 @@ impl AcpClient {
                     | "available_commands_update"
                     | "current_mode_update" => {}
                     "user_message_chunk" => self.finish_thought(tx, session_id),
-                    other => tracing::debug!(other, "unhandled ACP session update"),
+                    other => crate::protocol_drift::acp_update(self.dialect.runtime(), other),
                 }
             }
             "error" => {
@@ -2268,7 +2268,7 @@ impl AcpClient {
                 let error = params.get("error").unwrap_or(&params);
                 emit_acp_error(tx, session_id, AcpRequestError::new("ACP", error));
             }
-            other => tracing::debug!(other, "unhandled ACP notification"),
+            other => crate::protocol_drift::acp_notification(self.dialect.runtime(), other),
         }
         Ok(())
     }
@@ -2492,6 +2492,7 @@ impl AcpClient {
                 );
             }
             "fs/read_text_file" | "fs/write_text_file" => {
+                crate::protocol_drift::unsupported_request(self.dialect.runtime(), method);
                 self.respond_error(
                     id,
                     -32601,
@@ -2504,10 +2505,11 @@ impl AcpClient {
             | "terminal/wait_for_exit"
             | "terminal/kill"
             | "terminal/release" => {
+                crate::protocol_drift::unsupported_request(self.dialect.runtime(), method);
                 self.respond_error(id, -32601, "Agenta 暂不支持 ACP 终端能力。")
                     .await?;
             }
-            "elicitation/create" => {
+            "elicitation/create" if self.dialect.supports_elicitation() => {
                 if self.session_id.is_some()
                     && params["sessionId"]
                         .as_str()
@@ -2581,13 +2583,13 @@ impl AcpClient {
                 );
             }
             other => {
+                crate::protocol_drift::unsupported_request(self.dialect.runtime(), other);
                 self.respond_error(
                     id,
                     -32601,
-                    &format!("Agenta 暂不支持这个 ACP 请求：{other}"),
+                    "Agenta 暂不支持这个 ACP 请求",
                 )
                 .await?;
-                tracing::warn!(other, "unsupported ACP server request");
             }
         }
         Ok(())

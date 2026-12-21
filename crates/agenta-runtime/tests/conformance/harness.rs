@@ -86,7 +86,16 @@ while IFS= read -r request; do
     *'"method":"session/prompt"'*)
       prompt_count=$((prompt_count + 1))
       pending_prompt_id="$id"
-      if [ "$scenario" = "hang_prompt" ]; then
+      if [ "$scenario" = "drift" ] || [ "$scenario" = "form" ]; then
+        if [ "$scenario" = "drift" ]; then
+        for n in 1 2 3 4 5; do
+          printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-acp-1","update":{"sessionUpdate":"futureStatus","data":"not-logged"}}}'
+          printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-acp-1","update":{"sessionUpdate":"session_info_update"}}}'
+        done
+        printf '%s\n' '{"jsonrpc":"2.0","method":"future/request","params":{},"id":"future"}'
+        fi
+        printf '%s\n' '{"jsonrpc":"2.0","method":"elicitation/create","params":{"sessionId":"native-acp-1","toolCallId":"ask","mode":"form","message":"Choose","requestedSchema":{"type":"object","properties":{"question_0":{"type":"string","oneOf":[{"const":"one","title":"One","description":"First choice"},{"const":"two","title":"Two","description":"Second choice"}]},"question_1":{"type":"array","items":{"type":"string","anyOf":[{"const":"one","title":"One","description":"First choice"},{"const":"two","title":"Two","description":"Second choice"}]}},"question_1_custom":{"type":"string","title":"Other"},"question_2":{"type":"string"}},"required":["question_0"]}},"id":"700"}'
+      elif [ "$scenario" = "hang_prompt" ]; then
         wait_for_finish
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"held"}}}}\n'
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
@@ -216,7 +225,21 @@ while IFS= read -r request; do
       ;;
     *'"method":"turn/start"'*)
       turn=$((turn + 1))
-      if [ "$scenario" = "question" ] && [ "$turn" -eq 1 ]; then
+      if [ "$scenario" = "drift" ] || { [ "$scenario" = "async" ] && [ "$turn" -eq 1 ]; }; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"turn-1","status":"inProgress"}}}\n' "$id"
+        printf '%s\n' '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"codex-thread-1","turn":{"id":"turn-1"}}}'
+        if [ "$scenario" = "drift" ]; then
+          for n in 1 2 3 4 5; do
+            printf '%s\n' '{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"codex-thread-1","turnId":"turn-1","item":{"id":"f","type":"agentMessage","text":"Still responding","quickActions":["not-logged"],"memoryCitation":{},"moderation":{},"unused":null}}}'
+          done
+          printf '%s\n' '{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"codex-thread-1","turnId":"turn-1","item":{"id":"f","type":"futureWidget"}}}'
+          printf '%s\n' '{"jsonrpc":"2.0","method":"codex/event/mirror","params":{}}'
+          printf '%s\n' '{"jsonrpc":"2.0","method":"future/notification","params":{}}'
+          printf '%s\n' '{"jsonrpc":"2.0","method":"future/request","params":{},"id":"future"}'
+        else
+          printf '%s\n' '{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"codex-thread-1","turnId":"turn-1","item":{"id":"f","type":"agentMessage","text":"Pick","delivery":"async","questions":[{"title":"Choose","options":["one","two"]}]}}}'
+        fi
+      elif [ "$scenario" = "question" ] && [ "$turn" -eq 1 ]; then
         printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"turn-1","status":"inProgress"}}}\n' "$id"
         printf '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"codex-thread-1","turn":{"id":"turn-1"}}}\n'
         printf '{"jsonrpc":"2.0","id":"q-1","method":"item/tool/requestUserInput","params":{"threadId":"codex-thread-1","turnId":"turn-1","isBlocking":true,"questions":[{"id":"q1","header":"Choose","question":"Prod or canary?","options":[{"label":"Prod","description":"Prod"},{"label":"Canary","description":"Canary"}]}]}}\n'
@@ -260,7 +283,7 @@ while IFS= read -r request; do
         printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"codex-thread-1","turn":{"id":"turn-%s","status":"completed"}}}\n' "$turn"
       fi
       ;;
-    *'"id":"q-1"'*)
+    *'"id":"q-1"'*|*'"id":"future"'*)
       printf '{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"codex-thread-1","turnId":"turn-1","item":{"type":"agentMessage","id":"q-answer","text":"answered"}}}\n'
       printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"codex-thread-1","turn":{"id":"turn-1","status":"completed"}}}\n'
       ;;

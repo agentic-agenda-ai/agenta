@@ -12,6 +12,7 @@ use tokio::sync::{broadcast, mpsc};
 fn runtime_catalog() -> Vec<RuntimeInfo> {
     vec![
         RuntimeInfo {
+            protocol_diagnostics: Vec::new(),
             enabled: true,
             install_source: None,
             update_capability: None,
@@ -55,6 +56,7 @@ fn runtime_catalog() -> Vec<RuntimeInfo> {
             capabilities: RuntimeCapabilities::default(),
         },
         RuntimeInfo {
+            protocol_diagnostics: Vec::new(),
             enabled: true,
             install_source: None,
             update_capability: None,
@@ -98,6 +100,7 @@ fn runtime_catalog() -> Vec<RuntimeInfo> {
             capabilities: RuntimeCapabilities::default(),
         },
         RuntimeInfo {
+            protocol_diagnostics: Vec::new(),
             enabled: true,
             install_source: None,
             update_capability: None,

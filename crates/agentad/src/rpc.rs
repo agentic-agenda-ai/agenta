@@ -3508,7 +3508,11 @@ pub(crate) async fn create_scoped_session_locked(
         approval_reviewer,
         codex_source_home,
         agenta_home: state.home.clone(),
-        mcp: if shared { None } else { state.mcp_bridge(session.assignment.is_some()) },
+        mcp: if shared {
+            None
+        } else {
+            state.mcp_bridge(session.assignment.is_some(), todo.is_some())
+        },
         resume_session_id: None,
         send_initial_prompt: true,
         initial_prompt: params.initial_prompt,
@@ -3914,7 +3918,7 @@ pub(crate) async fn runtime_recovery_context(
             mcp: if shared {
                 None
             } else {
-                state.mcp_bridge(session.assignment.is_some())
+                state.mcp_bridge(session.assignment.is_some(), todo.is_some())
             },
             resume_session_id: session.native_session_id.clone(),
             send_initial_prompt: false,

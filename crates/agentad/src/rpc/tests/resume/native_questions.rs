@@ -7,7 +7,7 @@ const INTERACTIONS: &str = r#"
             printf '%s\n' '{"method":"turn/started","params":{"threadId":"original-thread","turn":{"id":"asking","status":"inProgress"}}}'
             printf '{"id":%s,"result":{"turn":{"id":"asking","status":"inProgress"}}}\n' "$id"
             for item in first second; do
-                printf '{"method":"item/completed","params":{"threadId":"original-thread","turnId":"asking","item":{"type":"agentMessage","id":"%s","text":"Pick","delivery":"async","questions":[{"title":"Color?","options":["red","blue"]}]}}}\n' "$item"
+                printf '{"method":"item/completed","params":{"threadId":"original-thread","turnId":"asking","item":{"type":"agentMessage","id":"%s","text":"Pick","governanceFixture":"private-value","delivery":"async","questions":[{"title":"Color?","options":["red","blue"]}]}}}\n' "$item"
             done
             ;;
         *'"method":"turn/steer"'*'"text":'*race*)
@@ -109,6 +109,14 @@ async fn native_steer_preserves_peer_and_explicit_text_supersedes_it() {
     .await
     .unwrap();
     assert_eq!(pending(&state.store, id).await.unwrap().len(), 2);
+    let runtime = Some(json!({"runtime":"codex"}));
+    let diagnostics = dispatch(&state, "runtime.protocolDiagnostics", runtime.clone()).await.unwrap();
+    let hit = diagnostics.as_array().unwrap().iter()
+        .find(|row| row["symbol"] == "codex.item.agentMessage.governanceFixture").unwrap();
+    assert_eq!(hit["count"], 2);
+    assert!(!diagnostics.to_string().contains("private-value"));
+    let cleared = dispatch(&state, "runtime.clearProtocolDiagnostics", runtime).await.unwrap();
+    assert!(!cleared.to_string().contains("governanceFixture"));
     dispatch(&state, "session.answerQuestion", answer(id, "second"))
         .await
         .unwrap();

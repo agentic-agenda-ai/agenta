@@ -576,6 +576,59 @@ async fn tool_guidance_requires_todo_mcp_non_shared_non_fake() {
 }
 
 #[tokio::test]
+async fn mcp_bridge_profile_marks_todo_and_standalone_sessions() {
+    let mut state = fixture().await;
+    state.mcp_bin = Some(PathBuf::from("/bin/echo"));
+    let (group, lead, _) = group_with_member(&state).await;
+    let (_, mut session) =
+        synced_session(&state, &group, &lead.agent_id, "Profile", RuntimeKind::Codex).await;
+    let ctx = crate::rpc::runtime_recovery_context(&state, &session)
+        .await
+        .unwrap();
+    let bridge = ctx.mcp.as_ref().expect("todo session mcp bridge");
+    assert!(bridge.has_todo && !bridge.member);
+    let profile = bridge.profile(&ctx);
+    assert!(profile.has_todo);
+    assert!(profile.native_async_question && profile.native_blocking_question);
+    assert!(profile.supports_long_mcp_tool_timeout);
+    assert!(!profile.native_schedule);
+
+    session.todo_id = None;
+    state.store.save_session(&session).await.unwrap();
+    let ctx = crate::rpc::runtime_recovery_context(&state, &session)
+        .await
+        .unwrap();
+    let bridge = ctx.mcp.as_ref().expect("standalone session mcp bridge");
+    assert!(!bridge.has_todo && !bridge.member);
+    let profile = bridge.profile(&ctx);
+    assert!(!profile.has_todo);
+    assert!(!profile.shows_tool("get_todo_context"));
+    assert!(profile.shows_tool("recall"));
+
+    let member = state.mcp_bridge(true, true).expect("member bridge");
+    assert!(member.member && member.has_todo);
+    assert!(!member.profile(&ctx).shows_tool("delegate"));
+    let standalone = state.mcp_bridge(false, false).expect("standalone bridge");
+    assert!(!standalone.member && !standalone.has_todo);
+    for tool in [
+        "get_todo_context",
+        "ask_user",
+        "schedule_followup",
+        "cancel_followup",
+        "request_approval",
+        "delegate",
+        "check_delegations",
+        "steer_delegation",
+        "accept_delegation",
+        "cancel_delegation",
+        "link_pull_request",
+    ] {
+        assert!(!standalone.profile(&ctx).shows_tool(tool), "{tool}");
+    }
+    cleanup(state).await;
+}
+
+#[tokio::test]
 async fn direct_send_admission_carries_structured_group_update_notes() {
     let state = fixture().await;
     let (group, lead, _) = group_with_member(&state).await;

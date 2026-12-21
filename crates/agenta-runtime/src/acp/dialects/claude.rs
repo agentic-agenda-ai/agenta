@@ -152,6 +152,7 @@ impl AcpDialect for ClaudeDialect {
     async fn detect(&self, home: &Path, configured: &Env) -> RuntimeInfo {
         let path = binary(home, configured);
         let mut info = RuntimeInfo {
+            protocol_diagnostics: Vec::new(),
             enabled: true,
             install_source: None,
             update_capability: None,

@@ -17,8 +17,9 @@ use agenta_protocol::{
     MemoryScope, PendingAction, PendingActionStatus, PullRequestLink, PullRequestReview,
     PullRequestState, ReadMemoryParams, RecallParams, RememberParams, ReportProgressParams,
     RequestApprovalParams, ResolveActionParams, Routine, RpcError, ScheduleFollowupParams,
-    SendMessageParams, ServerEvent, Session, SessionStatus, SourceKind, SourceRef,
-    SteerDelegationParams, Todo, TodoContext, TodoStatus, UpdateMemoryParams, UpdateTodoParams,
+    SendMessageParams, ServerEvent, Session, SessionCheckoutMode, SessionStatus, SourceKind,
+    SourceRef, SteerDelegationParams, Todo, TodoContext, TodoStatus, UpdateMemoryParams,
+    UpdateTodoParams, WorkspaceKind,
 };
 use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
@@ -720,18 +721,29 @@ fn validate_action(todo: &Todo, action: &ApprovalAction) -> Result<(), RpcError>
 const MAX_AGENT_TODOS: i64 = 5;
 
 /// Opens a Todo for something the Agent found while working. Group and
-/// workspaces follow the current Todo so the new work stays in context.
+/// workspaces follow the current Todo, or the standalone conversation's
+/// workspace when there is no Todo yet, so the new work stays in context.
 pub(crate) async fn create_todo(
     state: &AppState,
     params: CreateTodoFromSessionParams,
 ) -> Result<Todo, RpcError> {
     let scope = load_scope(state, &params.session_id).await?;
-    let parent = require_todo(&scope)?;
-    validate_handoff(state, &scope, false).await?;
+    let parent = if scope.session.todo_id.is_some() {
+        let parent = require_todo(&scope)?;
+        validate_handoff(state, &scope, false).await?;
+        Some(parent)
+    } else {
+        validate_open_session(&scope.session)?;
+        crate::conversation_history::validate_scope(&state.store, &scope.session).await?;
+        None
+    };
     let title = params.title.trim();
     if title.is_empty() {
         return Err(invalid_params("Todo 标题不能为空"));
     }
+    let source_id = parent
+        .map(|parent| parent.id.clone())
+        .unwrap_or_else(|| scope.session.id.clone());
     // A loop that keeps "finding" work is a real failure mode. The count lives
     // in the store so a restarted bridge cannot reset it.
     let created: i64 = sqlx::query_scalar(
@@ -739,30 +751,79 @@ pub(crate) async fn create_todo(
          AND json_extract(data,'$.source.kind')='agent'
          AND json_extract(data,'$.source.externalId')=?",
     )
-    .bind(&parent.id)
+    .bind(&source_id)
     .fetch_one(state.store.pool())
     .await
     .map_err(internal)?;
     if created >= MAX_AGENT_TODOS {
-        return Err(conflict("这个 Todo 下已经由 Agent 创建了 5 个 Todo，先处理已有的"));
+        let scope_label = if parent.is_some() {
+            "这个 Todo"
+        } else {
+            "这段对话"
+        };
+        return Err(conflict(format!(
+            "{scope_label}下已经由 Agent 创建了 5 个 Todo，先处理已有的"
+        )));
     }
+    let (
+        project_id,
+        group_id,
+        workspace_ids,
+        temporary_workspace,
+        checkout_mode,
+        base_branch,
+    ) = if let Some(parent) = parent {
+        (
+            parent.project_id.clone(),
+            parent.group_id.clone(),
+            Some(parent.workspace_ids.clone()),
+            Some(parent.temporary_workspace),
+            parent.checkout_mode,
+            parent.base_branch.clone(),
+        )
+    } else {
+        let (checkout_mode, base_branch) = if scope.session.branch.is_some() {
+            (
+                Some(SessionCheckoutMode::Worktree),
+                scope.session.base_branch.clone(),
+            )
+        } else if let Some(workspace_id) = scope.session.workspace_id.as_deref() {
+            let is_repo = state
+                .store
+                .get_workspace(workspace_id)
+                .await
+                .map_err(internal)?
+                .is_some_and(|workspace| workspace.kind == WorkspaceKind::Repo);
+            (is_repo.then_some(SessionCheckoutMode::Local), None)
+        } else {
+            (None, None)
+        };
+        (
+            crate::rpc::memory_project_id(state, &scope.session).await?,
+            scope.session.group_id.clone(),
+            scope.session.workspace_id.clone().map(|id| vec![id]),
+            Some(scope.session.workspace_id.is_none()),
+            checkout_mode,
+            base_branch,
+        )
+    };
     let todo = service::create_todo(
         &state.store,
         CreateTodoParams {
             title: title.to_string(),
-            project_id: parent.project_id.clone(),
+            project_id,
             description: params.detail,
             due_at: params.due_at,
-            group_id: parent.group_id.clone(),
-            workspace_ids: Some(parent.workspace_ids.clone()),
-            temporary_workspace: Some(parent.temporary_workspace),
-            checkout_mode: parent.checkout_mode,
-            base_branch: parent.base_branch.clone(),
+            group_id,
+            workspace_ids,
+            temporary_workspace,
+            checkout_mode,
+            base_branch,
             source: Some(SourceRef {
                 kind: SourceKind::Agent,
                 label: "Agent 创建".into(),
                 url: None,
-                external_id: Some(parent.id.clone()),
+                external_id: Some(source_id),
                 detail: Some(scope.session.id.clone()),
             }),
             ..Default::default()

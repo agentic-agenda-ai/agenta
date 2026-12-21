@@ -1,7 +1,7 @@
 use agenta_protocol::{
     AcpOptionSelection, Agent, ApprovalReviewer, CodexTurnOptions,
-    ContextInjectionMode, RuntimeKind, RuntimeSubscriptionQuota, SessionEvent,
-    SessionEventKind, SessionStatus, Workspace,
+    ContextInjectionMode, RuntimeCapabilities, RuntimeKind, RuntimeSubscriptionQuota,
+    SessionEvent, SessionEventKind, SessionStatus, Workspace,
 };
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -163,14 +163,84 @@ pub struct RuntimeContext {
     pub runtime_env: BTreeMap<String, String>,
 }
 
+const MCP_TODO_TOOLS: [&str; 11] = [
+    "get_todo_context",
+    "ask_user",
+    "schedule_followup",
+    "cancel_followup",
+    "request_approval",
+    "delegate",
+    "check_delegations",
+    "steer_delegation",
+    "accept_delegation",
+    "cancel_delegation",
+    "link_pull_request",
+];
+const MCP_LEADER_TOOLS: [&str; 5] = [
+    "delegate",
+    "check_delegations",
+    "steer_delegation",
+    "accept_delegation",
+    "cancel_delegation",
+];
+
+/// Static capability profile handed to `agenta-mcp` once at process start.
+/// Tool visibility and descriptions must only depend on these fields so one
+/// session never changes its prompt-cached `tools/list` surface mid-run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpToolProfile {
+    pub member: bool,
+    pub has_todo: bool,
+    pub native_async_question: bool,
+    pub native_blocking_question: bool,
+    pub native_schedule: bool,
+    pub supports_long_mcp_tool_timeout: bool,
+}
+
+impl McpToolProfile {
+    pub fn for_session(
+        member: bool,
+        has_todo: bool,
+        capabilities: RuntimeCapabilities,
+    ) -> Self {
+        Self {
+            member,
+            has_todo,
+            native_async_question: capabilities.native_async_question,
+            native_blocking_question: capabilities.native_blocking_question,
+            native_schedule: capabilities.native_schedule,
+            supports_long_mcp_tool_timeout: capabilities.supports_long_mcp_tool_timeout,
+        }
+    }
+
+    pub fn shows_tool(&self, name: &str) -> bool {
+        if !self.has_todo && MCP_TODO_TOOLS.contains(&name) {
+            return false;
+        }
+        if self.member && MCP_LEADER_TOOLS.contains(&name) {
+            return false;
+        }
+        true
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct McpBridge {
     pub member: bool,
+    pub has_todo: bool,
     pub command: PathBuf,
     pub port: u16,
 }
 
 impl McpBridge {
+    pub fn profile(&self, ctx: &RuntimeContext) -> McpToolProfile {
+        McpToolProfile::for_session(
+            self.member,
+            self.has_todo,
+            ctx.agent.runtime.capabilities(),
+        )
+    }
+
     /// The daemon injects the session identity; the Agent never supplies it.
     pub fn env(&self, ctx: &RuntimeContext) -> Vec<(String, String)> {
         let mut env = vec![
@@ -183,6 +253,9 @@ impl McpBridge {
         ];
         if self.member {
             env.push(("AGENTA_SESSION_MEMBER".to_string(), "1".to_string()));
+        }
+        if let Ok(profile) = serde_json::to_string(&self.profile(ctx)) {
+            env.push(("AGENTA_MCP_PROFILE".to_string(), profile));
         }
         env
     }

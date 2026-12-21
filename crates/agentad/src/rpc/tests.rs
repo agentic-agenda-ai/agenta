@@ -140,6 +140,7 @@ async fn check_runtime_auth_rejection(kind: RuntimeKind, other: RuntimeKind) {
     session.native_session_id = Some("original".into());
     state.store.save_session(&session).await.unwrap();
     state.runtimes.write().await.push(RuntimeInfo {
+        protocol_diagnostics: Vec::new(),
         enabled: true,
         install_source: None,
         update_capability: None,

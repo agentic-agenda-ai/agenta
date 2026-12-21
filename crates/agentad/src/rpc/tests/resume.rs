@@ -175,6 +175,7 @@ async fn codex_worktree_before_turn(state: &AppState) -> Session {
         let mut runtimes = state.runtimes.write().await;
         runtimes.retain(|runtime| runtime.kind != RuntimeKind::Codex);
         runtimes.push(agenta_protocol::RuntimeInfo {
+            protocol_diagnostics: Vec::new(),
             enabled: true,
             install_source: None,
             update_capability: None,

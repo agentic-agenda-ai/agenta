@@ -26,7 +26,12 @@ run(async ({ win, page, click, fill, find, calls, waitFor }) => {
     f.handle = (method, params, reply) => {
       const info = f.snapshot.runtimes.find((entry) => entry.kind === "claude");
       const cfg = f.snapshot.settings.runtimeConfig.claude;
-      if (method === "runtime.checkUpdate") {
+      if (method === "runtime.protocolDiagnostics") {
+        reply(info.protocolDiagnostics);
+      } else if (method === "runtime.clearProtocolDiagnostics") {
+        info.protocolDiagnostics = [];
+        reply([]);
+      } else if (method === "runtime.checkUpdate") {
         reply([{ runtime: "claude", currentVersion: info.version, latestVersion: "2.0.0",
           updateAvailable: info.version !== "2.0.0", checkedAt: new Date().toISOString(),
           installSource: "managed", updateCapability: "auto_managed" }]);
@@ -47,6 +52,30 @@ run(async ({ win, page, click, fill, find, calls, waitFor }) => {
   await press(".settings-nav-item", "运行时与账号");
   await press(".settings-entity-row", "Claude Code");
   await see(".runtime-source-tag", "Agenta 托管");
+  assert.equal(await read(() => document.querySelector(".runtime-drift") === null), true);
+  await read(() => {
+    const f = window.onboardingFixture;
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+      writeText: async text => { f.diagnosticCopy = JSON.parse(text); },
+    } });
+    f.setRuntime("claude", { protocolDiagnostics: [{
+      category: "unhandled_session_update", symbol: "acp.sessionUpdate.future",
+      count: 5, runtimeVersion: "1.0.0", firstSeenAt: "2026-12-20", lastSeenAt: "2026-12-21",
+    }] });
+    f.emit({ type: "runtimes", runtimes: f.snapshot.runtimes });
+  });
+  await press(".runtime-drift summary", "检测到 1 项");
+  await see(".runtime-drift li", "5 次");
+  assert.ok(await read(() => {
+    const row = document.querySelector(".runtime-drift li");
+    return row.innerText.includes("acp.sessionUpdate.future") && row.innerText.includes("1.0.0")
+      && row.clientHeight > 0 && row.scrollWidth <= row.clientWidth + 1;
+  }));
+  await press(".runtime-drift button", "复制 JSON");
+  await waitFor(() => read(() => window.onboardingFixture.diagnosticCopy?.protocolDiagnostics[0].count === 5), "copy diagnostics");
+  await press(".runtime-drift button", "清除本次记录");
+  await waitFor(() => read(() => !document.querySelector(".runtime-drift")), "clear diagnostics");
+  await read(() => { delete navigator.clipboard; });
   await press('.runtime-path-line [aria-label="在 Finder 中显示"]');
   assert.deepEqual(await read(() => window.onboardingFixture.opened), ["/fixture/claude", true]);
   await press(".runtime-heading-actions button", "重新检测");

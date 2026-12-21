@@ -942,6 +942,7 @@ async fn resumed_session_keeps_mcp_reports_effective_mode_and_forwards_approvals
         let mut ctx = reconnect_context(mode);
         ctx.mcp = Some(crate::manager::McpBridge {
             member: false,
+            has_todo: true,
             command: "fixture".into(),
             port: 0,
         });
@@ -1113,6 +1114,7 @@ async fn mcp_tool_approvals_are_manual_without_fabricated_read_grant() -> Result
     ctx.initial_prompt = Some("Check assignments".into());
     ctx.mcp = Some(crate::manager::McpBridge {
         member: false,
+        has_todo: true,
         command: "fixture".into(),
         port: 0,
     });

@@ -1,4 +1,4 @@
-"""Keep provider choices in adapters and authentication, not session logic."""
+"""Keep provider choices in adapters, not session logic."""
 from pathlib import Path
 import re
 import sys
@@ -22,10 +22,13 @@ def check(path, pattern, *, rust=False):
 
 
 for path in (ROOT / "crates/agentad/src").rglob("*.rs"):
-    if "tests" in path.parts or path.name in {"tests.rs", "runtime_auth.rs", "codex_accounts.rs"}:
+    if "tests" in path.parts or path.name in {"tests.rs", "codex_accounts.rs"}:
         continue
     check(path, r"\bRuntimeKind::", rust=True)
     check(path, r"\.status\s*=\s*SessionStatus::|\bsession\.turn_id\s*=(?!=)", rust=True)
+
+check(ROOT / "crates/agenta-runtime/src/runtime_install.rs",
+      r"\bmatch\s+kind\b|(?:==|!=)\s*RuntimeKind::|RuntimeKind::\w+\s*(?:==|!=|=>)", rust=True)
 
 for name in ("manager.rs", "acp/driver.rs"):
     check(ROOT / "crates/agenta-runtime/src" / name, r"\bRuntimeKind::", rust=True)

@@ -10,6 +10,7 @@ pub mod fake;
 pub mod ingestion;
 mod lifecycle;
 pub mod manager;
+pub mod protocol_drift;
 pub mod runtime_env;
 pub mod runtime_install;
 mod subscription_quotas;

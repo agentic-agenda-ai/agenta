@@ -269,6 +269,71 @@ async fn standalone_session_without_a_todo_can_register_artifacts() {
 }
 
 #[tokio::test]
+async fn standalone_session_can_create_a_todo_in_its_own_context() {
+    let state = fixture().await;
+    let (group, agent) = team(&state, "Solo").await;
+    let session = create_session(&state, None, Some(&group.id), &agent.id).await;
+    let created = create_todo(
+        &state,
+        CreateTodoFromSessionParams {
+            session_id: session.id.clone(),
+            title: "后续检查".into(),
+            detail: Some("独立会话里发现".into()),
+            due_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(created.title, "后续检查");
+    assert_eq!(created.group_id.as_deref(), Some(group.id.as_str()));
+    assert_eq!(created.group_id, session.group_id);
+    assert_eq!(
+        created.workspace_ids,
+        session
+            .workspace_id
+            .clone()
+            .map(|id| vec![id])
+            .unwrap_or_default()
+    );
+    assert_eq!(created.temporary_workspace, session.workspace_id.is_none());
+    let source = created.source.as_ref().expect("agent source");
+    assert_eq!(source.kind, SourceKind::Agent);
+    assert_eq!(source.external_id.as_deref(), Some(session.id.as_str()));
+    assert_eq!(source.detail.as_deref(), Some(session.id.as_str()));
+
+    for index in 1..MAX_AGENT_TODOS {
+        create_todo(
+            &state,
+            CreateTodoFromSessionParams {
+                session_id: session.id.clone(),
+                title: format!("后续检查 {index}"),
+                detail: None,
+                due_at: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let error = create_todo(
+        &state,
+        CreateTodoFromSessionParams {
+            session_id: session.id.clone(),
+            title: "再来一个".into(),
+            detail: None,
+            due_at: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.message.contains("这段对话下已经由 Agent 创建"),
+        "{}",
+        error.message
+    );
+    cleanup(state).await;
+}
+
+#[tokio::test]
 async fn register_artifact_rejects_unknown_revoked_and_reassigned_sessions() {
     let state = fixture().await;
     let (group, lead) = team(&state, "Lead").await;

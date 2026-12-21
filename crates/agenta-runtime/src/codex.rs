@@ -1149,7 +1149,7 @@ impl CodexClient {
             }
             "account/rateLimits/updated" => self.update_rate_limits(tx, session_id, &params, false),
             _ => {
-                tracing::debug!(method, "unhandled codex notification");
+                crate::protocol_drift::codex_notification(method);
             }
         }
         Ok(())
@@ -1173,6 +1173,7 @@ impl CodexClient {
         let turn_id = params.get("turnId").and_then(Value::as_str);
         let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
         let item_id = item.get("id").and_then(Value::as_str).unwrap_or_default();
+        crate::protocol_drift::codex_item(item_type, item);
         match item_type {
             "agentMessage" if self.is_reviewing() => {}
             "exitedReviewMode" if completed => {
@@ -1442,9 +1443,7 @@ impl CodexClient {
                 emit(tx, event);
             }
             "userMessage" | "enteredReviewMode" | "exitedReviewMode" | "contextCompaction" => {}
-            _ => {
-                tracing::debug!(item_type, "unhandled codex item");
-            }
+            _ => {}
         }
     }
 
@@ -1678,6 +1677,7 @@ impl CodexClient {
                 );
             }
             "account/chatgptAuthTokens/refresh" => {
+                crate::protocol_drift::unsupported_request(ctx.agent.runtime, method);
                 self.respond(
                     id,
                     json!({"error": "Agenta does not manage ChatGPT tokens"}),
@@ -1685,12 +1685,9 @@ impl CodexClient {
                 .await?;
             }
             other => {
-                self.respond(
-                    id,
-                    json!({"error": format!("Agenta 暂不支持这个请求：{other}")}),
-                )
-                .await?;
-                tracing::warn!(other, "unsupported codex server request");
+                crate::protocol_drift::unsupported_request(ctx.agent.runtime, other);
+                self.write_message(json!({"jsonrpc":"2.0","id":id,
+                    "error":{"code":-32601,"message":"Unsupported server request"}})).await?;
             }
         }
         Ok(())
@@ -2908,10 +2905,11 @@ fn mcp_config(mcp: &crate::McpBridge, ctx: &RuntimeContext) -> String {
         .join(", ");
     let command = serde_json::to_string(&mcp.command.to_string_lossy())
         .unwrap_or_else(|_| "\"\"".to_string());
-    // List only the session-scoped tools; member sessions also omit the
-    // leader-only delegation tools. Leave approval to Codex's own configured
-    // policy instead of forcing an Agenta-specific override.
-    let member = mcp.member;
+    // List only the tools enabled by this session's static capability profile;
+    // standalone sessions omit Todo tools and members omit leader-only tools.
+    // Leave approval to Codex's own configured policy instead of forcing an
+    // Agenta-specific override.
+    let profile = mcp.profile(ctx);
     let tools = [
         "get_todo_context",
         "ask_user",
@@ -2930,17 +2928,7 @@ fn mcp_config(mcp: &crate::McpBridge, ctx: &RuntimeContext) -> String {
         "create_todo",
     ]
     .into_iter()
-    .filter(|tool| {
-        !member
-            || !matches!(
-                *tool,
-                "delegate"
-                    | "check_delegations"
-                    | "steer_delegation"
-                    | "accept_delegation"
-                    | "cancel_delegation"
-            )
-    })
+    .filter(|tool| profile.shows_tool(*tool))
     .map(|tool| format!("{tool} = {{}}"))
     .collect::<Vec<_>>()
     .join(", ");
@@ -3908,6 +3896,7 @@ mod composer_tests {
         let ctx = context(Path::new("/tmp/agenta-mcp-registration"));
         let bridge = crate::McpBridge {
             member: false,
+            has_todo: true,
             command: PathBuf::from("/tmp/agenta-mcp"),
             port: 4719,
         };
@@ -3964,6 +3953,7 @@ mod composer_tests {
         for member in [true, false] {
             let bridge = crate::McpBridge {
                 member,
+                has_todo: true,
                 command: PathBuf::from("/tmp/agenta-mcp"),
                 port: 4719,
             };
@@ -4010,6 +4000,67 @@ mod composer_tests {
             ] {
                 assert!(registered.contains(tool), "{tool} missing from {config}");
             }
+        }
+    }
+
+    #[test]
+    fn standalone_mcp_config_hides_todo_tools_and_emits_profile() {
+        let ctx = context(Path::new("/tmp/agenta-mcp-standalone"));
+        let bridge = crate::McpBridge {
+            member: false,
+            has_todo: false,
+            command: PathBuf::from("/tmp/agenta-mcp"),
+            port: 4719,
+        };
+        let env = bridge.env(&ctx);
+        let raw = env
+            .iter()
+            .find_map(|(name, value)| {
+                (name.as_str() == "AGENTA_MCP_PROFILE").then_some(value.as_str())
+            })
+            .expect("AGENTA_MCP_PROFILE env");
+        let profile: crate::manager::McpToolProfile =
+            serde_json::from_str(raw).expect("profile JSON");
+        assert!(!profile.member && !profile.has_todo);
+        assert!(profile.native_async_question && profile.native_blocking_question);
+        assert!(profile.supports_long_mcp_tool_timeout);
+        assert!(!profile.native_schedule);
+
+        let config = mcp_config(&bridge, &ctx);
+        assert!(config.contains("AGENTA_MCP_PROFILE"), "{config}");
+        let registrations = config
+            .split_once(", tools = { ")
+            .unwrap()
+            .1
+            .strip_suffix(" } }")
+            .unwrap();
+        let registered: std::collections::BTreeSet<_> = registrations
+            .split(", ")
+            .map(|entry| entry.strip_suffix(" = {}").unwrap())
+            .collect();
+        let expected: std::collections::BTreeSet<_> = [
+            "recall",
+            "read_memory",
+            "register_artifact",
+            "create_todo",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(registered, expected);
+        for hidden in [
+            "get_todo_context",
+            "ask_user",
+            "schedule_followup",
+            "cancel_followup",
+            "request_approval",
+            "delegate",
+            "check_delegations",
+            "steer_delegation",
+            "accept_delegation",
+            "cancel_delegation",
+            "link_pull_request",
+        ] {
+            assert!(!registered.contains(hidden), "{hidden} leaked in {config}");
         }
     }
 

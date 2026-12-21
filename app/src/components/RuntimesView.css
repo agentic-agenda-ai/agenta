@@ -1,3 +1,44 @@
+.runtime-drift {
+  min-width: 0;
+  font-size: .88rem;
+  color: var(--muted);
+}
+
+.runtime-drift summary {
+  width: fit-content;
+  max-width: 100%;
+  cursor: pointer;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+}
+
+.runtime-drift ul {
+  max-height: 240px;
+  overflow: auto;
+  padding: 0;
+  margin: 8px 0;
+}
+
+.runtime-drift li, .runtime-drift > div {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  overflow-wrap: anywhere;
+}
+
+.runtime-drift li {
+  justify-content: space-between;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.runtime-drift code {
+  color: var(--text);
+  white-space: normal;
+}
+
 .runtime-heading-actions {
   display: flex;
   align-items: center;

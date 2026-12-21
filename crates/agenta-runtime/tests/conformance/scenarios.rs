@@ -715,39 +715,7 @@ async fn scenario_03_undelivered_answer_gate_and_metadata() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scenario_04_interaction_lifecycle() {
-    // Codex native blocking RPC question, crash expiry, and interrupt expiry.
-    {
-        let harness = Harness::new(RuntimeKind::Codex, "question");
-        let id = "s4-codex-question";
-        let (manager, mut events) = harness.manager();
-        let mut ctx = harness.context(id);
-        ctx.initial_prompt = Some("ask".to_string());
-        manager.start(ctx).await.unwrap();
-        let requested = events.wait_kind(SessionEventKind::QuestionRequested).await;
-        let request_id = event_data(&requested)["requestId"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let mut answers = BTreeMap::new();
-        answers.insert("q1".to_string(), vec!["Canary".to_string()]);
-        manager
-            .answer_question(id, request_id.clone(), answers)
-            .await
-            .unwrap();
-        let resolved = events.wait_kind(SessionEventKind::QuestionResolved).await;
-        assert_eq!(
-            event_data(&resolved)["requestId"].as_str(),
-            Some(request_id.as_str())
-        );
-        assert_eq!(event_data(&resolved)["outcome"], "answered");
-        events.wait_turn_completed().await;
-        let lines = captured_lines(&harness.capture).await;
-        assert!(lines.iter().any(|value| {
-            value["id"] == "q-1" && value["result"]["answers"]["q1"]["answers"][0] == "Canary"
-        }));
-        assert_all_interactions_resolved(&events.seen, "codex question answered");
-        manager.stop(id).await.unwrap();
-    }
+    // Codex RPC crash and interrupt expiry.
     {
         let harness = Harness::new(RuntimeKind::Codex, "question_crash");
         let id = "s4-codex-question-crash";
@@ -795,45 +763,7 @@ async fn scenario_04_interaction_lifecycle() {
         manager.stop(id).await.unwrap();
     }
 
-    // Antigravity ask_question tool interception and crash/interrupt expiry.
-    {
-        let harness = Harness::new(RuntimeKind::Antigravity, "antigravity_question");
-        let id = "s4-antigravity-question";
-        let (manager, mut events) = harness.manager();
-        let mut ctx = harness.context(id);
-        ctx.initial_prompt = Some("ask".to_string());
-        manager.start(ctx).await.unwrap();
-        let requested = events.wait_kind(SessionEventKind::QuestionRequested).await;
-        let request_id = event_data(&requested)["requestId"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        // This question is answered with a new prompt. Its tool update
-        // precedes the response to the original session/prompt.
-        let question_turn = events.wait_turn_completed().await;
-        assert_eq!(event_data(&question_turn)["waitingQuestion"], true);
-        assert_eq!(question_turn.status.as_deref(), Some("end_turn"));
-        let mut answers = BTreeMap::new();
-        answers.insert("q1".to_string(), vec!["Option 1".to_string()]);
-        manager
-            .answer_question(id, request_id.clone(), answers)
-            .await
-            .unwrap();
-        let resolved = events.wait_kind(SessionEventKind::QuestionResolved).await;
-        assert_eq!(
-            event_data(&resolved)["requestId"].as_str(),
-            Some(request_id.as_str())
-        );
-        assert_eq!(event_data(&resolved)["outcome"], "answered");
-        events.wait_turn_completed().await;
-        let prompts = captured_requests(&harness.capture, "session/prompt").await;
-        assert_eq!(prompts.len(), 2);
-        assert!(acp_prompt_blocks(&prompts[1])
-            .iter()
-            .any(|block| block.contains("Option 1")));
-        assert_all_interactions_resolved(&events.seen, "antigravity question answered");
-        manager.stop(id).await.unwrap();
-    }
+    // Antigravity ask_question crash/interrupt expiry.
     {
         let harness = Harness::new(RuntimeKind::Antigravity, "question_crash");
         let id = "s4-antigravity-question-crash";
@@ -1830,4 +1760,234 @@ fn interaction_capabilities_are_independent() {
         assert_eq!([c.native_blocking_question, c.native_async_question, c.native_schedule,
             c.supports_elicitation, c.supports_long_mcp_tool_timeout], expected, "{runtime:?}");
     }
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_11_native_question_and_elicitation_matrix() {
+    {
+        let harness = Harness::new(RuntimeKind::Codex, "question");
+        let id = "s11-codex-question";
+        let (manager, mut events) = harness.manager();
+        let mut ctx = harness.context(id);
+        ctx.initial_prompt = Some("ask".to_string());
+        manager.start(ctx).await.unwrap();
+        let requested = events.wait_kind(SessionEventKind::QuestionRequested).await;
+        assert_eq!(event_data(&requested)["delivery"], "rpc");
+        let request_id = event_data(&requested)["requestId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut answers = BTreeMap::new();
+        answers.insert("q1".to_string(), vec!["Canary".to_string()]);
+        manager
+            .answer_question(id, request_id.clone(), answers)
+            .await
+            .unwrap();
+        let resolved = events.wait_kind(SessionEventKind::QuestionResolved).await;
+        assert_eq!(
+            event_data(&resolved)["requestId"].as_str(),
+            Some(request_id.as_str())
+        );
+        assert_eq!(event_data(&resolved)["outcome"], "answered");
+        events.wait_turn_completed().await;
+        let lines = captured_lines(&harness.capture).await;
+        assert!(lines.iter().any(|value| {
+            value["id"] == "q-1" && value["result"]["answers"]["q1"]["answers"][0] == "Canary"
+        }));
+        assert_all_interactions_resolved(&events.seen, "codex question answered");
+        manager.stop(id).await.unwrap();
+    }
+    {
+        let harness = Harness::new(RuntimeKind::Antigravity, "antigravity_question");
+        let id = "s11-antigravity-question";
+        let (manager, mut events) = harness.manager();
+        let mut ctx = harness.context(id);
+        ctx.initial_prompt = Some("ask".to_string());
+        manager.start(ctx).await.unwrap();
+        let requested = events.wait_kind(SessionEventKind::QuestionRequested).await;
+        assert_eq!(event_data(&requested)["delivery"], "prompt");
+        let request_id = event_data(&requested)["requestId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        // This question is answered with a new prompt. Its tool update
+        // precedes the response to the original session/prompt.
+        let question_turn = events.wait_turn_completed().await;
+        assert_eq!(event_data(&question_turn)["waitingQuestion"], true);
+        assert_eq!(question_turn.status.as_deref(), Some("end_turn"));
+        let mut answers = BTreeMap::new();
+        answers.insert("q1".to_string(), vec!["Option 1".to_string()]);
+        manager
+            .answer_question(id, request_id.clone(), answers)
+            .await
+            .unwrap();
+        let resolved = events.wait_kind(SessionEventKind::QuestionResolved).await;
+        assert_eq!(
+            event_data(&resolved)["requestId"].as_str(),
+            Some(request_id.as_str())
+        );
+        assert_eq!(event_data(&resolved)["outcome"], "answered");
+        events.wait_turn_completed().await;
+        let prompts = captured_requests(&harness.capture, "session/prompt").await;
+        assert_eq!(prompts.len(), 2);
+        assert!(acp_prompt_blocks(&prompts[1])
+            .iter()
+            .any(|block| block.contains("Option 1")));
+        assert_all_interactions_resolved(&events.seen, "antigravity question answered");
+        manager.stop(id).await.unwrap();
+    }
+    // Agentad's rpc::tests::resume::native_questions exercises the policy
+    // above this adapter (free reply, dismiss, steer races and next turn).
+    let harness = Harness::new(RuntimeKind::Codex, "async");
+    let id = "s11-async";
+    let (manager, mut events) = harness.manager();
+    let mut ctx = harness.context(id);
+    ctx.initial_prompt = Some("ask".into());
+    manager.start(ctx).await.unwrap();
+    let question = events.wait_kind(SessionEventKind::QuestionRequested).await;
+    assert_eq!(event_data(&question)["blocking"], false);
+    assert_eq!(event_data(&question)["delivery"], "steer_or_message");
+    assert_eq!(event_data(&question)["requestId"], "f");
+    manager
+        .steer(id, "turn-1".into(), "one".into(), vec![], None)
+        .await
+        .unwrap();
+    events.wait_turn_completed().await;
+    events.wait_status("waiting_input").await;
+    manager
+        .send(
+            id,
+            "follow up".into(),
+            vec![],
+            None,
+            None,
+            ApprovalReviewer::User,
+        )
+        .await
+        .unwrap();
+    events.wait_turn_completed().await;
+    manager.stop(id).await.unwrap();
+
+    let profile = agenta_runtime::manager::McpToolProfile::for_session(
+        false,
+        true,
+        RuntimeKind::Dsh.capabilities(),
+    );
+    assert!(!profile.native_blocking_question && !profile.native_async_question);
+    assert!(profile.shows_tool("ask_user"));
+    exercise_form(RuntimeKind::Claude, false).await;
+}
+
+async fn exercise_form(kind: RuntimeKind, skip: bool) {
+    let harness = Harness::new(kind, if skip { "drift" } else { "form" });
+    let id = format!("form-{}-{skip}", kind.as_str());
+    let (manager, mut events) = harness.manager();
+    let mut ctx = harness.context(&id);
+    ctx.initial_prompt = Some("ask".into());
+    manager.start(ctx).await.unwrap();
+    let event = events.wait_kind(SessionEventKind::ApprovalRequested).await;
+    let data = event_data(&event);
+    assert_eq!(data["kind"], "elicitation");
+    assert!(data["elicitation"].to_string().contains("First choice"));
+    let content =
+        serde_json::json!({"question_0":"one","question_1":["two"],"question_1_custom":"Other!"});
+    let decision = if skip { "decline" } else { "accept" };
+    manager
+        .approve(
+            &id,
+            "700".into(),
+            decision.into(),
+            (!skip).then_some(content.clone()),
+        )
+        .await
+        .unwrap();
+    events.wait_turn_completed().await;
+    let lines = captured_lines(&harness.capture).await;
+    let init = lines
+        .iter()
+        .find(|line| line["method"] == "initialize")
+        .unwrap();
+    let advertised = &init["params"]["clientCapabilities"]["elicitation"];
+    assert!(kind.capabilities().supports_elicitation);
+    assert!(advertised["form"].is_object() && advertised["url"].is_object());
+    let response = lines.iter().find(|line| line["id"] == "700").unwrap();
+    assert_eq!(response["result"]["action"], decision);
+    if !skip {
+        assert_eq!(response["result"]["content"], content);
+    } else {
+        assert!(lines
+            .iter()
+            .any(|line| line["id"] == "future" && line["error"]["code"] == -32601));
+    }
+    manager.stop(&id).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_12_handshake_conservation_and_drift_radar() {
+    use agenta_protocol::ProtocolDriftCategory::*;
+    use agenta_runtime::protocol_drift::{clear, snapshot};
+    for kind in acp_runtimes() {
+        // A distinct symbol namespace avoids interference with other tests.
+        clear(kind);
+        exercise_form(kind, true).await;
+        let records = snapshot(kind);
+        let hits = records
+            .iter()
+            .filter(|r| r.symbol == "acp.sessionUpdate.futureStatus")
+            .collect::<Vec<_>>();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].category, UnhandledSessionUpdate);
+        assert_eq!(hits[0].count, 5);
+        assert!(records
+            .iter()
+            .any(|r| r.category == UnsupportedServerRequest
+                && r.symbol == "acp.serverRequest.future/request"));
+        assert!(!records
+            .iter()
+            .any(|r| r.symbol.contains("session_info_update")));
+    }
+    let kind = RuntimeKind::Codex;
+    clear(kind);
+    let harness = Harness::new(kind, "drift");
+    let (manager, mut events) = harness.manager();
+    let mut ctx = harness.context("s12");
+    ctx.initial_prompt = Some("exercise".into());
+    manager.start(ctx).await.unwrap();
+    events.wait_turn_completed().await;
+    assert!(events
+        .seen
+        .iter()
+        .any(|e| e.kind == SessionEventKind::AssistantMessage
+            && e.text.as_deref() == Some("Still responding")));
+    assert!(!events
+        .seen
+        .iter()
+        .any(|e| e.kind == SessionEventKind::Error));
+    let records = snapshot(kind);
+    for (category, symbol, count) in [
+        (UnknownItemField, "codex.item.agentMessage.quickActions", 5),
+        (UnknownItemType, "codex.item.futureWidget", 1),
+        (
+            UnhandledNotification,
+            "codex.notification.future/notification",
+            1,
+        ),
+        (
+            UnsupportedServerRequest,
+            "codex.serverRequest.future/request",
+            1,
+        ),
+    ] {
+        let record = records.iter().find(|r| r.symbol == symbol).unwrap();
+        assert_eq!((record.category, record.count), (category, count));
+    }
+    assert!(!records
+        .iter()
+        .any(|r| ["memoryCitation", "moderation", "unused", "mirror"]
+            .iter()
+            .any(|s| r.symbol.contains(s))));
+    clear(kind);
+    assert!(snapshot(kind).is_empty());
+    manager.stop("s12").await.unwrap();
 }

@@ -16,6 +16,7 @@ import { RuntimeIcon } from "./RuntimeIcon";
 import { CodexAccountSelect } from "./CodexAccounts";
 import { RuntimeAccess, useRuntimeAuth, authBusy } from "./RuntimeAccess";
 import { RuntimeUpdateCard } from "./RuntimeUpdateCard";
+import { RuntimeDiagnostics } from "./RuntimeDiagnostics";
 import { RuntimeModelsSection } from "./RuntimeModelsSection";
 import { RuntimeAdvancedSection } from "./RuntimeAdvancedSection";
 import {
@@ -467,6 +468,7 @@ export function RuntimesView() {
             </div>
           ) : undefined}
         >
+          <RuntimeDiagnostics key={base.kind} runtime={base} />
           <RuntimeUpdateCard
             runtime={base}
             check={check}

@@ -154,6 +154,20 @@ impl AppState {
             source_status_rx,
         ));
         state.refresh_sources().await?;
+        let mut drift = agenta_runtime::protocol_drift::subscribe();
+        let runtimes = Arc::downgrade(&state.runtimes);
+        let updates = state.broadcast_tx.downgrade();
+        tokio::spawn(async move {
+            while drift.changed().await.is_ok() {
+                let (Some(list), Some(tx)) = (runtimes.upgrade(), updates.upgrade()) else {
+                    break;
+                };
+                let current = list.read().await;
+                let mut runtimes = current.clone();
+                agenta_runtime::protocol_drift::decorate(&mut runtimes);
+                let _ = tx.send(ServerEvent::Runtimes { runtimes });
+            }
+        });
         if warm {
             let app = state.clone();
             tokio::spawn(async move { app.redetect(false).await; });
@@ -173,7 +187,8 @@ impl AppState {
     }
 
     pub async fn bootstrap(&self) -> Result<Bootstrap> {
-        let runtimes = self.runtimes.read().await.clone();
+        let mut runtimes = self.runtimes.read().await.clone();
+        agenta_runtime::protocol_drift::decorate(&mut runtimes);
         let mut bootstrap = service::snapshot(
             &self.store,
             &runtimes,
@@ -401,7 +416,7 @@ impl AppState {
             }
         }
         *current = runtimes.clone();
-        let _ = self.broadcast_tx.send(ServerEvent::Runtimes {
+        self.broadcast(ServerEvent::Runtimes {
             runtimes: runtimes.clone(),
         });
         runtimes
@@ -474,15 +489,19 @@ impl AppState {
             .await)
     }
 
-    pub fn broadcast(&self, event: ServerEvent) {
+    pub fn broadcast(&self, mut event: ServerEvent) {
+        if let ServerEvent::Runtimes { runtimes } = &mut event {
+            agenta_runtime::protocol_drift::decorate(runtimes);
+        }
         let _ = self.broadcast_tx.send(event);
     }
 
-    pub fn mcp_bridge(&self, member: bool) -> Option<agenta_runtime::McpBridge> {
+    pub fn mcp_bridge(&self, member: bool, has_todo: bool) -> Option<agenta_runtime::McpBridge> {
         self.mcp_bin
             .as_ref()
             .map(|command| agenta_runtime::McpBridge {
                 member,
+                has_todo,
                 command: command.clone(),
                 port: self.port,
             })

@@ -606,10 +606,36 @@ pub struct RuntimeModeOption {
     pub choices: Vec<NativePermissionChoice>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum ProtocolDriftCategory {
+    UnknownItemType,
+    UnknownItemField,
+    UnsupportedServerRequest,
+    UnhandledSessionUpdate,
+    UnhandledNotification,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, rename_all = "camelCase")]
+pub struct ProtocolDriftRecord {
+    pub category: ProtocolDriftCategory,
+    pub symbol: String,
+    pub runtime_version: Option<String>,
+    pub first_seen_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+    pub count: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct RuntimeInfo {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<ProtocolDriftRecord>>", optional)]
+    pub protocol_diagnostics: Vec<ProtocolDriftRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub permission_mode_option: Option<RuntimeModeOption>,

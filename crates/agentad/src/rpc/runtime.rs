@@ -13,7 +13,16 @@ pub(super) async fn dispatch(
         "runtime.refreshCodex" => Box::pin(codex_accounts::refresh(state, parse(params)?)).await,
         "runtime.detectOne" => {
             let p: RuntimeDetectOneParams = parse(params)?;
-            to_value(Box::pin(state.detect_one(p.runtime, p.account_id.as_deref())).await?)
+            let mut info = Box::pin(state.detect_one(p.runtime, p.account_id.as_deref())).await?;
+            agenta_runtime::protocol_drift::decorate(std::slice::from_mut(&mut info));
+            to_value(info)
+        }
+        "runtime.protocolDiagnostics" | "runtime.clearProtocolDiagnostics" => {
+            let p: RuntimeModelsParams = parse(params)?;
+            if method == "runtime.clearProtocolDiagnostics" {
+                agenta_runtime::protocol_drift::clear(p.runtime);
+            }
+            to_value(agenta_runtime::protocol_drift::snapshot(p.runtime))
         }
         "runtime.checkUpdate" => {
             to_value(Box::pin(crate::runtime_update::check(state, parse(params)?)).await?)
@@ -41,7 +50,8 @@ pub(super) async fn dispatch(
             to_value(Box::pin(state.runtime_auth.logout(state, parse(params)?)).await?)
         }
         "app.detectRuntimes" => {
-            let runtimes = Box::pin(state.refresh_runtimes()).await;
+            let mut runtimes = Box::pin(state.refresh_runtimes()).await;
+            agenta_runtime::protocol_drift::decorate(&mut runtimes);
             to_value(runtimes)
         }
         "runtime.conversationCatalog" => {

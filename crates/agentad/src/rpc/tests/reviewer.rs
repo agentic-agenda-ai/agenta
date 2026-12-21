@@ -924,6 +924,7 @@ for line in sys.stdin:
     .await
     .unwrap();
     *state.runtimes.write().await = vec![RuntimeInfo {
+        protocol_diagnostics: Vec::new(),
         enabled: true,
         install_source: None,
         update_capability: None,
@@ -1720,6 +1721,7 @@ for line in sys.stdin:
     .await
     .unwrap();
     *state.runtimes.write().await = vec![RuntimeInfo {
+        protocol_diagnostics: Vec::new(),
         enabled: true,
         install_source: None,
         update_capability: None,
