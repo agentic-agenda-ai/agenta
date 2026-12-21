@@ -986,14 +986,14 @@ mod tests {
         assert_eq!(invocation_lines(&counter), 1);
 
         // A new mtime alone invalidates the fingerprint.
-        let file = std::fs::File::options().write(true).open(&script)?;
+        let file = std::fs::File::open(&script)?;
         file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))?;
         assert!(antigravity_help_advertises_native_full_access(&launch).await);
         assert_eq!(invocation_lines(&counter), 2);
 
         // Rewrite the same path with changed contents and a later mtime.
         write_executable(&script, &body(false))?;
-        let file = std::fs::File::options().write(true).open(&script)?;
+        let file = std::fs::File::open(&script)?;
         file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10))?;
         assert!(!antigravity_help_advertises_native_full_access(&launch).await);
         assert_eq!(invocation_lines(&counter), 3);

@@ -238,16 +238,44 @@ impl Catalogs {
         let bytes = tokio::fs::read(home.join(FILE)).await.ok()?;
         let mut rows: Vec<Snapshot> = serde_json::from_slice(&bytes).ok()?;
         rows.retain(|s| s.valid(env, config));
-        let runtimes =
+        // One invalidated runtime must not delay other providers on startup.
+        let warm = rows.iter().any(|s| s.account.is_none());
+        let runtimes = warm.then(|| {
             agenta_runtime::detect::detected_kinds(agenta_runtime::detect::fake_runtime_enabled())
                 .map(|kind| {
                     rows.iter()
                         .find(|s| s.account.is_none() && s.info.kind == kind)
                         .map(|s| s.info.clone())
+                        .unwrap_or_else(|| {
+                            let enabled =
+                                config.get(kind.as_str()).and_then(|c| c.enabled) != Some(false);
+                            agenta_runtime::detect::pending_runtime(kind, enabled)
+                        })
                 })
-                .collect();
+                .collect()
+        });
         *self.disk.lock().await = rows;
         runtimes
+    }
+
+    /// SQLite also holds account snapshots, but it has no fingerprint. A stale
+    /// persisted selector must never override an invalidated account catalog.
+    pub async fn account_mode(
+        &self,
+        id: &str,
+        kind: RuntimeKind,
+    ) -> Option<agenta_protocol::RuntimeModeOption> {
+        let rows = self.disk.lock().await;
+        rows.iter()
+            .find(|s| {
+                s.account.as_deref() == Some(id)
+                    && s.info.kind == kind
+                    && chrono::Utc::now()
+                        .signed_duration_since(s.saved)
+                        .to_std()
+                        .is_ok_and(|ttl| ttl < HARD)
+            })
+            .and_then(|s| s.info.permission_mode_option.clone())
     }
 
     pub async fn remember(
@@ -443,8 +471,19 @@ mod tests {
                 .as_deref(),
             Some("plan")
         );
-        assert!(restarted
+        let account = restarted
+            .account_mode("other", infos[0].kind)
+            .await
+            .unwrap();
+        assert_eq!(account.current_value.as_deref(), Some("account"));
+        let partial = restarted
             .restore(&home, &Environments::new(), &config)
+            .await
+            .unwrap();
+        assert!(partial[0].permission_mode_option.is_none());
+        assert!(partial[1].permission_mode_option.is_some());
+        assert!(restarted
+            .account_mode("other", infos[0].kind)
             .await
             .is_none());
         std::fs::File::open(&bin)?

@@ -39,6 +39,32 @@ pub async fn detect_runtimes(
     results
 }
 
+/// Placeholder for a disabled or invalidated runtime during a warm start.
+pub fn pending_runtime(kind: RuntimeKind, enabled: bool) -> RuntimeInfo {
+    RuntimeInfo {
+        kind,
+        name: kind.display_name().into(),
+        enabled,
+        available: false,
+        logged_in: false,
+        adapter_ready: false,
+        auth_status: None,
+        path: None,
+        version: None,
+        detail: if enabled { "检测中".into() } else { "已停用".into() },
+        models: vec![],
+        capabilities: kind.capabilities(),
+        account_label: None,
+        checked_at: None,
+        model_source: None,
+        install_source: None,
+        update_capability: None,
+        permission_mode_option: None,
+        probe_duration_ms: None,
+        diagnostic_error: None,
+    }
+}
+
 pub async fn detect_one(
     home: &Path,
     kind: RuntimeKind,
@@ -47,28 +73,7 @@ pub async fn detect_one(
     account_home: Option<&Path>,
 ) -> RuntimeInfo {
     if cfg.enabled == Some(false) {
-        return RuntimeInfo {
-            kind,
-            name: kind.display_name().into(),
-            enabled: false,
-            available: false,
-            logged_in: false,
-            adapter_ready: false,
-            auth_status: None,
-            path: None,
-            version: None,
-            detail: "已停用".into(),
-            models: vec![],
-            capabilities: kind.capabilities(),
-            account_label: None,
-            checked_at: None,
-            model_source: None,
-            install_source: None,
-            update_capability: None,
-            permission_mode_option: None,
-            probe_duration_ms: None,
-            diagnostic_error: None,
-        };
+        return pending_runtime(kind, false);
     }
     let start = std::time::Instant::now();
     let mut info = match kind {

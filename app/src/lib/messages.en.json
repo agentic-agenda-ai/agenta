@@ -1,4 +1,5 @@
 {
+  "所选模式已不可用，请重新选择模式后发送。": "The selected mode is no longer available. Choose a mode before sending.",
   "高风险模式：将跳过权限确认或关闭沙箱，请仅在可信任务中使用。": "This mode can skip permission checks or disable the sandbox. Use it only for trusted tasks.",
   "当前运行时未报告此模式；新会话可能回退到运行时默认。": "This runtime did not report this mode. New conversations may use the runtime default.",
   "未设置行为指令（将按默认助手风格执行，不影响查看下方配置与技能）。": "No instructions set. The agent uses its default behavior. Settings and skills are listed below.",

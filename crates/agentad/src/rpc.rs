@@ -282,7 +282,7 @@ async fn dispatch_inner(
         "runtime.auth.cancel" => to_value(state.runtime_auth.cancel(parse(params)?).await?),
         "runtime.auth.logout" => to_value(Box::pin(state.runtime_auth.logout(state, parse(params)?)).await?),
         "app.detectRuntimes" => {
-            let runtimes = state.refresh_runtimes().await;
+            let runtimes = Box::pin(state.refresh_runtimes()).await;
             to_value(runtimes)
         }
         "app.seedDemo" => {
@@ -694,7 +694,7 @@ async fn dispatch_inner(
             to_value(Box::pin(crate::conversation_target::configure_target(state, parse(params)?)).await?)
         }
         "runtime.conversationCatalog" => {
-            crate::conversation_provider::conversation_catalog(state, parse(params)?).await
+            Box::pin(crate::conversation_provider::conversation_catalog(state, parse(params)?)).await
         }
         "runtime.conversationSkills" => {
             conversation_skills::lookup(state, parse(params)?, None).await
@@ -2027,7 +2027,7 @@ async fn dispatch_inner(
                     .ok_or_else(|| not_found("会话不存在"))?),
                 None => None,
             };
-            to_value(crate::conversation_provider::codex_permission_presets(
+            to_value(Box::pin(crate::conversation_provider::codex_permission_presets(
                 state, session.as_ref(), crate::conversation_provider::SessionScopeParams {
                     agent_id: params.agent_id.as_deref(),
                     group_id: params.group_id.as_deref(),
@@ -2035,7 +2035,7 @@ async fn dispatch_inner(
                     temporary_workspace: Some(params.temporary_workspace.unwrap_or(params.workspace_id.is_none())),
                     ..Default::default()
                 },
-            ).await?)
+            )).await?)
         }
         "runtime.codexReviewBranches" => {
             #[derive(serde::Deserialize)]

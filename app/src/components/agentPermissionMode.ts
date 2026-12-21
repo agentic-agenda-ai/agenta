@@ -10,6 +10,7 @@ export type AgentPermissionChoice = {
 };
 
 export type AgentPermissionCatalog = {
+  status?: string;
   options?: ReadonlyArray<{
     id?: string;
     category?: string;

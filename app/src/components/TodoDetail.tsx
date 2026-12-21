@@ -644,8 +644,9 @@ export function TodoDetail({
   );
   const heroRuntime = draftOverrides[draftTargetSlot]?.runtime ?? draftTargets[draftTargetSlot]?.runtime ?? draftAgent?.runtime;
   const todoProjectItem = bootstrap?.projects ? todoProject(todo, bootstrap.projects) : undefined;
-  const workspaces =
-    bootstrap?.workspaces.filter((workspace) => todo.workspaceIds.includes(workspace.id)) ?? [];
+  // Draft commands and checkout must resolve the same primary workspace.
+  const workspaces = todo.workspaceIds.flatMap((id) =>
+    bootstrap?.workspaces.find((workspace) => workspace.id === id) ?? []);
   const activeWorkspaceId = displayedSession
     ? displayedSession.workspaceId ?? undefined
     : workspaces[0]?.id ?? (!todo.temporaryWorkspace ? todoProjectItem?.workspaceId ?? undefined : undefined);

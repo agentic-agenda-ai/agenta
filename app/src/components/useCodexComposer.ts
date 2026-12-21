@@ -181,6 +181,7 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
   const [catalogProbe, setCatalogProbe] = useState<{
     key: string;
     supported: boolean;
+    failed?: boolean;
     choices: NativeModeChoice[];
   }>();
   const [rpcProbe, setRpcProbe] = useState<{ key: string; presets: CodexPermissionPreset[]; failed?: boolean }>();
@@ -204,7 +205,7 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
         ? value.options.find((option) => option.category === "mode" && option.id === "permission_preset")
         : undefined;
       if (!mode) {
-        setCatalogProbe({ key: probeKey, supported: false, choices: [] });
+        setCatalogProbe({ key: probeKey, supported: false, choices: [], failed: value?.status === "unavailable" });
         return;
       }
       // An explicit empty choice list is a native answer and must not fall
@@ -259,6 +260,7 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
     if (permissions.reported !== undefined) return mergePermissionChoices(permissions.reported, undefined);
     if (session && (session.status === "archived" || session.id.endsWith("-space-worker"))) return [];
     if (!session) {
+      if (catalogSettled?.failed && fallbackPermissionChoices) return fallbackPermissionChoices;
       if (catalogSettled?.supported) return catalogSettled.choices;
       if (catalogSettled && rpcReady) {
         if (rpcReady.failed) return fallbackPermissionChoices ?? [];
@@ -266,8 +268,7 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
       }
       return fallbackPermissionChoices;
     }
-    if (!rpcReady) return undefined;
-    if (rpcReady.failed) return [];
+    if (!rpcReady || rpcReady.failed) return fallbackPermissionChoices;
     return mergePermissionChoices(rpcReady.presets, undefined);
   }, [reportedChoices, permissions.reported, session, catalogSettled, rpcReady, fallbackPermissionChoices]);
   const permissionPresets = permissionChoices?.map((choice) => choice.value);

@@ -149,7 +149,7 @@ function useAgentModeChoices(
       runtimeOverride: runtime !== agent.runtime ? runtime : null,
       includeCommands: false,
     }, { quiet: true }).then((catalog) => {
-      if (active) setState({ key, choices: modeChoicesFromCatalog(catalog) });
+      if (active) setState({ key, choices: modeChoicesFromCatalog(catalog), failed: catalog.status === "unavailable" });
     }).catch(() => {
       if (active) setState({ key, choices: [], failed: true });
     });

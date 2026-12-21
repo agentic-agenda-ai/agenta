@@ -1829,6 +1829,10 @@ function SessionComposer(props: ConversationComposerProps) {
       ? Boolean(overrideDraft.text.trim() || overrideDraft.files.length || overrideDraft.context.length) && canCompose
       : canSend;
     if (busy || stopping || sendingNow.current || !connected || !canSubmit || submitBlock) return;
+    if (!session && acp && acpSetup.invalidDraftMode) {
+      setAttachmentError(t("所选模式已不可用，请重新选择模式后发送。"));
+      return;
+    }
     if (session && sessionAgentNeedsReplacement) return;
     if (session && permissionSwitchLock.current?.sessionId === session.id) return;
     if (startFromTodo ? !canStartTodo : direct ? runtimeBusy : !canSendEffective) return;

@@ -237,6 +237,7 @@ function installFixture() {
         case "runtime.codexCommands": return respond([{ name: "compact", description: "Compact the current context" }]);
         case "runtime.codexPermissionPresets": return respond(params.sessionId === other.id ? [] : fixture.permissionPresets);
         case "runtime.conversationCatalog": {
+          if (fixture.catalogUnavailable) return respond({ status: "unavailable", options: [] });
           const requestedAgent = snapshot.agents.find((entry) => entry.id === params.agentId);
           const requestedRuntime = params.runtimeOverride ?? requestedAgent?.runtime;
           if (requestedRuntime === "codex") {
@@ -4343,6 +4344,23 @@ async function run() {
     assert.equal(await openSlashPanelTitle("/mode"), "Mode");
     console.log(`INSTANT-FIRST-FRAME acp=${acpFrameMs.toFixed(1)}ms codex=${codexFrameMs.toFixed(1)}ms`);
     log("CONV-PERMISSION-ENGLISH");
+
+    await click("nav button", "files");
+    await until(() => !document.querySelector(".composer-footer-permission"));
+    await page(() => {
+      window.fixture.hold["runtime.conversationCatalog"] = true;
+      window.fixture.catalogUnavailable = true;
+      window.fixture.updateAgent("antigravity-agent", { defaultPermissionMode: "native-full-access" });
+    });
+    await click("nav button", "antigravity-draft");
+    await until(() => Boolean(window.fixture.delayed["runtime.conversationCatalog"]));
+    await openModeMenu();
+    await page(() => document.querySelector('[data-composer-permissions] [role="menuitemradio"][aria-label="Plan mode"]')?.click());
+    await until(() => Boolean(document.querySelector('.composer-footer-permission[data-mode="plan"]')));
+    await release("runtime.conversationCatalog");
+    await settleUi();
+    assert.equal((await triggerInfo()).mode, "plan", "a failed probe must preserve an explicit Plan selection");
+    log("CONV-PERMISSION-UNAVAILABLE");
   } finally {
     win.destroy();
   }

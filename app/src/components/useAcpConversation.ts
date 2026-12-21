@@ -109,7 +109,7 @@ export function useAcpConversation(
   const key = [runtime, agentId, workspaceId, todoId, groupId].map((part) => part ?? "").join(":");
   const projectKey = `agenta.acp.default:${runtime}:${agentId}:${workspaceId}`;
   const [response, setResponse] = useState<{ key: string; catalog: NativeCatalog }>();
-  const [draft, setDraft] = useState<{ key: string; choices: Preferences }>();
+  const [draft, setDraft] = useState<{ key: string; choices: Preferences; mode?: AcpOptionSelection }>();
   const [pendingSessionId, setPendingSessionId] = useState<string>();
   const pendingRef = useRef<string | null>(null);
   const pending = Boolean(session && pendingSessionId === session.id);
@@ -152,7 +152,7 @@ export function useAcpConversation(
     permissionModeOptionFromRuntime(runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, accountId),
   ), [accountId, bootstrap?.codexAccounts, bootstrap?.runtimes, runtime]);
   const nativeOptions = useMemo(() => {
-    const catalogOptions = catalog?.options;
+    const catalogOptions = catalog?.status === "unavailable" ? undefined : catalog?.options;
     const fallbackOptions = supported && fallbackModeOption ? [fallbackModeOption] : [];
     const modeSourceOptions = catalogOptions ?? fallbackOptions;
     let rawOptions = (hasReportedOptions ? reportedOptions : undefined) ?? catalogOptions ?? fallbackOptions;
@@ -160,7 +160,7 @@ export function useAcpConversation(
     const catalogMode = modeSourceOptions.find((entry) => entry.category === "mode");
     // Some dormant sessions only have model/effort metadata. The fresh catalog
     // supplies possible modes, never evidence of the saved session's current mode.
-    if (session && antigravityPreset && catalogMode && !rawOptions.some((entry) => entry.category === "mode")) {
+    if (session && catalogMode && !isDshLaunchPermissionOption(catalogMode) && !rawOptions.some((entry) => entry.category === "mode")) {
       rawOptions = [...rawOptions, { ...catalogMode, currentValue: undefined }];
     }
     // An Agent default only belongs to its own runtime. A cross-runtime draft
@@ -245,7 +245,7 @@ export function useAcpConversation(
       }
       return { ...option, currentValue, choices };
     });
-  }, [reportedOptions, hasReportedOptions, catalog?.options, fallbackModeOption, supported, antigravityPreset, dshPreset, session, dshLaunchPreset, reportedPermissionMode, reconnectBlockedReason,
+  }, [reportedOptions, hasReportedOptions, catalog?.options, catalog?.status, fallbackModeOption, supported, antigravityPreset, dshPreset, session, dshLaunchPreset, reportedPermissionMode, reconnectBlockedReason,
     sessionLaunchFullAccess, sessionRealMode, agent, runtime]);
   const remembered = useMemo(() => {
     return supported && workspaceId && !preferAgentPreset
@@ -253,6 +253,7 @@ export function useAcpConversation(
   }, [supported, workspaceId, projectKey, preferAgentPreset]);
   const draftChoices = draft?.key === key ? draft.choices : undefined;
   const explicit = draftChoices ?? remembered;
+  const chosenMode = draft?.key === key ? draft.mode : undefined;
   const validChoices = catalog?.modelChoices ?? [];
   const model = !session ? validChoices.some((choice) => choice.id === explicit.model)
     ? explicit.model : catalog?.configuredModelChoiceId || catalog?.modelChoiceId : undefined;
@@ -263,6 +264,10 @@ export function useAcpConversation(
     return option.choices.some((entry) => entry.value === value && !entry.disabled);
   });
   const mode = nativeOptions.find((option) => option.category === "mode");
+  // A successful re-probe may withdraw a mode. Never silently replace a
+  // deliberate selection with the Agent default on send.
+  const invalidDraftMode = !session && chosenMode && !choices.some((item) =>
+    item.configId === chosenMode.configId && item.value === chosenMode.value);
   const reportedModeOverrides = Boolean(
     mode && !mode.locked && reportedPermissionMode
     && (!sessionLaunchFullAccess || reportedPermissionMode === NATIVE_FULL_ACCESS)
@@ -301,7 +306,7 @@ export function useAcpConversation(
   async function chooseModel(modelId: string) {
     if (session && pendingRef.current === session.id) return;
     if (!session) {
-      setDraft({ key, choices: { model: modelId, options: choices } });
+      setDraft({ key, choices: { model: modelId, options: choices }, mode: chosenMode });
     } else {
       const targetSessionId = session.id;
       pendingRef.current = targetSessionId;
@@ -332,7 +337,8 @@ export function useAcpConversation(
     if (session && choices.some((choice) => choice.configId === configId && choice.value === value)) return true;
     const next = [...choices.filter((choice) => choice.configId !== configId), { configId, value }];
     if (!session) {
-      setDraft({ key, choices: { model, options: next } });
+      setDraft({ key, choices: { model, options: next },
+        mode: option.category === "mode" ? { configId, value } : chosenMode });
       return true;
     }
     if (!connected) return false;
@@ -353,7 +359,7 @@ export function useAcpConversation(
   }
 
   return {
-    catalog, model, choices, nativeOptions, pending, reconnectBlockedReason, chooseModel, chooseOption,
+    catalog, model, choices, nativeOptions, invalidDraftMode, pending, reconnectBlockedReason, chooseModel, chooseOption,
     resetDraft: () => setDraft(undefined),
     saveProjectDefault: (modelId: string | undefined) => writeChoicePreferences(projectKey, {
       model: modelId, options: choices,

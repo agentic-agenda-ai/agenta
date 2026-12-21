@@ -192,6 +192,7 @@ impl AppState {
                 .cloned()
                 .unwrap_or_default();
             account.runtime.enabled = cfg.enabled != Some(false);
+            account.runtime.permission_mode_option = self.catalogs.account_mode(&account.id, kind).await;
             agenta_runtime::detect::merge_custom_models(&mut account.runtime, &cfg);
         }
         bootstrap.asset_token = Some(self.asset_token.clone());
@@ -386,7 +387,7 @@ impl AppState {
             }
         }
         let env = crate::runtime_auth::environments(&self.home, &settings, None).await;
-        let mut runtimes = detect_runtimes(&self.home, &env, &settings.runtime_config).await;
+        let mut runtimes = Box::pin(detect_runtimes(&self.home, &env, &settings.runtime_config)).await;
         let latest = self.store.settings(&self.home.to_string_lossy()).await;
         let mut current = self.runtimes.write().await;
         if !latest.is_ok_and(|new| new.runtime_config == settings.runtime_config && new.runtime_env == settings.runtime_env)
