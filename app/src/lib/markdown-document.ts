@@ -82,10 +82,15 @@ export function compileDocument(text: string, streaming: boolean, previous?: Doc
   const blocks = resume?.blocks.slice(0, resume.closed) ?? [];
   let resumeAt = start;
   let closed = blocks.length;
-  // Only the last top-level node may grow. Keep lists, quotes and fences
-  // intact, including blank lines inside them.
+  // Before a closing \] arrives, TeX lines like "=" can temporarily parse as
+  // multiple Markdown blocks. Keep that whole suffix open for the next chunk.
+  const opener = source.lastIndexOf("\\[");
+  const unfinished = opener > source.lastIndexOf("\\]") && /^\\\[[ \t]*(?:\r?\n|$)/.test(source.slice(opener));
+  const pending = unfinished && root.children.find(child =>
+    child.type !== "code" && (child.position?.start.offset ?? 0) <= opener &&
+    (child.position?.end.offset ?? 0) > opener);
   for (const child of root.children) {
-    if (child === root.children.at(-1)) {
+    if (child === (pending || root.children.at(-1))) {
       const offset = child.position?.start.offset ?? 0;
       resumeAt = start + source.slice(0, offset).lastIndexOf("\n") + 1;
       closed = blocks.length;

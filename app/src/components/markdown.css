@@ -371,7 +371,8 @@
 .md-image-zoom img { max-width: 95vw; max-height: 94vh; }
 .md-image-zoom::backdrop { background: rgb(0 0 0 / 70%); }
 
-.md .md-mermaid, .md .katex-display { margin: .8em 0; max-width: 100%; overflow: auto; }
+.md .md-mermaid { margin: .8em 0; max-width: 100%; overflow: auto; }
+.md .katex-display { margin: .55em 0; padding-block: .25em; max-width: 100%; overflow: auto hidden; }
 .md .md-mermaid img { display: block; margin: auto; max-width: 100%; }
 .md details { border-inline-start: 2px solid var(--border); padding-inline-start: .8em; }
 .md summary { cursor: pointer; font-weight: 600; }

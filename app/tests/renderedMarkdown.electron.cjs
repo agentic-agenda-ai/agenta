@@ -106,6 +106,12 @@ async function run() {
           .filter(el => el.getBoundingClientRect().height > 0).length), 2);
         assert.match(await text(".katex-display .katex-html"), /平均接受长度/);
       }
+      const multiline = ["C1", "", "\\[", "T", "=", "\\frac{1}{2}", "\\]"];
+      for (const line of multiline.keys()) {
+        await render(multiline.slice(0, line + 1).join("\n"), { streaming: true });
+      }
+      assert.equal(await page(() => document.querySelectorAll(".katex-display .mfrac").length), 1);
+      assert.equal(await page(() => document.querySelectorAll("#first h2").length), 0);
     });
 
     await check("fragments target the right Unicode or duplicate heading in the current message", async () => {

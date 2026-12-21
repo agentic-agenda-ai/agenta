@@ -1,5 +1,5 @@
 import type { Link, Parent, Root, RootContent, Text } from "mdast";
-import type { Extension as FromMarkdownExtension } from "mdast-util-from-markdown";
+import type { Extension as FromMarkdownExtension, Handle as FromMarkdownHandle } from "mdast-util-from-markdown";
 import type {
   Code,
   Construct,
@@ -18,6 +18,7 @@ import remarkParse from "remark-parse";
 declare module "micromark-util-types" {
   interface TokenTypeMap {
     texMath: "texMath";
+    texMathBlock: "texMathBlock";
     texMathChunk: "texMathChunk";
     literalAutolink: "literalAutolink";
     literalAutolinkHttp: "literalAutolinkHttp";
@@ -211,11 +212,13 @@ function stripGfmAutolinkTransforms(
   }
 }
 
-// Recognize TeX delimiters before CommonMark consumes the backslash as an
-// escape. Tokenizing in text context keeps code, link targets and offsets intact.
-const texMath: Construct = {
-  name: "texMath",
-  tokenize(effects, ok, nok) {
+// Match TeX before CommonMark consumes the backslash. Standalone \[ fences
+// also need a flow construct so a line like "=" cannot become a heading.
+function tokenizeTexMath(block: boolean): Tokenizer {
+  return function (effects, ok, nok) {
+    const type = block ? "texMathBlock" : "texMath";
+    const context = this;
+    let token: Token;
     const slash = 92, backtick = 96;
     const leftParen = 40, rightParen = 41, leftBracket = 91, rightBracket = 93;
     let closer: number;
@@ -223,17 +226,25 @@ const texMath: Construct = {
     return start;
 
     function start(code: Code) {
-      effects.enter("texMath");
+      token = effects.enter(type);
       effects.enter("texMathChunk");
       effects.consume(code);
       return open;
     }
 
     function open(code: Code) {
-      if (code !== leftParen && code !== leftBracket) return nok(code); // \( or \[
+      if (code !== leftBracket && (block || code !== leftParen)) return nok(code); // \( or \[
       closer = code === leftParen ? rightParen : rightBracket;
       effects.consume(code);
-      return body;
+      return block ? afterOpen : body;
+    }
+
+    function afterOpen(code: Code): State | undefined {
+      if (code === 32 || code === -2 || code === -1) {
+        effects.consume(code);
+        return afterOpen;
+      }
+      return code !== null && code < 0 ? body(code) : nok(code);
     }
 
     function body(code: Code): State | undefined {
@@ -260,32 +271,40 @@ const texMath: Construct = {
       effects.consume(code);
       if (code === closer) {
         effects.exit("texMathChunk");
-        effects.exit("texMath");
-        return ok;
+        effects.exit(type);
+        // Keep escaped log tags such as \[INFO\] literal.
+        if (!block && closer === rightBracket && /^\\\[[A-Z]{2,}\\\]$/.test(context.sliceSerialize(token))) {
+          return nok;
+        }
+        return block ? afterClose : ok;
       }
       content = true;
       return body;
     }
-  },
+
+    function afterClose(code: Code): State | undefined {
+      return code === null || code < 0 ? ok(code) : nok(code);
+    }
+  };
+}
+
+const enterTexMath: FromMarkdownHandle = function (token) {
+  const raw = this.sliceSerialize(token);
+  const value = raw.slice(2, -2).trim();
+  const style = raw[1] === "[" ? "math-display" : "math-inline";
+  this.enter({
+    type: token.type === "texMathBlock" ? "math" : "inlineMath", value,
+    data: {
+      hName: "code",
+      hProperties: { className: ["language-math", style] },
+      hChildren: [{ type: "text", value }],
+    },
+  }, token);
 };
 
 const texMathNodes: FromMarkdownExtension = {
-  enter: {
-    texMath(token) {
-      const raw = this.sliceSerialize(token);
-      const value = raw.slice(2, -2).trim();
-      const style = raw[1] === "[" ? "math-display" : "math-inline";
-      this.enter({
-        type: "inlineMath", value,
-        data: {
-          hName: "code",
-          hProperties: { className: ["language-math", style] },
-          hChildren: [{ type: "text", value }],
-        },
-      }, token);
-    },
-  },
-  exit: { texMath(token) { this.exit(token); } },
+  enter: { texMath: enterTexMath, texMathBlock: enterTexMath },
+  exit: { texMath(token) { this.exit(token); }, texMathBlock(token) { this.exit(token); } },
 };
 
 function remarkAgenta(this: Processor): void {
@@ -310,13 +329,14 @@ function remarkAgenta(this: Processor): void {
   stripGfmAutolinkTransforms(fromMarkdownExtensions);
 
   const extension: Extension = {
+    flow: { 92: { name: "texMathBlock", tokenize: tokenizeTexMath(true) } },
     text: {
       70: protocolAutolink,
       72: protocolAutolink,
       102: protocolAutolink,
       104: protocolAutolink,
       87: wwwAutolink,
-      92: texMath,
+      92: { name: "texMath", tokenize: tokenizeTexMath(false) },
       119: wwwAutolink,
     },
   };

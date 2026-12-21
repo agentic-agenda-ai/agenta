@@ -572,15 +572,16 @@ test("GFM extensions remain enabled alongside custom URL parsing", () => {
 test("TeX delimiters preserve the source and reach KaTeX before Markdown escapes", () => {
   const display = "TPOT \\approx \\frac{T_{step}}{平均接受长度}";
   const text = "目前 C1 大致满足：\r\n\r\n\\[\r\n" + display + "\r\n\\]\r\n\r\n行内 \\(a_b + c_d\\)，$x^2$";
-  const nodes = findAll(parse(text), "inlineMath");
+  const nodes = walk(parse(text), node => node.type === "math" || node.type === "inlineMath");
   assert.deepEqual(nodes.map(node => node.value), [display, "a_b + c_d", "x^2"]);
   assert.deepEqual(nodes.map(node => node.data.hProperties.className[1]), ["math-display", "math-inline", "math-inline"]);
   assert.equal(text.slice(nodes[0].position.start.offset, nodes[0].position.end.offset), "\\[\r\n" + display + "\r\n\\]");
-  assert.equal(findAll(parse("> \\[\n> x=y\n> \\]"), "inlineMath")[0].value, "x=y");
+  assert.equal(findAll(parse("> \\[\n> x=y\n> \\]"), "math")[0].value, "x=y");
   assert.equal(findAll(parse("\\[\\begin{aligned}x&=a\\\\[2pt]y&=b\\end{aligned}\\]"), "inlineMath").length, 1);
 });
 
 test("TeX leaves code, escaped delimiters, incomplete streams and link targets alone", () => {
+  assert.equal(plainText(parse("\\[INFO\\] 服务已启动")), "[INFO] 服务已启动");
   const tex = "\\(x\\)";
   const code = parse("~~~\n" + tex + "\n~~~\n\n" + "`" + tex + "`");
   assert.equal(findAll(code, "code")[0].value, tex);
