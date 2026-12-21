@@ -19,6 +19,7 @@ export interface PermissionOptionItem {
   description: string;
   icon: ComponentType<SVGProps<SVGSVGElement>>;
   disabled?: boolean;
+  elevated?: boolean;
 }
 
 const KNOWN_ICON_BY_VALUE: Record<string, ComponentType<SVGProps<SVGSVGElement>>> = {
@@ -41,8 +42,8 @@ const KNOWN_ICON_BY_VALUE: Record<string, ComponentType<SVGProps<SVGSVGElement>>
   never: ShieldOffIcon,
 };
 
-export function iconForPermissionMode(mode: string | undefined) {
-  return (mode && KNOWN_ICON_BY_VALUE[mode]) || ShieldIcon;
+export function iconForPermissionMode(mode: string | undefined, elevated = false) {
+  return (mode && KNOWN_ICON_BY_VALUE[mode]) || (elevated ? ShieldOffIcon : ShieldIcon);
 }
 
 export function ComposerPermissionsSection({
@@ -117,6 +118,7 @@ export function ComposerPermissionsSection({
               label={option.label}
               aria-label={option.label}
               aria-describedby={`${descriptionId}-${option.value}`}
+              data-elevated={option.elevated ? "" : undefined}
               closeOnClick
               onPointerEnter={() => setPreviewMode(option.value)}
               onPointerLeave={() => setPreviewMode(null)}
@@ -209,8 +211,8 @@ export function ComposerPermissionsMenu({
   onChange: (value: string) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const SelectedIcon = locked ? LockIcon : iconForPermissionMode(value);
   const currentOption = options.find((option) => option.value === value);
+  const SelectedIcon = locked ? LockIcon : iconForPermissionMode(value, currentOption?.elevated);
   const details = [hint, notice].filter(Boolean).join(" · ");
   const effectiveTooltip = disabled
     ? disabledTitle

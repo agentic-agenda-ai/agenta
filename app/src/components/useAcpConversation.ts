@@ -4,16 +4,16 @@ import {
   DSH_LAUNCH_PERMISSION,
   dshLaunchPermissionLockedReason,
   isDshLaunchPermissionOption,
-  isElevatedMode,
   NATIVE_FULL_ACCESS,
   nativeReconnectBlockedReason,
+  type NativeModeChoice,
 } from "../lib/antigravityPermissions";
+import { effectiveDefaultPermissionMode } from "../lib/permissionDefaults";
 import {
   runtimeCapabilities,
   usesAcpConfigOptions,
   usesAntigravityPermissionPreset,
   usesDshPermissionPreset,
-  usesReconnectPermissionSwitch,
 } from "../lib/runtimeCapabilities";
 import { useApp } from "../state";
 
@@ -25,7 +25,7 @@ export type NativeOption = {
   name: string;
   description?: string;
   currentValue?: string;
-  choices: Array<{ value: string; name: string; description?: string; disabled?: boolean }>;
+  choices: NativeModeChoice[];
   locked?: boolean;
   lockedReason?: string;
 };
@@ -89,8 +89,8 @@ export function useAcpConversation(
   const accountId = (session ?? agent)?.codexAccountId;
   const capabilities = runtimeCapabilities(runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, accountId);
   const supported = usesAcpConfigOptions(capabilities);
-  const reconnectSwitch = usesReconnectPermissionSwitch(capabilities);
   const antigravityPreset = usesAntigravityPermissionPreset(capabilities);
+  const antigravityRuntime = antigravityPreset || runtime === "antigravity";
   const dshPreset = usesDshPermissionPreset(capabilities);
   const key = [runtime, agentId, workspaceId, todoId, groupId].map((part) => part ?? "").join(":");
   const projectKey = `agenta.acp.default:${runtime}:${agentId}:${workspaceId}`;
@@ -124,18 +124,8 @@ export function useAcpConversation(
   // DSH session missing its launch permission.
   const sessionRealMode = Boolean(session?.acpOptions?.some((selection) =>
     selection.configId !== DSH_LAUNCH_PERMISSION && looksLikeOtherMode(selection)));
-  const sessionLaunchFullAccess = antigravityPreset && hasAuthorizedLaunchMode(session?.acpOptions);
-  // Reconnecting launch-time full access requires the live session to have
-  // reported its own real `mode` selector, not just a catalog probe.
-  const reportedModeSelectorReady = Boolean(
-    session && reportedOptions?.some(
-      (entry) => entry.category === "mode" && entry.id === "mode"
-        && Array.isArray(entry.choices) && entry.choices.length > 0,
-    ),
-  );
-  const reconnectBlockedReason = reconnectSwitch
-    ? nativeReconnectBlockedReason(session, hasPendingQuestion, reportedModeSelectorReady)
-    : undefined;
+  const sessionLaunchFullAccess = antigravityRuntime && hasAuthorizedLaunchMode(session?.acpOptions);
+  const reconnectBlockedReason = nativeReconnectBlockedReason(session, hasPendingQuestion);
   const dshLaunchPreset = dshPreset
     ? session?.acpOptions?.find((choice) => choice.configId === DSH_LAUNCH_PERMISSION)?.value
     : undefined;
@@ -145,10 +135,8 @@ export function useAcpConversation(
     const catalogMode = catalog?.options?.find((entry) => entry.category === "mode");
     // An Agent default only belongs to its own runtime. A cross-runtime draft
     // switched to DSH must not inherit another runtime's saved default.
-    const agentDefaultMode = agent?.runtime === runtime
-      ? dshPreset
-        ? agent?.dshPermissionMode
-        : antigravityPreset ? agent?.antigravityPermissionMode : undefined
+    const agentDefaultMode = agent && agent.runtime === runtime
+      ? effectiveDefaultPermissionMode(agent)
       : undefined;
     if (dshPreset && session) {
       // Never substitute the new-session default for a historical permission.
@@ -158,7 +146,7 @@ export function useAcpConversation(
       if ((launch || dshLaunchPreset) && !sessionRealMode && !rawOptions.some((entry) => entry.category === "mode")) {
         const choices = launch?.choices.slice() ?? [];
         if (dshLaunchPreset && !choices.some((choice) => choice.value === dshLaunchPreset)) {
-          choices.push({ value: dshLaunchPreset, name: dshLaunchPreset });
+          choices.push({ value: dshLaunchPreset, name: dshLaunchPreset, switchScope: "launch_only" });
         }
         rawOptions = [...rawOptions, {
           id: DSH_LAUNCH_PERMISSION, category: "mode", name: "权限",
@@ -172,10 +160,11 @@ export function useAcpConversation(
       if (dshPreset && isDshLaunchPermissionOption(option)) return option;
       let choices = option.choices.map((choice) => ({ ...choice }));
       if (!session) {
-        const previewMode = agentDefaultMode && !isElevatedMode(agentDefaultMode)
-          && choices.some((choice) => choice.value === agentDefaultMode) ? agentDefaultMode : undefined;
+        const previewMode = agentDefaultMode
+          && choices.some((choice) => choice.value === agentDefaultMode && !choice.disabled)
+          ? agentDefaultMode : undefined;
         if (previewMode) return { ...option, currentValue: previewMode, choices };
-        if (antigravityPreset && choices.length === 1 && choices[0].value === NATIVE_FULL_ACCESS) {
+        if (antigravityRuntime && choices.length === 1 && choices[0].value === NATIVE_FULL_ACCESS) {
           return { ...option, currentValue: NATIVE_FULL_ACCESS, choices };
         }
         return option;
@@ -183,17 +172,22 @@ export function useAcpConversation(
       const sessionSelectedMode = session.acpOptions?.find((selection) => selection.configId === option.id)?.value;
       // Only a confirmed launch or a matching live selector and catalog may
       // expose the reserved flag. Prefer the provider's own full-access mode.
-      const launched = antigravityPreset && (sessionLaunchFullAccess
+      const launched = antigravityRuntime && (sessionLaunchFullAccess
         || reportedPermissionMode === NATIVE_FULL_ACCESS
         || (!reportedPermissionMode && hasReportedOptions && option.currentValue === NATIVE_FULL_ACCESS));
-      const launchAvailable = antigravityPreset && reportedModeSelectorReady
+      const launchAvailable = antigravityRuntime
         && option.id === "mode" && catalogMode?.id === "mode"
-        && catalogMode.choices.some((choice) => choice.value === NATIVE_FULL_ACCESS)
+        && Boolean(catalogMode.choices.some((choice) => choice.value === NATIVE_FULL_ACCESS))
         && ![...choices, ...catalogMode.choices].some((choice) => choice.value === "full-access");
-      if (antigravityPreset) {
+      if (antigravityRuntime) {
+        const reportedNativeChoice = choices.find((choice) => choice.value === NATIVE_FULL_ACCESS);
+        const catalogNativeChoice = catalogMode?.choices.find((choice) => choice.value === NATIVE_FULL_ACCESS);
         choices = choices.filter((choice) => choice.value !== NATIVE_FULL_ACCESS);
         if (launched || launchAvailable) {
-          choices.push({ value: NATIVE_FULL_ACCESS, name: "完全访问" });
+          choices.push(catalogNativeChoice ?? reportedNativeChoice ?? {
+            value: NATIVE_FULL_ACCESS, name: "完全访问",
+            switchScope: "reconnect_idle", elevated: true,
+          });
         }
       }
 
@@ -205,16 +199,15 @@ export function useAcpConversation(
         ?? reportedCurrent
         ?? reportedOptionCurrent
         ?? sessionCurrent
-        ?? (antigravityPreset && choices.length === 1 && choices[0].value === NATIVE_FULL_ACCESS ? NATIVE_FULL_ACCESS : undefined);
-      if (antigravityPreset && reconnectBlockedReason) {
+        ?? (antigravityRuntime && choices.length === 1 && choices[0].value === NATIVE_FULL_ACCESS ? NATIVE_FULL_ACCESS : undefined);
+      if (antigravityRuntime && reconnectBlockedReason) {
         choices = choices.map((choice) => (choice.value === NATIVE_FULL_ACCESS) !== launched
           ? { ...choice, disabled: true } : choice);
       }
       return { ...option, currentValue, choices };
     });
-  }, [reportedOptions, hasReportedOptions, catalog?.options, supported, reconnectSwitch, antigravityPreset, dshPreset, session, dshLaunchPreset, reportedPermissionMode, reconnectBlockedReason,
-    sessionLaunchFullAccess, reportedModeSelectorReady, sessionRealMode,
-    agent?.runtime, agent?.antigravityPermissionMode, agent?.dshPermissionMode]);
+  }, [reportedOptions, hasReportedOptions, catalog?.options, supported, antigravityRuntime, antigravityPreset, dshPreset, session, dshLaunchPreset, reportedPermissionMode, reconnectBlockedReason,
+    sessionLaunchFullAccess, sessionRealMode, agent]);
   const remembered = useMemo(() => {
     return supported && workspaceId && !preferAgentPreset
       ? readChoicePreferences<Preferences>(projectKey) ?? {} : {};
@@ -228,7 +221,6 @@ export function useAcpConversation(
   const choices = selected.filter(({ configId, value }) => {
     const option = nativeOptions.find((entry) => entry.id === configId);
     if (!option || option.category === "model") return false;
-    if (!session && !draftChoices && option.category === "mode" && isElevatedMode(value)) return false;
     return option.choices.some((entry) => entry.value === value && !entry.disabled);
   });
   const mode = nativeOptions.find((option) => option.category === "mode");
@@ -251,7 +243,7 @@ export function useAcpConversation(
   const reportedRealMode = Boolean(reportedOptions?.some((entry) =>
     entry.category === "mode" && !isDshLaunchPermissionOption(entry)));
   const shouldFetchCatalog = supported && (!session
-    || antigravityPreset
+    || antigravityRuntime
     || (events !== undefined && (dshPreset ? !reportedRealMode && !sessionRealMode && !dshLaunchPreset : !reportedOptions?.length)));
   useEffect(() => {
     if (!shouldFetchCatalog || !agentId || !connected) return;
@@ -322,10 +314,7 @@ export function useAcpConversation(
   }
 
   function safeDefaultOptions() {
-    return choices.filter((choice) => {
-      const option = nativeOptions.find((entry) => entry.id === choice.configId);
-      return !(option?.category === "mode" && isElevatedMode(choice.value));
-    });
+    return choices;
   }
 
   return {

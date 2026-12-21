@@ -21,7 +21,7 @@ import {
   mergeAttachmentFiles,
   readUploadAttachment,
 } from "../lib/attachments";
-import type { AcpOptionSelection, Agent, ApprovalReviewer, CodexPermissionPreset, CodexTurnOptions, ConversationQueue, RuntimeKind, Session, SessionCheckoutMode, SessionEvent, UploadAttachment, WorkspaceBranchesResult } from "../protocol";
+import type { AcpOptionSelection, Agent, ApprovalReviewer, CodexTurnOptions, ConversationQueue, RuntimeKind, Session, SessionCheckoutMode, SessionEvent, UploadAttachment, WorkspaceBranchesResult } from "../protocol";
 import {
   addOptimisticMessage,
   findAsyncFailedOptimisticMessages,
@@ -37,24 +37,21 @@ import {
 } from "../lib/optimisticSend";
 import { approvalReviewerLabel, dateTime, followupLabel, runtimeLabel, sessionStatusLabel } from "../lib/format";
 import {
-  acpModeAllowedByPermissions,
   DSH_LAUNCH_PERMISSION,
   dshLaunchPermissionLockedReason,
-  effectivePermissions,
   NATIVE_FULL_ACCESS,
   nativeModeDescription,
   nativeModeLabel,
-  permissionRestrictionSummary,
+  type NativeModeChoice,
 } from "../lib/antigravityPermissions";
+import { permissionChoiceElevated, permissionSwitchScope, type PermissionSwitchScope } from "../lib/permissionModes";
 import { findSessionMemoryContext, formatMemoryScopeSummary, selectSessionInjectedMemories } from "../lib/memoryContext";
 import { useApp } from "../state";
 import {
   runtimeCapabilities,
   usesAcpConfigOptions,
-  usesAntigravityPermissionPreset,
   usesDshPermissionPreset,
   usesNativeTurnOptions,
-  usesReconnectPermissionSwitch,
 } from "../lib/runtimeCapabilities";
 import { readUndeliveredQuestionAnswers } from "../lib/undeliveredAnswers";
 import { isInteractionResolved } from "../lib/interactions";
@@ -67,7 +64,7 @@ import { RefreshCodexButton } from "./ModelControls";
 import { ComposerAgentPicker, ComposerModelPicker } from "./ComposerModelPicker";
 import { RuntimeIcon } from "./RuntimeIcon";
 import { activeTurnPermissionPreset, codexPermissionLabels, isCodexPermissionPreset, reasoningName, useCodexComposer } from "./useCodexComposer";
-import { readChoicePreferences, removeChoicePreferences, useAcpConversation, writeChoicePreferences } from "./useAcpConversation";
+import { readChoicePreferences, removeChoicePreferences, useAcpConversation, writeChoicePreferences, type NativeOption } from "./useAcpConversation";
 import { configuredEffort, decodeModelIdentity, formatModelTitle, normalizeEffort, pickEffortForModel, resolveRuntimeModels, runtimesForAccount } from "../lib/model-favorites";
 import { RUNTIME_ORDER } from "../lib/runtimeRegistry";
 import { ConversationPrompt, type ComposerKeyDownEvent, type ConversationPromptHandle } from "./ConversationPrompt";
@@ -245,7 +242,8 @@ type ComposerMetadata = {
   modelChoiceId?: string | null;
   permissionMode?: string | null;
   permissionModes?: string[];
-  permissionPresets?: CodexPermissionPreset[];
+  permissionPresets?: string[];
+  permissionChoices?: NativeModeChoice[];
   contextUsage?: { usedTokens?: number; contextWindowTokens?: number };
   rateLimits?: Array<{ limitId?: string; limitName?: string; primary?: UsageWindow; secondary?: UsageWindow }>;
   runtimeLimit?: { kind: string; willRetry?: boolean };
@@ -330,7 +328,23 @@ function readComposerMetadata(events: SessionEvent[] | undefined, sessionId: str
     }
     if ("permissionPresets" in update) {
       metadata.permissionPresets = Array.isArray(update.permissionPresets)
-        ? update.permissionPresets.filter(isCodexPermissionPreset) : undefined;
+        ? update.permissionPresets.filter((value): value is string => typeof value === "string" && value.trim().length > 0)
+        : undefined;
+    }
+    if ("permissionChoices" in update) {
+      metadata.permissionChoices = Array.isArray(update.permissionChoices)
+        ? update.permissionChoices.flatMap((value) => {
+            const choice = asRecord(value);
+            if (typeof choice?.value !== "string" || !choice.value.trim()) return [];
+            return [{
+              value: choice.value,
+              name: typeof choice.name === "string" ? choice.name : undefined,
+              description: typeof choice.description === "string" ? choice.description : undefined,
+              switchScope: permissionSwitchScope(choice, "hot"),
+              elevated: permissionChoiceElevated(choice),
+            }];
+          })
+        : undefined;
     }
     if ("contextUsage" in update) metadata.contextUsage = asRecord(update.contextUsage) as ComposerMetadata["contextUsage"];
     if ("runtimeLimit" in update) metadata.runtimeLimit = asRecord(update.runtimeLimit) as ComposerMetadata["runtimeLimit"];
@@ -398,21 +412,6 @@ function ConversationIdentityLabel({ runtime, model, provider, effort }: ReturnT
 export function ConversationIdentity(props: ConversationIdentityProps) {
   const { identity } = useConversationDetails(props);
   return <ConversationIdentityLabel {...identity} />;
-}
-
-function codexPresetDescription(preset: CodexPermissionPreset): string {
-  switch (preset) {
-    case "ask-for-approval":
-      return "执行命令和修改文件前询问。";
-    case "auto-accept-edits":
-      return "自动批准编辑，其他操作前询问。";
-    case "approve-for-me":
-      return "支持此模式的提供方会自动批准常规操作，其他提供方仍会询问。";
-    case "full-access":
-      return "允许执行命令和编辑，无需确认。";
-    case "read-only":
-      return "使用只读沙箱，禁止修改文件或请求额外权限。";
-  }
 }
 
 const commandPrefix = /^\s*\/([^/\s]*)$/;
@@ -748,9 +747,7 @@ function SessionComposer(props: ConversationComposerProps) {
   );
   const nativeTurnOptions = usesNativeTurnOptions(capabilities);
   const acp = usesAcpConfigOptions(capabilities);
-  const antigravityPreset = usesAntigravityPermissionPreset(capabilities);
   const dshPreset = usesDshPermissionPreset(capabilities);
-  const reconnectSwitch = usesReconnectPermissionSwitch(capabilities);
   const sendFailure = useSendFailure(draftKey);
   const { latestFailure, deliveredSeq } = useMemo(() => latestSendOutcome(events), [events]);
   const localFailure = sendFailure.localFailure && sendFailure.localFailure.afterSeq >= deliveredSeq
@@ -772,7 +769,10 @@ function SessionComposer(props: ConversationComposerProps) {
   const nativeCatalogModels = scopedRuntimes.find((entry) => entry.kind === effectiveRuntime)?.models ?? [];
   const codexSetup = useCodexComposer(session, effectiveAgent, nativeCatalogModels, reviewWorkspaceId, preferAgentPreset, {
     standalone, discover: nativeTurnOptions && connected && session?.status !== "starting" && (!session || events !== undefined), groupId,
+    todoId,
+    runtime: effectiveRuntime,
     reported: session?.status === "interrupted" || session?.status === "failed" ? undefined : metadata.permissionPresets,
+    reportedChoices: session?.status === "interrupted" || session?.status === "failed" ? undefined : metadata.permissionChoices,
     reportedModes: metadata.permissionModes,
     capabilities,
   });
@@ -1065,26 +1065,11 @@ function SessionComposer(props: ConversationComposerProps) {
     ?? (activeModelId ? formatModelTitle(effectiveRuntime, activeModelId, identity.model, identity.provider).title : identity.model);
   const activeProviderLabel = activeModelEntry?.provider ? modelProviderLabel(activeModelEntry.provider) : modelProviderLabel(identity.provider);
   const effortName = selectedEffort ? reasoningName(selectedEffort) : undefined;
-  const nativePermissions = nativeTurnOptions ? codexSetup.permissionPresets ?? [] : [];
+  const codexPermissionChoices = nativeTurnOptions ? codexSetup.permissionChoices ?? [] : [];
   const checkingCodexPermissions = nativeTurnOptions && connected && Boolean(session?.agentId ?? effectiveAgent?.id)
-    && codexSetup.permissionPresets === undefined;
+    && codexSetup.permissionChoices === undefined;
   const pendingPermissionPreset = checkingCodexPermissions ? settings.permissionPreset : undefined;
-  const codexPresetOrder: readonly CodexPermissionPreset[] = [
-    "ask-for-approval",
-    "auto-accept-edits",
-    "approve-for-me",
-    "full-access",
-    "read-only",
-  ];
-  const hasT3CodexPresets = nativePermissions.some(
-    (preset) => preset === "ask-for-approval" || preset === "auto-accept-edits" || preset === "approve-for-me" || preset === "full-access",
-  );
-  const orderedNativePermissions = codexPresetOrder.filter(
-    (preset) =>
-      nativePermissions.includes(preset) &&
-      (preset !== "read-only" || !hasT3CodexPresets || settings.permissionPreset === "read-only"),
-  );
-  const hasCodexNativePermissions = nativeTurnOptions && orderedNativePermissions.length > 0;
+  const hasCodexNativePermissions = nativeTurnOptions && codexPermissionChoices.length > 0;
   const legacyPermissions = !nativeTurnOptions || standalone || hasCodexNativePermissions || checkingCodexPermissions
     ? []
     : metadata.permissionModes ?? [];
@@ -1093,13 +1078,18 @@ function SessionComposer(props: ConversationComposerProps) {
     ? t(mode === "on-request" ? "按需审批" : mode === "never" ? "不弹审批" : mode)
     : "";
   const savedNativePreset = hasCodexNativePermissions && settings.permissionPreset
-    && orderedNativePermissions.includes(settings.permissionPreset) ? settings.permissionPreset : undefined;
+    && codexPermissionChoices.some((choice) => choice.value === settings.permissionPreset && !choice.disabled)
+    ? settings.permissionPreset : undefined;
+  const agentDefaultPreset = !session && nativeTurnOptions ? codexSetup.defaultPermissionPreset : undefined;
+  const codexPermissionLabel = (value: string | undefined) => {
+    if (!value) return undefined;
+    const choice = codexPermissionChoices.find((entry) => entry.value === value);
+    if (choice) return nativeModeLabel(choice);
+    if (isCodexPermissionPreset(value)) return t(codexPermissionLabels[value]);
+    return nativeModeLabel({ value });
+  };
   const showPermissions = hasCodexNativePermissions || legacyPermissions.length > 1;
   const permissionTitle = t("权限");
-  const permissionGroupId = session?.groupId ?? groupId ?? bootstrap?.settings.defaultGroupId;
-  const permissionGroup = bootstrap?.groups.find((group) => group.id === permissionGroupId);
-  const effectivePermissionLimits = effectivePermissions(effectiveAgent, permissionGroup);
-  const permissionRestriction = permissionRestrictionSummary(effectivePermissionLimits);
   const activeTurnPermission = useMemo(
     () => activeTurnPermissionPreset(session, events, capabilities),
     [events, session?.id, session?.runtime, session?.turnId, capabilities],
@@ -1113,10 +1103,11 @@ function SessionComposer(props: ConversationComposerProps) {
     && session.nativeSessionId?.trim() && session.turnId,
   );
   const knownPermissionLabel = hasCodexNativePermissions
-    ? savedNativePreset ? t(codexPermissionLabels[savedNativePreset])
-      : pendingPermissionPreset ? t(codexPermissionLabels[pendingPermissionPreset])
-        : activePermissionMode ? permissionName(activePermissionMode) : undefined
-    : pendingPermissionPreset ? t(codexPermissionLabels[pendingPermissionPreset])
+    ? savedNativePreset ? codexPermissionLabel(savedNativePreset)
+      : pendingPermissionPreset ? codexPermissionLabel(pendingPermissionPreset)
+        : agentDefaultPreset ? codexPermissionLabel(agentDefaultPreset)
+          : activePermissionMode ? permissionName(activePermissionMode) : undefined
+    : pendingPermissionPreset ? codexPermissionLabel(pendingPermissionPreset)
       : activePermissionMode ? permissionName(activePermissionMode) : undefined;
   const basePermissionLabel = knownPermissionLabel
     ?? (checkingCodexPermissions ? t("正在获取权限…") : session ? t("未记录") : t("运行时默认"));
@@ -1225,20 +1216,50 @@ function SessionComposer(props: ConversationComposerProps) {
   const selectedAcpModeLabel = selectedAcpModeChoice
     ? nativeModeLabel(selectedAcpModeChoice)
     : acpMode?.locked && !selectedAcpModeValue ? t("权限未记录") : acpModeTitle;
-  const nativeChoiceLabel = (option: { category: string }, choice: { value: string; name: string }) =>
-    option.category === "mode" ? nativeModeLabel(choice) : t(choice.name);
-  const nativeChoiceDescription = (option: { category: string }, choice: { value: string; name: string; description?: string }) =>
+  const nativeChoiceLabel = (option: { category: string }, choice: NativeModeChoice) =>
+    option.category === "mode" ? nativeModeLabel(choice) : t(choice.name?.trim() || choice.value);
+  const nativeChoiceDescription = (option: { category: string }, choice: NativeModeChoice) =>
     option.category === "mode"
       ? nativeModeDescription(choice, { existingSession: Boolean(session) })
       : choice.description ? t(choice.description) : undefined;
   const hasAcpModePermission = Boolean(!nativeTurnOptions && acpMode && (
-    (dshPreset && acpMode.id === DSH_LAUNCH_PERMISSION) ||
-    acpMode.choices.length > 1 ||
-    (antigravityPreset && acpMode.choices.some((choice) => choice.value === NATIVE_FULL_ACCESS))
+    (dshPreset && (acpMode.id === DSH_LAUNCH_PERMISSION || acpMode.locked))
+    || acpMode.choices.length > 1
+    || acpMode.choices.some((choice) => permissionSwitchScope(choice, "hot") !== "hot" || permissionChoiceElevated(choice))
   ));
   const acpPermissionMode = hasAcpModePermission ? acpMode : undefined;
+  const acpOptionDefaultScope = (option: Pick<NativeOption, "id" | "locked">): PermissionSwitchScope =>
+    option.locked || (dshPreset && option.id === DSH_LAUNCH_PERMISSION) ? "launch_only" : "hot";
+  const acpChoiceScope = (option: Pick<NativeOption, "id" | "locked">, choice: NativeModeChoice): PermissionSwitchScope =>
+    permissionSwitchScope(
+      choice,
+      choice.value === NATIVE_FULL_ACCESS ? "reconnect_idle" : acpOptionDefaultScope(option),
+    );
+  const acpChoiceLaunchOnlyBlocked = (option: Pick<NativeOption, "id" | "locked" | "currentValue">, choice: NativeModeChoice): boolean => {
+    if (!session) return false;
+    if (acpChoiceScope(option, choice) !== "launch_only") return false;
+    return choice.value !== selectOptionValue(option.id, option.currentValue);
+  };
+  const acpOptionReconnectBlocked = (option: NativeOption, choiceValue: string): boolean => {
+    if (!session || !acpSetup.reconnectBlockedReason) return false;
+    const active = selectOptionValue(option.id, option.currentValue);
+    if (choiceValue === active) return false;
+    const target = option.choices.find((choice) => choice.value === choiceValue) ?? { value: choiceValue };
+    const current = option.choices.find((choice) => choice.value === active) ?? { value: active };
+    return acpChoiceScope(option, target) === "reconnect_idle"
+      || acpChoiceScope(option, current) === "reconnect_idle";
+  };
+  const acpPermissionLocked = Boolean(acpPermissionMode && (
+    acpPermissionMode.locked
+    || (session && acpPermissionMode.choices.length > 0
+      && acpPermissionMode.choices.every((choice) => acpChoiceScope(acpPermissionMode, choice) === "launch_only"))
+  ));
+  const acpPermissionLockedReason = acpPermissionMode?.lockedReason
+    ?? (dshPreset && acpPermissionMode?.id === DSH_LAUNCH_PERMISSION
+      ? dshLaunchPermissionLockedReason(Boolean(selectedAcpModeValue))
+      : t("此运行时在创建会话时锁定权限（当前会话不可热切）"));
   const rawBasePermissionValue = hasCodexNativePermissions
-    ? savedNativePreset ?? pendingPermissionPreset ?? ""
+    ? savedNativePreset ?? pendingPermissionPreset ?? agentDefaultPreset ?? ""
     : nativeTurnOptions
       ? pendingPermissionPreset ?? activePermissionMode
       : acpPermissionMode
@@ -1254,33 +1275,31 @@ function SessionComposer(props: ConversationComposerProps) {
   const activePermissionValue = activeTurnKnown
     ? activeTurnPermission.kind === "preset" ? activeTurnPermission.preset : "default"
     : basePermissionValue;
-  const acpReconnectBlockedReason = acpSetup.reconnectBlockedReason;
-  const acpReconnectBlocked = (choiceValue: string) => reconnectSwitch && Boolean(acpReconnectBlockedReason)
-    && (choiceValue === NATIVE_FULL_ACCESS) !== (activePermissionValue === NATIVE_FULL_ACCESS);
-  const acpNativeChoiceDisabledReason = (
-    option: { id: string; category: string; currentValue?: string; locked?: boolean; lockedReason?: string },
-    choice: { value: string },
-  ) => {
+  const acpNativeChoiceDisabledReason = (option: NativeOption, choice: NativeModeChoice) => {
     if (option.category !== "mode") return undefined;
     const active = selectOptionValue(option.id, option.currentValue);
     if (option.locked) {
       return option.lockedReason
         ?? (dshPreset ? dshLaunchPermissionLockedReason(Boolean(active)) : t("如需更改权限，请新建会话。"));
     }
-    const restricted = !acpModeAllowedByPermissions(choice.value, effectivePermissionLimits, effectiveRuntime);
-    const strictRestriction = dshPreset && option.id === DSH_LAUNCH_PERMISSION;
-    return [
-      acpReconnectBlocked(choice.value) ? acpReconnectBlockedReason : "",
-      restricted && (active !== choice.value || strictRestriction) ? t("受 Agent 或小组权限限制。") : "",
-    ].filter(Boolean).join(" ") || undefined;
+    if (acpChoiceLaunchOnlyBlocked(option, choice)) {
+      return t("此运行时在创建会话时锁定权限（当前会话不可热切）");
+    }
+    if (acpOptionReconnectBlocked(option, choice.value)) return acpSetup.reconnectBlockedReason;
+    return undefined;
   };
   const permissionOptions: PermissionOptionItem[] = hasCodexNativePermissions
-    ? orderedNativePermissions.map((preset) => ({
-        value: preset,
-        label: t(codexPermissionLabels[preset]),
-        description: t(codexPresetDescription(preset)),
-        icon: iconForPermissionMode(preset),
-      }))
+    ? codexPermissionChoices.map((choice) => {
+        const elevated = permissionChoiceElevated(choice);
+        return {
+          value: choice.value,
+          label: nativeModeLabel(choice),
+          description: nativeModeDescription(choice, { existingSession: Boolean(session) }),
+          icon: iconForPermissionMode(choice.value, elevated),
+          elevated,
+          disabled: choice.disabled === true,
+        };
+      })
     : !hasCodexNativePermissions && nativeTurnOptions && legacyPermissions.length > 1
       ? legacyPermissions.map((mode) => ({
           value: mode,
@@ -1294,25 +1313,21 @@ function SessionComposer(props: ConversationComposerProps) {
         }))
       : acpPermissionMode
         ? acpPermissionMode.choices.map((choice) => {
-            const locked = Boolean(acpPermissionMode.locked);
-            const restricted = !acpModeAllowedByPermissions(choice.value, effectivePermissionLimits, effectiveRuntime);
-            const reconnectBlocked = !locked && acpReconnectBlocked(choice.value);
-            const strictRestriction = dshPreset && acpPermissionMode.id === DSH_LAUNCH_PERMISSION;
-            const restrictedBlocked = restricted
-              && (choice.value !== activePermissionValue || strictRestriction);
-            const disabled = locked || Boolean(choice.disabled)
-              || reconnectBlocked
-              || restrictedBlocked;
+            const elevated = permissionChoiceElevated(choice);
+            const connectBlocked = !acpPermissionLocked && acpOptionReconnectBlocked(acpPermissionMode, choice.value);
+            const launchOnlyBlocked = !acpPermissionLocked && acpChoiceLaunchOnlyBlocked(acpPermissionMode, choice);
+            const disabled = Boolean(choice.disabled) || connectBlocked || launchOnlyBlocked;
             const description = [
               nativeModeDescription(choice, { existingSession: Boolean(session) }),
-              reconnectBlocked ? acpReconnectBlockedReason : "",
-              !locked && restricted ? t("受 Agent 或小组权限限制。") : "",
+              launchOnlyBlocked ? t("此运行时在创建会话时锁定权限（当前会话不可热切）") : "",
+              connectBlocked ? acpSetup.reconnectBlockedReason : "",
             ].filter(Boolean).join(" ");
             return {
               value: choice.value,
               label: nativeModeLabel(choice),
               description,
-              icon: iconForPermissionMode(choice.value),
+              icon: iconForPermissionMode(choice.value, elevated),
+              elevated,
               disabled,
             };
           })
@@ -1321,7 +1336,7 @@ function SessionComposer(props: ConversationComposerProps) {
   const basePermissionDisplayLabel = !nativeTurnOptions && acpPermissionMode
     ? (() => {
         if (!rawBasePermissionValue) {
-          return session ? (acpPermissionMode.locked ? t("权限未记录") : t("未记录")) : t("运行时默认");
+          return session ? (acpPermissionLocked ? t("权限未记录") : t("未记录")) : t("运行时默认");
         }
         const selectedChoice = acpPermissionMode.choices.find((choice) => choice.value === rawBasePermissionValue);
         return selectedChoice ? nativeModeLabel(selectedChoice)
@@ -1330,36 +1345,33 @@ function SessionComposer(props: ConversationComposerProps) {
     : basePermissionLabel;
   const effectivePermissionLabel = activeTurnKnown
     ? activeTurnPermission.kind === "preset"
-      ? t(codexPermissionLabels[activeTurnPermission.preset])
+      ? codexPermissionLabel(activeTurnPermission.preset) ?? nativeModeLabel({ value: activeTurnPermission.preset })
       : t("默认")
     : basePermissionDisplayLabel;
   const permissionDisabled = busy || !connected || permissionBlocked || (!nativeTurnOptions && Boolean(acpModeDisabled));
-  const permissionMenuDisabled = checkingCodexPermissions || (!acpPermissionMode?.locked && permissionDisabled);
+  const permissionMenuDisabled = checkingCodexPermissions || (!acpPermissionLocked && permissionDisabled);
   const permissionDisabledTitle = nativeTurnOptions
     ? offline ?? (codexSetup.saving ? t("正在切换权限…") : permissionBlocked ? t("请先处理当前审批或提问") : undefined)
     : offline ?? (acpSetup.pending ? t("正在切换权限…") : undefined);
   const acpPermissionHint = !nativeTurnOptions && acpPermissionMode
     ? (() => {
-        if (acpPermissionMode.locked) {
-          return acpPermissionMode.lockedReason
-            ?? (dshPreset ? dshLaunchPermissionLockedReason(Boolean(rawBasePermissionValue)) : t("如需更改权限，请新建会话。"));
-        }
-        if (!antigravityPreset || !reconnectSwitch) return undefined;
-        const choices = acpPermissionMode.choices;
-        if (!choices.some((choice) => choice.value === NATIVE_FULL_ACCESS)) return undefined;
-        if (!session) return t("进入会话后可在空闲时切换。");
-        if (acpReconnectBlockedReason) return acpReconnectBlockedReason;
+        if (acpPermissionLocked) return acpPermissionLockedReason;
+        const hasReconnect = acpPermissionMode.choices.some((choice) =>
+          acpChoiceScope(acpPermissionMode, choice) === "reconnect_idle");
+        if (!hasReconnect) return undefined;
+        if (!session) return t("新会话将直接以所选模式启动。");
+        if (acpSetup.reconnectBlockedReason) return acpSetup.reconnectBlockedReason;
         return t("空闲时切换会自动重连原会话。");
       })()
     : undefined;
   const permissionHint = canAutoRestart ? t("切换权限会中断当前工具并自动继续。") : acpPermissionHint;
-  const permissionNotice = permissionRestriction;
   const showPermissionMenu = checkingCodexPermissions || (nativeTurnOptions
     ? permissionOptions.length > 1
-    : Boolean(acpPermissionMode && permissionOptions.length > 0));
+    : Boolean(acpPermissionMode && (permissionOptions.length > 0 || acpPermissionLocked)));
 
   async function handleSelectAcpOption(configId: string, value: string) {
     if (!session) return acpSetup.chooseOption(configId, value);
+    if (acpPermissionMode?.id === configId && acpPermissionLocked) return false;
     if (acpSetup.nativeOptions.find((option) => option.id === configId)?.locked) return false;
     if (permissionSwitchLock.current?.sessionId === session.id) return false;
     const token = ++permissionSwitchSeq.current;
@@ -1376,7 +1388,7 @@ function SessionComposer(props: ConversationComposerProps) {
   }
 
   async function handleSelectUnifiedPermission(value: string) {
-    if (!nativeTurnOptions && acpPermissionMode?.locked) return false;
+    if (!nativeTurnOptions && acpPermissionLocked) return false;
     const selectedOption = permissionOptions.find((option) => option.value === value);
     if (permissionDisabled || (permissionSwitchLock.current && permissionSwitchLock.current.sessionId === sessionId)
       || !selectedOption) return false;
@@ -1457,7 +1469,9 @@ function SessionComposer(props: ConversationComposerProps) {
     ...(acpMode ? [{
       id: "acpMode", title: acpModeTitle, command: "/mode", icon: "plan" as const, submenu: true,
       detail: selectedAcpModeLabel,
-      description: acpMode.locked ? acpMode.lockedReason : undefined,
+      description: acpPermissionMode?.id === acpMode.id && acpPermissionLocked
+        ? acpPermissionLockedReason
+        : acpMode.locked ? acpMode.lockedReason : undefined,
       disabled: Boolean(acpModeDisabled) || busy, disabledReason: acpModeDisabled,
     }] : []),
     ...(nativeOptions.some((option) => option !== acpMode) ? [{
@@ -1467,7 +1481,7 @@ function SessionComposer(props: ConversationComposerProps) {
     ...(showPermissions ? [{
       id: "permissions", title: permissionTitle, command: hasCodexNativePermissions ? "/permissions" : undefined, icon: "status" as const, submenu: true,
       detail: effectivePermissionLabel,
-      description: [permissionHint, permissionNotice].filter(Boolean).join(" ") || undefined,
+      description: permissionHint,
       disabled: permissionDisabled,
       disabledReason: permissionDisabledTitle,
     }] : []),
@@ -1584,19 +1598,22 @@ function SessionComposer(props: ConversationComposerProps) {
     })) },
     nativeValues: { title: chosenOption === acpMode ? acpModeTitle : t(chosenOption?.name ?? "运行时选项"), items: (chosenOption?.choices ?? []).map((choice) => {
       const active = chosenOption ? selectOptionValue(chosenOption.id, chosenOption.currentValue) : undefined;
-      const locked = Boolean(chosenOption?.locked);
-      const restricted = Boolean(chosenOption?.category === "mode"
-        && (active !== choice.value || (dshPreset && chosenOption.id === DSH_LAUNCH_PERMISSION))
-        && !acpModeAllowedByPermissions(choice.value, effectivePermissionLimits, effectiveRuntime));
-      const reconnectBlocked = Boolean(!locked && chosenOption?.category === "mode" && acpReconnectBlocked(choice.value));
-      const disabled = locked || Boolean(choice.disabled) || restricted || reconnectBlocked;
+      const modeOption = chosenOption?.category === "mode" ? chosenOption : undefined;
+      const locked = Boolean(chosenOption?.locked)
+        || Boolean(session && modeOption && modeOption.choices.length > 0
+          && modeOption.choices.every((entry) => acpChoiceScope(modeOption, entry) === "launch_only"));
+      const launchOnlyBlocked = Boolean(modeOption && acpChoiceLaunchOnlyBlocked(modeOption, choice));
+      const reconnectBlocked = Boolean(!locked && modeOption && acpOptionReconnectBlocked(modeOption, choice.value));
+      const disabled = locked || Boolean(choice.disabled) || launchOnlyBlocked || reconnectBlocked;
       const description = chosenOption ? nativeChoiceDescription(chosenOption, choice) : undefined;
       const disabledReason = locked
         ? chosenOption?.lockedReason
-          ?? (dshPreset ? dshLaunchPermissionLockedReason(Boolean(active)) : t("如需更改权限，请新建会话。"))
+          ?? (dshPreset && chosenOption?.id === DSH_LAUNCH_PERMISSION
+            ? dshLaunchPermissionLockedReason(Boolean(active))
+            : t("此运行时在创建会话时锁定权限（当前会话不可热切）"))
         : chosenOption ? acpNativeChoiceDisabledReason(chosenOption, choice) : undefined;
       return {
-        id: choice.value, title: chosenOption ? nativeChoiceLabel(chosenOption, choice) : t(choice.name),
+        id: choice.value, title: chosenOption ? nativeChoiceLabel(chosenOption, choice) : nativeModeLabel(choice),
         description,
         disabledReason: disabled ? (disabledReason ?? description) : undefined,
         icon: "plan" as const,
@@ -2762,11 +2779,10 @@ function SessionComposer(props: ConversationComposerProps) {
           permissionTitle={effectivePermissionTitle}
           permissionOptions={permissionOptions}
           permissionSelectedLabel={effectivePermissionLabel}
-          permissionDisabled={acpPermissionMode?.locked ? false : permissionDisabled}
+          permissionDisabled={acpPermissionLocked ? false : permissionDisabled}
           permissionDisabledTitle={permissionDisabledTitle}
           permissionHint={permissionHint}
-          permissionNotice={permissionNotice}
-          permissionLocked={Boolean(acpPermissionMode?.locked)}
+          permissionLocked={acpPermissionLocked}
           onSelectTarget={(target) => void handleSelectTarget(target)}
           onSaveWorkspaceDefault={allowedWorkspaceId ? handleSaveWorkspaceDefault : undefined}
           onResetWorkspaceDefault={allowedWorkspaceId && rememberedTargetDefault ? handleResetWorkspaceDefault : undefined}
@@ -2815,7 +2831,7 @@ function SessionComposer(props: ConversationComposerProps) {
               : t("没有匹配的技能")
             : panel === "prs" ? t("没有可引用的 Pull Request")
             : undefined}
-          note={panel === "permissions" ? ([permissionHint, permissionNotice].filter(Boolean).join(" ") || undefined)
+          note={panel === "permissions" ? permissionHint
             : panel === "commands" && providerCommandsPending
               ? t(!session && !acpSetup.catalog ? "正在查询运行时能力…"
                 : standalone || session?.nativeSessionId ? "当前运行时尚未上报扩展操作" : "当前可使用 Agenta 操作，扩展操作由运行时提供。")
@@ -2927,7 +2943,7 @@ function SessionComposer(props: ConversationComposerProps) {
           {acpMode && !acpPermissionMode ? (
             <button type="button" className="composer-setting" disabled={busy || Boolean(acpModeDisabled)}
               data-tooltip={acpModeTitle}
-              data-tooltip-detail={[acpModeDisabled, permissionRestriction].filter(Boolean).join(" · ") || undefined}
+              data-tooltip-detail={acpModeDisabled}
               aria-haspopup="listbox" aria-expanded={panel === "nativeValues" && chosenOption === acpMode}
               aria-label={acpModeTitle}
               onClick={(event) => {
@@ -3088,8 +3104,7 @@ function SessionComposer(props: ConversationComposerProps) {
                 selectedLabel={effectivePermissionLabel}
                 options={permissionOptions}
                 hint={permissionHint}
-                notice={permissionNotice}
-                locked={Boolean(acpPermissionMode?.locked)}
+                locked={acpPermissionLocked}
                 disabled={permissionMenuDisabled}
                 disabledTitle={checkingCodexPermissions ? t("正在获取权限…") : permissionDisabledTitle}
                 onChange={handleSelectUnifiedPermission}

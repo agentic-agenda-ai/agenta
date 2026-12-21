@@ -112,6 +112,8 @@ function installFixture() {
     queue: { messages: [], paused: false, sendingId: null, error: null },
     fileFailure: false, clipboard: "", clipboardBlocked: false,
     permissionPresets: ["ask-for-approval", "auto-accept-edits", "approve-for-me", "full-access"],
+    codexCatalogPermission: false,
+    codexPermissionChoices: null,
     acpModeChoices: [...nativeAntigravityModes],
     dshLaunchPermission: null,
     setModelFast(modelId, codexFast) {
@@ -235,9 +237,34 @@ function installFixture() {
         case "runtime.conversationCatalog": {
           const requestedAgent = snapshot.agents.find((entry) => entry.id === params.agentId);
           const requestedRuntime = params.runtimeOverride ?? requestedAgent?.runtime;
+          if (requestedRuntime === "codex") {
+            const presets = fixture.permissionPresets;
+            const choices = fixture.codexCatalogPermission
+              ? (fixture.codexPermissionChoices ?? presets.map((value) => ({
+                  value, switchScope: "hot", elevated: value === "full-access",
+                })))
+              : [];
+            return respond({
+              status: "ready",
+              modelChoices: (snapshot.runtimes.find((entry) => entry.kind === "codex")?.models ?? [])
+                .map((model) => ({ id: model.id, name: model.name })),
+              modelChoiceId: "fixture-model",
+              commands: [],
+              permissionPresets: presets,
+              options: [
+                { id: "model", category: "model", name: "Model", currentValue: "fixture-model",
+                  choices: [{ value: "fixture-model", name: "Fixture model" }] },
+                ...(choices.length ? [{
+                  id: "permission_preset", category: "mode", name: "权限模式",
+                  currentValue: null, choices,
+                }] : []),
+              ],
+            });
+          }
           if (requestedRuntime === "dsh") {
             const overrideChangedRuntime = Boolean(params.runtimeOverride && params.runtimeOverride !== requestedAgent?.runtime);
-            const agentDefault = overrideChangedRuntime ? undefined : requestedAgent?.dshPermissionMode;
+            const agentDefault = overrideChangedRuntime ? undefined
+              : (requestedAgent?.defaultPermissionMode ?? requestedAgent?.dshPermissionMode);
             const launch = fixture.dshLaunchPermission;
             const currentValue = ["read-only", "workspace-write", "danger-full-access"].includes(agentDefault)
               ? agentDefault : launch?.currentValue ?? "workspace-write";
@@ -255,9 +282,9 @@ function installFixture() {
                   id: "dsh-launch-permission", category: "mode", name: "权限",
                   currentValue,
                   choices: launch.choices ?? [
-                    { value: "read-only", name: "只读" },
-                    { value: "workspace-write", name: "工作区访问" },
-                    { value: "danger-full-access", name: "完全访问" },
+                    { value: "read-only", name: "只读", switchScope: "launch_only", elevated: false },
+                    { value: "workspace-write", name: "工作区访问", switchScope: "launch_only", elevated: false },
+                    { value: "danger-full-access", name: "完全访问", switchScope: "launch_only", elevated: true },
                   ],
                 }] : []),
               ],
@@ -2468,7 +2495,7 @@ async function run() {
     log("CONV-MULTI");
 
     await click("nav button", "antigravity-agent");
-    await shows(".modal", "默认审批模式");
+    await shows(".modal", "默认权限模式");
     {
       const modes = await page(() => {
         const select = document.querySelector('select[aria-labelledby="antigravity-permission-label"]');
@@ -2488,7 +2515,8 @@ async function run() {
     });
     await click(".modal-foot button", "保存");
     await shows('.composer-footer-permission[data-mode="auto"]', "自动");
-    assert.equal((await lastCall("agent.update")).antigravityPermissionMode, "auto");
+    assert.equal((await lastCall("agent.update")).defaultPermissionMode, "auto");
+    assert.equal(Object.hasOwn(await lastCall("agent.update"), "antigravityPermissionMode"), false);
     const createWithMode = async (prompt) => {
       const before = await count("session.create");
       await fill(field, prompt);
@@ -3040,28 +3068,30 @@ async function run() {
     await click(".composer-model-picker .picker-footer-action", "设为工作区默认");
     await until(() => localStorage.getItem("agenta.acp.default:dsh:dsh-agent:repo") !== null);
     const savedDshDefault = await page(() => JSON.parse(localStorage.getItem("agenta.acp.default:dsh:dsh-agent:repo")));
-    assert.equal(JSON.stringify(savedDshDefault).includes("danger-full-access"), false,
-      "full access must never be saved into project preferences");
+    assert.equal(JSON.stringify(savedDshDefault).includes("danger-full-access"), true,
+      "an explicit high-permission draft can be saved as the workspace default");
     await closeModelPicker();
     await click("nav button", "other");
     await click("nav button", "dsh-draft");
-    await shows('.composer-footer-permission[data-mode="workspace-write"]:enabled', "工作区访问");
+    await shows('.composer-footer-permission[data-mode="danger-full-access"]:enabled', "完全访问");
     await page(() => localStorage.setItem("agenta.acp.default:dsh:dsh-agent:repo", JSON.stringify({
       model: "dsh-fast",
       options: [{ configId: "dsh-launch-permission", value: "danger-full-access" }],
     })));
     await click("nav button", "other");
     await click("nav button", "dsh-draft");
-    await shows('.composer-footer-permission[data-mode="workspace-write"]:enabled', "工作区访问");
-    const dshInheritedCreate = await createDraftSession("Ignore inherited DSH full access");
-    assert.equal(dshInheritedCreate.acpOptions, undefined,
-      "an old project preference must not restore full access");
+    await shows('.composer-footer-permission[data-mode="danger-full-access"]:enabled', "完全访问");
+    const dshInheritedCreate = await createDraftSession("Inherit DSH full access from the workspace default");
+    assert.deepEqual(dshInheritedCreate.acpOptions, [{ configId: "dsh-launch-permission", value: "danger-full-access" }],
+      "the workspace default keeps the Agent-scoped explicit high-permission selection");
     const granted = { canWrite: true, canRunCommands: true, canNetwork: true, allowedMachines: ["local"] };
     for (const field of ["canWrite", "canRunCommands", "canNetwork"]) {
       await page((permissions) => window.fixture.updateAgent("dsh-agent", { permissions }), { ...granted, [field]: false });
       await settleUi();
       await openFooterPermissions();
-      assert.deepEqual((await footerPermissionLabels()).map((item) => item.disabled), [false, field === "canWrite", true]);
+      assert.deepEqual((await footerPermissionLabels()).map((item) => item.label), ["只读模式", "工作区访问", "完全访问"]);
+      assert.deepEqual((await footerPermissionLabels()).map((item) => item.disabled), [false, false, false],
+        "legacy write/command/network switches no longer crop native permission modes");
       await press("Escape");
       await until(() => !document.querySelector("[data-composer-permissions]"));
     }
@@ -3209,14 +3239,121 @@ async function run() {
       codexOptions: null, acpOptions: null, status: "waiting_input", turnId: null, pendingApproval: null, nativeSessionId: null,
     }));
 
-    // CONV-DSH-AGENT-DEFAULT: Agent edit exposes all three native presets and
-    // disables them per permission; details show the saved default and lock note.
+    // CONV-CODEX-CATALOG-PERMISSIONS: the conversation footer consumes the
+    // unified Codex permission_preset catalog (including future presets),
+    // previews the Agent default, and lets explicit draft choices win without
+    // leaking across Agents.
     await page(() => {
-      // The probe may run with narrower saved permissions than the form.
-      window.fixture.dshLaunchPermission = {
-        currentValue: "read-only", choices: [{ value: "read-only", name: "只读" }],
-      };
+      localStorage.removeItem("agenta.codex.recent:secondary");
+      localStorage.removeItem("agenta.codex.default:secondary:repo");
+      window.fixture.permissionPresets = ["ask-for-approval", "auto-accept-edits", "approve-for-me", "full-access"];
+      window.fixture.codexCatalogPermission = true;
+      window.fixture.codexPermissionChoices = [
+        { value: "ask-for-approval", name: "Ask", description: "Catalog ask", switchScope: "hot", elevated: false },
+        { value: "auto-accept-edits", name: "Accept", description: "Catalog accept", switchScope: "hot", elevated: false },
+        { value: "approve-for-me", name: "Auto", description: "Catalog auto", switchScope: "hot", elevated: false },
+        { value: "full-access", name: "Full", description: "Catalog full", switchScope: "hot", elevated: true },
+        { value: "turbo", name: "Turbo", description: "Catalog future preset", switchScope: "hot", elevated: true },
+      ];
+      window.fixture.updateAgent("secondary", { defaultPermissionMode: "approve-for-me" });
+    });
+    await click("nav button", "draft");
+    await click(".composer-agent-trigger");
+    await until(() => {
+      const button = [...document.querySelectorAll(".composer-agent-picker [role=option]")]
+        .find((entry) => entry.textContent.includes("Second agent"));
+      if (!button) return false;
+      button.click();
+      return true;
+    });
+    await shows(".composer-model-trigger", "Alternative model");
+    await shows('.composer-footer-permission[data-mode="approve-for-me"]:enabled', "自动");
+    await click(".composer-footer-permission");
+    await exists("[data-composer-permissions] [role=menuitemradio]");
+    assert.deepEqual(await page(() => [...document.querySelectorAll("[data-composer-permissions] [role=menuitemradio]")]
+      .map((item) => ({
+        label: item.getAttribute("aria-label"),
+        elevated: item.hasAttribute("data-elevated"),
+      }))), [
+      { label: "需审批", elevated: false },
+      { label: "自动接受编辑", elevated: false },
+      { label: "自动", elevated: false },
+      { label: "完全访问", elevated: true },
+      { label: "Turbo", elevated: true },
+    ]);
+    await page(() => {
+      const target = document.querySelector('[data-composer-permissions] [role="menuitemradio"][aria-label="Turbo"]');
+      target?.dispatchEvent(new PointerEvent("pointerover", { bubbles: true }));
+    });
+    await shows("[data-composer-permissions]", "Catalog future preset");
+    await press("Escape");
+    await until(() => !document.querySelector("[data-composer-permissions]"));
+    // Following the Agent default sends no explicit override; the daemon applies it.
+    await fill(field, "Follow the Codex Agent default");
+    const codexDefaultBefore = await count("session.create");
+    await click(".composer-send-actions .send-button");
+    await until((n) => window.fixture.calls.filter((call) => call.method === "session.create").length > n,
+      codexDefaultBefore);
+    const codexDefaultCreate = await lastCall("session.create");
+    assert.equal(codexDefaultCreate.agentId, "secondary");
+    assert.equal(codexDefaultCreate.codexOptions?.permissionPreset, undefined);
+    await until(() => !document.querySelector(".composer-shell--standalone > .todo-conversation-status")?.innerText.includes("发送中"));
+    await value(field, "");
+    // An explicit draft choice overrides the Agent default.
+    await click(".composer-footer-permission");
+    await click('[data-composer-permissions] [role="menuitemradio"][aria-label="Turbo"]');
+    await shows('.composer-footer-permission[data-mode="turbo"]:enabled', "Turbo");
+    // Switching Agents must not carry the explicit high-permission draft over.
+    await click(".composer-agent-trigger");
+    await until(() => {
+      const button = [...document.querySelectorAll(".composer-agent-picker [role=option]")]
+        .find((entry) => entry.textContent.includes("Team agent"));
+      if (!button) return false;
+      button.click();
+      return true;
+    });
+    await shows(".composer-model-trigger", "Fixture model");
+    await until(() => {
+      const el = document.querySelector(".composer-footer-permission");
+      return Boolean(el && !el.disabled && el.getAttribute("data-mode") !== "turbo");
+    });
+    assert.equal(await page(() => document.querySelector(".composer-footer-permission")?.textContent?.trim()),
+      "运行时默认");
+    await click(".composer-agent-trigger");
+    await until(() => {
+      const button = [...document.querySelectorAll(".composer-agent-picker [role=option]")]
+        .find((entry) => entry.textContent.includes("Second agent"));
+      if (!button) return false;
+      button.click();
+      return true;
+    });
+    await shows('.composer-footer-permission[data-mode="approve-for-me"]:enabled', "自动");
+    await click(".composer-footer-permission");
+    await click('[data-composer-permissions] [role="menuitemradio"][aria-label="Turbo"]');
+    await shows('.composer-footer-permission[data-mode="turbo"]:enabled', "Turbo");
+    await fill(field, "Use the catalog permission preset once");
+    const codexExplicitBefore = await count("session.create");
+    await click(".composer-send-actions .send-button");
+    await until((n) => window.fixture.calls.filter((call) => call.method === "session.create").length > n,
+      codexExplicitBefore);
+    const codexExplicitCreate = await lastCall("session.create");
+    assert.equal(codexExplicitCreate.agentId, "secondary");
+    assert.equal(codexExplicitCreate.codexOptions.permissionPreset, "turbo");
+    await until(() => !document.querySelector(".composer-shell--standalone > .todo-conversation-status")?.innerText.includes("发送中"));
+    await page(() => {
+      window.fixture.codexCatalogPermission = false;
+      window.fixture.codexPermissionChoices = null;
+      window.fixture.updateAgent("secondary", { defaultPermissionMode: undefined });
+    });
+    log("CONV-CODEX-CATALOG-PERMISSIONS");
+
+    // CONV-DSH-AGENT-DEFAULT: Agent edit exposes the catalog's native presets,
+    // details show the saved default and risk note, and new drafts inherit it
+    // without sending an explicit session override.
+    await page(() => {
+      window.fixture.dshLaunchPermission = { currentValue: "workspace-write" };
       window.fixture.updateAgent("dsh-agent", {
+        defaultPermissionMode: undefined,
         dshPermissionMode: undefined,
         permissions: { canWrite: true, canRunCommands: true, canNetwork: true, allowedMachines: ["local"] },
       });
@@ -3225,7 +3362,7 @@ async function run() {
     await click("nav button", "agents");
     await shows(".settings-heading h1", "Agent 库");
     await shows(".settings-entity-heading", "DSH developer");
-    await shows(".settings-data", "默认审批模式");
+    await shows(".settings-data", "默认权限模式");
     await shows(".settings-data", "跟随运行时默认");
     await shows(".settings-entity-panel", "仅用于新会话和 Todo 自动开工。已有会话保留原权限。");
     const dshModeState = () => page(() => {
@@ -3239,13 +3376,6 @@ async function run() {
         })),
       } : null;
     });
-    const toggleAgentPermission = (label) => page((label) => {
-      const row = [...document.querySelectorAll("label.skill-row")].find((entry) => entry.innerText.includes(label));
-      const input = row?.querySelector('input[role="switch"]');
-      if (!input) return false;
-      input.click();
-      return true;
-    }, label);
     await click(".settings-entity-heading button", "编辑");
     await shows(".modal h2", "编辑 Agent");
     await until(() => Boolean(document.querySelector('select[aria-labelledby="dsh-permission-label"]')));
@@ -3254,39 +3384,21 @@ async function run() {
     assert.deepEqual(initialDshMode.options.map((option) => option.label), ["跟随运行时默认", "只读模式", "工作区访问", "完全访问"]);
     assert.equal(initialDshMode.value, "");
     assert.equal(initialDshMode.options.some((option) => option.disabled), false);
-    for (const label of ["允许写文件", "允许执行命令", "允许访问网络"]) {
-      for (const restricted of [true, false]) {
-        assert.equal(await toggleAgentPermission(label), true);
-        await until((disabled) => {
-          const select = document.querySelector('select[aria-labelledby="dsh-permission-label"]');
-          return select?.querySelector('[value="danger-full-access"]')?.disabled === disabled;
-        }, restricted);
-        const { options } = await dshModeState();
-        assert.deepEqual(options.map((option) => option.disabled), [false, false, restricted && label === "允许写文件", restricted]);
-      }
-    }
     await page(() => {
       const select = document.querySelector('select[aria-labelledby="dsh-permission-label"]');
       select.value = "danger-full-access";
       select.dispatchEvent(new Event("change", { bubbles: true }));
     });
+    await shows(".modal", "高风险模式：将跳过权限确认或关闭沙箱，请仅在可信任务中使用。");
     await click(".modal-foot button", "保存");
     await until(() => !document.querySelector(".modal"));
-    assert.equal((await lastCall("agent.update")).dshPermissionMode, "danger-full-access");
+    assert.equal((await lastCall("agent.update")).defaultPermissionMode, "danger-full-access");
+    assert.equal(Object.hasOwn(await lastCall("agent.update"), "dshPermissionMode"), false);
     await until(() => {
-      const dt = [...document.querySelectorAll(".settings-data dt")].find((el) => el.textContent.trim() === "默认审批模式");
+      const dt = [...document.querySelectorAll(".settings-data dt")].find((el) => el.textContent.trim() === "默认权限模式");
       return dt?.nextElementSibling?.textContent?.trim() === "完全访问";
     });
-    await click(".settings-disclosure summary", "权限");
-    await toggleAgentPermission("允许执行命令");
-    await shows(".settings-entity-panel", "已保存的默认审批模式受当前 Agent 权限限制，新建会话时会回退到允许的模式。");
-    await until(() => {
-      const row = [...document.querySelectorAll("label.skill-row")].find((entry) => entry.innerText.includes("允许执行命令"));
-      return Boolean(row?.querySelector('input[role="switch"]:not(:disabled)'));
-    });
-    await toggleAgentPermission("允许执行命令");
-    await until(() => !document.body.innerText.includes("已保存的默认审批模式受当前 Agent 权限限制"));
-    await shows(".settings-data", "完全访问");
+    await shows(".settings-entity-panel", "高风险模式：将跳过权限确认或关闭沙箱，请仅在可信任务中使用。");
     await page(() => {
       localStorage.removeItem("agenta.acp.default:dsh:dsh-agent:repo");
       window.fixture.dshLaunchPermission = { currentValue: "workspace-write" };

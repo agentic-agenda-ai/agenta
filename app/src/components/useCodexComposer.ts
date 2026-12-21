@@ -1,9 +1,12 @@
-import { useEffect, useRef, useState } from "react";
-import type { Agent, CodexPermissionPreset, CodexTurnOptions, ModelInfo, RuntimeCapabilities, Session, SessionEvent } from "../protocol";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { Agent, CodexPermissionPreset, CodexTurnOptions, ModelInfo, RuntimeCapabilities, RuntimeKind, Session, SessionEvent } from "../protocol";
 import { configuredEffort } from "../lib/model-favorites";
+import { effectiveDefaultPermissionMode } from "../lib/permissionDefaults";
+import { permissionChoiceElevated, permissionSwitchScope } from "../lib/permissionModes";
 import { runtimeCapabilities, usesNativeTurnOptions } from "../lib/runtimeCapabilities";
 import { useApp } from "../state";
-import { readChoicePreferences, removeChoicePreferences, writeChoicePreferences } from "./useAcpConversation";
+import type { NativeModeChoice } from "../lib/antigravityPermissions";
+import { readChoicePreferences, removeChoicePreferences, writeChoicePreferences, type NativeCatalog } from "./useAcpConversation";
 
 export { formatEffortLabel as reasoningName } from "../lib/format";
 
@@ -15,8 +18,42 @@ export const codexPermissionLabels: Record<CodexPermissionPreset, string> = {
   "read-only": "只读模式",
 };
 
+export const codexPermissionDescriptions: Record<CodexPermissionPreset, string> = {
+  "ask-for-approval": "执行命令和修改文件前询问。",
+  "auto-accept-edits": "自动批准编辑，其他操作前询问。",
+  "approve-for-me": "支持此模式的提供方会自动批准常规操作，其他提供方仍会询问。",
+  "full-access": "允许执行命令和编辑，无需确认。",
+  "read-only": "使用只读沙箱，禁止修改文件或请求额外权限。",
+};
+
 export function isCodexPermissionPreset(value: unknown): value is CodexPermissionPreset {
   return typeof value === "string" && Object.hasOwn(codexPermissionLabels, value);
+}
+
+export function codexPermissionChoice(value: string): NativeModeChoice {
+  if (isCodexPermissionPreset(value)) {
+    return {
+      value,
+      name: codexPermissionLabels[value],
+      description: codexPermissionDescriptions[value],
+      switchScope: "hot",
+      elevated: value === "full-access",
+    };
+  }
+  return {
+    value,
+    name: value,
+    switchScope: "hot",
+    elevated: permissionChoiceElevated({ value }),
+  };
+}
+
+function mergePermissionChoices(
+  values: readonly string[],
+  catalogChoices?: readonly NativeModeChoice[],
+): NativeModeChoice[] {
+  const byValue = new Map((catalogChoices ?? []).map((choice) => [choice.value, choice]));
+  return values.map((value) => byValue.get(value) ?? codexPermissionChoice(value));
 }
 
 /**
@@ -27,7 +64,7 @@ export function isCodexPermissionPreset(value: unknown): value is CodexPermissio
  * and read-only and must never be promoted to full access on its own.
  */
 export type ActiveTurnPermission =
-  | { kind: "preset"; preset: CodexPermissionPreset }
+  | { kind: "preset"; preset: string }
   | { kind: "default" }
   | { kind: "unknown" };
 
@@ -57,7 +94,9 @@ export function activeTurnPermissionPreset(
     if (!data || !Object.hasOwn(data, "activePermissionPreset")) return { kind: "unknown" };
     const value = data.activePermissionPreset;
     if (value === null) return { kind: "default" };
-    return isCodexPermissionPreset(value) ? { kind: "preset", preset: value } : { kind: "unknown" };
+    return typeof value === "string" && value.trim()
+      ? { kind: "preset", preset: value.trim() }
+      : { kind: "unknown" };
   }
   return { kind: "unknown" };
 }
@@ -75,7 +114,11 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
     standalone: boolean;
     discover: boolean;
     groupId?: string;
-    reported?: CodexPermissionPreset[];
+    todoId?: string;
+    runtime?: RuntimeKind;
+    temporaryWorkspace?: boolean;
+    reported?: string[];
+    reportedChoices?: NativeModeChoice[];
     reportedModes?: string[];
     capabilities?: RuntimeCapabilities;
   }) {
@@ -111,6 +154,10 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
     } : rememberedPermission ? { permissionMode: rememberedPermission } : undefined) ?? {};
 
   const sessionId = session?.id;
+  const effectiveRuntime = session?.runtime ?? permissions.runtime ?? agent?.runtime;
+  const agentDefaultPermission = !session && agent && effectiveRuntime === agent.runtime
+    ? effectiveDefaultPermissionMode(agent)
+    : undefined;
 
   useEffect(() => {
     requestSeq.current += 1;
@@ -118,25 +165,84 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
     setSaving(false);
   }, [sessionId]);
   const groupId = session?.groupId ?? permissions.groupId;
-  const needsProbe = permissions.discover && !permissions.reported;
-  const probeKey = JSON.stringify([sessionId, agentKey, scope, groupId, session?.worktreePath, agent?.updatedAt]);
-  const [catalog, setCatalog] = useState<{ key: string; presets: CodexPermissionPreset[] }>();
-  // An empty response is a resolved catalog. Until then the composer can show the current mode.
-  const permissionPresets = permissions.reported ?? (catalog?.key === probeKey ? catalog.presets : undefined);
+  const reportedChoices = permissions.reportedChoices?.length ? permissions.reportedChoices : undefined;
+  const needsProbe = permissions.discover && permissions.reported === undefined && !reportedChoices;
+  const probeKey = JSON.stringify([
+    sessionId, agentKey, scope, groupId, session?.worktreePath, agent?.updatedAt,
+    permissions.todoId ?? null, effectiveRuntime ?? null,
+  ]);
+  const [catalogProbe, setCatalogProbe] = useState<{ key: string; choices?: NativeModeChoice[] }>();
+  const [rpcProbe, setRpcProbe] = useState<{ key: string; presets: CodexPermissionPreset[]; failed?: boolean }>();
 
+  // The unified catalog is the primary source: it carries per-choice metadata
+  // (description, switchScope, elevated) and open preset values.
   useEffect(() => {
-    if (!needsProbe || !agentId || catalog?.key === probeKey) return;
+    if (!needsProbe || !agentId || catalogProbe?.key === probeKey) return;
+    let live = true;
+    void rpc<NativeCatalog>("runtime.conversationCatalog", {
+      agentId, todoId: permissions.todoId ?? null, groupId: groupId ?? null,
+      workspaceId: scope ?? null,
+      temporaryWorkspace: permissions.temporaryWorkspace ?? (!sessionId && !scope),
+      runtimeOverride: effectiveRuntime && effectiveRuntime !== agent?.runtime ? effectiveRuntime : null,
+    }, { quiet: true }).then((value) => {
+      if (!live) return;
+      const mode = Array.isArray(value?.options)
+        ? value.options.find((option) => option.category === "mode" && option.id === "permission_preset")
+        : undefined;
+      const choices = mode?.choices?.flatMap((choice) => {
+        if (typeof choice?.value !== "string" || !choice.value.trim()) return [];
+        return [{
+          value: choice.value,
+          name: typeof choice.name === "string" ? choice.name : undefined,
+          description: typeof choice.description === "string" ? choice.description : undefined,
+          disabled: choice.disabled === true,
+          switchScope: permissionSwitchScope(choice, "hot"),
+          elevated: permissionChoiceElevated(choice),
+        }];
+      });
+      setCatalogProbe({ key: probeKey, choices: choices?.length ? choices : undefined });
+    }).catch(() => {
+      if (live) setCatalogProbe({ key: probeKey });
+    });
+    return () => { live = false; };
+  }, [agent?.runtime, agentId, catalogProbe?.key, effectiveRuntime, groupId, needsProbe, permissions.todoId, permissions.temporaryWorkspace, probeKey, rpc, scope, sessionId]);
+
+  // Older daemons do not report a Codex permission_preset catalog option; keep
+  // the legacy RPC as the fallback for them (and for restricted sessions).
+  useEffect(() => {
+    if (!needsProbe || !agentId || catalogProbe?.key !== probeKey || catalogProbe.choices?.length) return;
+    if (rpcProbe?.key === probeKey) return;
     let live = true;
     void rpc<unknown>("runtime.codexPermissionPresets", {
       sessionId, agentId, groupId, workspaceId: scope,
-      temporaryWorkspace: !sessionId && !scope,
+      temporaryWorkspace: permissions.temporaryWorkspace ?? (!sessionId && !scope),
     }, { quiet: true }).then((value) => {
-      if (live) setCatalog({ key: probeKey, presets: Array.isArray(value) ? value.filter(isCodexPermissionPreset) : [] });
+      if (live) setRpcProbe({ key: probeKey, presets: Array.isArray(value) ? value.filter(isCodexPermissionPreset) : [] });
     }).catch(() => {
-      if (live) setCatalog({ key: probeKey, presets: [] });
+      if (live) setRpcProbe({ key: probeKey, presets: [], failed: true });
     });
     return () => { live = false; };
-  }, [agentId, catalog?.key, groupId, needsProbe, probeKey, rpc, scope, sessionId]);
+  }, [agentId, catalogProbe?.choices?.length, catalogProbe?.key, groupId, needsProbe, permissions.temporaryWorkspace, probeKey, rpc, rpcProbe?.key, scope, sessionId]);
+
+  const catalogReady = catalogProbe?.key === probeKey ? catalogProbe : undefined;
+  const catalogChoices = catalogReady?.choices;
+  const rpcReady = rpcProbe?.key === probeKey ? rpcProbe : undefined;
+  const permissionChoices = useMemo(() => {
+    if (reportedChoices) return reportedChoices;
+    if (permissions.reported !== undefined) return mergePermissionChoices(permissions.reported, undefined);
+    if (session && (session.status === "archived" || session.id.endsWith("-space-worker"))) return [];
+    if (catalogChoices?.length) return catalogChoices;
+    if (!catalogReady) return undefined;
+    if (!rpcReady) return undefined;
+    if (rpcReady.failed) return [];
+    return mergePermissionChoices(rpcReady.presets, undefined);
+  }, [reportedChoices, permissions.reported, session, catalogChoices, catalogReady, rpcReady]);
+  const permissionPresets = permissionChoices?.map((choice) => choice.value);
+  const defaultPermissionPreset = useMemo(() => {
+    if (session || !agentDefaultPermission) return undefined;
+    return permissionChoices?.some((choice) => choice.value === agentDefaultPermission && !choice.disabled)
+      ? agentDefaultPermission : undefined;
+  }, [session, agentDefaultPermission, permissionChoices]);
 
   async function update(next: CodexTurnOptions) {
     if (lock.current) return false;
@@ -184,9 +290,12 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
     restartTurn?: boolean;
   } = {}): Promise<PermissionChangeResult> {
     if (lock.current) return { ok: false, saved: false, stale: true };
-    if (isCodexPermissionPreset(mode) && !permissionPresets?.includes(mode)) return { ok: false, saved: false };
-    const next: CodexTurnOptions = isCodexPermissionPreset(mode)
-      ? { ...options, permissionMode: undefined, permissionPreset: mode }
+    if (!mode.trim()) return { ok: false, saved: false };
+    const allowedValues = permissionPresets;
+    const isPreset = Boolean(allowedValues?.includes(mode)) || isCodexPermissionPreset(mode);
+    if (isPreset && !allowedValues?.includes(mode)) return { ok: false, saved: false };
+    const next: CodexTurnOptions = isPreset
+      ? { ...options, permissionMode: undefined, permissionPreset: mode as CodexPermissionPreset }
       : { ...options, permissionMode: mode, permissionPreset: undefined };
     if (!session) {
       setDraft({ key: draftKey, options: next });
@@ -197,7 +306,7 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
     const expectedTurnId = target.turnId?.trim() || undefined;
     const capabilities = permissions.capabilities ?? runtimeCapabilities(target.runtime);
     const restartTurn = Boolean(
-      request.restartTurn && isCodexPermissionPreset(mode)
+      request.restartTurn && isPreset
       && usesNativeTurnOptions(capabilities) && target.nativeSessionId?.trim() && expectedTurnId
       && (target.status === "running" || target.status === "waiting_approval"),
     );
@@ -244,7 +353,8 @@ export function useCodexComposer(session: Session | undefined, agent: Agent | un
   }
 
   return {
-    options, saving, update, chooseModel, choosePermission, permissionPresets,
+    options, saving, update, chooseModel, choosePermission, permissionPresets, permissionChoices,
+    defaultPermissionPreset,
     resetDraft: () => setDraft(undefined),
     saveProjectDefault: (model: string) => writeChoicePreferences(projectKey, {
       ...options, model, planMode: undefined, permissionPreset: undefined,
