@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 use super::super::dialect::{AcpDialect, AcpQuestionCall, CatalogLaunch};
 use super::super::driver::{
     apply_runtime_env, configure_saved_mode_default, confirmed_permission_mode,
-    emit_permission_fallback_notice, fallback_to_supervised_mode,
+    emit_permission_fallback_notice,
     probe_with_dialect, AcpCapabilities, AcpClient, AcpLaunch, AcpProbe,
     PermissionFallback,
 };
@@ -753,7 +753,7 @@ impl AcpDialect for AntigravityDialect {
             && requested == "full-access"
             && reason == "unavailable"
             && confirmed
-            && matches!(effective, Some("default" | "plan")))
+            && matches!(effective, Some("default" | "plan" | "accept-edits")))
             .then(|| format!("Antigravity 当前 ACP 未提供已保存的旧版完全访问模式 full-access，{state}。若需要原生完全访问，请在会话空闲时显式选择完全访问，Agenta 会重连原会话，本会话不会自动提权。"))
     }
 
@@ -813,7 +813,6 @@ impl AcpDialect for AntigravityDialect {
             }
             let reason = "unavailable";
             let detail = "原生 Antigravity 未确认 --dangerously-skip-permissions 或当前不是原生入口";
-            fallback_to_supervised_mode(client, msg_rx, tx, ctx).await?;
             client.drain_updates(msg_rx, tx, ctx).await?;
             let effective = client.effective_permission_mode();
             let confirmed = confirmed_permission_mode(client, effective.as_deref());

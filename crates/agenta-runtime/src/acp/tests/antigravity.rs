@@ -680,10 +680,10 @@ async fn saved_full_access_falls_back_when_provider_does_not_offer_it() -> Resul
             json!({
                 "mode": "accept-edits",
                 "modes": ["default", "accept-edits", "auto", "plan"],
-                "expected_config": [["mode", "default"]],
+                "expected_config": [],
             }),
-            "default",
-            "已使用受监督模式（default）",
+            "accept-edits",
+            "当前模式为 accept-edits",
         ),
         (
             json!({
@@ -760,11 +760,11 @@ async fn repeated_saved_full_access_fallbacks_only_notify_once() -> Result<()> {
         json!({
             "mode": "accept-edits",
             "modes": ["default", "accept-edits", "auto", "plan"],
-            "expected_config": [["mode", "default"]],
+            "expected_config": [],
         }),
     )
     .await?;
-    assert_eq!(composer_mode(&events), Some(("mode", "default")));
+    assert_eq!(composer_mode(&events), Some(("mode", "accept-edits")));
     let notices = events
         .iter()
         .filter(|event| {

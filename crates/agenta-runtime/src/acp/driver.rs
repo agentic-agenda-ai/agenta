@@ -3195,31 +3195,6 @@ pub(super) fn native_resume_required(
         || (resume_id.is_some() && (native_full_access || dialect.requires_native_resume(options)))
 }
 
-pub(super) async fn fallback_to_supervised_mode(
-    client: &mut AcpClient,
-    msg_rx: &mut mpsc::UnboundedReceiver<Value>,
-    tx: &RuntimeEvents,
-    ctx: &RuntimeContext,
-) -> Result<()> {
-    let Some(option) = client.composer.mode().cloned() else {
-        return Ok(());
-    };
-    let config_id = option["id"].as_str().unwrap_or_default().to_owned();
-    if config_id.is_empty()
-        || option["currentValue"].as_str() == Some("default")
-        || !has_config_choice(&option, "default")
-    {
-        return Ok(());
-    }
-    if let Err(error) = client
-        .set_option(msg_rx, &config_id, "default", tx, ctx)
-        .await
-    {
-        tracing::warn!(%error, "could not select supervised ACP mode");
-    }
-    Ok(())
-}
-
 pub(super) struct PermissionFallback<'a> {
     pub(super) requested: &'a str,
     pub(super) effective: Option<&'a str>,
@@ -3320,7 +3295,7 @@ pub(super) async fn configure_saved_mode_default(
         .is_some_and(|option| has_config_choice(option, &selection.value));
     if !available {
         let (reason, detail) = ("unavailable", "运行时未提供该原生权限模式");
-        fallback_to_supervised_mode(client, msg_rx, tx, ctx).await?;
+        // Preserve the provider’s current mode when a saved choice has disappeared.
         client.drain_updates(msg_rx, tx, ctx).await?;
         let effective = client.effective_permission_mode();
         let confirmed = confirmed_permission_mode(client, effective.as_deref());

@@ -501,7 +501,7 @@ async fn busy_codex_permission_changes_preserve_the_active_turn_and_approval() {
         assert_eq!(saved.native_session_id, session.native_session_id);
         assert_eq!(saved.status, session.status);
         assert_eq!(saved.turn_id, session.turn_id);
-        assert_eq!(saved.pending_approval, session.pending_approval);
+        assert_eq!(json!(saved.pending_approval), json!(session.pending_approval));
         session = saved;
     }
     let invalid = dispatch(
