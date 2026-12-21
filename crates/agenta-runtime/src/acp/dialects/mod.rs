@@ -3,6 +3,7 @@
 pub(super) mod antigravity;
 pub(super) mod claude;
 pub(super) mod dsh;
+mod metadata;
 
 use crate::manager::RuntimeContext;
 use agenta_protocol::RuntimeKind;

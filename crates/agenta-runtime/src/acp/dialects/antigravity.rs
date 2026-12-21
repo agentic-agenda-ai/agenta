@@ -9,10 +9,10 @@ use agenta_protocol::{AcpOptionSelection, AgentPermissions, RuntimeKind};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -614,62 +614,8 @@ pub async fn antigravity_launch_access_supported(ctx: &RuntimeContext) -> bool {
 // launch env, so replacing the binary or changing its environment never reuses
 // an unrelated result. The slot mutex also single-flights concurrent probes.
 type AntigravityHelpCacheKey = (PathBuf, u64, u128, u64);
-type AntigravityHelpCacheSlot = Arc<tokio::sync::Mutex<Option<bool>>>;
-
-fn antigravity_help_cache(
-) -> &'static Mutex<HashMap<AntigravityHelpCacheKey, AntigravityHelpCacheSlot>> {
-    static CACHE: OnceLock<Mutex<HashMap<AntigravityHelpCacheKey, AntigravityHelpCacheSlot>>> =
-        OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn effective_launch_env(launch: &AcpLaunch, key: &str) -> Option<String> {
-    if let Some((_, value)) = launch.env.iter().rev().find(|(name, _)| name == key) {
-        return Some(value.clone());
-    }
-    if launch.unset_env.iter().any(|name| *name == key) {
-        return None;
-    }
-    std::env::var(key).ok()
-}
-
-fn launch_env_fingerprint(launch: &AcpLaunch) -> u64 {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut effective = BTreeMap::new();
-    for (key, value) in &launch.env {
-        effective.insert(key.as_str(), value.as_str());
-    }
-    let mut unset: Vec<&str> = launch
-        .unset_env
-        .iter()
-        .copied()
-        .filter(|key| !effective.contains_key(key))
-        .collect();
-    unset.sort_unstable();
-    unset.dedup();
-    let mut hasher = DefaultHasher::new();
-    unset.hash(&mut hasher);
-    effective.len().hash(&mut hasher);
-    for (key, value) in effective {
-        key.hash(&mut hasher);
-        value.hash(&mut hasher);
-    }
-    hasher.finish()
-}
-
-fn resolve_program_path(launch: &AcpLaunch) -> Option<PathBuf> {
-    if launch.program.contains('/') {
-        return Some(PathBuf::from(&launch.program));
-    }
-    let paths = effective_launch_env(launch, "PATH")?;
-    std::env::split_paths(&paths)
-        .map(|dir| dir.join(&launch.program))
-        .find(|candidate| candidate.is_file())
-}
-
 fn antigravity_help_cache_key(launch: &AcpLaunch) -> Option<AntigravityHelpCacheKey> {
-    let canonical = std::fs::canonicalize(resolve_program_path(launch)?).ok()?;
+    let canonical = std::fs::canonicalize(super::metadata::resolve_program_path(launch)?).ok()?;
     let metadata = std::fs::metadata(&canonical).ok()?;
     if !metadata.is_file() {
         return None;
@@ -684,57 +630,17 @@ fn antigravity_help_cache_key(launch: &AcpLaunch) -> Option<AntigravityHelpCache
         canonical,
         metadata.len(),
         mtime_ns,
-        launch_env_fingerprint(launch),
+        super::metadata::launch_env_fingerprint(launch),
     ))
 }
 
-fn remove_help_cache_slot(key: &AntigravityHelpCacheKey, slot: &AntigravityHelpCacheSlot) {
-    let mut entries = antigravity_help_cache()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    if entries
-        .get(key)
-        .is_some_and(|existing| Arc::ptr_eq(existing, slot))
-        && Arc::strong_count(slot) == 2
-    {
-        entries.remove(key);
-    }
-}
-
-async fn cached_antigravity_help(launch: &AcpLaunch, key: AntigravityHelpCacheKey) -> bool {
-    let slot = {
-        let mut entries = antigravity_help_cache()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        entries
-            .entry(key.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
-            .clone()
-    };
-    let mut state = slot.lock().await;
-    if let Some(value) = *state {
-        return value;
-    }
-    // Only a completed `acp --help` result is cached. Spawn failures, timeouts,
-    // and non-zero exits stay uncached so transient errors cannot stick forever.
-    match probe_antigravity_help(launch).await {
-        Some(value) => {
-            *state = Some(value);
-            value
-        }
-        None => {
-            drop(state);
-            remove_help_cache_slot(&key, &slot);
-            false
-        }
-    }
-}
-
 async fn antigravity_help_advertises_native_full_access(launch: &AcpLaunch) -> bool {
+    static CACHE: super::metadata::Probes<AntigravityHelpCacheKey, bool> = OnceLock::new();
+    let probe = probe_antigravity_help(launch);
     match antigravity_help_cache_key(launch) {
-        Some(key) => cached_antigravity_help(launch, key).await,
-        None => probe_antigravity_help(launch).await.unwrap_or(false),
-    }
+        Some(key) => super::metadata::cached(&CACHE, key, probe).await,
+        None => probe.await,
+    }.unwrap_or(false)
 }
 
 async fn probe_antigravity_help(launch: &AcpLaunch) -> Option<bool> {

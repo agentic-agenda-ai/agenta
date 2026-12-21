@@ -10,10 +10,10 @@ use agenta_protocol::RuntimeKind;
 use anyhow::{anyhow, ensure, Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use super::super::dialect::{AcpDialect, CatalogLaunch, DialectSession};
@@ -272,8 +272,6 @@ fn profile_presets(config: &str) -> Option<Value> {
 // patch mtime, launch config (args/patch contents), and launch env. This keeps
 // binaries and profiled homes from sharing each other's results while allowing
 // repeated probes of the same setup to reuse one subprocess.
-type DshProfileCacheSlot = Arc<tokio::sync::Mutex<Option<Value>>>;
-
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct DshProfileCacheKey {
     binary_path: PathBuf,
@@ -282,22 +280,6 @@ struct DshProfileCacheKey {
     dsh_home: Option<PathBuf>,
     cordis_patch_mtime_ns: Option<u128>,
     config_fingerprint: u64,
-}
-
-fn dsh_profile_cache() -> &'static Mutex<HashMap<DshProfileCacheKey, DshProfileCacheSlot>> {
-    static CACHE: OnceLock<Mutex<HashMap<DshProfileCacheKey, DshProfileCacheSlot>>> =
-        OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn effective_dsh_env(launch: &AcpLaunch, key: &str) -> Option<String> {
-    if let Some(value) = launch_env(launch, key) {
-        return Some(value.to_owned());
-    }
-    if launch.unset_env.iter().any(|name| *name == key) {
-        return None;
-    }
-    std::env::var(key).ok()
 }
 
 fn effective_dsh_home(launch: &AcpLaunch) -> Option<PathBuf> {
@@ -312,16 +294,6 @@ fn effective_dsh_home(launch: &AcpLaunch) -> Option<PathBuf> {
         .or_else(|| dirs::home_dir().map(|home| home.join(".dsh")))
 }
 
-fn resolve_dsh_program(launch: &AcpLaunch) -> Option<PathBuf> {
-    if launch.program.contains('/') {
-        return Some(PathBuf::from(&launch.program));
-    }
-    let paths = effective_dsh_env(launch, "PATH")?;
-    std::env::split_paths(&paths)
-        .map(|dir| dir.join(&launch.program))
-        .find(|candidate| candidate.is_file())
-}
-
 fn dsh_file_mtime_ns(path: &Path) -> Option<u128> {
     std::fs::metadata(path)
         .ok()?
@@ -330,31 +302,6 @@ fn dsh_file_mtime_ns(path: &Path) -> Option<u128> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .map(|duration| duration.as_nanos())
-}
-
-fn dsh_launch_env_fingerprint(launch: &AcpLaunch) -> u64 {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut effective = BTreeMap::new();
-    for (key, value) in &launch.env {
-        effective.insert(key.as_str(), value.as_str());
-    }
-    let mut unset: Vec<&str> = launch
-        .unset_env
-        .iter()
-        .copied()
-        .filter(|key| !effective.contains_key(key))
-        .collect();
-    unset.sort_unstable();
-    unset.dedup();
-    let mut hasher = DefaultHasher::new();
-    unset.hash(&mut hasher);
-    effective.len().hash(&mut hasher);
-    for (key, value) in effective {
-        key.hash(&mut hasher);
-        value.hash(&mut hasher);
-    }
-    hasher.finish()
 }
 
 async fn dsh_patch_fingerprint(path: &Path) -> u64 {
@@ -416,12 +363,12 @@ async fn dsh_profile_config_fingerprint(launch: &AcpLaunch) -> u64 {
         index += 1;
     }
     launch.args.len().hash(&mut hasher);
-    dsh_launch_env_fingerprint(launch).hash(&mut hasher);
+    super::metadata::launch_env_fingerprint(launch).hash(&mut hasher);
     hasher.finish()
 }
 
 async fn dsh_profile_cache_key(launch: &AcpLaunch) -> Option<DshProfileCacheKey> {
-    let canonical = std::fs::canonicalize(resolve_dsh_program(launch)?).ok()?;
+    let canonical = std::fs::canonicalize(super::metadata::resolve_program_path(launch)?).ok()?;
     let metadata = std::fs::metadata(&canonical).ok()?;
     if !metadata.is_file() {
         return None;
@@ -448,49 +395,12 @@ async fn dsh_profile_cache_key(launch: &AcpLaunch) -> Option<DshProfileCacheKey>
     })
 }
 
-fn remove_dsh_profile_slot(key: &DshProfileCacheKey, slot: &DshProfileCacheSlot) {
-    let mut entries = dsh_profile_cache()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    if entries
-        .get(key)
-        .is_some_and(|existing| Arc::ptr_eq(existing, slot))
-        && Arc::strong_count(slot) == 2
-    {
-        entries.remove(key);
-    }
-}
-
 pub(crate) async fn profile(launch: &AcpLaunch) -> Option<Value> {
-    let Some(key) = dsh_profile_cache_key(launch).await else {
-        return probe_profile(launch).await;
-    };
-    let slot = {
-        let mut entries = dsh_profile_cache()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        entries
-            .entry(key.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
-            .clone()
-    };
-    let mut state = slot.lock().await;
-    if let Some(value) = state.as_ref() {
-        return Some(value.clone());
-    }
-    // Only a successful, parseable presets table is cached. Spawn failures,
-    // timeouts, non-zero exits, and unparsable output stay uncached so transient
-    // errors never become permanent.
-    match probe_profile(launch).await {
-        Some(value) => {
-            *state = Some(value.clone());
-            Some(value)
-        }
-        None => {
-            drop(state);
-            remove_dsh_profile_slot(&key, &slot);
-            None
-        }
+    static CACHE: super::metadata::Probes<DshProfileCacheKey, Value> = OnceLock::new();
+    let probe = probe_profile(launch);
+    match dsh_profile_cache_key(launch).await {
+        Some(key) => super::metadata::cached(&CACHE, key, probe).await,
+        None => probe.await,
     }
 }
 

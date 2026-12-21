@@ -956,14 +956,14 @@ while IFS= read -r request; do
 done
 "#,
         );
-        let probe = probe(
+        let snapshot = probe(
             RuntimeKind::Antigravity,
             &launch,
             &std::env::temp_dir(),
             Duration::from_secs(4),
         )
         .await?;
-        let mode = probe.mode_option.expect("mode option");
+        let mode = snapshot.mode_option.expect("mode option");
         assert_eq!(mode.id, "mode");
         assert_eq!(mode.name, "Mode");
         assert_eq!(mode.current_value.as_deref(), Some("plan"));
