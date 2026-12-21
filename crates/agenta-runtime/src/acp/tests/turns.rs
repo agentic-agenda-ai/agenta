@@ -327,7 +327,7 @@ async fn transient_retry_waits_for_activity_or_success_before_confirming_questio
         }
         commands.send(RuntimeCommand::Stop).await?;
         task.await??;
-        Ok(())
+        Ok::<(), anyhow::Error>(())
     })
     .await??;
     Ok(())
@@ -390,15 +390,10 @@ async fn exhausted_transient_retries_never_confirm_question_receipt() -> Result<
                 i < usize::from(ACP_MAX_PROMPT_RETRIES)
             );
         }
-        if let Ok(result) = receipt.try_recv() {
-            assert!(
-                result.is_err(),
-                "terminal failure must reject the question receipt instead of confirming it"
-            );
-        }
+        assert!(receipt.try_recv().unwrap().is_err());
         commands.send(RuntimeCommand::Stop).await?;
         task.await??;
-        Ok(())
+        Ok::<(), anyhow::Error>(())
     })
     .await??;
     Ok(())

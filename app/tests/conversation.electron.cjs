@@ -1133,6 +1133,8 @@ async function run() {
     assert.equal(await page(() => [...document.querySelectorAll(".conversation-interaction-actions button")]
       .every((button) => button.disabled)), true);
     assert.equal(await count("session.interrupt"), 1);
+    await page(() => window.fixture.event("turn_completed", { turnId: "during-send" }, { status: "interrupted" }));
+    await until(() => !document.querySelector('form.conversation-interaction[data-question-id="question"]'));
     log("CONV-15");
 
     const longCommand = Array.from({ length: 40 }, (_, i) => `echo line-${i + 1}-padding-command-text`).join("\n");
