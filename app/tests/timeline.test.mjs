@@ -491,3 +491,52 @@ test("timeline ignores replayed resolved durable questions but allows a reused r
   assert.deepEqual(secondRpcTimeline.filter((entry) => entry.kind === "question").map((entry) => entry.status),
     ["answered", "answered"]);
 });
+
+test("timeline turn boundaries match backend turn ids for rpc, prompt, and async questions", () => {
+  const question = (requestId, turnId, delivery = "rpc", blocking = delivery === "rpc") => event(1, "question_requested", {
+    data: {
+      requestId, turnId, blocking,
+      ...(delivery === "rpc" ? {} : { delivery }),
+      questions: [{ id: "q", question: `${requestId}?` }],
+    },
+  });
+  const statusOf = (timeline, requestId) =>
+    timeline.find((entry) => entry.kind === "question" && entry.requestId === requestId)?.status;
+
+  const rpc = question("rpc", "B");
+  const startedB = event(2, "turn_started", { data: { turn: { id: "B" } } });
+  const completedA = event(3, "turn_completed", { status: "completed", data: { turn: { id: "A" } } });
+  assert.equal(statusOf(buildTimeline([rpc, startedB, completedA], "conversation", "running"), "rpc"), "pending");
+  assert.equal(statusOf(buildTimeline([
+    rpc, startedB, completedA,
+    event(4, "turn_completed", { status: "completed", data: { turn: { id: "B" } } }),
+  ], "conversation", "waiting_input"), "rpc"), "ended");
+  assert.equal(statusOf(buildTimeline([
+    rpc, event(2, "turn_started", { data: { turn: { id: "C" } } }),
+  ], "conversation", "running"), "rpc"), "ended");
+  assert.equal(statusOf(buildTimeline([
+    rpc,
+    event(2, "turn_started", { data: { turnId: "B" } }),
+    event(3, "turn_completed", { status: "completed", data: { turnId: "A" } }),
+  ], "conversation", "running"), "rpc"), "pending");
+
+  const prompt = question("prompt", "B", "prompt", true);
+  assert.equal(statusOf(buildTimeline([
+    prompt,
+    event(2, "turn_started", { data: { turn: { id: "C" } } }),
+    event(3, "turn_completed", { status: "completed", data: { turn: { id: "C" } } }),
+  ], "conversation", "waiting_input"), "prompt"), "pending");
+  assert.equal(statusOf(buildTimeline([
+    prompt, event(2, "turn_completed", { status: "completed", data: { turn: { id: "B" } } }),
+  ], "conversation", "waiting_input"), "prompt"), "ended");
+  assert.equal(statusOf(buildTimeline([
+    prompt, event(2, "turn_completed", { status: "end_turn", data: { turn: { id: "B" }, waitingQuestion: true } }),
+  ], "conversation", "waiting_input"), "prompt"), "pending");
+
+  const asyncQuestion = question("async", "B", "steer_or_message", false);
+  assert.equal(statusOf(buildTimeline([
+    asyncQuestion,
+    event(2, "turn_started", { data: { turn: { id: "C" } } }),
+    event(3, "turn_completed", { status: "completed", data: { turn: { id: "B" } } }),
+  ], "conversation", "waiting_input"), "async"), "pending");
+});

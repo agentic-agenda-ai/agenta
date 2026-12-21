@@ -47,9 +47,48 @@ type QuestionEventData = {
   turn?: { id?: unknown };
 } | null;
 
-function questionMatchesSessionTurn(data: QuestionEventData, session: Pick<Session, "id" | "turnId">) {
+type QuestionTurnBoundary = {
+  kind: "turn_started" | "turn_completed";
+  turnId?: string;
+  waitingQuestion: boolean;
+};
+
+function questionMatchesSessionTurn(
+  data: QuestionEventData,
+  session: Pick<Session, "id" | "turnId">,
+  boundaries: readonly QuestionTurnBoundary[],
+) {
   if (!session.turnId) return true;
-  return typeof data?.turnId === "string" && data.turnId === session.turnId;
+  if (typeof data?.turnId !== "string") return false;
+  if (data.turnId === session.turnId) return true;
+  // A matching explicit TurnStarted proves this RPC belongs to the recorded
+  // turn even when the session snapshot has already moved on.
+  return boundaries.some((boundary) => boundary.kind === "turn_started" && boundary.turnId === data.turnId);
+}
+
+// Mirrors agenta-core native_questions::project turn retention rules.
+function survivesTurnBoundaries(
+  data: QuestionEventData,
+  delivery: QuestionDelivery,
+  blocking: boolean,
+  boundaries: readonly QuestionTurnBoundary[],
+) {
+  const questionTurnId = typeof data?.turnId === "string" ? data.turnId : undefined;
+  const asynchronous = !blocking && delivery === "steer_or_message";
+  for (const boundary of boundaries) {
+    const sameTurn = boundary.turnId !== undefined && questionTurnId !== undefined
+      ? boundary.turnId === questionTurnId
+      : undefined;
+    if (boundary.kind === "turn_started") {
+      if (delivery !== "rpc" || sameTurn === true) continue;
+      return false;
+    }
+    if (sameTurn === false
+      || asynchronous
+      || (delivery === "prompt" && boundary.waitingQuestion)) continue;
+    return false;
+  }
+  return true;
 }
 
 export function findPendingQuestions(
@@ -60,11 +99,9 @@ export function findPendingQuestions(
   const resolved = new Set<string>();
   const durableResolved = durableResolvedQuestionIds(events, session.id);
   const seen = new Set<string>();
-  const skippedMediaTurns = new Set<string>();
+  const turnBoundaries: QuestionTurnBoundary[] = [];
   let expiredByRestart = false;
   let laterOrdinaryUserMessage = false;
-  let rpcBoundary = false;
-  let promptBoundary = false;
 
   for (let index = events.length - 1; index >= 0; index--) {
     const event = events[index];
@@ -99,26 +136,14 @@ export function findPendingQuestions(
       expiredByRestart = true;
       continue;
     }
-    if (event.kind === "turn_started") {
-      const startedTurnId = data?.turn?.id ?? data?.turnId;
-      if (typeof startedTurnId === "string" && skippedMediaTurns.has(startedTurnId)) continue;
-      if (!session.turnId || typeof startedTurnId !== "string" || startedTurnId === session.turnId) {
-        rpcBoundary = true;
-        promptBoundary = true;
-      }
-      continue;
-    }
-    if (event.kind === "turn_completed") {
-      const completedTurnId = data?.turn?.id;
-      if (!session.turnId && data?.waitingQuestion === true && data?.mediaRejected === true) {
-        if (typeof completedTurnId === "string") skippedMediaTurns.add(completedTurnId);
-        rpcBoundary = true;
-        continue;
-      }
-      if (!session.turnId || typeof completedTurnId !== "string" || completedTurnId === session.turnId) {
-        rpcBoundary = true;
-        if (data?.waitingQuestion !== true) promptBoundary = true;
-      }
+    if (event.kind === "turn_started" || event.kind === "turn_completed") {
+      const nestedTurnId = data?.turn?.id;
+      const rawTurnId = typeof nestedTurnId === "string" ? nestedTurnId : data?.turnId;
+      turnBoundaries.push({
+        kind: event.kind,
+        ...(typeof rawTurnId === "string" ? { turnId: rawTurnId } : {}),
+        waitingQuestion: data?.waitingQuestion === true,
+      });
       continue;
     }
     if (event.kind !== "question_requested") continue;
@@ -134,14 +159,16 @@ export function findPendingQuestions(
         && (durableResolved.has(requestId) || Boolean(interactionId && durableResolved.has(interactionId))))
       || interaction?.state === "resolved") continue;
     const delivery = getQuestionDelivery(event);
+    const blocking = readQuestionBlocking(event.data);
     if (delivery === "steer_or_message") {
       if (laterOrdinaryUserMessage) continue;
       // Durable across turn boundaries, daemon restarts, and later turns.
     } else if (delivery === "prompt") {
-      if (promptBoundary || !questionMatchesSessionTurn(data, session)) continue;
+      if (!survivesTurnBoundaries(data, delivery, blocking, turnBoundaries)) continue;
     } else {
-      if (rpcBoundary || !questionMatchesSessionTurn(data, session)) continue;
-      if (expiredByRestart && interaction?.durability !== "durable") continue;
+      if (!questionMatchesSessionTurn(data, session, turnBoundaries)
+        || !survivesTurnBoundaries(data, delivery, blocking, turnBoundaries)
+        || expiredByRestart) continue;
     }
     seen.add(identity);
     seen.add(requestId);

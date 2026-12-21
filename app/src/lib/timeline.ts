@@ -1249,15 +1249,6 @@ export function buildTimeline(
   const questionAliases = new Map<string, QuestionEntry>();
   const durableQuestionIds = new Set<string>();
   const durableResolvedIds = new Set<string>();
-  const mediaRejectedTurns = new Set<string>();
-  for (const event of events) {
-    if (event.kind !== "turn_completed") continue;
-    const eventData = asRecord(event.data);
-    if (eventData.waitingQuestion === true && eventData.mediaRejected === true) {
-      const id = asRecord(eventData.turn).id;
-      if (typeof id === "string" && id) mediaRejectedTurns.add(id);
-    }
-  }
 
   function finishUnreportedTools(turnStatus?: string | null) {
     const cleanEnd = turnStatus === "end_turn" || turnStatus === "completed";
@@ -1411,26 +1402,25 @@ export function buildTimeline(
       activePlan = undefined;
       lastDelta = undefined;
       finishUnreportedTools(event.kind === "turn_completed" ? event.status : undefined);
+      // Match native_questions::project turn retention rules.
+      const nestedTurnId = asRecord(data.turn).id;
+      const boundaryTurnId = typeof nestedTurnId === "string"
+        ? nestedTurnId
+        : typeof data.turnId === "string" ? data.turnId : undefined;
       for (const entry of questionEntries.values()) {
         if (entry.status !== "pending") continue;
+        const sameTurn = boundaryTurnId !== undefined && entry.turnId !== undefined
+          ? boundaryTurnId === entry.turnId
+          : undefined;
         if (event.kind === "turn_started") {
-          const startedTurnId = asRecord(data.turn).id ?? data.turnId;
-          if (entry.delivery === "rpc") entry.status = "ended";
-          else if (entry.delivery === "prompt"
-            && !(typeof startedTurnId === "string" && mediaRejectedTurns.has(startedTurnId))) {
-            entry.status = "ended";
-          }
+          if (entry.delivery !== "rpc" || sameTurn === true) continue;
+          entry.status = "ended";
         } else {
-          const completedTurnId = asRecord(data.turn).id;
-          if (entry.delivery === "rpc") {
-            if (!entry.turnId || typeof completedTurnId !== "string" || entry.turnId === completedTurnId) {
-              entry.status = "ended";
-            }
-          } else if (entry.delivery === "prompt" && data.waitingQuestion !== true) {
-            if (!entry.turnId || typeof completedTurnId !== "string" || entry.turnId === completedTurnId) {
-              entry.status = "ended";
-            }
-          }
+          const asynchronous = !entry.blocking && entry.delivery === "steer_or_message";
+          if (sameTurn === false
+            || asynchronous
+            || (entry.delivery === "prompt" && data.waitingQuestion === true)) continue;
+          entry.status = "ended";
         }
       }
       if (!inline || event.kind === "turn_started") {

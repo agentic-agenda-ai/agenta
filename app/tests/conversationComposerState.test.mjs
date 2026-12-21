@@ -157,7 +157,7 @@ test("a daemon restart expires native questions without an explicit resolution e
   assert.equal(findPendingQuestion([promptQuestion, restart], { id: session.id, turnId: null }), promptQuestion);
 });
 
-test("prompt-delivered ACP questions survive waitingQuestion turn_completed and clear on resolution or new turn", () => {
+test("prompt-delivered ACP questions survive turn boundaries until resolved or completed on their own turn", () => {
   const idle = { id: session.id, turnId: null };
   const promptQuestion = {
     sessionId: session.id,
@@ -197,17 +197,27 @@ test("prompt-delivered ACP questions survive waitingQuestion turn_completed and 
     promptQuestion,
   );
 
-  // Resolved or clean new turn clears it.
+  // Non-RPC questions survive another turn starting or completing.
+  assert.equal(
+    findPendingQuestion([...baseEvents, { sessionId: session.id, kind: "turn_started", data: { turn: { id: "acp-3" } } }], idle),
+    promptQuestion,
+  );
+  assert.equal(
+    findPendingQuestion([...baseEvents, completed("acp-3")], idle),
+    promptQuestion,
+  );
+
+  // Resolved or completed on its own turn clears it.
   assert.equal(
     findPendingQuestion([...baseEvents, { sessionId: session.id, kind: "question_resolved", data: { requestId: "call_ask" } }], idle),
     undefined,
   );
   assert.equal(
-    findPendingQuestion([...baseEvents, { sessionId: session.id, kind: "turn_started", data: { turn: { id: "acp-3" } } }], idle),
+    findPendingQuestion([...baseEvents, completed("acp-1")], idle),
     undefined,
   );
   assert.equal(
-    findPendingQuestion([...baseEvents, completed("acp-3")], idle),
+    findPendingQuestion([...baseEvents, { sessionId: session.id, kind: "turn_completed", data: { turn: {} } }], idle),
     undefined,
   );
 });
@@ -258,7 +268,7 @@ test("durable async questions stay pending in order across turn boundaries and r
   };
   const waitingEnd = { sessionId: session.id, seq: 8, kind: "turn_completed", data: { turn: { id: "acp-1" }, waitingQuestion: true } };
   assert.deepEqual(findPendingQuestions([prompt, waitingEnd], idleSession), [prompt]);
-  assert.deepEqual(findPendingQuestions([prompt, waitingEnd, nextStart], idleSession), []);
+  assert.deepEqual(findPendingQuestions([prompt, waitingEnd, nextStart], idleSession), [prompt]);
 });
 
 test("targeted answer metadata resolves one question and non-ordinary messages never close async questions", () => {
@@ -408,4 +418,38 @@ test("resolved durable question ids stay closed on replay while reusable rpc ids
   assert.deepEqual(findPendingQuestions([rpcRequested, rpcResolved, durableAfterRpc], idleSession),
     [durableAfterRpc],
     "an earlier rpc resolution does not close a later durable question that reuses the id");
+});
+
+test("same-turn turn_started preserves an active rpc while an unrelated completion cannot expire it", () => {
+  const runSession = { id: session.id, turnId: "B" };
+  const rpcB = {
+    id: "rpc-b",
+    sessionId: session.id,
+    seq: 1,
+    kind: "question_requested",
+    data: {
+      requestId: "rpc-b",
+      turnId: "B",
+      blocking: true,
+      interaction: { id: "rpc-b", durability: "ephemeral_rpc", state: "opened" },
+    },
+  };
+  const startedB = { sessionId: session.id, seq: 2, kind: "turn_started", data: { turn: { id: "B" } } };
+  const completedA = { sessionId: session.id, seq: 3, kind: "turn_completed", data: { turn: { id: "A" } } };
+  assert.deepEqual(findPendingQuestions([rpcB, startedB, completedA], runSession), [rpcB]);
+  assert.deepEqual(findPendingQuestions([rpcB, startedB, completedA], { id: session.id, turnId: null }), [rpcB]);
+  assert.deepEqual(findPendingQuestions([rpcB, startedB, completedA], { id: session.id, turnId: "A" }), [rpcB]);
+
+  // Fallback turnId fields and same-turn completion still match the backend.
+  const startedFallback = { sessionId: session.id, seq: 2, kind: "turn_started", data: { turnId: "B" } };
+  const completedFallback = { sessionId: session.id, seq: 3, kind: "turn_completed", data: { turnId: "A" } };
+  assert.deepEqual(findPendingQuestions([rpcB, startedFallback, completedFallback], runSession), [rpcB]);
+  assert.deepEqual(
+    findPendingQuestions([rpcB, startedB, completedA, { ...completedA, seq: 4, data: { turn: { id: "B" } } }], runSession),
+    [],
+  );
+  assert.deepEqual(
+    findPendingQuestions([rpcB, startedB, { ...startedB, seq: 4, data: { turn: { id: "C" } } }], runSession),
+    [],
+  );
 });
