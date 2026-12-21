@@ -636,7 +636,12 @@ async fn stopped_antigravity_modes_use_reported_choices_without_legacy_permissio
     )
     .await
     .unwrap_err();
-    assert!(wrong_id.message.contains("尚未报告"));
+    assert_eq!(wrong_id.code, -32009);
+    assert!(
+        wrong_id.message.contains("尚未报告") || wrong_id.message.contains("不是 mode"),
+        "{}",
+        wrong_id.message
+    );
     assert_eq!(
         state
             .store
@@ -748,9 +753,16 @@ async fn stopped_antigravity_session_without_native_id_saves_modes_but_rejects_n
     .await
     .unwrap();
     state.runtime_manager.stop(&session.id).await.unwrap();
+    sqlx::query("DELETE FROM session_events WHERE session_id = ?")
+        .bind(&session.id)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
     session.runtime = RuntimeKind::Antigravity;
     session.native_session_id = None;
     session.status = SessionStatus::WaitingInput;
+    session.event_count = 0;
+    session.last_event_at = None;
     session.acp_options = None;
     state.store.save_session(&session).await.unwrap();
 
@@ -780,21 +792,57 @@ async fn stopped_antigravity_session_without_native_id_saves_modes_but_rejects_n
         saved_options = updated.acp_options;
     }
     let before_launch_only = saved_options.clone();
-    let launch_only = dispatch(
-        &state,
-        "session.configureAcpOption",
-        Some(json!({
-            "sessionId": session.id,
-            "configId": "mode",
-            "value": "native-full-access",
-        })),
-    )
-    .await
-    .unwrap_err();
-    assert!(launch_only.message.contains("没有可恢复的原生会话"));
-    let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
-    assert_eq!(saved.acp_options, before_launch_only);
-    assert!(!state.runtime_manager.is_running(&session.id).await);
+    for invalid_native_id in [None, Some(String::new()), Some("   ".to_string())] {
+        let mut candidate = state.store.get_session(&session.id).await.unwrap().unwrap();
+        candidate.native_session_id = invalid_native_id.clone();
+        candidate.acp_options = before_launch_only.clone();
+        state.store.save_session(&candidate).await.unwrap();
+        let launch_only = dispatch(
+            &state,
+            "session.configureAcpOption",
+            Some(json!({
+                "sessionId": session.id,
+                "configId": "mode",
+                "value": "native-full-access",
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(launch_only.code, -32009);
+        assert!(launch_only.message.contains("没有可恢复的原生会话"));
+        let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
+        assert_eq!(saved.acp_options, before_launch_only);
+
+        let launch_options = Some(vec![
+            AcpOptionSelection {
+                config_id: "thought_level".into(),
+                value: "high".into(),
+            },
+            AcpOptionSelection {
+                config_id: "mode".into(),
+                value: "native-full-access".into(),
+            },
+        ]);
+        candidate.native_session_id = invalid_native_id;
+        candidate.acp_options = launch_options.clone();
+        state.store.save_session(&candidate).await.unwrap();
+        let exit = dispatch(
+            &state,
+            "session.configureAcpOption",
+            Some(json!({
+                "sessionId": session.id,
+                "configId": "mode",
+                "value": "default",
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(exit.code, -32009);
+        assert!(exit.message.contains("没有可恢复的原生会话"));
+        let saved = state.store.get_session(&session.id).await.unwrap().unwrap();
+        assert_eq!(saved.acp_options, launch_options);
+        assert!(!state.runtime_manager.is_running(&session.id).await);
+    }
     cleanup(state).await;
 }
 
@@ -2535,6 +2583,83 @@ for line in sys.stdin:
         let log = read_log(&fixture.log).await;
         assert!(starts(&log).is_empty());
         assert_eq!(prompt_count(&log), 0);
+        consumer.abort();
+        cleanup(state).await;
+    }
+
+    #[tokio::test]
+    async fn antigravity_hibernated_native_full_access_rejects_wrong_mode_snapshot_id() {
+        let (state, fixture, consumer) = setup().await;
+        let (_, membership) = team(&state, "Wrong mode snapshot", Vec::new()).await;
+        let mut session = launch(
+            &state,
+            json!({
+                "agentId": membership.agent_id,
+                "temporaryWorkspace": true,
+            }),
+        )
+        .await
+        .unwrap();
+        state.runtime_manager.stop(&session.id).await.unwrap();
+        sqlx::query("DELETE FROM session_events WHERE session_id = ?")
+            .bind(&session.id)
+            .execute(state.store.pool())
+            .await
+            .unwrap();
+        session.agent_id = fixture.agent_id.clone();
+        session.group_id = Some(fixture.group_id.clone());
+        session.membership_id = None;
+        session.runtime = RuntimeKind::Antigravity;
+        session.native_session_id = Some(NATIVE_ID.into());
+        session.status = SessionStatus::Interrupted;
+        session.turn_id = None;
+        session.pending_approval = None;
+        session.event_count = 0;
+        session.last_event_at = None;
+        session.acp_options = None;
+        state.store.save_session(&session).await.unwrap();
+        append_composer(
+            &state,
+            &session.id,
+            json!({"options": [{
+                "id": "tool-mode", "category": "mode", "currentValue": "default",
+                "choices": [{"value": "default"}, {"value": "plan"}],
+            }]}),
+        )
+        .await;
+
+        let launch_options = Some(vec![
+            AcpOptionSelection {
+                config_id: "thought_level".into(),
+                value: "high".into(),
+            },
+            AcpOptionSelection {
+                config_id: "mode".into(),
+                value: "native-full-access".into(),
+            },
+        ]);
+        for (initial_options, target) in [
+            (None, "native-full-access"),
+            (launch_options.clone(), "default"),
+        ] {
+            let mut candidate = state.store.get_session(&session.id).await.unwrap().unwrap();
+            candidate.acp_options = initial_options.clone();
+            state.store.save_session(&candidate).await.unwrap();
+            let rejected = configure_mode(&state, &session.id, "mode", target)
+                .await
+                .unwrap_err();
+            assert_eq!(rejected.code, -32009);
+            assert!(
+                rejected.message.contains("尚未报告") || rejected.message.contains("不是 mode"),
+                "{}",
+                rejected.message
+            );
+            let saved = stored(&state, &session.id).await;
+            assert_eq!(saved.acp_options, initial_options);
+            assert!(!state.runtime_manager.is_running(&session.id).await);
+            assert!(starts(&read_log(&fixture.log).await).is_empty());
+            assert_eq!(prompt_count(&read_log(&fixture.log).await), 0);
+        }
         consumer.abort();
         cleanup(state).await;
     }
