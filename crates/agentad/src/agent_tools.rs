@@ -15,10 +15,10 @@ use agenta_protocol::{
     DelegateParams, Delegation, DeleteMemoryParams, DeliveryDestination, GetTodoContextParams,
     Group, GroupMemberDetail, LinkPullRequestParams, ListMemoriesParams, Membership, Memory,
     MemoryScope, PendingAction, PendingActionStatus, PullRequestLink, PullRequestReview,
-    PullRequestState, RecallParams, RememberParams, ReportProgressParams, RequestApprovalParams,
-    ResolveActionParams, Routine, RpcError, ScheduleFollowupParams, SendMessageParams, ServerEvent,
-    Session, SessionStatus, SourceKind, SourceRef, SteerDelegationParams, Todo, TodoContext,
-    TodoStatus, UpdateMemoryParams, UpdateTodoParams,
+    PullRequestState, ReadMemoryParams, RecallParams, RememberParams, ReportProgressParams,
+    RequestApprovalParams, ResolveActionParams, Routine, RpcError, ScheduleFollowupParams,
+    SendMessageParams, ServerEvent, Session, SessionStatus, SourceKind, SourceRef,
+    SteerDelegationParams, Todo, TodoContext, TodoStatus, UpdateMemoryParams, UpdateTodoParams,
 };
 use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
@@ -543,64 +543,54 @@ pub(crate) async fn run_followup_now(
     Ok(true)
 }
 
-fn resolve_scope_id(
+async fn inherit_global_memory(
+    state: &AppState,
     scope: &SessionScope,
-    requested: MemoryScope,
+) -> Result<bool, RpcError> {
+    Ok(state
+        .store
+        .active_agent(&scope.session.agent_id)
+        .await
+        .map_err(internal)?
+        .is_none_or(|agent| agent.inherit_global_memory))
+}
+
+/// Every memory scope this session may read, paired with the storage key of
+/// that scope. Global access honors the Agent's inheritGlobalMemory switch;
+/// Project and Todo scopes only exist when the session resolves to them.
+async fn allowed_memory_scopes(
+    state: &AppState,
+    scope: &SessionScope,
     inherit_global: bool,
-) -> Result<(MemoryScope, String), RpcError> {
-    match requested {
-        MemoryScope::Global => {
-            if inherit_global {
-                Ok((MemoryScope::Global, memory::GLOBAL_SCOPE_ID.to_string()))
-            } else {
-                Err(conflict("当前 Agent 已关闭继承全局公共记忆"))
-            }
-        }
-        MemoryScope::Todo => Ok((
-            MemoryScope::Todo,
-            require_todo(scope)?.id.clone(),
-        )),
-        MemoryScope::Group => Ok((
-            MemoryScope::Group,
-            scope
-                .session
-                .group_id
-                .clone()
-                .ok_or_else(|| conflict("这段对话不属于任何小组"))?,
-        )),
-        MemoryScope::Agent => Ok((MemoryScope::Agent, scope.session.agent_id.clone())),
+) -> Result<Vec<(MemoryScope, String)>, RpcError> {
+    let mut scopes = Vec::new();
+    if inherit_global {
+        scopes.push((MemoryScope::Global, memory::GLOBAL_SCOPE_ID.to_string()));
     }
+    if let Some(project_id) = crate::rpc::memory_project_id(state, &scope.session).await? {
+        scopes.push((MemoryScope::Project, project_id));
+    }
+    if let Some(todo) = &scope.todo {
+        scopes.push((MemoryScope::Todo, todo.id.clone()));
+    }
+    Ok(scopes)
 }
 
 pub(crate) async fn remember(
     _state: &AppState,
     _params: RememberParams,
 ) -> Result<Memory, RpcError> {
-    Err(conflict("记忆仅支持由用户手动维护，Agent 仅可只读检索（recall）"))
+    Err(conflict(
+        "记忆仅支持由用户手动维护，Agent 仅可只读检索（recall/read_memory）",
+    ))
 }
 
 pub(crate) async fn recall(state: &AppState, params: RecallParams) -> Result<Vec<Memory>, RpcError> {
     let scope = load_scope(state, &params.session_id).await?;
-    let inherit_global = state
-        .store
-        .active_agent(&scope.session.agent_id)
-        .await
-        .map_err(internal)?
-        .is_none_or(|agent| agent.inherit_global_memory);
-    let mut scopes = Vec::new();
-    let wanted = params.scope;
-    for candidate in [
-        MemoryScope::Global,
-        MemoryScope::Todo,
-        MemoryScope::Group,
-        MemoryScope::Agent,
-    ] {
-        if wanted.is_some_and(|wanted| wanted != candidate) {
-            continue;
-        }
-        if let Ok((scope, id)) = resolve_scope_id(&scope, candidate, inherit_global) {
-            scopes.push((scope, id));
-        }
+    let inherit_global = inherit_global_memory(state, &scope).await?;
+    let mut scopes = allowed_memory_scopes(state, &scope, inherit_global).await?;
+    if let Some(wanted) = params.scope {
+        scopes.retain(|(candidate, _)| *candidate == wanted);
     }
     memory::search(
         &state.store,
@@ -612,21 +602,39 @@ pub(crate) async fn recall(state: &AppState, params: RecallParams) -> Result<Vec
     .map_err(internal)
 }
 
+/// Read one memory by id only when it belongs to a scope this session can see.
+/// The lookup uses `memory::list` so external edits to the Markdown source are
+/// observed without restarting the daemon.
+pub(crate) async fn read_memory(
+    state: &AppState,
+    params: ReadMemoryParams,
+) -> Result<Memory, RpcError> {
+    let scope = load_scope(state, &params.session_id).await?;
+    let id = params.id.trim();
+    if id.is_empty() {
+        return Err(invalid_params("记忆 ID 不能为空"));
+    }
+    let inherit_global = inherit_global_memory(state, &scope).await?;
+    for (memory_scope, scope_id) in allowed_memory_scopes(state, &scope, inherit_global).await? {
+        let memories = memory::list(&state.store, memory_scope, &scope_id)
+            .await
+            .map_err(internal)?;
+        if let Some(memory) = memories.into_iter().find(|memory| memory.id == id) {
+            return Ok(memory);
+        }
+    }
+    // Do not reveal whether an id exists outside this session's scopes.
+    Err(not_found("记忆不存在"))
+}
+
 pub(crate) async fn update_memory(
     state: &AppState,
     params: UpdateMemoryParams,
 ) -> Result<Memory, RpcError> {
-    let memory = memory::update(
-        &state.store,
-        &params.id,
-        &params.content,
-        params.scope,
-        params.scope_id.as_deref(),
-        Utc::now(),
-    )
-    .await
-    .map_err(invalid_params)?
-    .ok_or_else(|| not_found("记忆不存在"))?;
+    let memory = memory::update(&state.store, params, Utc::now())
+        .await
+        .map_err(invalid_params)?
+        .ok_or_else(|| not_found("记忆不存在"))?;
     state.broadcast(ServerEvent::MemoryUpserted {
         memory: memory.clone(),
     });

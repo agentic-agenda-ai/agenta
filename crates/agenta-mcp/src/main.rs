@@ -17,6 +17,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
 // The daemon's longest in-turn wait is 120 seconds. Leave time for the HTTP reply.
 const QUESTION_READ_TIMEOUT: Duration = Duration::from_secs(125);
+// recall is a directory of pointers; full bodies come from read_memory or the file.
+const RECALL_SNIPPET_CHARS: usize = 160;
 // Only "1" marks a member session; the runtime injects this value.
 const SESSION_MEMBER_ENV: &str = "AGENTA_SESSION_MEMBER";
 const LEADER_TOOLS: [&str; 5] = [
@@ -195,6 +197,7 @@ impl Bridge {
             "schedule_followup" => self.schedule_followup(&args)?,
             "cancel_followup" => self.cancel_followup()?,
             "recall" => self.recall(&args)?,
+            "read_memory" => self.read_memory(&args)?,
             "report_progress" => self.report_progress(&args)?,
             "request_approval" => self.request_approval(&args)?,
             "delegate" => self.delegate(&args)?,
@@ -323,11 +326,73 @@ impl Bridge {
         if items.is_empty() {
             return Ok("没有找到相关记忆。".to_string());
         }
-        let mut text = String::from("相关记忆：\n");
+        let mut text = String::from("相关记忆（摘要）：\n");
         for item in items {
             let scope = item.get("scope").and_then(Value::as_str).unwrap_or("todo");
+            let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .unwrap_or("未命名记忆");
+            let path = item.get("filePath").and_then(Value::as_str).unwrap_or("");
             let content = item.get("content").and_then(Value::as_str).unwrap_or("");
-            text.push_str(&format!("- [{scope}] {content}\n"));
+            let mut meta = Vec::new();
+            if !id.is_empty() {
+                meta.push(format!("id={id}"));
+            }
+            if !path.is_empty() {
+                meta.push(format!("path={path}"));
+            }
+            text.push_str(&format!("- [{scope}] {title}"));
+            if !meta.is_empty() {
+                text.push_str(&format!(" ({})", meta.join(", ")));
+            }
+            text.push_str(&format!(
+                " — {}\n",
+                one_line_excerpt(content, RECALL_SNIPPET_CHARS)
+            ));
+        }
+        text.push_str("\n需要完整正文时优先直接读取 path；沙箱禁止访问时调用 read_memory(id)。\n");
+        Ok(text)
+    }
+
+    fn read_memory(&self, args: &Value) -> Result<String, RpcFailure> {
+        check_handoff_args(args, &["id"])?;
+        let id = string_arg(args, "id")?;
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(RpcFailure::Protocol(-32602, "id 不能为空".into()));
+        }
+        let memory = self.rpc(
+            "memory.read",
+            json!({"sessionId": self.session_id, "id": id}),
+        )?;
+        let title = memory
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .unwrap_or("未命名记忆");
+        let content = memory.get("content").and_then(Value::as_str).unwrap_or("");
+        let mut text = format!("记忆：{title}\n");
+        if let Some(scope) = memory.get("scope").and_then(Value::as_str) {
+            text.push_str(&format!("作用域：{scope}\n"));
+        }
+        if let Some(mode) = memory.get("mode").and_then(Value::as_str) {
+            text.push_str(&format!("模式：{mode}\n"));
+        }
+        if let Some(path) = memory
+            .get("filePath")
+            .and_then(Value::as_str)
+            .filter(|path| !path.is_empty())
+        {
+            text.push_str(&format!("路径：{path}\n"));
+        }
+        text.push_str(&format!("id：{id}\n\n{content}"));
+        if !content.ends_with('\n') {
+            text.push('\n');
         }
         Ok(text)
     }
@@ -983,6 +1048,17 @@ impl<'a, R: Read> Reader<'a, R> {
     }
 }
 
+fn one_line_excerpt(content: &str, max_chars: usize) -> String {
+    let collapsed = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return "（无正文）".to_string();
+    }
+    match collapsed.char_indices().nth(max_chars) {
+        Some((index, _)) => format!("{}…", collapsed[..index].trim_end()),
+        None => collapsed,
+    }
+}
+
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
@@ -1040,14 +1116,25 @@ fn tools() -> Value {
         },
         {
             "name": "recall",
-            "description": "只读检索用户记下的记忆（全局公共、本 Todo、小组、个人）。相关记忆已在首轮自动注入，无需起手重查；仅在用户新增或修改了记忆、需要按关键词检索更多条目或上下文缺失背景时调用。",
+            "description": "只读检索用户记下的记忆（全局公共、当前项目、本 Todo）。返回 id、标题、路径与摘要片段，不返回完整正文；需要详情时优先直接读取 path，沙箱受限时调用 read_memory(id)。常驻规则已在首轮注入，仅在用户新增或修改了记忆、需要按关键词检索更多条目或上下文缺失背景时调用。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "关键词；留空返回最近的记忆"},
-                    "scope": {"type": "string", "enum": ["global", "todo", "group", "agent"]},
+                    "scope": {"type": "string", "enum": ["global", "project", "todo"]},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 50}
                 }
+            }
+        },
+        {
+            "name": "read_memory",
+            "description": "按 id 只读打开当前会话可见的一条记忆完整正文。用于记忆目录索引或 recall 摘要指向的参考资料，尤其是在严格沙箱中无法直接读取 path 文件时；只能读取全局（受继承开关限制）、当前项目与本 Todo 的记忆。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "minLength": 1, "description": "记忆 id，来自记忆目录索引或 recall 返回的摘要"}
+                },
+                "required": ["id"], "additionalProperties": false
             }
         },
         {
@@ -1495,7 +1582,7 @@ mod tests {
     fn tools_are_well_formed() {
         let tools = tools();
         let tools = tools.as_array().unwrap();
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 15);
         assert!(!tools
             .iter()
             .any(|tool| tool.get("name").and_then(Value::as_str) == Some("remember")));
@@ -1511,9 +1598,23 @@ mod tests {
         assert!(!tools
             .iter()
             .any(|tool| tool.get("name").and_then(Value::as_str) == Some("report_progress")));
-        assert!(tools
+        let recall = tools
             .iter()
-            .any(|tool| tool.get("name").and_then(Value::as_str) == Some("recall")));
+            .find(|tool| tool.get("name").and_then(Value::as_str) == Some("recall"))
+            .expect("recall tool");
+        assert_eq!(
+            recall["inputSchema"]["properties"]["scope"]["enum"],
+            json!(["global", "project", "todo"])
+        );
+        let read_memory = tools
+            .iter()
+            .find(|tool| tool.get("name").and_then(Value::as_str) == Some("read_memory"))
+            .expect("read_memory tool");
+        assert_eq!(read_memory["inputSchema"]["required"], json!(["id"]));
+        assert_eq!(
+            read_memory["inputSchema"]["properties"]["id"]["type"],
+            "string"
+        );
         for tool in tools {
             assert!(tool.get("name").and_then(Value::as_str).is_some());
             assert!(tool
@@ -1531,7 +1632,7 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap().to_owned())
             .collect();
-        assert_eq!(member.len(), 9);
+        assert_eq!(member.len(), 10);
         for name in LEADER_TOOLS {
             assert!(!member.contains(name), "member saw leader tool {name}");
         }
@@ -1541,6 +1642,7 @@ mod tests {
             "schedule_followup",
             "cancel_followup",
             "recall",
+            "read_memory",
             "request_approval",
             "link_pull_request",
             "register_artifact",
@@ -1548,7 +1650,7 @@ mod tests {
         ] {
             assert!(member.contains(name), "member lost shared tool {name}");
         }
-        assert_eq!(scoped_tools(false).as_array().unwrap().len(), 14);
+        assert_eq!(scoped_tools(false).as_array().unwrap().len(), 15);
     }
 
     #[test]
@@ -1560,7 +1662,7 @@ mod tests {
             member: true,
         };
         let (listed, _) = bridge.handle("tools/list", json!({})).ok().unwrap();
-        assert_eq!(listed["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(listed["tools"].as_array().unwrap().len(), 10);
         for name in LEADER_TOOLS {
             let error = match bridge.call_tool(json!({"name": name, "arguments": {}})) {
                 Err(error) => error,
@@ -2260,6 +2362,97 @@ mod tests {
             bridge.check_delegations(&json!({})),
             Err(RpcFailure::DaemonRpc(-32009, _))
         ));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn read_memory_requires_an_id_and_never_takes_a_caller_session() {
+        let bridge = Bridge {
+            session_id: "member".into(),
+            token: "test".into(),
+            addr: "127.0.0.1:0".parse().unwrap(),
+            member: true,
+        };
+        for args in [
+            json!({}),
+            json!({"id": "  "}),
+            json!({"id": "m1", "sessionId": "other"}),
+        ] {
+            assert!(matches!(
+                bridge.call_tool(json!({"name": "read_memory", "arguments": args})),
+                Err(RpcFailure::Protocol(-32602, _))
+            ));
+        }
+    }
+
+    #[test]
+    fn recall_summarizes_entries_and_read_memory_returns_the_full_body() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bridge = Bridge {
+            session_id: "member".into(),
+            token: "test".into(),
+            addr: listener.local_addr().unwrap(),
+            member: true,
+        };
+        let long_body = format!("开头 {}\n结尾标记TAIL", "长".repeat(300));
+        let memory = json!({
+            "id": "m1",
+            "scope": "project",
+            "scopeId": "p1",
+            "title": "部署手册",
+            "mode": "on_demand",
+            "filePath": "/tmp/agenta/memory/projects/p1/deploy.md",
+            "content": long_body.clone(),
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z"
+        });
+        let server_memory = memory.clone();
+        let server = std::thread::spawn(move || {
+            let request = reply_once(&listener, json!([memory]));
+            assert_eq!(request["method"], "memory.recall");
+            assert_eq!(request["params"]["sessionId"], "member");
+            assert_eq!(request["params"]["query"], "部署");
+            assert_eq!(request["params"]["scope"], "project");
+            let request = reply_once(&listener, server_memory);
+            assert_eq!(request["method"], "memory.read");
+            assert_eq!(
+                request["params"],
+                json!({"sessionId": "member", "id": "m1"})
+            );
+        });
+        let (recalled, _) = bridge
+            .call_tool(json!({
+                "name": "recall",
+                "arguments": {"query": "部署", "scope": "project", "sessionId": "spoof"}
+            }))
+            .ok()
+            .unwrap();
+        let recalled = recalled["content"][0]["text"].as_str().unwrap();
+        assert!(recalled.contains("[project] 部署手册"), "{recalled}");
+        assert!(recalled.contains("id=m1"), "{recalled}");
+        assert!(
+            recalled.contains("path=/tmp/agenta/memory/projects/p1/deploy.md"),
+            "{recalled}"
+        );
+        assert!(recalled.contains("开头"), "{recalled}");
+        assert!(recalled.contains("read_memory(id)"), "{recalled}");
+        assert!(!recalled.contains("结尾标记TAIL"), "{recalled}");
+        assert!(!recalled.contains(&"长".repeat(200)), "{recalled}");
+
+        let (opened, _) = bridge
+            .call_tool(json!({"name": "read_memory", "arguments": {"id": " m1 "}}))
+            .ok()
+            .unwrap();
+        let opened = opened["content"][0]["text"].as_str().unwrap();
+        assert!(opened.contains("记忆：部署手册"), "{opened}");
+        assert!(opened.contains("作用域：project"), "{opened}");
+        assert!(opened.contains("模式：on_demand"), "{opened}");
+        assert!(
+            opened.contains("路径：/tmp/agenta/memory/projects/p1/deploy.md"),
+            "{opened}"
+        );
+        assert!(opened.contains("id：m1"), "{opened}");
+        assert!(opened.contains(&long_body), "{opened}");
         server.join().unwrap();
     }
 }

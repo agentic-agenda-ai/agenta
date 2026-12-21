@@ -437,16 +437,34 @@ def agent_tools_scenario(daemon):
         assert init["serverInfo"]["name"] == "agenta"
         names = {tool["name"] for tool in bridge.call("tools/list")["tools"]}
         assert names == {"get_todo_context", "ask_user",
-                         "schedule_followup", "cancel_followup", "recall",
+                         "schedule_followup", "cancel_followup", "recall", "read_memory",
                          "request_approval", "register_artifact", "delegate", "check_delegations",
                          "steer_delegation", "accept_delegation", "cancel_delegation",
                          "link_pull_request", "create_todo"}, names
 
         denied = rpc_raw(daemon, "memory.remember", sessionId=session_id, content="不能自动写")
         assert denied.get("error") and "手动维护" in denied["error"]["message"], denied
-        rpc("memory.add", scope="todo", scopeId=todo["id"], content="冒烟结论：KV cache 命中率 92%")
-        assert "KV cache" in bridge.tool("recall", query="命中率")
+        memory = rpc("memory.add", scope="todo", scopeId=todo["id"], title="冒烟结论",
+                     mode="on_demand", content="冒烟结论：KV cache 命中率 92%")
+        assert memory["title"] == "冒烟结论" and memory["mode"] == "on_demand", memory
+        recalled = bridge.tool("recall", query="命中率")
+        assert "KV cache" in recalled, recalled
+        assert memory["id"] in recalled and "冒烟结论" in recalled, recalled
+        assert memory["filePath"] in recalled, recalled
         assert "没有找到" in bridge.tool("recall", query="不存在的关键词")
+        opened = bridge.tool("read_memory", id=memory["id"])
+        assert "KV cache" in opened and "冒烟结论" in opened, opened
+        missing = bridge.refused("read_memory", id="missing-memory")
+        assert "不存在" in missing, missing
+        # The Markdown file is the source of truth: external edits show up without a restart.
+        memory_file = Path(memory["filePath"])
+        assert memory_file.is_file(), memory
+        original = memory_file.read_text(encoding="utf-8")
+        assert "KV cache" in original, original
+        memory_file.write_text(original + "\n外部修改：已合并到本地 main\n", encoding="utf-8")
+        stamp = time.time() + 2
+        os.utime(memory_file, (stamp, stamp))
+        assert "已合并到本地 main" in bridge.tool("read_memory", id=memory["id"])
 
         bridge.tool("schedule_followup", delay_seconds=12, prompt="检查冒烟 CI 结果")
         scheduled = [r for r in rpc("routine.list") if r.get("originSessionId") == session_id]

@@ -2002,16 +2002,6 @@ async fn attaching_group_to_todo_syncs_open_lead_session_and_enables_delegation(
     let mut updates = state.broadcast_tx.subscribe();
     let (group, lead) = team(&state, "Lead", vec![]).await;
     let worker = member(&state, &group, "Worker").await;
-    agenta_core::memory::remember(
-        &state.store,
-        MemoryScope::Group,
-        &group.id,
-        "小组共享约束：先跑单测",
-        None,
-        Utc::now(),
-    )
-    .await
-    .unwrap();
     let todo = service::create_todo(
         &state.store,
         CreateTodoParams {
@@ -2095,16 +2085,6 @@ async fn attaching_group_to_todo_syncs_open_lead_session_and_enables_delegation(
     let current = context(&state, &leader.id).await;
     assert_eq!(current["groupId"], group.id);
     assert_eq!(current["groupMemberDetails"][0]["agentId"], worker.id);
-
-    let recalled = dispatch(
-        &state,
-        "memory.recall",
-        Some(json!({"sessionId": leader.id, "scope": "group"})),
-    )
-    .await
-    .unwrap();
-    assert_eq!(recalled.as_array().unwrap().len(), 1);
-    assert!(recalled[0]["content"].as_str().unwrap().contains("先跑单测"));
 
     dispatch(
         &state,

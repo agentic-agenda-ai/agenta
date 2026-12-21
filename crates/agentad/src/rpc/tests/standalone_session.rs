@@ -536,20 +536,10 @@ async fn delete_refuses_todo_worker_turn_approval_and_evidence_dependencies() {
 
     source.status = SessionStatus::Archived;
     state.store.save_session(&source).await.unwrap();
-    let memory = agenta_core::memory::remember(
-        &state.store,
-        MemoryScope::Agent,
-        &source.agent_id,
-        "Fixture memory",
-        Some(&source.id),
-        Utc::now(),
-    )
-    .await
-    .unwrap();
     let denied = dispatch(
         &state,
         "memory.remember",
-        Some(json!({"sessionId": source.id, "scope": "agent", "content": "Disallowed agent write"})),
+        Some(json!({"sessionId": source.id, "scope": "global", "content": "Disallowed agent write"})),
     )
     .await
     .unwrap_err();
@@ -557,14 +547,23 @@ async fn delete_refuses_todo_worker_turn_approval_and_evidence_dependencies() {
     let manual: Memory = call(
         &state,
         "memory.add",
-        json!({"scope": "agent", "scopeId": source.agent_id, "content": "Manual note"}),
+        json!({
+            "scope": "global",
+            "scopeId": "global",
+            "title": "Manual note",
+            "mode": "on_demand",
+            "content": "Manual note",
+        }),
     )
     .await;
     assert!(manual.source_session_id.is_none());
+    assert_eq!(manual.scope, MemoryScope::Global);
+    assert_eq!(manual.title, "Manual note");
+    assert_eq!(manual.mode, agenta_protocol::MemoryMode::OnDemand);
     let recalled: Vec<Memory> = call(
         &state,
         "memory.recall",
-        json!({"sessionId": source.id, "scope": "agent", "query": "Manual"}),
+        json!({"sessionId": source.id, "scope": "global", "query": "Manual"}),
     )
     .await;
     assert_eq!(recalled.len(), 1);
@@ -573,29 +572,41 @@ async fn delete_refuses_todo_worker_turn_approval_and_evidence_dependencies() {
     let global_mem: Memory = call(
         &state,
         "memory.add",
-        json!({"scope": "global", "scopeId": "ignored", "content": "## 全局路径\n- `hdfs://sg/shared`"}),
+        json!({
+            "scope": "global",
+            "scopeId": "ignored",
+            "title": "全局路径",
+            "mode": "always",
+            "content": "## 全局路径\n- `hdfs://sg/shared`",
+        }),
     )
     .await;
     assert_eq!(global_mem.scope, MemoryScope::Global);
     assert_eq!(global_mem.scope_id, "global");
+    assert_eq!(global_mem.mode, agenta_protocol::MemoryMode::Always);
 
     let promoted: Memory = call(
         &state,
         "memory.update",
         json!({
             "id": manual.id,
-            "scope": "global",
-            "content": "SG:\n- `hdfs://sg/promoted`\nVA:\n- `hdfs://va/promoted`"
+            "title": "全局路径",
+            "mode": "always",
+            "content": "SG:\n- `hdfs://sg/promoted`\nVA:\n- `hdfs://va/promoted`",
         }),
     )
     .await;
     assert_eq!(promoted.scope, MemoryScope::Global);
     assert_eq!(promoted.scope_id, "global");
-    assert!(agenta_core::memory::list(&state.store, MemoryScope::Agent, &source.agent_id)
+    assert_eq!(promoted.title, "全局路径");
+    assert_eq!(promoted.mode, agenta_protocol::MemoryMode::Always);
+    let global_list = agenta_core::memory::list(&state.store, MemoryScope::Global, "global")
         .await
-        .unwrap()
+        .unwrap();
+    assert!(global_list.iter().any(|entry| entry.id == manual.id));
+    assert!(!global_list
         .iter()
-        .all(|entry| entry.id != manual.id));
+        .any(|entry| entry.content.contains("Manual note")));
 
     let global_hits: Vec<Memory> = call(
         &state,
@@ -632,7 +643,8 @@ async fn delete_refuses_todo_worker_turn_approval_and_evidence_dependencies() {
     .unwrap()
     .map(|notes| notes.render())
     .unwrap_or_default();
-    assert!(!notes_without_global.contains("全局公共记忆"));
+    assert!(!notes_without_global.contains("hdfs://sg/promoted"));
+    assert!(!notes_without_global.contains("hdfs://va/promoted"));
 
     let reenabled: Agent = call(
         &state,
@@ -653,13 +665,11 @@ async fn delete_refuses_todo_worker_turn_approval_and_evidence_dependencies() {
     .unwrap()
     .unwrap();
     assert!(notes_with_global.entries.iter().any(|entry| {
-        entry.key == "agenta_memory"
-            && !entry.trusted
-            && entry.text.contains("## 全局公共记忆")
+        !entry.trusted && entry.text.contains("hdfs://sg/promoted")
     }));
     let rendered = notes_with_global.render();
-    assert!(rendered.contains("## 全局公共记忆"));
-    assert!(rendered.contains("- SG:\n  - `hdfs://sg/promoted`"));
+    assert!(rendered.contains("hdfs://sg/promoted"));
+    assert!(rendered.contains("hdfs://va/promoted"));
 
     assert!(agenta_core::memory::delete(&state.store, &global_mem.id)
         .await
@@ -667,6 +677,16 @@ async fn delete_refuses_todo_worker_turn_approval_and_evidence_dependencies() {
     assert!(agenta_core::memory::delete(&state.store, &promoted.id)
         .await
         .unwrap());
+    let memory = agenta_core::memory::remember(
+        &state.store,
+        MemoryScope::Global,
+        "global",
+        "Fixture memory",
+        Some(&source.id),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
     delete_error(&state, &source, "执行记录引用").await;
     assert!(agenta_core::memory::delete(&state.store, &memory.id)
         .await
@@ -898,13 +918,25 @@ async fn session_start_persists_memory_context_notice_when_injected() {
     let global_mem: Memory = call(
         &state,
         "memory.add",
-        json!({"scope": "global", "scopeId": "global", "content": "## 开发机地址\n10.0.0.8"}),
+        json!({
+            "scope": "global",
+            "scopeId": "global",
+            "title": "开发机地址",
+            "mode": "always",
+            "content": "## 开发机地址\n10.0.0.8",
+        }),
     )
     .await;
-    let agent_mem: Memory = call(
+    let global_rule: Memory = call(
         &state,
         "memory.add",
-        json!({"scope": "agent", "scopeId": agent.id, "content": "- 汇报结论优先"}),
+        json!({
+            "scope": "global",
+            "scopeId": "global",
+            "title": "汇报偏好",
+            "mode": "always",
+            "content": "- 汇报结论优先",
+        }),
     )
     .await;
 
@@ -926,15 +958,16 @@ async fn session_start_persists_memory_context_notice_when_injected() {
     assert_eq!(recorded[0].kind, SessionEventKind::Notice);
     let meta = recorded[0].data.as_ref().unwrap().get("memoryContext").unwrap();
     assert_eq!(meta["count"], 2);
-    assert_eq!(meta["scopes"]["agent"], 1);
-    assert_eq!(meta["scopes"]["global"], 1);
+    assert_eq!(meta["scopes"]["global"], 2);
     let ids: Vec<&str> = meta["items"]
         .as_array()
         .unwrap()
         .iter()
         .map(|entry| entry["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, vec![agent_mem.id.as_str(), global_mem.id.as_str()]);
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&global_mem.id.as_str()));
+    assert!(ids.contains(&global_rule.id.as_str()));
     assert_eq!(recorded[1].seq, 2);
     assert_eq!(recorded[1].kind, SessionEventKind::UserMessage);
 
@@ -944,7 +977,8 @@ async fn session_start_persists_memory_context_notice_when_injected() {
         json!({"agentId": agent.id, "inheritGlobalMemory": false}),
     )
     .await;
-    assert!(agenta_core::memory::delete(&state.store, &agent_mem.id).await.unwrap());
+    assert!(!opted_out.inherit_global_memory);
+    assert!(agenta_core::memory::delete(&state.store, &global_rule.id).await.unwrap());
     let plain = launch(
         &state,
         json!({
@@ -1213,5 +1247,284 @@ async fn storage_compaction_rechecks_activity_and_preserves_history() {
     assert_eq!(before, state.store.event_count(&session.id).await.unwrap());
     assert_eq!(sqlx::query_scalar::<_, i64>("PRAGMA auto_vacuum")
         .fetch_one(state.store.pool()).await.unwrap(), 2);
+    cleanup(state).await;
+}
+
+fn replace_markdown_body(text: &str, body: &str) -> String {
+    let Some(rest) = text.strip_prefix("---") else {
+        return format!("{body}\n");
+    };
+    let Some(index) = rest.find("\n---") else {
+        return format!("{body}\n");
+    };
+    let frontmatter_end = index + "\n---".len();
+    format!("---{}\n\n{body}\n", &rest[..frontmatter_end])
+}
+
+#[tokio::test]
+async fn read_memory_enforces_scope_and_returns_latest_external_edit() {
+    let state = fixture().await;
+    let workspace_a = workspace(&state, "memory-a").await;
+    let workspace_b = workspace(&state, "memory-b").await;
+    let (group, _) = team(
+        &state,
+        "MemoryScope",
+        vec![workspace_a.id.clone(), workspace_b.id.clone()],
+    )
+    .await;
+    let project_a: Project = call(
+        &state,
+        "project.create",
+        json!({
+            "name": "Memory A",
+            "workspaceId": workspace_a.id,
+            "defaultGroupId": group.id,
+        }),
+    )
+    .await;
+    let project_b: Project = call(
+        &state,
+        "project.create",
+        json!({
+            "name": "Memory B",
+            "workspaceId": workspace_b.id,
+            "defaultGroupId": group.id,
+        }),
+    )
+    .await;
+    let todo_a: Todo = call(
+        &state,
+        "todo.create",
+        json!({"title": "Memory Todo A", "projectId": project_a.id}),
+    )
+    .await;
+    let todo_b: Todo = call(
+        &state,
+        "todo.create",
+        json!({"title": "Memory Todo B", "projectId": project_b.id}),
+    )
+    .await;
+    let session_a = launch(
+        &state,
+        json!({
+            "todoId": todo_a.id,
+            "agentId": group.lead_agent_id,
+            "temporaryWorkspace": true,
+        }),
+    )
+    .await
+    .unwrap();
+    let session_b = launch(
+        &state,
+        json!({
+            "todoId": todo_b.id,
+            "agentId": group.lead_agent_id,
+            "temporaryWorkspace": true,
+        }),
+    )
+    .await
+    .unwrap();
+    let project_session = launch(
+        &state,
+        json!({
+            "workspaceId": workspace_a.id,
+            "agentId": group.lead_agent_id,
+        }),
+    )
+    .await
+    .unwrap();
+
+    let project_mem: Memory = call(
+        &state,
+        "memory.add",
+        json!({
+            "scope": "project",
+            "scopeId": project_a.id,
+            "title": "项目 A 手册",
+            "mode": "on_demand",
+            "content": "PROJECT_A_BODY v1",
+        }),
+    )
+    .await;
+    let todo_mem: Memory = call(
+        &state,
+        "memory.add",
+        json!({
+            "scope": "todo",
+            "scopeId": todo_a.id,
+            "title": "Todo A 笔记",
+            "mode": "on_demand",
+            "content": "TODO_A_BODY v1",
+        }),
+    )
+    .await;
+    let global_mem: Memory = call(
+        &state,
+        "memory.add",
+        json!({
+            "scope": "global",
+            "scopeId": "global",
+            "title": "全局资料",
+            "mode": "on_demand",
+            "content": "GLOBAL_BODY v1",
+        }),
+    )
+    .await;
+    let other_project_mem: Memory = call(
+        &state,
+        "memory.add",
+        json!({
+            "scope": "project",
+            "scopeId": project_b.id,
+            "title": "项目 B 手册",
+            "mode": "on_demand",
+            "content": "PROJECT_B_SECRET",
+        }),
+    )
+    .await;
+    let other_todo_mem: Memory = call(
+        &state,
+        "memory.add",
+        json!({
+            "scope": "todo",
+            "scopeId": todo_b.id,
+            "title": "Todo B 笔记",
+            "mode": "on_demand",
+            "content": "TODO_B_SECRET",
+        }),
+    )
+    .await;
+
+    for (session_id, id) in [
+        (&session_a.id, &project_mem.id),
+        (&session_a.id, &todo_mem.id),
+        (&session_a.id, &global_mem.id),
+        (&session_b.id, &other_project_mem.id),
+        (&session_b.id, &other_todo_mem.id),
+        (&project_session.id, &project_mem.id),
+        (&project_session.id, &global_mem.id),
+    ] {
+        let opened: Memory = call(
+            &state,
+            "memory.read",
+            json!({"sessionId": session_id, "id": id}),
+        )
+        .await;
+        assert_eq!(&opened.id, id);
+    }
+    for (session_id, id) in [
+        (session_a.id.as_str(), other_project_mem.id.as_str()),
+        (session_a.id.as_str(), other_todo_mem.id.as_str()),
+        (session_a.id.as_str(), "missing-memory"),
+        (session_b.id.as_str(), project_mem.id.as_str()),
+        (session_b.id.as_str(), todo_mem.id.as_str()),
+        (project_session.id.as_str(), todo_mem.id.as_str()),
+        (project_session.id.as_str(), other_project_mem.id.as_str()),
+    ] {
+        let error = dispatch(
+            &state,
+            "memory.read",
+            Some(json!({"sessionId": session_id, "id": id})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, -32004, "{session_id} read {id}");
+        assert_eq!(error.message, "记忆不存在");
+    }
+    let blank = dispatch(
+        &state,
+        "memory.read",
+        Some(json!({"sessionId": session_a.id, "id": "   "})),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(blank.code, -32602);
+
+    let path = PathBuf::from(&project_mem.file_path);
+    assert!(path.is_file(), "{:?}", project_mem.file_path);
+    let original = fs::read_to_string(&path).await.unwrap();
+    let updated_body = "PROJECT_A_BODY 外部编辑 v2\n第二行";
+    let updated = replace_markdown_body(&original, updated_body);
+    let before = fs::metadata(&path).await.unwrap().modified().unwrap();
+    for attempt in 0..100 {
+        fs::write(&path, &updated).await.unwrap();
+        let after = fs::metadata(&path).await.unwrap().modified().unwrap();
+        if after != before {
+            break;
+        }
+        assert!(attempt < 99, "could not bump memory file mtime");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let refreshed: Memory = call(
+        &state,
+        "memory.read",
+        json!({"sessionId": session_a.id, "id": project_mem.id}),
+    )
+    .await;
+    assert!(
+        refreshed.content.contains("PROJECT_A_BODY 外部编辑 v2"),
+        "{}",
+        refreshed.content
+    );
+    assert!(!refreshed.content.contains("PROJECT_A_BODY v1"));
+    assert_eq!(refreshed.title, "项目 A 手册");
+    let hits: Vec<Memory> = call(
+        &state,
+        "memory.recall",
+        json!({
+            "sessionId": session_a.id,
+            "scope": "project",
+            "query": "外部编辑",
+        }),
+    )
+    .await;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, project_mem.id);
+    assert!(hits[0].content.contains("外部编辑 v2"));
+
+    let updated: Memory = call(
+        &state,
+        "memory.update",
+        json!({
+            "id": project_mem.id,
+            "title": "项目 A 规则",
+            "mode": "always",
+            "content": "PROJECT_A_RULE",
+        }),
+    )
+    .await;
+    assert_eq!(updated.title, "项目 A 规则");
+    assert_eq!(updated.mode, agenta_protocol::MemoryMode::Always);
+    assert_eq!(updated.content, "PROJECT_A_RULE");
+
+    let opted_out: Agent = call(
+        &state,
+        "agent.update",
+        json!({"agentId": group.lead_agent_id, "inheritGlobalMemory": false}),
+    )
+    .await;
+    assert!(!opted_out.inherit_global_memory);
+    let denied_global = dispatch(
+        &state,
+        "memory.read",
+        Some(json!({"sessionId": session_a.id, "id": global_mem.id})),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(denied_global.code, -32004);
+    let hits: Vec<Memory> = call(
+        &state,
+        "memory.recall",
+        json!({"sessionId": session_a.id, "scope": "global"}),
+    )
+    .await;
+    assert!(hits.is_empty());
+    let still_project: Memory = call(
+        &state,
+        "memory.read",
+        json!({"sessionId": session_a.id, "id": project_mem.id}),
+    )
+    .await;
+    assert_eq!(still_project.content, "PROJECT_A_RULE");
     cleanup(state).await;
 }
