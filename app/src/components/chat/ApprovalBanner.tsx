@@ -3,8 +3,9 @@ import { useId, useState } from "react";
 import { t } from "../../lib/i18n";
 import { cn } from "../../lib/cn";
 import { runtimeLabel } from "../../lib/format";
-import type { ElicitationField, RuntimeKind, Session } from "../../protocol";
+import type { ElicitationField, ElicitationFieldOption, RuntimeKind, Session } from "../../protocol";
 import { Button } from "../t3-ui/button";
+import { Markdown } from "../Markdown";
 import { ComposerBanner } from "./ComposerBanner";
 
 type FormValue = string | boolean | string[];
@@ -32,6 +33,11 @@ function initialFormValues(fields: readonly ElicitationField[]): FormValues {
     }
   }
   return values;
+}
+
+function elicitationOptionDescription(option: ElicitationFieldOption) {
+  const description = option.description?.trim() ?? "";
+  return description && description !== option.label.trim() ? description : undefined;
 }
 
 function inputType(format: string | null | undefined) {
@@ -307,15 +313,24 @@ export function ApprovalBanner({
         return <fieldset key={field.name} className="grid gap-1">
           <legend className="text-xs font-medium text-foreground">{field.label}{required}</legend>
           <div className="grid gap-1">
-            {(field.options ?? []).map((option) => <label key={option.value}
-              className="flex items-center gap-2 text-xs text-foreground">
-              <input type="checkbox" name={field.name} value={option.value}
-                checked={selected.includes(option.value)} disabled={disabled}
-                onChange={(event) => updateValue(field.name, event.currentTarget.checked
-                  ? [...selected, option.value]
-                  : selected.filter((item) => item !== option.value))} />
-              <span>{option.label}</span>
-            </label>)}
+            {(field.options ?? []).map((option) => {
+              const optionDescription = elicitationOptionDescription(option);
+              return <div key={option.value}>
+                <label className="approval-elicitation-option flex items-start gap-2 text-xs text-foreground">
+                  <input type="checkbox" name={field.name} value={option.value} className="mt-0.5"
+                    checked={selected.includes(option.value)} disabled={disabled}
+                    onChange={(event) => updateValue(field.name, event.currentTarget.checked
+                      ? [...selected, option.value]
+                      : selected.filter((item) => item !== option.value))} />
+                  <span>{option.label}</span>
+                </label>
+                {optionDescription ? (
+                  <div className="approval-elicitation-option-description question-markdown ps-6 text-[11px] leading-snug text-muted-foreground" dir="auto">
+                    <Markdown text={optionDescription} />
+                  </div>
+                ) : null}
+              </div>;
+            })}
           </div>
           {description}
         </fieldset>;
@@ -323,17 +338,49 @@ export function ApprovalBanner({
       case "single_select": {
         const current = typeof value === "string" ? value : "";
         const hasDefault = typeof field.defaultValue === "string" && field.defaultValue !== "";
-        return <div key={field.name} className="grid gap-1">
-          {label}
-          <select id={id} name={field.name} className={fieldInputClass} value={current}
-            disabled={disabled} onChange={(event) => updateValue(field.name, event.currentTarget.value)}>
-            {!hasDefault ? <option value="">{t("请选择…")}</option> : null}
-            {(field.options ?? []).map((option) => <option key={option.value} value={option.value}>
-              {option.label}
-            </option>)}
-          </select>
+        const fieldOptions = field.options ?? [];
+        if (!fieldOptions.some((option) => elicitationOptionDescription(option))) {
+          return <div key={field.name} className="grid gap-1">
+            {label}
+            <select id={id} name={field.name} className={fieldInputClass} value={current}
+              disabled={disabled} onChange={(event) => updateValue(field.name, event.currentTarget.value)}>
+              {!hasDefault ? <option value="">{t("请选择…")}</option> : null}
+              {fieldOptions.map((option) => <option key={option.value} value={option.value}>
+                {option.label}
+              </option>)}
+            </select>
+            {description}
+          </div>;
+        }
+        return <fieldset key={field.name} className="grid gap-1">
+          <legend className="text-xs font-medium text-foreground">{field.label}{required}</legend>
+          <div className="grid gap-1">
+            {!field.required && !hasDefault ? <label
+              className="approval-elicitation-option flex items-start gap-2 text-xs text-muted-foreground">
+              <input type="radio" name={field.name} value="" className="mt-0.5"
+                checked={current === ""} disabled={disabled}
+                onChange={() => updateValue(field.name, "")} />
+              <span>{t("不选择")}</span>
+            </label> : null}
+            {fieldOptions.map((option) => {
+              const optionDescription = elicitationOptionDescription(option);
+              return <div key={option.value}>
+                <label className="approval-elicitation-option flex items-start gap-2 text-xs text-foreground">
+                  <input type="radio" name={field.name} value={option.value} className="mt-0.5"
+                    checked={current === option.value} disabled={disabled}
+                    onChange={(event) => updateValue(field.name, event.currentTarget.value)} />
+                  <span>{option.label}</span>
+                </label>
+                {optionDescription ? (
+                  <div className="approval-elicitation-option-description question-markdown ps-6 text-[11px] leading-snug text-muted-foreground" dir="auto">
+                    <Markdown text={optionDescription} />
+                  </div>
+                ) : null}
+              </div>;
+            })}
+          </div>
           {description}
-        </div>;
+        </fieldset>;
       }
       case "number":
       case "integer":

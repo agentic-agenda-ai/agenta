@@ -195,7 +195,7 @@ export function effortBucket(effort?: string | null): Effort {
   return "medium";
 }
 
-const QUESTION_PREFIX = "等待回答：";
+const QUESTION_PREFIXES = ["等待回答：", "待回答："] as const;
 const QUESTION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function formatNeedsMeReason(
@@ -205,8 +205,9 @@ export function formatNeedsMeReason(
 ): string {
   const text = reason?.trim() ?? "";
   if (!text) return "";
-  if (text.startsWith(QUESTION_PREFIX)) {
-    const rest = text.slice(QUESTION_PREFIX.length).trim();
+  const prefix = QUESTION_PREFIXES.find((candidate) => text.startsWith(candidate));
+  if (prefix) {
+    const rest = text.slice(prefix.length).trim();
     if (QUESTION_UUID_RE.test(rest)) {
       const matched = pendingActions?.find(
         (action) =>
@@ -217,7 +218,7 @@ export function formatNeedsMeReason(
         ?.split(/\r?\n/)
         .map((line) => line.trim())
         .find(Boolean);
-      return firstLine ? `${QUESTION_PREFIX}${truncate(firstLine, 60)}` : t("等待回答");
+      return firstLine ? `${prefix}${truncate(firstLine, 60)}` : t("等待回答");
     }
   }
   return text;

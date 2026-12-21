@@ -1,6 +1,18 @@
 import { automaticMessage } from "./historyPage";
 import { t } from "./i18n";
-import type { ApprovalOption, ApprovalRequest, Session, SessionEvent, SessionStatus } from "../protocol";
+import type { ApprovalOption, ApprovalRequest, QuestionDelivery, Session, SessionEvent, SessionStatus } from "../protocol";
+import { readInteraction } from "./interactions";
+import {
+  carriesQuestionAnswer,
+  readQuestionAnswerActionIds,
+  readQuestionAnswerText,
+  readQuestionBlocking,
+  readQuestionDelivery,
+  readQuestionDismissible,
+  readQuestionRequest,
+  readQuestionTextOnly,
+  type QuestionItem,
+} from "./question-request";
 import { sessionStatusLabel } from "./format";
 import { parseMemoryContext, type MemoryContextInfo } from "./memoryContext";
 
@@ -31,6 +43,22 @@ export type UndeliveredQuestionAnswerMeta = {
 };
 
 type TimelineSource = { seq: number; at: string };
+export type TimelineQuestionStatus = "pending" | "answered" | "dismissed" | "superseded" | "cancelled" | "ended";
+export type QuestionEntry = TimelineSource & {
+  kind: "question";
+  requestId: string;
+  itemId?: string;
+  turnId?: string;
+  delivery: QuestionDelivery;
+  blocking: boolean;
+  textOnly: boolean;
+  allowDismiss: boolean;
+  durable?: boolean;
+  questions: QuestionItem[];
+  status: TimelineQuestionStatus;
+  outcome?: string;
+  answer?: string;
+};
 type AssistantMessage = TimelineSource & {
   kind: "assistant";
   text: string;
@@ -191,6 +219,7 @@ export type TimelineEntry =
   | PlanEntry
   | (TimelineSource & { kind: "approval"; request: ApprovalRequest })
   | (TimelineSource & { kind: "modelHandoff" } & ModelHandoff)
+  | QuestionEntry
   | ApprovalReceipt
   | FeedbackEntry;
 
@@ -860,7 +889,7 @@ export function compactInlineActivity(
         }
         actions.entries.push(row);
       } else {
-        if (row.kind === "plan" || isTimelineMessage(row)) finishThought();
+        if (row.kind === "plan" || row.kind === "question" || isTimelineMessage(row)) finishThought();
         actions = undefined;
         if (row.kind !== "plan") finishSummary();
         rows.push(row);
@@ -1215,6 +1244,17 @@ export function buildTimeline(
   let lastModelHandoff: ModelHandoff | undefined;
   let hadMemories = false;
   const pendingWatchdogNotices: FeedbackEntry[] = [];
+  const questionEntries = new Map<string, QuestionEntry>();
+  const questionAliases = new Map<string, QuestionEntry>();
+  const mediaRejectedTurns = new Set<string>();
+  for (const event of events) {
+    if (event.kind !== "turn_completed") continue;
+    const eventData = asRecord(event.data);
+    if (eventData.waitingQuestion === true && eventData.mediaRejected === true) {
+      const id = asRecord(eventData.turn).id;
+      if (typeof id === "string" && id) mediaRejectedTurns.add(id);
+    }
+  }
 
   function finishUnreportedTools(turnStatus?: string | null) {
     const cleanEnd = turnStatus === "end_turn" || turnStatus === "completed";
@@ -1256,6 +1296,14 @@ export function buildTimeline(
     const source = { seq: event.seq, at: event.createdAt };
     const data = asRecord(event.data);
     const itemId = typeof data.itemId === "string" && data.itemId ? data.itemId : undefined;
+    const interaction = readInteraction(event.data);
+    if (interaction?.state === "resolved") {
+      const entry = questionAliases.get(interaction.id) ?? questionEntries.get(interaction.id);
+      if (entry && entry.status === "pending") {
+        entry.status = questionStatusForOutcome(interaction.outcome);
+        if (interaction.outcome) entry.outcome = interaction.outcome;
+      }
+    }
     if (inline && event.kind === "turn_started") activeTurnId = turnIdOf(event);
     if (inline && event.kind === "turn_completed" && isForAnotherTurn(event, activeTurnId)) continue;
     if (pendingWatchdogNotices.length && !isForAnotherTurn(event, activeTurnId)) {
@@ -1354,6 +1402,28 @@ export function buildTimeline(
       activePlan = undefined;
       lastDelta = undefined;
       finishUnreportedTools(event.kind === "turn_completed" ? event.status : undefined);
+      for (const entry of questionEntries.values()) {
+        if (entry.status !== "pending") continue;
+        if (event.kind === "turn_started") {
+          const startedTurnId = asRecord(data.turn).id ?? data.turnId;
+          if (entry.delivery === "rpc") entry.status = "ended";
+          else if (entry.delivery === "prompt"
+            && !(typeof startedTurnId === "string" && mediaRejectedTurns.has(startedTurnId))) {
+            entry.status = "ended";
+          }
+        } else {
+          const completedTurnId = asRecord(data.turn).id;
+          if (entry.delivery === "rpc") {
+            if (!entry.turnId || typeof completedTurnId !== "string" || entry.turnId === completedTurnId) {
+              entry.status = "ended";
+            }
+          } else if (entry.delivery === "prompt" && data.waitingQuestion !== true) {
+            if (!entry.turnId || typeof completedTurnId !== "string" || entry.turnId === completedTurnId) {
+              entry.status = "ended";
+            }
+          }
+        }
+      }
       if (!inline || event.kind === "turn_started") {
         toolsById.clear();
         pendingOutput.clear();
@@ -1403,6 +1473,35 @@ function parseUndeliveredQuestionAnswer(value: unknown): UndeliveredQuestionAnsw
   };
 }
 
+function questionStatusForOutcome(outcome: string | undefined): TimelineQuestionStatus {
+  switch (outcome) {
+    case "answered":
+      return "answered";
+    case "dismissed":
+      return "dismissed";
+    case "superseded_by_user_message":
+      return "superseded";
+    case "cancelled":
+    case "canceled":
+    case "expired":
+      return "cancelled";
+    default:
+      return "ended";
+  }
+}
+
+function questionAnswerFromResolution(data: Record<string, unknown>): string | undefined {
+  if (typeof data.answer === "string" && data.answer.trim()) return data.answer.trim();
+  const answers = asRecord(data.answers);
+  const values = Object.values(answers).flatMap((value) => {
+    if (Array.isArray(value)) {
+      return value.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "");
+    }
+    return typeof value === "string" && value.trim() ? [value] : [];
+  });
+  return values.length ? values.join("、") : undefined;
+}
+
     if (event.kind === "notice" || event.kind === "status") {
       const { from, to } = asRecord(data.modelHandoff);
       const marker = typeof from === "string" && from.trim() && typeof to === "string" && to.trim()
@@ -1421,9 +1520,82 @@ function parseUndeliveredQuestionAnswer(value: unknown): UndeliveredQuestionAnsw
     }
 
     switch (event.kind) {
+      case "question_requested": {
+        if (view === "execution") break;
+        const request = readQuestionRequest(event.data);
+        if (!request || questionEntries.has(request.requestId)) break;
+        const keys = new Set<string>();
+        if (itemId) keys.add(itemId);
+        keys.add(request.requestId);
+        let replacedIndex = -1;
+        for (const key of keys) {
+          const assistant = assistantItems.get(key);
+          if (!assistant) continue;
+          const entryIndex = entries.indexOf(assistant.entry);
+          if (entryIndex >= 0) {
+            entries.splice(entryIndex, 1);
+            if (replacedIndex < 0) replacedIndex = entryIndex;
+          }
+          assistantItems.delete(key);
+          if (lastDelta === assistant) lastDelta = undefined;
+        }
+        const turnId = typeof data.turnId === "string" && data.turnId ? data.turnId : undefined;
+        const entry: QuestionEntry = {
+          kind: "question",
+          seq: event.seq,
+          at: event.createdAt,
+          requestId: request.requestId,
+          ...(itemId ? { itemId } : {}),
+          ...(turnId ? { turnId } : {}),
+          delivery: readQuestionDelivery(event.data),
+          blocking: readQuestionBlocking(event.data),
+          textOnly: readQuestionTextOnly(event.data),
+          allowDismiss: readQuestionDismissible(event.data),
+          ...(interaction?.durability === "durable" ? { durable: true } : {}),
+          questions: request.questions,
+          status: "pending",
+        };
+        if (replacedIndex >= 0) entries.splice(replacedIndex, 0, entry);
+        else entries.push(entry);
+        questionEntries.set(request.requestId, entry);
+        if (interaction?.id) questionAliases.set(interaction.id, entry);
+        break;
+      }
+      case "question_resolved": {
+        const rawRequestId = typeof data.requestId === "string" ? data.requestId : undefined;
+        const requestId = rawRequestId ?? interaction?.id;
+        const entry = (requestId
+          ? questionEntries.get(requestId) ?? questionAliases.get(requestId)
+          : undefined)
+          ?? (interaction?.id ? questionAliases.get(interaction.id) ?? questionEntries.get(interaction.id) : undefined);
+        if (entry) {
+          const outcome = typeof data.outcome === "string" ? data.outcome : undefined;
+          const answer = questionAnswerFromResolution(data);
+          entry.status = outcome ? questionStatusForOutcome(outcome) : answer ? "answered" : "ended";
+          if (outcome) entry.outcome = outcome;
+          if (answer) entry.answer = answer;
+        }
+        break;
+      }
       case "user_message": {
         const text = event.text ?? "";
         const notice = automaticMessage(data);
+        if (carriesQuestionAnswer(data)) {
+          // Answer metadata resolves one targeted request, never sibling questions.
+          const answer = readQuestionAnswerText(data);
+          for (const actionId of readQuestionAnswerActionIds(data)) {
+            const entry = questionEntries.get(actionId) ?? questionAliases.get(actionId);
+            if (!entry) continue;
+            entry.status = "answered";
+            if (answer) entry.answer = answer;
+          }
+        } else if (!notice) {
+          for (const entry of questionEntries.values()) {
+            if (entry.status === "pending" && entry.delivery === "steer_or_message") {
+              entry.status = "superseded";
+            }
+          }
+        }
         if (notice === "delegationFollowup") {
           entries.push({ kind: "notice", text: "成员已回复，Agenta 已通知组长核对交付", noticeTone: "success", ...source });
           break;
@@ -1656,6 +1828,13 @@ function parseUndeliveredQuestionAnswer(value: unknown): UndeliveredQuestionAnsw
         }
         break;
       case "notice": {
+        if (data.interruption === "daemonRestart") {
+          for (const entry of questionEntries.values()) {
+            if (entry.status === "pending" && entry.delivery === "rpc" && !entry.durable) {
+              entry.status = "ended";
+            }
+          }
+        }
         if (isWatchdogNotice(event, data)) {
           if (inline || view === "execution") {
             const notice: FeedbackEntry = {

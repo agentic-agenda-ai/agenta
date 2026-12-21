@@ -4,6 +4,75 @@
   min-width: 0;
   font-size: 13px;
   overflow-wrap: anywhere;
+  outline: none;
+}
+
+.conversation-interaction-switcher {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin-block-end: 8px;
+  padding-block-end: 6px;
+  border-bottom: 1px solid var(--t3-contrast-border);
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.conversation-interaction-switch {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.conversation-interaction-switch:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  color: var(--text);
+}
+
+.conversation-interaction-switch:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.conversation-interaction-progress {
+  flex: none;
+  color: var(--text);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.conversation-interaction-switcher-preview {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conversation-interaction-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.conversation-interaction-kind {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .conversation-interaction-body,

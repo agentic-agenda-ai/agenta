@@ -77,6 +77,7 @@ import {
   type DisplayEntry,
   type FileChange,
   type InlineEntry,
+  type QuestionEntry,
   type TimelineEntry,
   type TimelineMessage,
   type TimelineView,
@@ -84,7 +85,7 @@ import {
   type WorkAction,
 } from "../lib/timeline";
 import { useApp } from "../state";
-import { findPendingQuestion, isBlockingQuestion } from "./conversation-composer-state";
+import { findPendingQuestion, isBlockingQuestion, requestQuestionFocus } from "./conversation-composer-state";
 import { useConversationWorkspace } from "./ConversationArtifacts";
 import { Markdown } from "./Markdown";
 import { SessionTranscriptAttachment } from "./SessionTranscriptAttachment";
@@ -516,6 +517,17 @@ const ConversationLog = memo(function ConversationLog({
             </span>
             <span className="transcript-milestone-label" data-tooltip={label}>{label}</span>
           </div>
+        );
+      }
+      if (entry.kind === "question") {
+        return (
+          <QuestionRow
+            key={entry.seq}
+            entry={entry}
+            sessionId={sessionId}
+            skillLinks={skillLinks}
+            onOpenFile={openFile}
+          />
         );
       }
       if (entry.kind === "reasoning") {
@@ -1549,12 +1561,105 @@ const ToolActivity = memo(function ToolActivity({
   );
 });
 
+function questionStatusLabel(entry: QuestionEntry) {
+  switch (entry.status) {
+    case "pending": return t("待回复");
+    case "answered": return t("已回答");
+    case "dismissed": return t("已忽略");
+    case "superseded": return t("已在下方回复");
+    case "cancelled": return t("已取消");
+    default: return t("已结束");
+  }
+}
+
+const QuestionRow = memo(function QuestionRow({
+  entry,
+  sessionId,
+  skillLinks,
+  onOpenFile,
+}: {
+  entry: QuestionEntry;
+  sessionId: string;
+  skillLinks: SkillLinks;
+  onOpenFile?: OpenFile;
+}) {
+  const pending = entry.status === "pending";
+  const label = questionStatusLabel(entry);
+  const focus = () => requestQuestionFocus(sessionId, entry.requestId);
+  return (
+    <div
+      className={`transcript-question-card${pending ? " is-pending" : " is-resolved"}`}
+      data-question-id={entry.requestId}
+      data-question-status={entry.status}
+      data-question-delivery={entry.delivery}
+      role={pending ? "button" : undefined}
+      tabIndex={pending ? 0 : undefined}
+      title={pending ? t("聚焦下方答题区") : undefined}
+      onClick={pending ? (event) => {
+        if (event.target instanceof Element && event.target.closest("a, button, input, textarea, select")) return;
+        focus();
+      } : undefined}
+      onKeyDown={pending ? (event) => {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        if (event.target instanceof Element && event.target.closest("a, button, input, textarea, select")) return;
+        event.preventDefault();
+        focus();
+      } : undefined}
+    >
+      <div className="transcript-question-card-head">
+        <span className="transcript-question-card-icon" aria-hidden="true">
+          {pending
+            ? <HelpCircleIcon className="size-3.5" />
+            : entry.status === "answered"
+              ? <CheckIcon className="size-3.5" />
+              : <InfoIcon className="size-3.5" />}
+        </span>
+        <span className="transcript-question-card-label">{t("提问")}</span>
+        {entry.questions.length > 1
+          ? <span className="transcript-question-card-count">{t("共 {0} 题", entry.questions.length)}</span>
+          : null}
+        <span className="transcript-question-badge" data-status={entry.status}>{label}</span>
+        {pending ? <span className="transcript-question-focus-hint">{t("去回答")}</span> : null}
+      </div>
+      <div className="transcript-question-card-body">
+        {entry.questions.map((question) => {
+          const header = question.header.trim();
+          const showHeader = header !== "" && header !== question.prompt.trim();
+          return (
+            <div key={question.id} className="transcript-question-item">
+              {showHeader ? <div className="transcript-question-item-header" dir="auto">{header}</div> : null}
+              <div className="question-markdown transcript-question-prompt" dir="auto">
+                <Markdown skillLinks={skillLinks} text={question.prompt} onOpenFile={onOpenFile} />
+              </div>
+              {pending && question.options.length > 0 ? (
+                <div className="transcript-question-options">
+                  {question.options.map((option, index) => (
+                    <span key={index} className="transcript-question-option">{option.label}</span>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          );
+        })}
+        {entry.status === "answered" && entry.answer ? (
+          <div className="transcript-question-answer">
+            <span className="transcript-question-answer-label">{t("回答")}</span>
+            <div className="question-markdown" dir="auto">
+              <Markdown skillLinks={skillLinks} text={entry.answer} onOpenFile={onOpenFile} />
+            </div>
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+});
+
 const TimelineRow = memo(function TimelineRow({
   entry,
   view,
   onOpenFile,
 }: {
-  entry: Exclude<TimelineEntry, TimelineMessage | { kind: "modelHandoff" }>;
+  entry: Exclude<TimelineEntry, TimelineMessage | { kind: "modelHandoff" } | { kind: "question" }>;
   view: TimelineView;
   onOpenFile?: OpenFile;
 }) {

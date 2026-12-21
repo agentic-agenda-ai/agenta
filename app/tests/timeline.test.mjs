@@ -19,7 +19,7 @@ const vite = await createServer({
   }],
 });
 const {
-  buildTimeline, formatCommandRunningElapsed, longRunningCommandLabel, oldestRunningCommand,
+  buildTimeline, compactInlineActivity, formatCommandRunningElapsed, longRunningCommandLabel, oldestRunningCommand,
 } = await vite.ssrLoadModule("/src/lib/timeline.ts").finally(() => vite.close());
 
 const event = (seq, kind, fields = {}) => ({
@@ -243,4 +243,176 @@ test("long-running command durations format actual elapsed time", () => {
   const group = { kind: "actions", seq: 1, at: older.at, entries: [newer, older] };
   assert.equal(oldestRunningCommand([group]), older);
   assert.equal(oldestRunningCommand([{ ...group, entries: [{ ...newer, name: "read" }] }]), undefined);
+});
+
+test("async question_requested replaces the streaming draft for the same item and records answers", () => {
+  const timeline = buildTimeline([
+    event(1, "assistant_delta", { text: "Which target?", data: { itemId: "call_async" } }),
+    event(2, "question_requested", {
+      text: "Which target?",
+      data: {
+        requestId: "call_async",
+        itemId: "call_async",
+        turnId: "turn-1",
+        blocking: false,
+        delivery: "steer_or_message",
+        textOnly: false,
+        allowDismiss: true,
+        questions: [{
+          id: "q1",
+          header: "Target",
+          question: "Which target should I use?",
+          options: [{ label: "Local", description: "Local workspace" }, { label: "Remote", description: "" }],
+          allowCustom: true,
+          multiSelect: false,
+          secret: false,
+        }],
+      },
+    }),
+    event(3, "question_resolved", {
+      data: { requestId: "call_async", outcome: "answered", deliveryUsed: "steer", answer: "Local" },
+    }),
+  ], "inline", "waiting_input");
+  assert.deepEqual(timeline.map((entry) => entry.kind), ["question"]);
+  const question = timeline[0];
+  assert.equal(question.requestId, "call_async");
+  assert.equal(question.itemId, "call_async");
+  assert.equal(question.delivery, "steer_or_message");
+  assert.equal(question.blocking, false);
+  assert.equal(question.allowDismiss, true);
+  assert.equal(question.questions[0].prompt, "Which target should I use?");
+  assert.equal(question.questions[0].header, "Target");
+  assert.deepEqual(question.questions[0].options.map((option) => [option.label, option.description]),
+    [["Local", "Local workspace"], ["Remote", ""]]);
+  assert.equal(question.status, "answered");
+  assert.equal(question.answer, "Local");
+});
+
+test("timeline question cards converge on resolved, dismissed, superseded, and targeted answers", () => {
+  const request = (id, seq) => event(seq, "question_requested", {
+    data: {
+      requestId: id,
+      turnId: "turn-1",
+      blocking: false,
+      delivery: "steer_or_message",
+      allowDismiss: true,
+      questions: [{ id: "q", header: "", question: `Question ${id}?`, options: [{ label: "Option" }] }],
+    },
+  });
+  const base = [request("q1", 1), request("q2", 2)];
+
+  const automatic = buildTimeline([
+    ...base,
+    event(3, "user_message", { text: "Scheduled", data: { scheduledFollowup: true } }),
+    event(4, "user_message", { text: "Member replied", data: { delegationFollowup: true } }),
+  ], "conversation", "running");
+  assert.deepEqual(automatic.filter((entry) => entry.kind === "question").map((entry) => [entry.requestId, entry.status]),
+    [["q1", "pending"], ["q2", "pending"]]);
+
+  const targeted = buildTimeline([
+    ...base,
+    event(3, "user_message", {
+      text: "Local",
+      data: { questionAnswer: { actionId: "q1", question: "Question q1?", answer: "Local" } },
+    }),
+  ], "conversation", "running");
+  assert.deepEqual(targeted.filter((entry) => entry.kind === "question")
+    .map((entry) => [entry.requestId, entry.status, entry.answer]),
+  [["q1", "answered", "Local"], ["q2", "pending", undefined]]);
+
+  const replied = buildTimeline([
+    ...base,
+    event(3, "user_message", { text: "I replied in the composer." }),
+  ], "conversation", "running");
+  assert.deepEqual(replied.filter((entry) => entry.kind === "question").map((entry) => [entry.requestId, entry.status]),
+    [["q1", "superseded"], ["q2", "superseded"]]);
+
+  const dismissed = buildTimeline([
+    request("q3", 1),
+    event(2, "question_resolved", { data: { requestId: "q3", outcome: "dismissed" } }),
+  ], "inline", "waiting_input");
+  assert.equal(dismissed[0].status, "dismissed");
+
+  const legacyResolution = buildTimeline([
+    request("q4", 1),
+    event(2, "question_resolved", { data: { requestId: "q4", outcome: "answered", answers: { q: ["Option"] } } }),
+  ], "inline", "waiting_input");
+  assert.equal(legacyResolution[0].status, "answered");
+  assert.equal(legacyResolution[0].answer, "Option");
+});
+
+test("timeline keeps async questions across turn completion but closes rpc and settled prompts", () => {
+  const timeline = buildTimeline([
+    event(1, "question_requested", {
+      data: {
+        requestId: "rpc",
+        turnId: "t1",
+        blocking: true,
+        questions: [{ id: "q", question: "RPC question?" }],
+      },
+    }),
+    event(2, "question_requested", {
+      data: {
+        requestId: "prompt",
+        turnId: "t1",
+        blocking: true,
+        delivery: "prompt",
+        questions: [{ id: "q", question: "Prompt question?" }],
+      },
+    }),
+    event(3, "question_requested", {
+      data: {
+        requestId: "async",
+        turnId: "t1",
+        blocking: false,
+        delivery: "steer_or_message",
+        questions: [{ id: "q", question: "Async question?" }],
+      },
+    }),
+    event(4, "turn_completed", { status: "completed", data: { turn: { id: "t1" } } }),
+  ], "conversation", "waiting_input");
+  assert.deepEqual(timeline.filter((entry) => entry.kind === "question").map((entry) => [entry.requestId, entry.status]),
+    [["rpc", "ended"], ["prompt", "ended"], ["async", "pending"]]);
+
+  const waitingPrompt = buildTimeline([
+    event(1, "question_requested", {
+      data: {
+        requestId: "prompt-waiting",
+        turnId: "t1",
+        blocking: true,
+        delivery: "prompt",
+        questions: [{ id: "q", question: "Waiting prompt?" }],
+      },
+    }),
+    event(2, "turn_completed", {
+      status: "end_turn",
+      data: { turn: { id: "t1" }, waitingQuestion: true },
+    }),
+  ], "conversation", "waiting_input");
+  assert.equal(waitingPrompt[0].kind, "question");
+  assert.equal(waitingPrompt[0].status, "pending");
+});
+
+test("inline compact keeps async question cards visible outside folded work", () => {
+  const events = [
+    event(1, "user_message", { text: "Do work" }),
+    event(2, "turn_started", { data: { turn: { id: "t1" } } }),
+    event(3, "assistant_delta", { text: "Question draft", data: { itemId: "call_1" } }),
+    event(4, "question_requested", {
+      data: {
+        requestId: "call_1", itemId: "call_1", turnId: "t1", blocking: false,
+        delivery: "steer_or_message", allowDismiss: true,
+        questions: [{ id: "q", question: "Which?", options: [{ label: "A" }] }],
+      },
+    }),
+    event(5, "tool_started", { tool: "bash", data: { itemId: "cmd", command: "make" } }),
+    event(6, "tool_completed", { tool: "bash", data: { itemId: "cmd", exitCode: 0 } }),
+    event(7, "turn_completed", { status: "completed", data: { turn: { id: "t1" } } }),
+  ];
+  const timeline = buildTimeline(events, "inline", "waiting_input");
+  const compact = compactInlineActivity(timeline, events, "waiting_input");
+  assert.equal(compact.some((entry) => entry.kind === "assistant"), false);
+  const question = compact.find((entry) => entry.kind === "question");
+  assert.equal(question?.requestId, "call_1");
+  assert.equal(question?.status, "pending");
 });

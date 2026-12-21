@@ -73,7 +73,7 @@ import { Markdown } from "./Markdown";
 import { MarkdownField } from "./MarkdownField";
 import { sessionTurnActive } from "./StandaloneSessionActions";
 import { canStopConversation, ConversationApproval, ConversationComposer, ConversationIdentity, TodoConversation, type ComposerSendInput, type DraftConversationTarget } from "./TodoConversation";
-import { findPendingQuestion, isBlockingQuestion } from "./conversation-composer-state";
+import { findPendingQuestions, getQuestionDelivery, isBlockingQuestion } from "./conversation-composer-state";
 import type { ConversationPromptHandle } from "./ConversationPrompt";
 import type { DraftCheckoutChoice } from "./chat/ComposerCheckoutMenu";
 import { CheckoutModeField } from "./CheckoutModeField";
@@ -369,11 +369,19 @@ export function TodoDetail({
   );
   // ACP choices arrive with the session snapshot. Only native question events need replay.
   const questionHistories = (tab === "sessions" || tab === "relationships")
-    ? currentSessions.filter((session) => session.assignment && !isAssignmentClosed(session.assignment) &&
-      session.groupId === todo.groupId && !session.pendingApproval &&
-      runtimeCapabilities(session.runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, session.codexAccountId)
-        .questionProtocol === "native_blocking_rpc" &&
-      (session.status === "starting" || session.status === "running"))
+    ? currentSessions.filter((session) => {
+        if (isAssignmentClosed(session.assignment) || session.groupId !== todo.groupId || session.pendingApproval) {
+          return false;
+        }
+        const capabilities = runtimeCapabilities(
+          session.runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, session.codexAccountId,
+        );
+        if (!capabilities.nativeBlockingQuestion && !capabilities.nativeAsyncQuestion) return false;
+        if (session.status === "starting" || session.status === "running") return true;
+        return Boolean(capabilities.nativeAsyncQuestion && (
+          session.status === "waiting_input" || session.status === "interrupted" || session.status === "failed"
+        ));
+      })
       .map((session) => session.id).sort().join(",")
     : "";
   const sortedActiveSessions = useMemo(
@@ -452,8 +460,12 @@ export function TodoDetail({
     for (const session of currentSessions) {
       if (isAssignmentClosed(session.assignment)) continue;
       const events = eventsBySession[session.id];
-      const question = events && findPendingQuestion(events, session);
-      if (question && isBlockingQuestion(question)) ids.add(session.id);
+      if (!events) continue;
+      const questions = findPendingQuestions(events, session);
+      if (questions.some((question) =>
+        isBlockingQuestion(question) || getQuestionDelivery(question) === "steer_or_message")) {
+        ids.add(session.id);
+      }
     }
     return ids;
   }, [currentSessions, eventsBySession, pendingRequests]);
@@ -501,7 +513,7 @@ export function TodoDetail({
     runtimeApproval
     || questionSession
     || pendingRequests.some((action) => action.action.kind !== "todoComplete")
-    || (attentionSession && todo.needsMeReason?.trim().startsWith("等待回答：")),
+    || (attentionSession && ["等待回答：", "待回答："].some((prefix) => todo.needsMeReason?.trim().startsWith(prefix))),
   );
   const canRestoreUtilityPreview = !explicitSessionTarget && !pendingInteraction;
   const activeTab = sessionTabs.active;

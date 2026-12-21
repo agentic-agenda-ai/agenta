@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   findPendingQuestion,
+  findPendingQuestions,
+  getQuestionDelivery,
+  isDismissibleQuestion,
   isPromptDeliveredQuestion,
   isTextOnlyQuestion,
   shouldQueueFollowup,
@@ -207,4 +210,107 @@ test("prompt-delivered ACP questions survive waitingQuestion turn_completed and 
     findPendingQuestion([...baseEvents, completed("acp-3")], idle),
     undefined,
   );
+});
+
+const asyncQuestion = (requestId, seq, data = {}) => ({
+  id: requestId,
+  sessionId: session.id,
+  seq,
+  kind: "question_requested",
+  data: {
+    requestId,
+    turnId: session.turnId,
+    blocking: false,
+    delivery: "steer_or_message",
+    allowDismiss: true,
+    interaction: { id: requestId, durability: "durable", state: "opened" },
+    ...data,
+  },
+});
+const idleSession = { id: session.id, turnId: null };
+
+test("durable async questions stay pending in order across turn boundaries and restarts", () => {
+  const first = asyncQuestion("async-1", 1);
+  const second = asyncQuestion("async-2", 2);
+  const turnEnd = { sessionId: session.id, seq: 3, kind: "turn_completed", data: { turn: { id: session.turnId } } };
+  const nextStart = { sessionId: session.id, seq: 4, kind: "turn_started", data: { turn: { id: "next-turn" } } };
+  const restart = { sessionId: session.id, seq: 5, kind: "notice", data: { interruption: "daemonRestart" } };
+  assert.deepEqual(findPendingQuestions([first, second], session), [first, second]);
+  assert.deepEqual(findPendingQuestions([first, second, turnEnd], idleSession), [first, second]);
+  assert.deepEqual(findPendingQuestions([first, second, turnEnd, nextStart], idleSession), [first, second]);
+  assert.deepEqual(findPendingQuestions([first, second, restart], idleSession), [first, second]);
+
+  const rpc = {
+    id: "rpc",
+    sessionId: session.id,
+    seq: 6,
+    kind: "question_requested",
+    data: { requestId: "rpc", turnId: session.turnId, blocking: true, interaction: { id: "rpc", durability: "ephemeral_rpc", state: "opened" } },
+  };
+  assert.deepEqual(findPendingQuestions([rpc, turnEnd], session), []);
+  assert.deepEqual(findPendingQuestions([rpc, restart], { id: session.id, turnId: session.turnId }), []);
+  const prompt = {
+    id: "prompt",
+    sessionId: session.id,
+    seq: 7,
+    kind: "question_requested",
+    data: { requestId: "prompt", turnId: "acp-1", blocking: true, delivery: "prompt", textOnly: true },
+  };
+  const waitingEnd = { sessionId: session.id, seq: 8, kind: "turn_completed", data: { turn: { id: "acp-1" }, waitingQuestion: true } };
+  assert.deepEqual(findPendingQuestions([prompt, waitingEnd], idleSession), [prompt]);
+  assert.deepEqual(findPendingQuestions([prompt, waitingEnd, nextStart], idleSession), []);
+});
+
+test("targeted answer metadata resolves one question and non-ordinary messages never close async questions", () => {
+  const first = asyncQuestion("q1", 1);
+  const second = asyncQuestion("q2", 2);
+  const automatic = [
+    { sessionId: session.id, seq: 3, kind: "user_message", text: "Scheduled", data: { scheduledFollowup: true } },
+    { sessionId: session.id, seq: 4, kind: "user_message", text: "Member replied", data: { delegationFollowup: true } },
+    { sessionId: session.id, seq: 5, kind: "user_message", text: "Continue", data: { autoResume: true } },
+  ];
+  assert.deepEqual(findPendingQuestions([first, second, ...automatic], idleSession), [first, second]);
+
+  const targetedFirst = {
+    sessionId: session.id, seq: 6, kind: "user_message", text: "First answer",
+    data: { questionAnswer: { actionId: "q1", question: "Q1", answer: "A1" } },
+  };
+  assert.deepEqual(findPendingQuestions([first, second, targetedFirst], idleSession), [second]);
+
+  const targetedSecond = {
+    sessionId: session.id, seq: 7, kind: "user_message", text: "Second answer",
+    data: { questionAnswers: [{ actionId: "q2", question: "Q2", answer: "A2" }] },
+  };
+  assert.deepEqual(findPendingQuestions([first, second, targetedFirst, targetedSecond], idleSession), []);
+  assert.deepEqual(findPendingQuestions([first, second, targetedSecond], idleSession), [first]);
+
+  const ordinary = { sessionId: session.id, seq: 8, kind: "user_message", text: "I typed a reply below." };
+  assert.deepEqual(findPendingQuestions([first, second, ordinary], idleSession), []);
+  assert.deepEqual(findPendingQuestions([second, ordinary], idleSession), []);
+  // A question asked after the ordinary reply is not retroactively superseded.
+  const later = asyncQuestion("q3", 9);
+  assert.deepEqual(findPendingQuestions([first, second, ordinary, later], idleSession), [later]);
+});
+
+test("pending questions prefer blocking entries and expose delivery helpers", () => {
+  const asyncQuestionEvent = asyncQuestion("async", 1);
+  const blockingPrompt = {
+    id: "blocking",
+    sessionId: session.id,
+    seq: 2,
+    kind: "question_requested",
+    data: { requestId: "blocking", turnId: "soon", blocking: true, delivery: "prompt" },
+  };
+  assert.deepEqual(findPendingQuestions([asyncQuestionEvent, blockingPrompt], idleSession), [asyncQuestionEvent, blockingPrompt]);
+  assert.equal(findPendingQuestion([asyncQuestionEvent, blockingPrompt], idleSession), blockingPrompt);
+  assert.equal(findPendingQuestion([asyncQuestionEvent], idleSession), asyncQuestionEvent);
+  assert.equal(getQuestionDelivery(asyncQuestionEvent), "steer_or_message");
+  assert.equal(getQuestionDelivery(blockingPrompt), "prompt");
+  assert.equal(getQuestionDelivery({ data: {} }), "rpc");
+  assert.equal(isTextOnlyQuestion({ data: { delivery: "prompt", textOnly: false } }), false);
+  assert.equal(isTextOnlyQuestion({ data: { delivery: "prompt" } }), true);
+  assert.equal(isTextOnlyQuestion({ data: { delivery: "steer_or_message", textOnly: true } }), true);
+  assert.equal(isDismissibleQuestion(asyncQuestionEvent), true);
+  assert.equal(isDismissibleQuestion(asyncQuestion("closed", 3, { allowDismiss: false })), false);
+  assert.equal(isDismissibleQuestion(blockingPrompt), false);
 });

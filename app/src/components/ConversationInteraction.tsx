@@ -1,65 +1,52 @@
-import { HelpCircleIcon } from "lucide-react";
-import { useId, useRef, useState } from "react";
+import { ChevronLeftIcon, ChevronRightIcon, HelpCircleIcon } from "lucide-react";
+import { useId, useRef, useState, type Ref } from "react";
 import type { PendingAction, SessionEvent } from "../protocol";
 import { dateTime } from "../lib/format";
 import { t } from "../lib/i18n";
+import {
+  getQuestionRequestId,
+  isBlockingQuestion,
+  isDismissibleQuestion,
+  isTextOnlyQuestion,
+} from "./conversation-composer-state";
+import {
+  readQuestionRequest,
+  type QuestionItem,
+  type QuestionRequest,
+} from "../lib/question-request";
 import { useConversationWorkspace } from "./ConversationArtifacts";
 import { Markdown } from "./Markdown";
 import { QuestionAnswer } from "./QuestionAnswer";
-import { isBlockingQuestion, isTextOnlyQuestion } from "./conversation-composer-state";
 import { ComposerBanner } from "./chat/ComposerBanner";
 import { Button } from "./t3-ui/button";
 import "./conversation-interaction.css";
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function readQuestionRequest(data: unknown) {
-  if (!isRecord(data) || typeof data.requestId !== "string" || !Array.isArray(data.questions)) return;
-  const questions = data.questions.flatMap((question: unknown) => {
-    if (!isRecord(question) || typeof question.id !== "string" || typeof question.question !== "string") {
-      return [];
-    }
-    const options = Array.isArray(question.options)
-      ? question.options.flatMap((option: unknown) => {
-          if (!isRecord(option) || typeof option.label !== "string") return [];
-          return [
-            {
-              label: option.label,
-              description: typeof option.description === "string" ? option.description : "",
-            },
-          ];
-        })
-      : [];
-    return [
-      {
-        id: question.id,
-        prompt: question.question,
-        header: typeof question.header === "string" ? question.header : "",
-        options,
-        allowCustom: question.allowCustom === true,
-        multiSelect: question.multiSelect === true,
-        secret: question.secret === true,
-      },
-    ];
-  });
-  if (questions.length === 0 || questions.length !== data.questions.length) return;
-  return { requestId: data.requestId, questions };
-}
-
-type QuestionRequest = NonNullable<ReturnType<typeof readQuestionRequest>>;
-type QuestionItem = QuestionRequest["questions"][number];
 type SingleChoice = { option: number } | { custom: string };
 type MultiChoice = { multi: true; options: number[]; custom?: string };
 type Choice = SingleChoice | MultiChoice;
-type QuestionAction = "answer" | "cancel";
+type QuestionAction = "answer" | "cancel" | "dismiss";
 type Actions = {
   onAnswer: (requestId: string, answers: Record<string, string[]>) => Promise<unknown>;
   onCancel: () => Promise<unknown>;
+  onDismiss?: (requestId: string) => Promise<unknown>;
   canCancel?: boolean;
   disabledReason?: string;
+  running?: boolean;
+  steerable?: boolean;
+  focusRef?: Ref<HTMLFormElement>;
 };
+
+type QuestionSwitcher = {
+  index: number;
+  total: number;
+  preview: string;
+  onPrev: () => void;
+  onNext: () => void;
+};
+
+type QuestionDraftUpdater = (updater: (previous: ReadonlyMap<string, Choice>) => ReadonlyMap<string, Choice>) => void;
+
+const noChoices: ReadonlyMap<string, Choice> = new Map();
 
 function choiceAnswerValues(question: QuestionItem, choice: Choice | undefined): string[] {
   if (!choice) return [];
@@ -74,46 +61,126 @@ function choiceAnswerValues(question: QuestionItem, choice: Choice | undefined):
   return single?.trim() ? [single.trim()] : [];
 }
 
-export function ConversationInteraction({ event, ...actions }: Actions & { event: SessionEvent }) {
+function questionPreview(request: QuestionRequest) {
+  const first = request.questions[0];
+  const text = (first?.header.trim() || first?.prompt.trim() || "").replace(/\s+/g, " ");
+  const chars = Array.from(text);
+  return chars.length > 48 ? `${chars.slice(0, 47).join("")}…` : text;
+}
+
+export function ConversationInteraction({
+  event,
+  pendingEvents = [],
+  onSelectQuestion,
+  ...actions
+}: Actions & {
+  event: SessionEvent;
+  pendingEvents?: readonly SessionEvent[];
+  onSelectQuestion?: (requestId: string) => void;
+}) {
   const request = readQuestionRequest(event.data);
-  return request ? (
+  const [drafts, setDrafts] = useState<ReadonlyMap<string, ReadonlyMap<string, Choice>>>(() => new Map());
+  if (!request) return null;
+  const choices = drafts.get(request.requestId) ?? noChoices;
+  const setChoices: QuestionDraftUpdater = (updater) => {
+    setDrafts((previous) => {
+      const next = new Map(previous);
+      const updated = updater(next.get(request.requestId) ?? noChoices);
+      if (updated.size === 0) next.delete(request.requestId);
+      else next.set(request.requestId, updated);
+      return next;
+    });
+  };
+  const items = pendingEvents.flatMap((entry) => {
+    const parsed = readQuestionRequest(entry.data);
+    if (!parsed) return [];
+    const requestId = getQuestionRequestId(entry) ?? parsed.requestId;
+    return [{ requestId, preview: questionPreview(parsed) }];
+  });
+  const index = items.findIndex((item) => item.requestId === request.requestId);
+  const switcher: QuestionSwitcher | undefined = items.length > 1 && index >= 0
+    ? {
+        index,
+        total: items.length,
+        preview: items[index]?.preview ?? "",
+        onPrev: () => {
+          const target = items[(index - 1 + items.length) % items.length];
+          if (target) onSelectQuestion?.(target.requestId);
+        },
+        onNext: () => {
+          const target = items[(index + 1) % items.length];
+          if (target) onSelectQuestion?.(target.requestId);
+        },
+      }
+    : undefined;
+  const blocking = isBlockingQuestion(event);
+  return (
     <QuestionForm
       key={request.requestId}
       request={request}
-      blocking={isBlockingQuestion(event)}
+      blocking={blocking}
       textOnly={isTextOnlyQuestion(event)}
+      allowDismiss={isDismissibleQuestion(event)}
+      switcher={switcher}
+      choices={choices}
+      setChoices={setChoices}
       {...actions}
     />
-  ) : null;
+  );
 }
 
 function QuestionForm({
   request,
   blocking,
   textOnly,
+  allowDismiss,
+  switcher,
+  choices,
+  setChoices,
   onAnswer,
   onCancel,
+  onDismiss,
   canCancel = true,
   disabledReason,
-}: Actions & { request: QuestionRequest; blocking: boolean; textOnly: boolean }) {
+  running = false,
+  steerable = false,
+  focusRef,
+}: Actions & {
+  request: QuestionRequest;
+  blocking: boolean;
+  textOnly: boolean;
+  allowDismiss: boolean;
+  switcher?: QuestionSwitcher;
+  choices: ReadonlyMap<string, Choice>;
+  setChoices: QuestionDraftUpdater;
+}) {
   const { openFile } = useConversationWorkspace();
   const radioId = useId();
   const lock = useRef(false);
-  const [choices, setChoices] = useState<ReadonlyMap<string, Choice>>(new Map());
   const [submitting, setSubmitting] = useState<QuestionAction>();
   const [finished, setFinished] = useState<QuestionAction>();
   const [failed, setFailed] = useState<QuestionAction>();
   const values = request.questions.map((question) => choiceAnswerValues(question, choices.get(question.id)));
   const complete = values.every((list) => list.length > 0);
   const locked = Boolean(disabledReason || submitting || finished);
+  const nonBlocking = !blocking;
   const status = finished === "cancel" || submitting === "cancel" ? "正在停止…"
+    : finished === "dismiss" ? "已忽略"
+    : submitting === "dismiss" ? "正在忽略…"
     : finished === "answer" ? "答案已提交"
     : submitting === "answer" ? "正在提交答复…"
     : disabledReason || (
       textOnly
         ? "等待你的回答（请用文字回复，暂不支持图片或文件）"
-        : blocking ? "等待你的回答" : "你可以在回合运行时回答"
+        : blocking ? "等待你的回答"
+        : running ? "你可以在回合运行时回答" : "回合已结束，提交后将开启下一轮"
     );
+  const asyncHeader = nonBlocking
+    ? running ? "异步提问 · Agent 仍在执行" : "异步提问 · 提交后继续执行"
+    : undefined;
+  const submitLabel = failed === "answer" ? "重试提交"
+    : blocking ? "提交答案"
+    : steerable ? "发送给当前回合" : "提交并继续";
 
   function select(questionId: string, choice: Choice) {
     setChoices((previous) => new Map(previous).set(questionId, choice));
@@ -148,6 +215,7 @@ function QuestionForm({
 
   async function act(action: QuestionAction) {
     if (locked || lock.current || (action === "answer" && !complete)) return;
+    if (action === "dismiss" && !onDismiss) return;
     lock.current = true;
     setSubmitting(action);
     setFailed(undefined);
@@ -157,11 +225,13 @@ function QuestionForm({
           request.questions.map((question, index) => [question.id, values[index]!]),
         );
         await onAnswer(request.requestId, answers);
+      } else if (action === "dismiss") {
+        await onDismiss!(request.requestId);
       } else {
         await onCancel();
       }
       setFinished(action);
-      setChoices(new Map());
+      setChoices(() => new Map());
     } catch {
       setFailed(action);
     } finally {
@@ -173,10 +243,52 @@ function QuestionForm({
   return (
     <ComposerBanner.Attachment>
       <ComposerBanner.Root variant="info" density="spacious">
-        <form className="conversation-interaction" aria-label={t("回答问题")} onSubmit={(event) => {
-          event.preventDefault();
-          void act("answer");
-        }}>
+        {switcher ? (
+          <div className="conversation-interaction-switcher" role="group" aria-label={t("待答复问题")}>
+            <button
+              type="button"
+              className="conversation-interaction-switch"
+              aria-label={t("上一条待答问题")}
+              disabled={Boolean(submitting)}
+              onClick={switcher.onPrev}
+            >
+              <ChevronLeftIcon className="size-3.5" aria-hidden="true" />
+            </button>
+            <span className="conversation-interaction-progress" aria-live="polite">
+              {t("待答复 {0} / {1}", switcher.index + 1, switcher.total)}
+            </span>
+            <button
+              type="button"
+              className="conversation-interaction-switch"
+              aria-label={t("下一条待答问题")}
+              disabled={Boolean(submitting)}
+              onClick={switcher.onNext}
+            >
+              <ChevronRightIcon className="size-3.5" aria-hidden="true" />
+            </button>
+            {switcher.preview ? (
+              <span className="conversation-interaction-switcher-preview" title={switcher.preview}>
+                {switcher.preview}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+        <form
+          ref={focusRef}
+          className="conversation-interaction"
+          aria-label={t("回答问题")}
+          data-question-id={request.requestId}
+          tabIndex={-1}
+          onSubmit={(event) => {
+            event.preventDefault();
+            void act("answer");
+          }}>
+          {asyncHeader ? (
+            <div className="conversation-interaction-header">
+              <HelpCircleIcon className="size-3.5 shrink-0 text-info-foreground" aria-hidden="true" />
+              <span className="conversation-interaction-kind">{t(asyncHeader)}</span>
+            </div>
+          ) : null}
           <div className="conversation-interaction-body" aria-busy={Boolean(submitting)}>
             {request.questions.map((question, index) => {
               const name = `${radioId}-${index}`;
@@ -273,14 +385,19 @@ function QuestionForm({
           </div>
           {failed ? (
             <p className="conversation-question-error" role="alert">
-              {t(failed === "answer" ? "无法提交回答" : "无法停止当前回合")}
+              {t(failed === "answer" ? "无法提交回答" : failed === "dismiss" ? "无法忽略提问" : "无法停止当前回合")}
             </p>
           ) : null}
           <div className="conversation-interaction-actions">
             <p className="conversation-question-status" role="status">{t(status)}</p>
-            {canCancel ? (
+            {blocking && canCancel ? (
               <Button size="sm" variant="outline" disabled={locked} onClick={() => void act("cancel")}>
                 {t("停止当前回合")}
+              </Button>
+            ) : null}
+            {nonBlocking && allowDismiss && onDismiss ? (
+              <Button size="sm" variant="ghost" disabled={locked} onClick={() => void act("dismiss")}>
+                {t(failed === "dismiss" ? "重试忽略" : "忽略")}
               </Button>
             ) : null}
             <Button
@@ -289,7 +406,7 @@ function QuestionForm({
               type="submit"
               disabled={locked || !complete}
             >
-              {t(failed === "answer" ? "重试提交" : "提交答案")}
+              {t(submitLabel)}
             </Button>
           </div>
         </form>

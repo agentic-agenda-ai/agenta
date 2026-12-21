@@ -30,7 +30,13 @@ function installFixture() {
     settings: { onboarded: true, theme: "dark", defaultAgentId: session.agentId },
     agents: [{ id: session.agentId, name: "Fixture Agent", runtime: session.runtime, model: session.model }],
     todos: [todo], sessions: [session], pendingActions: [action], groups: [], memberships: [], workspaces: [],
-    inbox: [], routines: [], memories: [], runtimes: [], machines: [], sources: [],
+    inbox: [], routines: [], memories: [],
+    runtimes: [{
+      kind: "fake", name: "Fake", available: true, adapterReady: true, loggedIn: true,
+      capabilities: { midTurnSteer: true, nativeBlockingQuestion: true, nativeAsyncQuestion: true, supportsElicitation: true },
+      models: [],
+    }],
+    machines: [], sources: [],
   };
   const events = [];
   function addEvent(kind, data, extra) {
@@ -65,6 +71,12 @@ function installFixture() {
         this.emit({ type: "sessionUpserted", session });
         fixture.event("turn_started", { turn: { id: session.turnId } });
       };
+      fixture.endTurn = () => {
+        const turnId = session.turnId ?? "next";
+        Object.assign(session, { status: "waiting_input", turnId: null, updatedAt: new Date().toISOString() });
+        this.emit({ type: "sessionUpserted", session });
+        fixture.event("turn_completed", { turn: { id: turnId } }, { status: "completed" });
+      };
       queueMicrotask(() => { this.readyState = 1; this.onopen?.(); });
     }
 
@@ -97,6 +109,9 @@ function installFixture() {
           return;
         case "session.answerQuestion":
           fixture.respond = (ok) => ok ? reply(true) : fail("Fixture runtime unavailable");
+          return;
+        case "session.dismissQuestion":
+          fixture.respondDismiss = (ok) => ok ? reply(true) : fail("Fixture dismiss unavailable");
           return;
         default: return fail(`Unexpected fixture RPC: ${method}`);
       }
@@ -251,6 +266,8 @@ async function run() {
     });
     await shows(`${native} [role=status]`, "等待你的回答");
     await shows(".todo-conversation-status", "等待你的回答");
+    assert.equal(await page(() => Boolean(document.querySelector(".transcript-working"))), false,
+      "Blocking questions pause the running progress indicator");
     await shows(`${native} strong`, "Which source?");
     await shows(`${native} ol code`, "trace.log");
     await shows(`${native} .conversation-option-description em`, "primary");
@@ -284,6 +301,150 @@ async function run() {
     await shows(`${native} [role=status]`, "答案已提交");
     await page(() => window.questionFixture.event("question_resolved", { requestId: "native", outcome: "answered" }));
     await until((selector) => !document.querySelector(selector), native);
+
+    // Multi-pending async questions keep the composer alive, switch in place,
+    // and converge both the banner and the transcript cards.
+    await page(() => {
+      const fixture = window.questionFixture;
+      fixture.event("question_requested", {
+        requestId: "async-1", itemId: "async-1", turnId: "next", blocking: false,
+        delivery: "steer_or_message", allowDismiss: true,
+        interaction: { id: "async-1", durability: "durable", state: "opened" },
+        questions: [{
+          id: "q", header: "First async", question: "Choose the **first** path.",
+          options: [
+            { label: "Trace", description: "Inspect *primary* logs." },
+            { label: "Summary", description: "Use the short summary." },
+          ],
+          allowCustom: true,
+        }],
+      });
+      fixture.event("question_requested", {
+        requestId: "async-2", itemId: "async-2", turnId: "next", blocking: false,
+        delivery: "steer_or_message", allowDismiss: true,
+        interaction: { id: "async-2", durability: "durable", state: "opened" },
+        questions: [{
+          id: "q", header: "Second async", question: "Choose the second path.",
+          options: [{ label: "Alpha" }, { label: "Beta" }],
+          allowCustom: true,
+        }],
+      });
+    });
+    await shows(".conversation-interaction-kind", "异步提问 · Agent 仍在执行");
+    await shows(".conversation-interaction-progress", "待答复 1 / 2");
+    await shows(`${native}[data-question-id="async-1"] strong`, "first");
+    await shows(`${native}[data-question-id="async-1"] [role=status]`, "你可以在回合运行时回答");
+    await shows(`${native}[data-question-id="async-1"] button[type=submit]`, "发送给当前回合");
+    await shows(`${native}[data-question-id="async-1"] .conversation-option-description em`, "primary");
+    await shows('.transcript-question-card[data-question-id="async-1"]', "待回复");
+    await shows('.transcript-question-card[data-question-id="async-2"]', "待回复");
+    await until(() => {
+      const working = document.querySelector(".transcript-working");
+      const editor = document.querySelector(".todo-composer .ProseMirror");
+      const stop = document.querySelector(".composer-send-actions .composer-stop");
+      return Boolean(working && editor?.getAttribute("contenteditable") === "true" && stop && !stop.disabled);
+    });
+
+    await click('.transcript-question-card[data-question-id="async-2"]');
+    await shows(".conversation-interaction-progress", "待答复 2 / 2");
+    await shows(`${native}[data-question-id="async-2"] .question-markdown`, "Choose the second path.");
+    await until(() => document.activeElement?.matches('form.conversation-interaction[data-question-id="async-2"]'));
+    await click(`${native}[data-question-id="async-2"] label`, "Alpha");
+    await click('button[aria-label="上一条待答问题"]');
+    await shows(".conversation-interaction-progress", "待答复 1 / 2");
+    await click(`${native}[data-question-id="async-1"] label`, "使用自定义答案");
+    await fill(`${native}[data-question-id="async-1"] .conversation-interaction-custom`, "first-answer");
+    await click('button[aria-label="下一条待答问题"]');
+    await shows(".conversation-interaction-progress", "待答复 2 / 2");
+    assert.equal(await page((selector) => {
+      const label = [...document.querySelectorAll(`${selector} label`)].find((entry) => entry.querySelector("input:checked"));
+      return label?.innerText.trim();
+    }, `${native}[data-question-id="async-2"]`), "Alpha",
+    "Switching questions preserves the other question's selected option");
+    await click('button[aria-label="上一条待答问题"]');
+    await shows(".conversation-interaction-progress", "待答复 1 / 2");
+    await until((selector) => document.querySelector(selector).value === "first-answer",
+      `${native}[data-question-id="async-1"] .conversation-interaction-custom`);
+
+    const asyncAnswers = (await calls("session.answerQuestion")).length;
+    await click(`${native}[data-question-id="async-1"] button[type=submit]`, "发送给当前回合");
+    await until((previous) => window.questionFixture.calls
+      .filter((call) => call.method === "session.answerQuestion").length > previous, asyncAnswers);
+    assert.deepEqual((await calls("session.answerQuestion")).at(-1), {
+      sessionId: "session", requestId: "async-1", answers: { q: ["first-answer"] },
+    });
+    await page(() => window.questionFixture.respond(true));
+    await page(() => window.questionFixture.event("question_resolved", {
+      requestId: "async-1", outcome: "answered", deliveryUsed: "steer", answer: "first-answer",
+    }));
+    await shows(`${native}[data-question-id="async-2"] .question-markdown`, "Choose the second path.");
+    await until(() => !document.querySelector(".conversation-interaction-progress"));
+    await shows('.transcript-question-card[data-question-id="async-1"]', "已回答");
+    await shows('.transcript-question-card[data-question-id="async-1"] .transcript-question-answer', "first-answer");
+
+    const dismissals = (await calls("session.dismissQuestion")).length;
+    await click(`${native}[data-question-id="async-2"] button`, "忽略");
+    await until((previous) => window.questionFixture.calls
+      .filter((call) => call.method === "session.dismissQuestion").length > previous, dismissals);
+    assert.deepEqual((await calls("session.dismissQuestion")).at(-1), {
+      sessionId: "session", requestId: "async-2",
+    });
+    await shows(`${native}[data-question-id="async-2"] [role=status]`, "正在忽略…");
+    await page(() => window.questionFixture.respondDismiss(false));
+    await shows(`${native}[data-question-id="async-2"] [role=alert]`, "无法忽略提问");
+    await click(`${native}[data-question-id="async-2"] button`, "重试忽略");
+    await until((expected) => window.questionFixture.calls
+      .filter((call) => call.method === "session.dismissQuestion").length >= expected, dismissals + 2);
+    await page(() => window.questionFixture.respondDismiss(true));
+    await page(() => window.questionFixture.event("question_resolved", {
+      requestId: "async-2", outcome: "dismissed",
+    }));
+    await until((selector) => !document.querySelector(selector), native);
+    await shows('.transcript-question-card[data-question-id="async-2"]', "已忽略");
+
+    await page(() => window.questionFixture.endTurn());
+    await until(() => !document.querySelector(".transcript-working"));
+    await page(() => window.questionFixture.event("question_requested", {
+      requestId: "async-3", turnId: "next", blocking: false, delivery: "steer_or_message",
+      allowDismiss: true, interaction: { id: "async-3", durability: "durable", state: "opened" },
+      questions: [{ id: "q", question: "After the turn?", allowCustom: true }],
+    }));
+    await shows(".conversation-interaction-kind", "异步提问 · 提交后继续执行");
+    await shows(`${native}[data-question-id="async-3"] [role=status]`, "回合已结束，提交后将开启下一轮");
+    await shows(`${native}[data-question-id="async-3"] button[type=submit]`, "提交并继续");
+    await shows('.transcript-question-card[data-question-id="async-3"]', "待回复");
+    await until(() => {
+      const editor = document.querySelector(".todo-composer .ProseMirror");
+      return Boolean(editor && editor.getAttribute("contenteditable") === "true");
+    });
+    await click('.transcript-question-card[data-question-id="async-3"]');
+    await until(() => document.activeElement?.matches('form.conversation-interaction[data-question-id="async-3"]'));
+    await click(`${native}[data-question-id="async-3"] label`, "使用自定义答案");
+    await fill(`${native}[data-question-id="async-3"] .conversation-interaction-custom`, "later-answer");
+    const laterAnswers = (await calls("session.answerQuestion")).length;
+    await click(`${native}[data-question-id="async-3"] button[type=submit]`, "提交并继续");
+    await until((previous) => window.questionFixture.calls
+      .filter((call) => call.method === "session.answerQuestion").length > previous, laterAnswers);
+    assert.deepEqual((await calls("session.answerQuestion")).at(-1), {
+      sessionId: "session", requestId: "async-3", answers: { q: ["later-answer"] },
+    });
+    await page(() => window.questionFixture.respond(true));
+    await page(() => window.questionFixture.event("question_resolved", {
+      requestId: "async-3", outcome: "answered", deliveryUsed: "message", answer: "later-answer",
+    }));
+    await until((selector) => !document.querySelector(selector), native);
+    await shows('.transcript-question-card[data-question-id="async-3"]', "已回答");
+    await shows('.transcript-question-card[data-question-id="async-3"] .transcript-question-answer', "later-answer");
+
+    await page(() => window.questionFixture.event("question_requested", {
+      requestId: "async-4", turnId: "next", blocking: false, delivery: "steer_or_message",
+      allowDismiss: true, interaction: { id: "async-4", durability: "durable", state: "opened" },
+      questions: [{ id: "q", question: "Answer in the composer?", allowCustom: true }],
+    }));
+    await shows(native, "Answer in the composer?");
+    await page(() => window.questionFixture.event("user_message", {}, { text: "I replied directly." }));
+    await until((selector) => !document.querySelector(selector), native);
+    await shows('.transcript-question-card[data-question-id="async-4"]', "已在下方回复");
     console.log("Question UI passed");
   } finally {
     win.destroy();

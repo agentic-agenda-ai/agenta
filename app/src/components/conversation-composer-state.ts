@@ -1,4 +1,8 @@
-import type { ConversationQueue, RuntimeCapabilities, Session, SessionEvent } from "../protocol";
+import type { ConversationQueue, QuestionDelivery, RuntimeCapabilities, Session, SessionEvent } from "../protocol";
+// @ts-expect-error This module is loaded directly by Node tests, which require the .ts extension.
+import { automaticMessage } from "../lib/historyPage.ts";
+// @ts-expect-error This module is loaded directly by Node tests, which require the .ts extension.
+import { carriesQuestionAnswer, readQuestionAnswerActionIds, readQuestionBlocking, readQuestionDelivery, readQuestionDismissible, readQuestionRequestId, readQuestionTextOnly } from "../lib/question-request.ts";
 // @ts-expect-error This module is loaded directly by Node tests, which require the .ts extension.
 import { runtimeCapabilities, usesAcpConfigOptions } from "../lib/runtimeCapabilities.ts";
 // @ts-expect-error This module is loaded directly by Node tests, which require the .ts extension.
@@ -33,29 +37,60 @@ export function steerableTurnId(
   return undefined;
 }
 
-export function findPendingQuestion(events: readonly SessionEvent[], session: Pick<Session, "id" | "turnId">) {
+type QuestionEventData = {
+  requestId?: unknown;
+  turnId?: unknown;
+  waitingQuestion?: unknown;
+  mediaRejected?: unknown;
+  interruption?: unknown;
+  turn?: { id?: unknown };
+} | null;
+
+function questionMatchesSessionTurn(data: QuestionEventData, session: Pick<Session, "id" | "turnId">) {
+  if (!session.turnId) return true;
+  return typeof data?.turnId === "string" && data.turnId === session.turnId;
+}
+
+export function findPendingQuestions(
+  events: readonly SessionEvent[],
+  session: Pick<Session, "id" | "turnId">,
+): SessionEvent[] {
+  const pending: SessionEvent[] = [];
   const resolved = new Set<string>();
+  const seen = new Set<string>();
   const skippedMediaTurns = new Set<string>();
-  let crossedWaitingCompletion = false;
   let expiredByRestart = false;
+  let laterOrdinaryUserMessage = false;
+  let rpcBoundary = false;
+  let promptBoundary = false;
+
   for (let index = events.length - 1; index >= 0; index--) {
     const event = events[index];
     if (event.sessionId !== session.id) continue;
-    const data = event.data as {
-      requestId?: unknown;
-      turnId?: unknown;
-      delivery?: unknown;
-      waitingQuestion?: unknown;
-      mediaRejected?: unknown;
-      interruption?: unknown;
-      turn?: { id?: unknown };
-    } | null;
-    const interaction = readInteraction(event.data);
     if (event.kind.startsWith("approval_")) continue;
-    if (interaction?.state === "resolved") resolved.add(interaction.id);
-    // Native questions are bound to the runtime process. A daemon restart
-    // closes every older ephemeral question even if an older daemon omitted
-    // the explicit InteractionResolved event.
+    const data = (event.data && typeof event.data === "object" && !Array.isArray(event.data)
+      ? event.data
+      : null) as QuestionEventData;
+    const interaction = readInteraction(event.data);
+    // Native questions may resolve through any event that carries the resolved marker.
+    if (interaction?.state === "resolved" && interaction.id) resolved.add(interaction.id);
+
+    if (event.kind === "question_resolved") {
+      const requestId = typeof data?.requestId === "string" && data.requestId.trim()
+        ? data.requestId
+        : interaction?.id;
+      if (requestId) resolved.add(requestId);
+      continue;
+    }
+    if (event.kind === "user_message") {
+      if (carriesQuestionAnswer(event.data)) {
+        // Answer metadata targets exactly one request; it must not close sibling questions.
+        for (const actionId of readQuestionAnswerActionIds(event.data)) resolved.add(actionId);
+      } else if (!automaticMessage(event.data)) {
+        laterOrdinaryUserMessage = true;
+      }
+      continue;
+    }
     if (event.kind === "notice" && data?.interruption === "daemonRestart") {
       expiredByRestart = true;
       continue;
@@ -63,52 +98,101 @@ export function findPendingQuestion(events: readonly SessionEvent[], session: Pi
     if (event.kind === "turn_started") {
       const startedTurnId = data?.turn?.id ?? data?.turnId;
       if (typeof startedTurnId === "string" && skippedMediaTurns.has(startedTurnId)) continue;
-      if (!session.turnId || typeof startedTurnId !== "string" || startedTurnId === session.turnId) break;
-    } else if (event.kind === "turn_completed") {
+      if (!session.turnId || typeof startedTurnId !== "string" || startedTurnId === session.turnId) {
+        rpcBoundary = true;
+        promptBoundary = true;
+      }
+      continue;
+    }
+    if (event.kind === "turn_completed") {
       const completedTurnId = data?.turn?.id;
       if (!session.turnId && data?.waitingQuestion === true && data?.mediaRejected === true) {
         if (typeof completedTurnId === "string") skippedMediaTurns.add(completedTurnId);
+        rpcBoundary = true;
         continue;
       }
       if (!session.turnId || typeof completedTurnId !== "string" || completedTurnId === session.turnId) {
-        if (!session.turnId && data?.waitingQuestion === true && !crossedWaitingCompletion) {
-          crossedWaitingCompletion = true;
-          continue;
-        }
-        break;
+        rpcBoundary = true;
+        if (data?.waitingQuestion !== true) promptBoundary = true;
       }
-    } else if (typeof data?.requestId === "string" || interaction?.id) {
-      const requestId = typeof data?.requestId === "string" ? data.requestId : interaction!.id;
-      if (event.kind === "question_resolved") {
-        resolved.add(requestId);
-        if (interaction?.id) resolved.add(interaction.id);
-      }
-      if (
-        event.kind === "question_requested"
-        && !(expiredByRestart && !isPromptDeliveredQuestion(event) && interaction?.durability !== "durable")
-        && !resolved.has(requestId)
-        && !(interaction?.id && resolved.has(interaction.id))
-        && interaction?.state !== "resolved"
-      ) {
-        if (crossedWaitingCompletion) {
-          if (isPromptDeliveredQuestion(event)) return event;
-          continue;
-        }
-        if (!session.turnId || typeof data?.turnId !== "string" || data?.turnId === session.turnId) return event;
-      }
+      continue;
     }
+    if (event.kind !== "question_requested") continue;
+
+    const requestId = readQuestionRequestId(event.data);
+    if (!requestId) continue;
+    const interactionId = interaction?.id;
+    const identity = interactionId ?? requestId;
+    if (seen.has(identity)
+      || resolved.has(requestId)
+      || (interactionId && resolved.has(interactionId))
+      || interaction?.state === "resolved") continue;
+    const delivery = getQuestionDelivery(event);
+    if (delivery === "steer_or_message") {
+      if (laterOrdinaryUserMessage) continue;
+      // Durable across turn boundaries, daemon restarts, and later turns.
+    } else if (delivery === "prompt") {
+      if (promptBoundary || !questionMatchesSessionTurn(data, session)) continue;
+    } else {
+      if (rpcBoundary || !questionMatchesSessionTurn(data, session)) continue;
+      if (expiredByRestart && interaction?.durability !== "durable") continue;
+    }
+    seen.add(identity);
+    seen.add(requestId);
+    pending.push(event);
   }
+  return pending.reverse();
+}
+
+export function findPendingQuestion(events: readonly SessionEvent[], session: Pick<Session, "id" | "turnId">) {
+  const pending = findPendingQuestions(events, session);
+  return pending.find(isBlockingQuestion) ?? pending[0];
+}
+
+export function getQuestionDelivery(event: SessionEvent): QuestionDelivery {
+  return readQuestionDelivery(event.data);
+}
+
+export function getQuestionRequestId(event: SessionEvent): string | undefined {
+  return readQuestionRequestId(event.data);
 }
 
 export function isBlockingQuestion(event: SessionEvent): boolean {
-  return (event.data as { blocking?: boolean } | null)?.blocking !== false;
+  return readQuestionBlocking(event.data);
 }
 
 export function isPromptDeliveredQuestion(event: SessionEvent): boolean {
-  return (event.data as { delivery?: unknown } | null)?.delivery === "prompt";
+  return getQuestionDelivery(event) === "prompt";
 }
 
 export function isTextOnlyQuestion(event: SessionEvent): boolean {
-  const data = event.data as { delivery?: unknown; textOnly?: unknown } | null;
-  return data?.textOnly === true || data?.delivery === "prompt";
+  return readQuestionTextOnly(event.data);
+}
+
+export function isDismissibleQuestion(event: SessionEvent): boolean {
+  return readQuestionDismissible(event.data);
+}
+
+export type QuestionFocusDetail = {
+  sessionId: string;
+  requestId: string;
+};
+
+const questionFocusEvent = "agenta:focus-question";
+
+export function requestQuestionFocus(sessionId: string, requestId: string) {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent<QuestionFocusDetail>(questionFocusEvent, {
+    detail: { sessionId, requestId },
+  }));
+}
+
+export function subscribeQuestionFocus(handler: (detail: QuestionFocusDetail) => void) {
+  if (typeof window === "undefined") return () => {};
+  const listener = (event: Event) => {
+    const detail = (event as CustomEvent<QuestionFocusDetail>).detail;
+    if (detail?.sessionId && detail.requestId) handler(detail);
+  };
+  window.addEventListener(questionFocusEvent, listener);
+  return () => window.removeEventListener(questionFocusEvent, listener);
 }

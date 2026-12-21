@@ -3717,6 +3717,50 @@ async function run() {
     assert.deepEqual(await lastCall("session.approve"), {
       sessionId: "project", approvalId: "elicit-unsupported", decision: "decline",
     });
+
+    const questionFormFields = [
+      { name: "question_1", label: "Where should this run?", kind: "single_select", required: false, options: [
+        { value: "local", label: "Local machine", description: "Run in the local workspace." },
+        { value: "remote", label: "Remote devbox", description: "Use the remote build machine." },
+      ] },
+      { name: "question_1_custom", label: "Other", kind: "string", required: false, options: [] },
+      { name: "tags", label: "Checks", kind: "multi_select", required: false, options: [
+        { value: "tests", label: "Unit tests", description: "Run unit tests." },
+        { value: "lint", label: "Lint", description: "Run the linter." },
+      ] },
+    ];
+    await setApproval({
+      id: "elicit-question-form", sessionId: "project", kind: "elicitation", title: "Claude Code 向你提问",
+      detail: "Choose how to proceed.", command: null, cwd: null,
+      options: [
+        { id: "accept", label: "提交回答", tone: "primary" },
+        { id: "decline", label: "跳过", tone: "danger" },
+        { id: "cancel", label: "取消", tone: "default" },
+      ],
+      elicitation: {
+        mode: "form", serverName: null, rawMode: "form", url: null,
+        fields: questionFormFields, unsupportedReason: null,
+      },
+      createdAt: "2026-12-16T00:00:00Z",
+    });
+    await shows(".approval-card h3", "Claude Code 向你提问");
+    await shows(".approval-actions", "提交回答");
+    await shows(".approval-actions", "跳过");
+    await shows(".approval-elicitation-fields .approval-elicitation-option-description", "Run in the local workspace.");
+    await shows(".approval-elicitation-fields .approval-elicitation-option-description", "Use the remote build machine.");
+    await shows(".approval-elicitation-fields .approval-elicitation-option-description", "Run unit tests.");
+    assert.equal(await page(() => Boolean(document.querySelector('.approval-elicitation-fields select[name="question_1"]'))), false,
+      "Options with descriptions render as an inline radio group instead of a select");
+    await click(".approval-elicitation-fields label", "Remote devbox");
+    await click(".approval-elicitation-fields label", "Lint");
+    const beforeQuestionAccept = await count("session.approve");
+    await click(".approval-actions button", "提交回答");
+    await until((previous) => window.fixture.calls.filter((call) => call.method === "session.approve").length > previous,
+      beforeQuestionAccept);
+    assert.deepEqual(await lastCall("session.approve"), {
+      sessionId: "project", approvalId: "elicit-question-form", decision: "accept",
+      content: { question_1: "remote", tags: ["lint"] },
+    });
     log("CONV-ELICITATION");
 
     // CONV-ANTIGRAVITY-EXISTING-FULL-ACCESS: the bottom-bar mode menu reconnects an
