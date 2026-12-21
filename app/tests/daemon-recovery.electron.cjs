@@ -11,7 +11,7 @@ const { app, BrowserWindow, dialog, shell } = require("electron");
 // A random port also verifies that a reconnect reads the endpoint again.
 const root = fs.mkdtempSync(join(tmpdir(), "agenta-daemon-recovery-"));
 const home = join(root, "data");
-const binary = join(__dirname, "../../target/debug/agentad");
+const binary = process.env.AGENTA_AGENTAD_BIN || join(__dirname, "../../target/debug/agentad");
 Object.assign(process.env, {
   HOME: root, AGENTA_HOME: home, AGENTA_USER_DATA: join(root, "profile"),
   AGENTA_HOST: "127.0.0.1", AGENTA_PORT: "0", AGENTA_AGENTAD_BIN: binary,
@@ -96,6 +96,9 @@ async function scenario() {
   const fixtureAppDir = join(root, "Applications", "Fixture.app");
   fs.mkdirSync(join(fixtureAppDir, "Contents"), { recursive: true });
   const fixtureApp = fs.realpathSync(fixtureAppDir);
+  const editorDir = join(root, "Applications", "Cursor.app");
+  fs.mkdirSync(join(editorDir, "Contents"), { recursive: true });
+  const editor = fs.realpathSync(editorDir);
   const outsideAppDir = join(root, "Outside.app");
   fs.mkdirSync(join(outsideAppDir, "Contents"), { recursive: true });
   const outsideApp = fs.realpathSync(outsideAppDir);
@@ -135,6 +138,9 @@ async function scenario() {
   await openLocal(scriptPath, "default");
   await openLocal(htmlPath, "default");
   await openLocal(scriptPath, "app", fixtureApp);
+  await openLocal(scriptPath, "app", editor);
+  await openLocal(htmlPath, "app", editor);
+  await assert.rejects(openLocal(scriptPath, "app", outsideApp));
   await assert.rejects(openLocal(notesPath, "app", outsideApp));
   await openLocal(notesPath, "app", fixtureApp);
   await openLocal(notesPath, "choose");
@@ -162,6 +168,8 @@ async function scenario() {
     ["reveal", scriptPath],
     ["reveal", htmlPath],
     ["reveal", scriptPath],
+    ["app", editor, scriptPath],
+    ["app", editor, htmlPath],
     ["app", fixtureApp, notesPath],
     ["app", fixtureApp, notesPath],
     ["reveal", htmlPath],

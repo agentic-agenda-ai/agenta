@@ -1058,7 +1058,12 @@ test("memoryContext notice stays visible above chat for new and legacy items", (
     data: { memoryContext: { count: 0, scopes: { todo: 0, project: 0, global: 0 }, items: [] } },
   });
   assert.equal(findSessionMemoryContext([memoryNotice, cleared]).count, 0);
-  const clearedTimeline = buildTimeline([memoryNotice, cleared], "conversation", "waiting_input");
+  for (const view of ["inline", "conversation", "execution"]) {
+    assert.deepEqual(buildTimeline([cleared], view, "waiting_input"), []);
+  }
+  const repeated = { ...cleared, id: "again", seq: 3 };
+  const clearedTimeline = buildTimeline([memoryNotice, cleared, repeated], "conversation", "waiting_input");
+  assert.equal(clearedTimeline.length, 2);
   const clearedNotice = clearedTimeline.find((entry) => entry.kind === "notice" && entry.memoryContext?.count === 0);
   assert.ok(clearedNotice);
   assert.deepEqual(clearedNotice.memoryContext.items, []);

@@ -839,7 +839,12 @@ ipcMain.handle("agenta:open-local-file", async (event, requestedPath, action, ap
     application = await resolveAllowedApp(appPath, openAppSearchRoots());
     if (!isLocalWindow() || !application) throw new Error(text("文件不可用"));
   }
-  if (decideLocalOpenAction(target, stat, action) === "reveal") {
+  // An application under /Applications isn't necessarily a source editor.
+  const verifiedEditor = application !== null &&
+    OPEN_APP_CANDIDATES.some(({ bundle }) => bundle === path.basename(application)) &&
+    (await detectOpenApps()).some((editor) => editor.path === application);
+  if (!isLocalWindow()) throw new Error(text("文件不可用"));
+  if (decideLocalOpenAction(target, stat, action, verifiedEditor) === "reveal") {
     shell.showItemInFolder(target);
     return;
   }
@@ -867,7 +872,7 @@ ipcMain.handle("agenta:open-local-file", async (event, requestedPath, action, ap
       verified.stat.dev !== stat.dev || verified.stat.ino !== stat.ino) {
     throw new Error(text("文件不可用"));
   }
-  if (decideLocalOpenAction(verified.target, verified.stat, action) === "reveal") {
+  if (decideLocalOpenAction(verified.target, verified.stat, action, verifiedEditor) === "reveal") {
     shell.showItemInFolder(verified.target);
     return;
   }

@@ -108,10 +108,22 @@ function installFixture() {
       fixture.opened.push({ path, action: reveal ? "reveal" : "default" });
     },
   };
+  const emptyReceipt = (seq) => ({
+    id: "empty-" + seq, sessionId: "session-alpha", seq, kind: "notice",
+    title: "已同步会话上下文", text: "已同步 0 条常驻规则、0 条参考资料索引",
+    createdAt: at,
+    data: {
+      memoryContext: {
+        count: 0, rulesCount: 0, indexCount: 0,
+        scopes: { todo: 0, project: 0, global: 0 }, items: [],
+      },
+    },
+  });
   const eventsBySession = {
     "session-alpha": [
+      emptyReceipt(1),
       {
-        id: "e1", sessionId: "session-alpha", seq: 1, kind: "notice",
+        id: "e1", sessionId: "session-alpha", seq: 2, kind: "notice",
         title: "已自动带入记忆",
         text: "首轮已自动带入 3 条记忆（小组共享 1 · Agent 个人 1 · 全局公共 1）",
         createdAt: at,
@@ -128,7 +140,7 @@ function installFixture() {
         },
       },
       {
-        id: "e2", sessionId: "session-alpha", seq: 2, kind: "notice",
+        id: "e2", sessionId: "session-alpha", seq: 3, kind: "notice",
         title: "已自动带入记忆", text: "已自动带入 2 条记忆",
         createdAt: at,
         data: {
@@ -142,18 +154,9 @@ function installFixture() {
           },
         },
       },
-      {
-        id: "e3", sessionId: "session-alpha", seq: 3, kind: "notice",
-        title: "已同步会话上下文", text: "已同步 0 条常驻规则、0 条参考资料索引",
-        createdAt: at,
-        data: {
-          memoryContext: {
-            count: 0, rulesCount: 0, indexCount: 0,
-            scopes: { todo: 0, project: 0, global: 0 }, items: [],
-          },
-        },
-      },
-      { id: "e4", sessionId: "session-alpha", seq: 4, kind: "assistant_message", text: "已读取记忆。", createdAt: at, data: null },
+      emptyReceipt(4),
+      emptyReceipt(5),
+      { id: "e4", sessionId: "session-alpha", seq: 6, kind: "assistant_message", text: "已读取记忆。", createdAt: at, data: null },
     ],
   };
 
@@ -793,9 +796,10 @@ async function run() {
     await showsAny(".memory-context-strip", "Todo 规则");
     await showsAny(".memory-context-strip .memory-context-mode", "常驻规则");
     await showsAny(".memory-context-strip .memory-context-mode", "参考资料");
-    await click('.memory-context-strip[data-memory-count="0"] summary');
-    await shows('.memory-context-strip[data-memory-count="0"]', "已自动带入 0 条记忆");
-    await shows('.memory-context-strip[data-memory-count="0"]', "无");
+    await shows('.memory-context-strip[data-memory-count="0"]', "本轮起不再带入此前的记忆");
+    assert.equal(await page(() => document.querySelector(".memory-context-strip")?.dataset.memoryCount), "3");
+    assert.equal(await page(() => document.querySelector('details[data-memory-count="0"]')), null);
+    assert.equal(await page(() => document.body.innerText.includes("已自动带入 0 条记忆")), false);
     assert.equal(await page(() => [...document.querySelectorAll(".memory-context-strip")]
       .filter((strip) => strip.dataset.memoryCount === "0").length), 1);
 

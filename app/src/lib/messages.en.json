@@ -2936,6 +2936,7 @@
   "已删除的项目": "Deleted project",
   "已带入记忆": "Memories included",
   "已自动带入 {0} 条记忆": "{0} memories were included automatically",
+  "本轮起不再带入此前的记忆": "Previous memories are no longer included as of this turn",
   "已记下": "Saved",
   "常驻规则共 {0} 字符，超出单会话 {1} 字符预算；注入时按 Todo > 项目 > 全局、更新时间由新到旧保留，未注入 {2} 条。": "Always rules total {0} characters, exceeding the {1}-character per-session budget. Injection keeps Todo > Project > Global and newest first; {2} entries were not injected.",
   "常驻规则已全文带入；参考资料仅注入目录索引，Agent 需要时读取磁盘最新内容；对话中途修改的规则会在下一轮发送前同步。": "Always rules are included in full; references only add an index entry and the Agent reads the latest file on demand. Rules changed mid-conversation sync before the next send.",

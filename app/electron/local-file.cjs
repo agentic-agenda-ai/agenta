@@ -2,7 +2,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 
 const LOCAL_FILE_ACTIONS = new Set(["reveal", "app", "default", "choose"]);
-const DANGEROUS_EXTENSION = /\.(app|command|workflow|pkg|dmg|webloc|inetloc|url|terminal)$/i;
+const REVEAL_ONLY_EXTENSION = /\.(app|workflow|pkg|mpkg|dmg|webloc|inetloc|url|terminal)$/i;
 const HTML_EXTENSION = /\.html?$/i;
 const APP_EXTENSION = /\.app$/i;
 
@@ -10,18 +10,19 @@ function actionAllowed(action) {
   return typeof action === "string" && LOCAL_FILE_ACTIONS.has(action);
 }
 
-// Existing artifact/workspace paths keep their original reveal rules. Local
-// external files additionally treat HTML as reveal-only so the default or a
-// chosen app cannot execute scripts embedded in a document.
+// Keep workspace and default-open protections separate from explicit editing.
 function requiresReveal(target, stat) {
-  return (stat.isFile() && (stat.mode & 0o111) !== 0) || DANGEROUS_EXTENSION.test(target);
+  return (stat.isFile() && (stat.mode & 0o111) !== 0) || /\.command$/i.test(target) || REVEAL_ONLY_EXTENSION.test(target);
 }
 
 function isDangerousLocalFile(target, stat) {
   return requiresReveal(target, stat) || HTML_EXTENSION.test(target);
 }
 
-function decideLocalOpenAction(target, stat, action) {
+function decideLocalOpenAction(target, stat, action, verifiedEditor = false) {
+  // Only the main process can attest to a specific editor. "choose" can
+  // select a browser, shell, or another handler that runs the document.
+  if (action === "app" && verifiedEditor && stat.isFile() && !REVEAL_ONLY_EXTENSION.test(target)) return "app";
   if (action === "reveal" || isDangerousLocalFile(target, stat)) return "reveal";
   return action === "default" ? "open" : "app";
 }

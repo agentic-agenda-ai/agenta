@@ -1213,6 +1213,7 @@ export function buildTimeline(
   let lastAcpThoughtSeq = 0;
   let earlierAssistantText = "";
   let lastModelHandoff: ModelHandoff | undefined;
+  let hadMemories = false;
   const pendingWatchdogNotices: FeedbackEntry[] = [];
 
   function finishUnreportedTools(turnStatus?: string | null) {
@@ -1671,7 +1672,13 @@ function parseUndeliveredQuestionAnswer(value: unknown): UndeliveredQuestionAnsw
         }
         const memoryContext = parseMemoryContext(data.memoryContext);
         if (memoryContext) {
-          entries.push({ kind: "notice", text: event.text ?? "", memoryContext, ...source });
+          // Empty receipts still advance the sync cursor. Only a transition
+          // from a visible nonempty snapshot needs a message in the chat.
+          const hasMemories = memoryContext.count > 0;
+          if (hasMemories || hadMemories) {
+            entries.push({ kind: "notice", text: event.text ?? "", memoryContext, ...source });
+          }
+          hadMemories = hasMemories;
           break;
         }
         const undeliveredQuestionAnswer = parseUndeliveredQuestionAnswer(data.undeliveredQuestionAnswer);

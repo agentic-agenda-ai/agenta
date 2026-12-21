@@ -53,7 +53,7 @@ test("resolveLocalFileTarget requires an absolute canonical path and allows dire
   assert.equal(await resolveLocalFileTarget("/dev/null", "default"), null);
 });
 
-test("executables, dangerous bundles, and HTML downgrade to Finder instead of launching", async (t) => {
+test("scripts and HTML require an explicit verified editor, packages stay reveal-only", async (t) => {
   const dir = await tempDir(t);
   const safe = path.join(dir, "notes.md");
   await fs.writeFile(safe, "hello", { mode: 0o644 });
@@ -77,9 +77,16 @@ test("executables, dangerous bundles, and HTML downgrade to Finder instead of la
   for (const target of [executable, command, html, htm]) {
     const stat = await fs.lstat(target);
     assert.equal(isDangerousLocalFile(target, stat), true, target);
+    assert.equal(decideLocalOpenAction(target, stat, "app", true), "app", target);
+    for (const action of ["default", "choose", "reveal"]) {
+      assert.equal(decideLocalOpenAction(target, stat, action, true), "reveal");
+    }
     for (const action of ["default", "app", "choose", "reveal"]) {
       assert.equal(decideLocalOpenAction(target, stat, action), "reveal", `${action} ${target}`);
     }
+  }
+  for (const extension of ["app", "pkg", "mpkg", "DMG", "workflow", "webloc", "terminal"]) {
+    assert.equal(decideLocalOpenAction("unsafe." + extension, safeStat, "app", true), "reveal");
   }
   // Artifact/workspace reveal behavior stays unchanged for HTML.
   assert.equal(requiresReveal(html, await fs.lstat(html)), false);
