@@ -12,8 +12,8 @@ use crate::manager::{
 use crate::RuntimeEvents;
 use agenta_protocol::{
     AcpOptionSelection, ApprovalElicitation, ApprovalKind, ApprovalOption, ApprovalRequest,
-    ElicitationMode, ModelInfo, NativePermissionChoice, RuntimeAuthStatus, RuntimeKind,
-    RuntimeModeOption, SessionEvent, SessionEventKind, SessionStatus,
+    ElicitationMode, ModelInfo, NativePermissionChoice, QuestionDelivery, RuntimeAuthStatus,
+    RuntimeKind, RuntimeModeOption, SessionEvent, SessionEventKind, SessionStatus,
 };
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -139,13 +139,24 @@ fn is_transient_prompt_error(message: &str) -> (bool, bool) {
     (transient, false)
 }
 
-fn initialize_params() -> Value {
+pub(super) fn client_capabilities(supports_elicitation: bool) -> Value {
+    let mut capabilities = json!({
+        "fs": {"readTextFile": false, "writeTextFile": false},
+        "terminal": false
+    });
+    if supports_elicitation {
+        capabilities["elicitation"] = json!({
+            "form": {},
+            "url": {}
+        });
+    }
+    capabilities
+}
+
+pub(super) fn initialize_params(dialect: &dyn AcpDialect) -> Value {
     json!({
         "protocolVersion": PROTOCOL_VERSION,
-        "clientCapabilities": {
-            "fs": {"readTextFile": false, "writeTextFile": false},
-            "terminal": false
-        },
+        "clientCapabilities": client_capabilities(dialect.supports_elicitation()),
         "clientInfo": {
             "name": "agenta",
             "title": "Agenta",
@@ -393,7 +404,9 @@ pub(super) async fn probe_inner(
     };
     let deadline = tokio::time::Instant::now() + timeout;
     let (init, session, early_updates, auth_status) = tokio::time::timeout_at(deadline, async {
-        let (init, _) = probe.request(1, "initialize", initialize_params()).await?;
+        let (init, _) = probe
+            .request(1, "initialize", initialize_params(dialect))
+            .await?;
         let auth_status = dialect.detect_auth(&mut probe, &init, deadline).await?;
         // Antigravity may return a session ID and model options without a login.
         // Keep this probe non-interactive and use explicit auth evidence only.
@@ -2075,8 +2088,9 @@ impl AcpClient {
                                 "requestId": tool_call_id,
                                 "turnId": turn_id,
                                 "blocking": true,
-                                "delivery": "prompt",
+                                "delivery": QuestionDelivery::Prompt,
                                 "textOnly": true,
+                                "allowDismiss": false,
                                 "questions": question.questions,
                             }));
                             emit(tx, requested);
@@ -2495,19 +2509,27 @@ impl AcpClient {
                     .as_str()
                     .map(ToString::to_string)
                     .unwrap_or_else(|| id.to_string());
+                let agent_question = elicitation::is_agent_question(&params);
                 let server = parsed
                     .server_name
-                    .clone()
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(ToString::to_string)
                     .unwrap_or_else(|| ctx.agent.name.clone());
-                let title = match parsed.mode {
-                    ElicitationMode::Unsupported => {
-                        format!("{server} 的授权请求不受支持")
+                let title = if agent_question {
+                    format!("{server} 向你提问")
+                } else {
+                    match parsed.mode {
+                        ElicitationMode::Unsupported => {
+                            format!("{server} 的授权请求不受支持")
+                        }
+                        ElicitationMode::Url => format!("{server} 请求完成授权"),
+                        ElicitationMode::Form if parsed.fields.is_empty() => {
+                            format!("{server} 请求确认")
+                        }
+                        ElicitationMode::Form => format!("{server} 请求填写表单"),
                     }
-                    ElicitationMode::Url => format!("{server} 请求完成授权"),
-                    ElicitationMode::Form if parsed.fields.is_empty() => {
-                        format!("{server} 请求确认")
-                    }
-                    ElicitationMode::Form => format!("{server} 请求填写表单"),
                 };
                 let detail = match (&parsed.mode, &parsed.unsupported_reason) {
                     (ElicitationMode::Unsupported, Some(reason)) => reason.clone(),
@@ -2517,6 +2539,11 @@ impl AcpClient {
                         .unwrap_or("Agent 正在等待你的输入。")
                         .to_string(),
                 };
+                let options = if agent_question {
+                    elicitation::question_approval_options(&parsed)
+                } else {
+                    elicitation::approval_options(&parsed)
+                };
                 let request = ApprovalRequest {
                     id: approval_id.clone(),
                     session_id: session_id.clone(),
@@ -2525,7 +2552,7 @@ impl AcpClient {
                     detail,
                     command: None,
                     cwd: None,
-                    options: elicitation::approval_options(&parsed),
+                    options,
                     elicitation: Some(parsed.clone()),
                     created_at: Utc::now(),
                 };
@@ -3676,7 +3703,13 @@ pub(super) async fn run_inner(
     };
 
     let init = client
-        .request_until(&mut msg_rx, "initialize", initialize_params(), &tx, &ctx)
+        .request_until(
+            &mut msg_rx,
+            "initialize",
+            initialize_params(dialect.as_ref()),
+            &tx,
+            &ctx,
+        )
         .await?;
     tracing::info!(runtime = ctx.agent.runtime.as_str(), "ACP initialized");
 

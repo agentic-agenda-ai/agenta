@@ -47,9 +47,10 @@ mod tests {
     use crate::acp::dialects::dsh::{dsh_command, prepare_dsh_skills, DshDialect};
     use crate::acp::driver::ACP_MAX_PROMPT_RETRIES;
     use crate::acp::driver::{
-        attachment_uri, capabilities_from_init, choose_option, composer_update, context_usage,
-        initial_prompt, mcp_servers, models_from_config, native_resume_required, prepend_env,
-        probe_inner, prompt_params, session_composer_data, AcpCapabilities, ProbeConnection,
+        attachment_uri, capabilities_from_init, choose_option, client_capabilities, composer_update,
+        context_usage, initial_prompt, initialize_params, mcp_servers, models_from_config,
+        native_resume_required, prepend_env, probe_inner, prompt_params, session_composer_data,
+        AcpCapabilities, ProbeConnection,
     };
     use crate::acp::tools::{tool_changes, tool_name};
     use crate::manager::{ContextNotes, RuntimeAttachment, RuntimeCommand, RuntimeContext};
@@ -135,6 +136,44 @@ mod tests {
             assert_eq!(dialect.runtime(), kind);
             assert_eq!(dialect.capabilities(), kind.capabilities());
         }
+    }
+
+    #[test]
+    fn acp_initialize_handshake_advertises_elicitation_for_every_dialect() {
+        let dialects: Vec<_> = crate::acp::dialects::registered().collect();
+        assert_eq!(dialects.len(), 3);
+        for dialect in dialects {
+            assert!(
+                dialect.supports_elicitation(),
+                "{:?} should handle elicitation/create",
+                dialect.runtime()
+            );
+            assert!(
+                dialect.capabilities().supports_elicitation,
+                "{:?} protocol capability should match the handshake",
+                dialect.runtime()
+            );
+            let params = initialize_params(dialect.as_ref());
+            assert_eq!(params["protocolVersion"], json!(1));
+            assert_eq!(
+                params["clientCapabilities"]["elicitation"],
+                json!({"form": {}, "url": {}}),
+                "{:?}",
+                dialect.runtime()
+            );
+            assert_eq!(
+                params["clientCapabilities"]["fs"],
+                json!({"readTextFile": false, "writeTextFile": false})
+            );
+            assert_eq!(params["clientCapabilities"]["terminal"], json!(false));
+        }
+        let capabilities = client_capabilities(false);
+        assert!(capabilities.get("elicitation").is_none());
+        assert_eq!(
+            capabilities["fs"],
+            json!({"readTextFile": false, "writeTextFile": false})
+        );
+        assert_eq!(capabilities["terminal"], json!(false));
     }
 
     #[test]
@@ -906,6 +945,15 @@ done
             "startup requests: {requests}"
         );
         assert_eq!(catalog.data["options"][0]["currentValue"], "ask");
+        let initialize = requests
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|request| request["method"] == "initialize")
+            .context("discovery did not send initialize")?;
+        assert_eq!(
+            initialize["params"]["clientCapabilities"]["elicitation"],
+            json!({"form": {}, "url": {}})
+        );
         let methods: Vec<_> = requests
             .lines()
             .map(serde_json::from_str::<Value>)
@@ -2091,6 +2139,7 @@ done
                     text: "Steered prompt".into(),
                     attachments: vec![],
                     queue_id: None,
+                    event_data: None,
                     reply,
                 })
                 .await?;
@@ -2585,9 +2634,21 @@ done
                     && flushed_prose.unwrap() < requested_idx.unwrap()
             );
             let req = &recorded[requested_idx.unwrap()];
-            assert_eq!(req.data.as_ref().unwrap()["requestId"], json!("call_ask_1"));
-            assert_eq!(req.data.as_ref().unwrap()["delivery"], json!("prompt"));
-            assert_eq!(req.data.as_ref().unwrap()["textOnly"], json!(true));
+            let data = req.data.as_ref().unwrap();
+            assert_eq!(data["requestId"], json!("call_ask_1"));
+            assert_eq!(data["delivery"], json!("prompt"));
+            assert_eq!(data["blocking"], json!(true));
+            assert_eq!(data["textOnly"], json!(true));
+            assert_eq!(data["allowDismiss"], json!(false));
+            assert_eq!(data["questions"][0]["id"], json!("q1"));
+            assert_eq!(data["questions"][0]["question"], json!("Choose layout?"));
+            assert_eq!(
+                data["questions"][0]["options"][0],
+                json!({"label": "Option 1", "description": ""})
+            );
+            assert_eq!(data["questions"][0]["allowCustom"], json!(true));
+            assert_eq!(data["questions"][0]["multiSelect"], json!(false));
+            assert_eq!(data["questions"][0]["secret"], json!(false));
             let tc = recorded
                 .iter()
                 .find(|e| e.kind == SessionEventKind::TurnCompleted)

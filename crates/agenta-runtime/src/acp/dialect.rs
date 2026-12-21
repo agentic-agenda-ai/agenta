@@ -61,6 +61,13 @@ pub(super) trait AcpDialect: Send + Sync {
         self.runtime().capabilities()
     }
 
+    /// Whether `initialize` advertises form and URL elicitation to this
+    /// dialect. All ACP runtimes handle `elicitation/create`; a dialect can
+    /// opt out without changing the shared driver.
+    fn supports_elicitation(&self) -> bool {
+        true
+    }
+
     async fn detect(
         &self,
         home: &Path,

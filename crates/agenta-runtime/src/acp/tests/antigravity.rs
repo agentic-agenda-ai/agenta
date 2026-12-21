@@ -50,6 +50,9 @@ for line in sys.stdin:
     method = request.get('method')
     request_id = request.get('id')
     if method == 'initialize':
+        if fixture.get('assert_elicitation_capability'):
+            capabilities = request.get('params', {}).get('clientCapabilities', {})
+            assert capabilities.get('elicitation') == {'form': {}, 'url': {}}, capabilities
         result = {'protocolVersion': 1, 'agentCapabilities': {'sessionCapabilities': {'resume': {}}}}
     elif method in ['session/new', 'session/resume']:
         if fixture.get('require_resume'):
@@ -119,6 +122,10 @@ for line in sys.stdin:
                 params['mode'] = elicitation['mode']
             if 'url' in elicitation:
                 params['url'] = elicitation['url']
+            if 'toolCallId' in elicitation:
+                params['toolCallId'] = elicitation['toolCallId']
+            if 'serverName' in elicitation:
+                params['serverName'] = elicitation['serverName']
             if 'requestedSchema' in elicitation:
                 params['requestedSchema'] = elicitation['requestedSchema']
             send({'id': 920, 'method': 'elicitation/create', 'params': params})
@@ -1530,6 +1537,139 @@ async fn dsh_initial_permission_mode_uses_native_selector_and_falls_back() -> Re
         .any(|event| event.kind == SessionEventKind::ApprovalRequested));
     assert_eq!(automatic_approvals(&events), 0);
     Ok(())
+}
+
+#[tokio::test]
+async fn claude_ask_user_question_form_keeps_descriptions_and_question_copy() -> Result<()> {
+    let mut ctx = composer_context(std::env::temp_dir());
+    ctx.agent.runtime = RuntimeKind::Claude;
+    ctx.agent.name = "Claude".into();
+    ctx.initial_prompt = Some("Ask me".into());
+    let fixture = json!({
+        "modes": [],
+        "assert_elicitation_capability": true,
+        "elicitation": {
+            "toolCallId": "toolu_ask_123",
+            "message": "Please answer the following questions.",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "question_0": {
+                        "type": "string",
+                        "title": "Environment",
+                        "description": "Which environment should I target?",
+                        "oneOf": [
+                            {
+                                "const": "Staging",
+                                "title": "Staging",
+                                "description": "Deploy to the staging cluster first."
+                            },
+                            {
+                                "const": "Production",
+                                "title": "Production",
+                                "description": "Deploy directly to production."
+                            }
+                        ]
+                    },
+                    "question_0_custom": {
+                        "type": "string",
+                        "title": "Other",
+                        "description": "Type your own answer, or add a note to the option you chose above (optional)."
+                    },
+                    "question_1": {
+                        "type": "array",
+                        "title": "Checks",
+                        "description": "Which checks should I run?",
+                        "items": {
+                            "anyOf": [
+                                {
+                                    "const": "Unit tests",
+                                    "title": "Unit tests",
+                                    "description": "Run the unit test suite."
+                                },
+                                {
+                                    "const": "Lint",
+                                    "title": "Lint",
+                                    "description": "Run formatting and lint checks."
+                                }
+                            ]
+                        }
+                    },
+                    "question_1_custom": {
+                        "type": "string",
+                        "title": "Other",
+                        "description": "Type your own answer to add to your selection above (optional)."
+                    }
+                }
+            },
+            "expect": {
+                "action": "accept",
+                "content": {"question_0": "Staging"}
+            }
+        }
+    });
+    let mut session = start_session(ctx, fixture).await?;
+    let requested = await_approval(&mut session).await?;
+    let data = requested.data.as_ref().unwrap();
+    assert_eq!(data["kind"], "elicitation");
+    assert_eq!(data["title"], "Claude 向你提问");
+    let option_ids: Vec<_> = data["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|option| option["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(option_ids, ["accept", "decline", "cancel"]);
+    let option_labels: Vec<_> = data["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|option| option["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(option_labels, ["提交回答", "跳过", "取消"]);
+    assert_eq!(data["elicitation"]["mode"], "form");
+    let fields = data["elicitation"]["fields"].as_array().unwrap();
+    let field = |name: &str| {
+        fields
+            .iter()
+            .find(|field| field["name"] == name)
+            .unwrap_or_else(|| panic!("missing field {name}"))
+    };
+    assert_eq!(field("question_0")["required"], json!(false));
+    assert_eq!(
+        field("question_0")["options"][0]["description"],
+        "Deploy to the staging cluster first."
+    );
+    assert_eq!(
+        field("question_0")["options"][1]["description"],
+        "Deploy directly to production."
+    );
+    assert_eq!(field("question_1")["kind"], "multi_select");
+    assert_eq!(
+        field("question_1")["options"][1]["description"],
+        "Run formatting and lint checks."
+    );
+    assert_eq!(field("question_0_custom")["label"], "Other");
+    assert!(field("question_0_custom")["description"]
+        .as_str()
+        .unwrap()
+        .contains("optional"));
+
+    // Empty untouched fields are dropped before the response reaches Claude.
+    approve_request(
+        &session.commands,
+        &requested,
+        "accept",
+        Some(json!({
+            "question_0": "Staging",
+            "question_0_custom": "",
+            "question_1": [],
+            "question_1_custom": "   "
+        })),
+    )
+    .await?;
+    collect_until_done(&mut session).await?;
+    stop_session(session).await
 }
 
 #[tokio::test]
