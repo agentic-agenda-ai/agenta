@@ -19,28 +19,19 @@ fn is_waiting_question_reason(reason: Option<&str>) -> bool {
     })
 }
 
-fn prompt_question_reason(event: &SessionEvent) -> Option<String> {
-    let prompt_delivered = event.kind == SessionEventKind::QuestionRequested
-        && event
-            .data
-            .as_ref()
-            .and_then(|data| data["delivery"].as_str())
-            == Some("prompt");
-    if !prompt_delivered {
-        return None;
-    }
+fn question_reason(event: &SessionEvent) -> String {
     let title = event
         .title
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    Some(match title {
+    match title {
         Some(title) => {
             let truncated: String = title.chars().take(60).collect();
             format!("{WAITING_QUESTION_PREFIX}{truncated}")
         }
         None => WAITING_QUESTION_REASON.to_string(),
-    })
+    }
 }
 
 fn apply_permission_fallback_notice(session: &mut Session, event: &SessionEvent) {
@@ -573,14 +564,25 @@ async fn sync_todo(
             && session.status == SessionStatus::Failed);
     let waiting_question = todo.status == TodoStatus::NeedsMe
         && is_waiting_question_reason(todo.needs_me_reason.as_deref());
-    let prompt_question = prompt_question_reason(event);
+    // Consult only interaction boundaries. Streaming deltas must not read
+    // the transcript or flip a running Todo to NeedsMe.
+    let finished = event.kind == SessionEventKind::TurnCompleted
+        && !failed && !matches!(event.status.as_deref(), Some("failed" | "interrupted" | "cancelled"))
+        && !event.data.as_ref().is_some_and(|d| d["superseded"] == true);
+    let pending_reason = if finished || matches!(event.kind,
+        SessionEventKind::QuestionRequested | SessionEventKind::QuestionResolved)
+    {
+        pending_question_reason(state, session, finished).await?
+    } else {
+        None
+    };
     let question_released = waiting_question
-        && matches!(
+        && (finished || matches!(
             event.kind,
             SessionEventKind::QuestionResolved
                 | SessionEventKind::UserMessage
                 | SessionEventKind::TurnStarted
-        );
+        ));
     // A provider may finish or interrupt a turn without a separate ApprovalResolved.
     let answered = agenta_core::answers::carries_answer(event)
         && agenta_core::answers::owns_hold(
@@ -612,8 +614,10 @@ async fn sync_todo(
         )
     } else if event.kind == SessionEventKind::ApprovalRequested {
         session.pending_approval.as_ref().map(|a| a.title.clone())
-    } else if prompt_question.is_some() {
-        prompt_question
+    } else if pending_reason.is_some() && session.pending_approval.is_none()
+        && (todo.status != TodoStatus::NeedsMe || waiting_question || released)
+    {
+        pending_reason
     } else if released || failed || running {
         remaining_reason(state, todo_id, session, released || failed).await?
     } else {
@@ -690,6 +694,16 @@ async fn owns_plan(
         .is_some())
 }
 
+async fn pending_question_reason(
+    state: &AppState, session: &Session, finished: bool,
+) -> anyhow::Result<Option<String>> {
+    let open = crate::conversation_interaction::questions::pending(&state.store, &session.id).await?;
+    let idle = finished || matches!(session.status, SessionStatus::Completed | SessionStatus::WaitingInput);
+    Ok(open.iter().find(|q| q.blocking)
+        .or_else(|| open.iter().find(|q| idle && q.asynchronous()))
+        .map(|q| question_reason(&q.event)))
+}
+
 async fn remaining_reason(
     state: &AppState,
     todo_id: &str,
@@ -725,6 +739,13 @@ async fn remaining_reason(
     }
     if sessions.iter().any(|s| s.status == SessionStatus::Failed) {
         return Ok(Some(FAILED_REASON.to_string()));
+    }
+    for sibling in &sessions {
+        if sibling.status != SessionStatus::Archived {
+            if let Some(reason) = pending_question_reason(state, sibling, false).await? {
+                return Ok(Some(reason));
+            }
+        }
     }
     let mut interrupted = false;
     for sibling in sessions {

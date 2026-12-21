@@ -2,4 +2,4 @@
 import type { Session } from "./Session";
 import type { SessionEvent } from "./SessionEvent";
 
-export type SessionEventsResult = { events: Array<SessionEvent>, session: Session, };
+export type SessionEventsResult = { pendingQuestions?: Array<SessionEvent>, events: Array<SessionEvent>, session: Session, };

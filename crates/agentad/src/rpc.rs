@@ -1,4 +1,5 @@
 use crate::session_effects::SessionEffectWorker;
+use crate::conversation_interaction::questions;
 use agenta_core::session_decider::{SessionCommand, SessionDecider};
 use crate::{
     attachments,
@@ -72,9 +73,30 @@ pub async fn dispatch(
             .map(str::to_owned),
         _ => None,
     };
+    // Serialize competing card clicks with free replies, without holding
+    // session_updates across a native RPC. Never close questions asked *by*
+    // this message, even if the provider responds before dispatch returns.
+    let reply_session = match method {
+        "session.answerQuestion" | "session.dismissQuestion" =>
+            params.as_ref().and_then(|p| p["sessionId"].as_str()),
+        _ => message_session.as_deref(),
+    };
+    let _reply = match reply_session {
+        Some(id) => Some(state.session_updates.reply(id).await),
+        None => None,
+    };
+    let prior = match message_session.as_deref() {
+        Some(id) => questions::pending(&state.store, id).await.map_err(internal)?,
+        None => Vec::new(),
+    };
     let submitted = (message_session.is_some() || method == "session.create").then(Utc::now);
     // Keep the large method-dispatch future off caller stacks, including concurrent RPCs.
     let result = Box::pin(dispatch_inner(state, method, params)).await?;
+    if let Some(id) = message_session.as_deref() {
+        if let Err(error) = Box::pin(questions::supersede(state, id, &prior)).await {
+            tracing::warn!(%error, session_id = id, "could not retire prior questions after user input");
+        }
+    }
     let session_id = if method == "session.create" {
         result["id"].as_str()
     } else {
@@ -354,11 +376,12 @@ async fn dispatch_inner(
                 .await
                 .map_err(internal)?
                 .ok_or_else(|| not_found("会话不存在"))?;
-            let wait = match session.runtime.capabilities().question_protocol {
-                QuestionProtocol::NativeBlockingRpc => agenta_runtime::codex::MCP_QUESTION_WAIT,
+            let wait = if session.runtime.capabilities().supports_long_mcp_tool_timeout {
+                agenta_runtime::codex::MCP_QUESTION_WAIT
+            } else {
                 // ACP's stdio server descriptor cannot set a tool timeout.
                 // Leave margin below the DSH client's 60-second default.
-                _ => std::time::Duration::from_secs(45),
+                std::time::Duration::from_secs(45)
             };
             crate::agent_tools::await_question(
                 state,
@@ -659,6 +682,14 @@ async fn dispatch_inner(
         "session.configureAcpOption" => {
             to_value(crate::conversation_provider::configure_acp_option(state, parse(params)?).await?)
         }
+        "session.dismissQuestion" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct DismissQuestion { session_id: String, request_id: String }
+            let params: DismissQuestion = parse(params)?;
+            crate::conversation_interaction::dismiss_question(state, &params.session_id, &params.request_id).await?;
+            Ok(json!({"ok": true}))
+        }
         "session.answerQuestion" => {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
@@ -667,7 +698,7 @@ async fn dispatch_inner(
                 answers: std::collections::BTreeMap<String, Vec<String>>,
             }
             let params: QuestionParams = parse(params)?;
-            crate::conversation_interaction::answer_question(state, &params.session_id, params.request_id, params.answers).await?;
+            Box::pin(crate::conversation_interaction::answer_question(state, &params.session_id, params.request_id, params.answers)).await?;
             Ok(json!({"ok": true}))
         }
         "session.configurePermissions" => {
@@ -929,7 +960,16 @@ async fn dispatch_inner(
             } else {
                 state.store.list_events(&params.session_id, params.after_seq).await
             }.map_err(internal)?;
-            to_value(SessionEventsResult { events, session })
+            let pending_questions = if params.page_size.is_some() && params.before_seq.is_none()
+                && params.after_seq.is_none() && events.first().is_some_and(|e| e.seq > 1)
+            {
+                let first_seq = events[0].seq;
+                Some(questions::pending(&state.store, &params.session_id).await.map_err(internal)?
+                    .into_iter().filter(|q| q.event.seq < first_seq).map(|q| q.event).collect())
+            } else {
+                None
+            };
+            to_value(SessionEventsResult { events, session, pending_questions })
         }
         "session.markRead" => {
             let params: SessionIdParams = parse(params)?;
@@ -2379,12 +2419,8 @@ async fn admit_send_locked(
     conversation_queue::ensure_no_delivery(state, &session.id).await?;
     attach_failed_answers(state, &session, &mut params, &mut event_data).await?;
     let uploads = message_uploads(&params.text, params.attachments)?;
-    if session.runtime.capabilities().question_protocol == QuestionProtocol::ToolCallIntercept
-        && !uploads.is_empty()
-        && crate::conversation_interaction::find_unresolved_prompt_question(&state.store, &session.id)
-            .await
-            .map_err(internal)?
-            .is_some()
+    if !uploads.is_empty() && questions::pending(&state.store, &session.id)
+        .await.map_err(internal)?.iter().any(|q| q.text_only())
     {
         return Err(RpcError {
             code: -32009,

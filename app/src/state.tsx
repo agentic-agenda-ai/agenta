@@ -293,7 +293,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             ...current,
             [sessionId]: mergeEvents(
               through === undefined ? (current[sessionId] ?? []).filter(e => e.seq > last) : current[sessionId] ?? [],
-              result.events,
+              result.pendingQuestions?.length ? [...result.pendingQuestions, ...result.events] : result.events,
             ),
           };
         });

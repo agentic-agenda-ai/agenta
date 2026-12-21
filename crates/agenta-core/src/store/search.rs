@@ -37,6 +37,20 @@ pub(super) const SEARCH_MESSAGES_TRIGGER: &str = r#"
             AND json_extract(NEW.data, '$.text') <> '';
     END"#;
 
+// An independent trigger also upgrades databases whose message projection
+// already exists. Native asynchronous questions no longer emit a second message.
+pub(super) const SEARCH_QUESTION_TRIGGER: &str = r#"
+    CREATE TRIGGER IF NOT EXISTS session_events_question_projection
+    AFTER INSERT ON session_events
+    WHEN instr(NEW.data, '"question_requested"') > 0
+        AND json_extract(NEW.data, '$.kind') = 'question_requested'
+        AND json_extract(NEW.data, '$.data.delivery') = 'steer_or_message'
+    BEGIN
+        INSERT OR REPLACE INTO session_search_messages (session_id, seq, created_at, text)
+        VALUES (NEW.session_id, NEW.seq, NEW.created_at,
+                COALESCE(NULLIF(json_extract(NEW.data, '$.text'), ''),json_extract(NEW.data, '$.title'),''));
+    END"#;
+
 pub(super) const BACKFILLED_META_KEY: &str = "search_messages_backfilled_v1";
 pub(super) const BACKFILL_CURSOR_META_KEY: &str = "search_messages_backfill_cursor_v1";
 const BACKFILL_PAGE_SIZE: i64 = 128;
@@ -63,7 +77,8 @@ pub(super) const LEGACY_SEARCH_MESSAGES_QUERY: &str = r#"
     FROM session_events AS event
     JOIN entities AS session ON session.kind = 'session' AND session.id = event.session_id
     WHERE json_extract(session.data, '$.status') != 'archived'
-        AND json_extract(event.data, '$.kind') IN ('user_message', 'assistant_message')
+        AND (json_extract(event.data, '$.kind') IN ('user_message', 'assistant_message')
+          OR (json_extract(event.data,'$.kind')='question_requested' AND json_extract(event.data,'$.data.delivery')='steer_or_message'))
         AND instr(lower(json_extract(event.data, '$.text')), lower(?)) > 0
         AND NOT EXISTS (
             SELECT 1 FROM session_events AS marker

@@ -41,7 +41,7 @@ pub(super) async fn expire_on(
         };
         let key = (approval, id.to_owned());
         if data["interaction"]["durability"] == "durable"
-            || data["delivery"] == "prompt"
+            || matches!(data["delivery"].as_str(), Some("prompt" | "steer_or_message"))
             || matches!(
                 event.kind,
                 SessionEventKind::ApprovalResolved | SessionEventKind::QuestionResolved

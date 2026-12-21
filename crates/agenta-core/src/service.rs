@@ -1134,6 +1134,7 @@ async fn unblocked_turn_attempt_count_on(
             SELECT seq, json_extract(data, '$.kind') AS kind,
                    json_extract(data, '$.status') AS status,
                    json_extract(data, '$.data.outcome') AS resolution_outcome,
+                   COALESCE(json_extract(data,'$.data.blocking'),1) AS blocking,
                    COALESCE(json_extract(data, '$.data.turn.id'), json_extract(data, '$.data.turnId')) AS turn_id,
                    CAST(COALESCE(json_extract(data, '$.data.requestId'), json_extract(data, '$.data.approvalId'),
                                  json_extract(data, '$.data.id')) AS TEXT) AS request_id,
@@ -1178,7 +1179,7 @@ async fn unblocked_turn_attempt_count_on(
             AND COALESCE((SELECT stopping FROM turn_events WHERE stopping IS NOT NULL
                   AND (turn_id = ?3 OR turn_id IS NULL) ORDER BY seq DESC LIMIT 1), 0) = 0
             AND NOT EXISTS (SELECT 1 FROM turn_events AS request
-                  WHERE request.kind IN ('approval_requested', 'question_requested')
+                  WHERE (request.kind = 'approval_requested' OR (request.kind = 'question_requested' AND request.blocking))
                     AND (request.turn_id = ?3 OR request.turn_id IS NULL)
                     AND NOT EXISTS (SELECT 1 FROM turn_events AS resolution
                         WHERE resolution.seq > request.seq

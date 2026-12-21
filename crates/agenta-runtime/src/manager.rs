@@ -218,6 +218,7 @@ pub enum RuntimeCommand {
         text: String,
         attachments: Vec<RuntimeAttachment>,
         queue_id: Option<String>,
+        event_data: Option<serde_json::Value>,
         reply: oneshot::Sender<Result<serde_json::Value>>,
     },
     ConfigureAcpModel {
@@ -972,6 +973,18 @@ impl RuntimeManager {
         attachments: Vec<RuntimeAttachment>,
         queue_id: Option<String>,
     ) -> Result<serde_json::Value> {
+        self.steer_with_metadata(session_id, expected_turn_id, text, attachments, queue_id, None).await
+    }
+
+    pub async fn steer_with_metadata(
+        &self,
+        session_id: &str,
+        expected_turn_id: String,
+        text: String,
+        attachments: Vec<RuntimeAttachment>,
+        queue_id: Option<String>,
+        event_data: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value> {
         let (reply, acknowledgement) = oneshot::channel();
         self.command(
             session_id,
@@ -980,6 +993,7 @@ impl RuntimeManager {
                 text,
                 attachments,
                 queue_id,
+                event_data,
                 reply,
             },
         )

@@ -4324,6 +4324,10 @@ pub struct CaptureInboxParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export, rename_all = "camelCase")]
 pub struct SessionEventsResult {
+    // Open interactions preceding the first page. Not part of its paging cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pending_questions: Option<Vec<SessionEvent>>,
     pub events: Vec<SessionEvent>,
     pub session: Session,
 }

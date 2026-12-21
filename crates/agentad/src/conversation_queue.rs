@@ -22,6 +22,8 @@ struct QueueEntry {
     codex_owner: Option<(String, Option<String>)>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     require_original: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    event_data: Option<serde_json::Value>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -230,6 +232,7 @@ pub(crate) async fn enqueue_member(
         &staged,
         retry,
         retry,
+        None,
     )
     .await
     {
@@ -268,6 +271,7 @@ pub(crate) async fn enqueue_rejected_steer(
         staged,
         require_original,
         false,
+        None,
     )
     .await?;
     // The queue owns the staged files after the write, even if starting delivery fails.
@@ -275,6 +279,25 @@ pub(crate) async fn enqueue_rejected_steer(
         tracing::warn!(error = %error.message, session_id = %session.id, "could not start queued follow-up");
     }
     Ok(queue.summary())
+}
+
+/// Called while holding session_updates. Once saved, only the queue owns
+/// delivery; an immediate launch error must not invite a duplicate reply.
+pub(crate) async fn enqueue_answer(
+    state: &AppState,
+    session: &Session,
+    text: String,
+    data: serde_json::Value,
+) -> Result<(), RpcError> {
+    let mut queue = load(state, &session.id).await?;
+    if queue.entries.len() >= 64 {
+        return Err(conflict("消息队列已满"));
+    }
+    append_message(state, session, &mut queue, text, &[], session.native_session_id.is_some(), false, Some(data)).await?;
+    if let Err(error) = advance_after_steer(state, session, &mut queue).await {
+        tracing::warn!(error = %error.message, session_id = %session.id, "could not start queued answer");
+    }
+    Ok(())
 }
 
 async fn append_message(
@@ -285,6 +308,7 @@ async fn append_message(
     attachments: &[RuntimeAttachment],
     require_original: bool,
     retry: bool,
+    event_data: Option<serde_json::Value>,
 ) -> Result<(), RpcError> {
     // A queue request can reach the daemon just after the stop was recorded.
     if !retry
@@ -305,6 +329,7 @@ async fn append_message(
         codex_options: session.codex_options.clone(),
         codex_owner: None,
         require_original,
+        event_data,
     });
     save(state, &session.id, queue).await
 }
@@ -330,6 +355,7 @@ pub(crate) async fn enqueue_lark_on(
         codex_options: session.codex_options.clone(),
         codex_owner: None,
         require_original: true,
+        event_data: None,
     });
     Store::save_conversation_queue_on(conn, &session.id, &queue).await?;
     Ok(Some(queue.summary()))
@@ -443,6 +469,10 @@ pub(crate) async fn update_item(
                     })?;
                 let old_attachments =
                     std::mem::replace(&mut queue.entries[index].attachments, restaged.clone());
+                if let Some(answer) = queue.entries[index].event_data.as_mut()
+                    .and_then(|data| data.get_mut("questionAnswer")) {
+                    answer["answer"] = serde_json::json!(text);
+                }
                 queue.entries[index].text = text;
                 if let Err(error) = save(state, &session.id, &queue).await {
                     attachments::remove_turn(&restaged).await;
@@ -574,8 +604,8 @@ async fn deliver(
     let session = session.clone();
     // The event pump must stay available while Codex acknowledges the steer.
     tokio::spawn(async move {
-        if let Err(error) = state.runtime_manager.steer(
-            &session.id, session.turn_id.unwrap_or_default(), entry.text, entry.attachments, Some(entry.id.clone()),
+        if let Err(error) = state.runtime_manager.steer_with_metadata(
+            &session.id, session.turn_id.unwrap_or_default(), entry.text, entry.attachments, Some(entry.id.clone()), entry.event_data,
         ).await {
             if let Err(failure) = settle_rejected_steer(&state, &session.id, &entry.id, error).await {
                 tracing::warn!(error = %failure.message, session_id = %session.id, "could not settle queued steer");
@@ -711,7 +741,7 @@ async fn deliver_prompt(state: &AppState, session: &Session, queue: &mut Queue, 
     tokio::spawn(async move {
         if let Err(error) = state.runtime_manager.send_reserved_with_metadata(
             &session_id, &reservation, entry.text, entry.attachments, options,
-            Some(entry.id.clone()), reviewer, None, context_notes,
+            Some(entry.id.clone()), reviewer, entry.event_data, context_notes,
         ).await {
             let _update = state.session_updates.for_session(&session_id).await;
             if !reservation.was_cancelled() {

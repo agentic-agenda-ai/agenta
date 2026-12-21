@@ -31,6 +31,7 @@ pub(crate) struct SessionLockPool {
     barrier: RwLock<()>,
     sessions: Keys,
     todos: Keys,
+    replies: Keys,
 }
 
 #[must_use]
@@ -40,6 +41,12 @@ pub(crate) struct SessionGuard<'a> {
 }
 
 impl SessionLockPool {
+    /// Serialize user replies and dismissals, never the event pump. Always take
+    /// this before any session guard: native steer waits for an acknowledgement.
+    pub(crate) async fn reply(&self, id: &str) -> OwnedMutexGuard<()> {
+        self.replies.acquire(id).await
+    }
+
     /// Cross-session operations (including legacy callers) stay exclusive.
     pub(crate) async fn lock(&self) -> RwLockWriteGuard<'_, ()> {
         self.barrier.write().await

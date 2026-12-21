@@ -1,4 +1,4 @@
-use agenta_protocol::{QuestionProtocol, RuntimeCapabilities, SourceKind, Todo};
+use agenta_protocol::{RuntimeCapabilities, SourceKind, Todo};
 
 pub fn kickoff(todo: &Todo, cwd: &str) -> agenta_runtime::manager::SessionKickoff {
     use agenta_protocol::StepStatus;
@@ -72,9 +72,14 @@ pub fn todo_prompt(todo: &Todo, cwd: &str) -> String {
 /// Tells the model the Agenta tools' behavioral rules. Tool schemas already
 /// publish parameters, so keep this short and focused on cross-tool policy.
 pub fn agent_tools_hint(is_lead: bool, capabilities: RuntimeCapabilities) -> String {
-    // Providers that intercept tool calls (currently Antigravity) expose a
-    // native schedule tool that keeps the turn alive for short waits.
-    let wait_rule = if capabilities.question_protocol == QuestionProtocol::ToolCallIntercept {
+    let question_rule = if capabilities.native_async_question {
+        "- 需用户决定优先用运行时原生异步提问工具；仅需跨会话挂单到「需要我」且原生提问不适用时才用 ask_user；禁止用普通文本提问替代。"
+    } else if capabilities.native_blocking_question {
+        "- 需用户决定且可边做边问用 ask_user(mode=continue) 存「需要我」；必须等待答复时优先用运行时原生提问工具，禁止用普通文本提问替代。"
+    } else {
+        "- 需用户决定用 ask_user 存「需要我」，禁止用普通文本提问替代；可并行 mode=continue，否则 mode=await。"
+    };
+    let wait_rule = if capabilities.native_schedule {
         "- 不要 sleep 或轮询。短时等待优先用运行时原生 schedule；长时间或需跨重启的等待用 schedule_followup 并结束本轮，收到时间才告知，失败说明；不用 cancel_followup。"
     } else {
         "- 不要 sleep 或轮询。等待用 schedule_followup 结束本轮，收到时间才告知，失败说明；不用 cancel_followup。"
@@ -83,7 +88,7 @@ pub fn agent_tools_hint(is_lead: bool, capabilities: RuntimeCapabilities) -> Str
         "MCP 规则：\n\
          - 仅变更/恢复/成员查 get_todo_context；资料读文件或 read_memory，检索 recall。\n\
          {wait_rule}\n\
-         - 需用户决定用 ask_user 存「需要我」，禁止用普通文本提问替代；原生提问优先，可并行 mode=continue，否则 mode=await。\n\
+         {question_rule}\n\
          - 外部写入用 request_approval：PR 评论/主会话 todoComplete/larkReply 飞书；建 PR 用 link_pull_request，其余 create_todo。\n\
          - 报告/图表用 register_artifact。",
     );
@@ -113,7 +118,8 @@ mod tests {
 
     fn codex_capabilities() -> RuntimeCapabilities {
         RuntimeCapabilities {
-            question_protocol: QuestionProtocol::NativeBlockingRpc,
+            native_async_question: true,
+            native_blocking_question: true,
             supports_async_midturn_messages: true,
             ..Default::default()
         }
@@ -121,7 +127,8 @@ mod tests {
 
     fn antigravity_capabilities() -> RuntimeCapabilities {
         RuntimeCapabilities {
-            question_protocol: QuestionProtocol::ToolCallIntercept,
+            native_schedule: true,
+            native_blocking_question: true,
             permission_switch: PermissionSwitchMode::ReconnectSameSession,
             ..Default::default()
         }
@@ -140,7 +147,7 @@ mod tests {
         assert!(lead.contains("get_todo_context") && lead.contains("recall"));
         assert!(lead.contains("不要 sleep 或轮询"));
         assert!(lead.contains("schedule_followup") && lead.contains("cancel_followup"));
-        assert!(lead.contains("ask_user") && lead.contains("mode=continue"));
+        assert!(lead.contains("ask_user") && !lead.contains("mode=continue"));
         assert!(lead.contains("禁止用普通文本提问替代"));
         assert!(lead.contains("request_approval") && lead.contains("todoComplete"));
         assert!(lead.contains("larkReply") && lead.contains("link_pull_request"));
@@ -208,6 +215,13 @@ mod tests {
             },
         );
         assert!(!dsh.contains("原生 schedule"));
+        assert!(dsh.contains("mode=await"));
+        assert!(lead.contains("原生异步提问"));
+        assert!(ag.contains("原生提问工具") && ag.contains("mode=continue"));
+        let blocking = agent_tools_hint(false, RuntimeCapabilities {
+            native_blocking_question: true, ..Default::default()
+        });
+        assert!(blocking.contains("原生提问工具") && !blocking.contains("原生 schedule"));
     }
 
     #[test]
