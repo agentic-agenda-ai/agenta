@@ -672,6 +672,9 @@ pub(crate) async fn configure_target(
             model_handoff_labels(state, previous_runtime, &previous_model, initial.codex_account_id.as_deref(), &session).await
         {
             notice_event.data = Some(json!({ "modelHandoff": { "from": from, "to": to } }));
+        } else {
+            // Switching agents can reset the cursor without changing the model label.
+            notice_event.data = Some(json!({ "memorySyncReset": true }));
         }
         state
             .store

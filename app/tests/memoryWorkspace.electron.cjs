@@ -708,13 +708,41 @@ async function run() {
     assert.equal((await calls("memory.status")).at(-1).params.sessionId, "session-alpha",
       "a newer sibling must not take over the selected session's memory badge");
 
+    // A rewind, runtime handoff or same-model agent switch clears the saved cursor.
+    for (const [i, data] of [
+      { historyRewind: { afterSeq: 9, beforeSeq: 11 } },
+      { modelHandoff: { from: "previous", to: "next" } },
+      { memorySyncReset: true },
+    ].entries()) {
+      await page(({i, data}) => {
+        const fixture = window.memoryFixture;
+        fixture.syncStatus = { synced: false, omittedIds: [] };
+        fixture.emitEvent({ type: "sessionEvent", event: {
+          id: "reset-" + i, sessionId: "session-alpha", seq: 12 + i * 2, kind: "notice",
+          createdAt: new Date().toISOString(), data,
+        } });
+      }, { i, data });
+      await until(() => document.querySelector(".memory-section-header .memory-sync-badge")?.dataset.synced === "false");
+      await page((i) => {
+        const fixture = window.memoryFixture;
+        fixture.syncStatus = { synced: true, omittedIds: [] };
+        fixture.emitEvent({ type: "sessionEvent", event: {
+          id: "synced-" + i, sessionId: "session-alpha", seq: 13 + i * 2, kind: "notice",
+          createdAt: new Date().toISOString(), data: { memoryContext: { count: 0, items: [] } },
+        } });
+      }, i);
+      await until(() => document.querySelector(".memory-section-header .memory-sync-badge")?.dataset.synced === "true");
+    }
+    const statusAfterReset = (await calls("memory.status")).length;
+    assert.equal(statusAfterReset, statusAfterNotice + 6);
+
     // Agent/inherit and snapshot changes also refresh exactly once.
     await page(() => window.memoryFixture.emitAgentUpserted());
     await until((before) => window.memoryFixture.calls
-      .filter((call) => call.method === "memory.status").length > before, statusAfterNotice);
+      .filter((call) => call.method === "memory.status").length > before, statusAfterReset);
     await delay(30);
     const statusAfterAgent = (await calls("memory.status")).length;
-    assert.equal(statusAfterAgent, statusAfterNotice + 1);
+    assert.equal(statusAfterAgent, statusAfterReset + 1);
 
     // Group rule updates arrive as a bootstrap snapshot and refresh the badge.
     await page(() => {

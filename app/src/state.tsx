@@ -471,8 +471,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
         case "sessionEvent": {
           const incoming = event.event;
-          if (incoming.kind === "notice" && incoming.data && typeof incoming.data === "object"
-            && "memoryContext" in (incoming.data as Record<string, unknown>)) {
+          // Rewinds and handoffs clear the daemon's cursor before the next turn.
+          // Ordinary session updates and output deltas must not refetch status.
+          const data = incoming.data;
+          if (incoming.kind === "notice" && data && typeof data === "object"
+            && ("memoryContext" in data || "historyRewind" in data
+              || "modelHandoff" in data || "memorySyncReset" in data)) {
             bumpMemorySyncRevision();
           }
           const through = historyThrough.current.get(incoming.sessionId);
