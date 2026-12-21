@@ -5,13 +5,14 @@ use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const MAX_SCOPE_ID_BYTES: usize = 200;
 const MAX_SLUG_CHARS: usize = 48;
 const DERIVED_TITLE_CHARS: usize = 80;
+const MAX_FRONTMATTER_BYTES: usize = 64 * 1024;
 
 pub(crate) fn scope_id_is_safe(scope_id: &str) -> bool {
     scope_id == scope_id.trim()
@@ -178,8 +179,11 @@ fn compose_markdown(frontmatter: &str, content: &str) -> String {
     if !out.ends_with('\n') {
         out.push('\n');
     }
+    // One blank separator line, then the body verbatim plus one framing
+    // newline. `parse_memory_file` removes exactly those framing characters so
+    // indentation and trailing newlines survive a round trip.
     out.push_str("---\n\n");
-    out.push_str(content.trim());
+    out.push_str(content);
     out.push('\n');
     out
 }
@@ -197,7 +201,11 @@ fn parse_memory_file(
     if id.is_empty() {
         return None;
     }
-    let content = body.replace("\r\n", "\n").trim().to_string();
+    let body = body
+        .strip_prefix("\r\n")
+        .or_else(|| body.strip_prefix('\n'))
+        .unwrap_or(body);
+    let content = body.strip_suffix('\n').unwrap_or(body).to_string();
     let title = raw
         .title
         .as_deref()
@@ -576,15 +584,178 @@ pub(super) async fn all_unlocked(store: &Store) -> Result<Vec<Memory>> {
     Ok(memories)
 }
 
+fn filename_matches_short_id(name: &str, short: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".md") else {
+        return false;
+    };
+    let Some((_, tail)) = stem.rsplit_once("--") else {
+        return false;
+    };
+    tail == short
+        || tail
+            .strip_prefix(short)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|suffix| {
+                !suffix.is_empty() && suffix.chars().all(|ch| ch.is_ascii_digit())
+            })
+}
+
+async fn parse_cached_file(
+    store: &Store,
+    canonical: &Path,
+    meta: &std::fs::Metadata,
+    scope: MemoryScope,
+    scope_id: &str,
+) -> Option<Memory> {
+    let stamp = modified_stamp(meta);
+    let len = meta.len();
+    let bytes = tokio::fs::read(canonical).await.ok()?;
+    let parsed = match std::str::from_utf8(&bytes) {
+        Ok(text) => parse_memory_file(text, fallback_time(meta), scope, scope_id, canonical),
+        Err(_) => None,
+    };
+    cache_store(
+        store,
+        canonical.to_path_buf(),
+        CachedFile {
+            modified: stamp,
+            len,
+            memory: parsed.clone(),
+        },
+    );
+    parsed
+}
+
+async fn load_memory_at(
+    store: &Store,
+    root: &Path,
+    path: &Path,
+    scope: MemoryScope,
+    scope_id: &str,
+) -> Option<Memory> {
+    let meta = tokio::fs::symlink_metadata(path).await.ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let canonical = tokio::fs::canonicalize(path).await.ok()?;
+    if !canonical.starts_with(root) {
+        return None;
+    }
+    if let Some(cached) = cache_lookup(store, &canonical) {
+        if cached.modified == modified_stamp(&meta) && cached.len == meta.len() {
+            return cached.memory;
+        }
+    }
+    parse_cached_file(store, &canonical, &meta, scope, scope_id).await
+}
+
+async fn find_in_scope_dir(
+    store: &Store,
+    root: &Path,
+    dir: &Path,
+    scope: MemoryScope,
+    scope_id: &str,
+    id: &str,
+) -> Result<Option<Memory>> {
+    let short = short_id(id);
+    let mut entries = match tokio::fs::read_dir(dir).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("read memory directory {}", dir.display()))
+        }
+    };
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with('.') || name == "index.md" || !filename_matches_short_id(name, &short) {
+            continue;
+        }
+        if let Some(memory) = load_memory_at(store, root, &entry.path(), scope, scope_id).await {
+            if memory.id == id {
+                return Ok(Some(memory));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Slow path for files renamed externally: read only frontmatter prefixes
+/// until the matching id is found, never whole document bodies.
+async fn find_in_scope_dir_by_frontmatter(
+    store: &Store,
+    root: &Path,
+    dir: &Path,
+    scope: MemoryScope,
+    scope_id: &str,
+    id: &str,
+) -> Result<Option<Memory>> {
+    let mut entries = match tokio::fs::read_dir(dir).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with('.')
+            || name == "index.md"
+            || entry.path().extension().and_then(|ext| ext.to_str()) != Some("md")
+        {
+            continue;
+        }
+        if read_file_id(&entry.path()).await.as_deref() == Some(id) {
+            if let Some(memory) = load_memory_at(store, root, &entry.path(), scope, scope_id).await
+            {
+                return Ok(Some(memory));
+            }
+        }
+    }
+    Ok(None)
+}
+
 pub(super) async fn get_unlocked(store: &Store, id: &str) -> Result<Option<Memory>> {
     let id = id.trim();
     if id.is_empty() {
         return Ok(None);
     }
-    Ok(all_unlocked(store)
-        .await?
-        .into_iter()
-        .find(|memory| memory.id == id))
+    let root = memory_root(store);
+    let Some(canonical_root) = check_root(&root, false).await? else {
+        return Ok(None);
+    };
+    let mut dirs: Vec<(MemoryScope, String, PathBuf)> = Vec::new();
+    if let Some((_, dir)) =
+        resolve_scope_dir(store, MemoryScope::Global, GLOBAL_SCOPE_ID, false).await?
+    {
+        dirs.push((MemoryScope::Global, GLOBAL_SCOPE_ID.to_string(), dir));
+    }
+    for scope in [MemoryScope::Project, MemoryScope::Todo] {
+        for scope_id in list_scope_ids(store, scope).await? {
+            if let Some((_, dir)) = resolve_scope_dir(store, scope, &scope_id, false).await? {
+                dirs.push((scope, scope_id, dir));
+            }
+        }
+    }
+    for (scope, scope_id, dir) in &dirs {
+        if let Some(memory) =
+            find_in_scope_dir(store, &canonical_root, dir, *scope, scope_id, id).await?
+        {
+            return Ok(Some(memory));
+        }
+    }
+    for (scope, scope_id, dir) in &dirs {
+        if let Some(memory) =
+            find_in_scope_dir_by_frontmatter(store, &canonical_root, dir, *scope, scope_id, id)
+                .await?
+        {
+            return Ok(Some(memory));
+        }
+    }
+    Ok(None)
 }
 
 pub(super) async fn search_unlocked(
@@ -640,11 +811,31 @@ async fn find_unlocked(store: &Store, id: &str) -> Result<Option<Located>> {
     Ok(Some(Located { memory, path }))
 }
 
+/// Read only the frontmatter prefix so id/scope lookups do not pull large
+/// on-demand handbooks into memory.
+async fn read_frontmatter_meta(path: &Path) -> Option<RawFrontmatter> {
+    let mut file = tokio::fs::File::open(path).await.ok()?;
+    let mut data = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    loop {
+        if data.len() >= MAX_FRONTMATTER_BYTES {
+            return None;
+        }
+        let read = file.read(&mut chunk).await.ok()?;
+        if read == 0 {
+            return None;
+        }
+        data.extend_from_slice(&chunk[..read]);
+        if let Ok(text) = std::str::from_utf8(&data) {
+            if let Some((frontmatter, _)) = split_frontmatter(text) {
+                return serde_yaml::from_str(frontmatter).ok();
+            }
+        }
+    }
+}
+
 async fn read_file_id(path: &Path) -> Option<String> {
-    let bytes = tokio::fs::read(path).await.ok()?;
-    let text = std::str::from_utf8(&bytes).ok()?;
-    let (frontmatter, _) = split_frontmatter(text)?;
-    let raw: RawFrontmatter = serde_yaml::from_str(frontmatter).ok()?;
+    let raw = read_frontmatter_meta(path).await?;
     raw.id
         .map(|id| id.trim().to_string())
         .filter(|id| !id.is_empty())
@@ -1106,10 +1297,60 @@ pub(super) async fn referenced_by_session_unlocked(
     if session_id.is_empty() {
         return Ok(false);
     }
-    Ok(all_unlocked(store)
-        .await?
-        .iter()
-        .any(|memory| memory.source_session_id.as_deref() == Some(session_id)))
+    let root = memory_root(store);
+    let Some(canonical_root) = check_root(&root, false).await? else {
+        return Ok(false);
+    };
+    let mut dirs = Vec::new();
+    if let Some((_, dir)) =
+        resolve_scope_dir(store, MemoryScope::Global, GLOBAL_SCOPE_ID, false).await?
+    {
+        dirs.push(dir);
+    }
+    for scope in [MemoryScope::Project, MemoryScope::Todo] {
+        for scope_id in list_scope_ids(store, scope).await? {
+            if let Some((_, dir)) = resolve_scope_dir(store, scope, &scope_id, false).await? {
+                dirs.push(dir);
+            }
+        }
+    }
+    for dir in dirs {
+        let mut entries = match tokio::fs::read_dir(&dir).await {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        while let Some(entry) = entries.next_entry().await? {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name.starts_with('.')
+                || name == "index.md"
+                || entry.path().extension().and_then(|ext| ext.to_str()) != Some("md")
+            {
+                continue;
+            }
+            let path = entry.path();
+            let meta = match tokio::fs::symlink_metadata(&path).await {
+                Ok(meta) => meta,
+                Err(_) => continue,
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            if let Some(raw) = read_frontmatter_meta(&path).await {
+                if raw
+                    .source_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|source| source == session_id)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 async fn collect_markdown_files(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -1227,26 +1468,21 @@ async fn rebuild_legacy_index_unlocked(legacy_dir: &Path) -> Result<()> {
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
-        let parsed = match tokio::fs::read(path).await {
-            Ok(bytes) => std::str::from_utf8(&bytes).ok().and_then(|text| {
-                let (frontmatter, _) = split_frontmatter(text)?;
-                let raw: RawFrontmatter = serde_yaml::from_str(frontmatter).ok()?;
-                let title = raw
-                    .title
-                    .map(|title| normalize_title(&title))
-                    .filter(|title| !title.is_empty())
-                    .unwrap_or_else(|| relative.clone());
-                let label = match (raw.scope.as_deref(), raw.scope_id.as_deref()) {
-                    (Some(scope), Some(scope_id)) if !scope_id.is_empty() => {
-                        format!("{scope}:{scope_id}")
-                    }
-                    (Some(scope), _) => scope.to_string(),
-                    _ => "legacy".to_string(),
-                };
-                Some((title, label))
-            }),
-            Err(_) => None,
-        };
+        let parsed = read_frontmatter_meta(path).await.map(|raw| {
+            let title = raw
+                .title
+                .map(|title| normalize_title(&title))
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(|| relative.clone());
+            let label = match (raw.scope.as_deref(), raw.scope_id.as_deref()) {
+                (Some(scope), Some(scope_id)) if !scope_id.is_empty() => {
+                    format!("{scope}:{scope_id}")
+                }
+                (Some(scope), _) => scope.to_string(),
+                _ => "legacy".to_string(),
+            };
+            (title, label)
+        });
         let (title, label) = parsed.unwrap_or_else(|| (relative.clone(), "legacy".to_string()));
         out.push_str(&format!("- [{label}] {title} · `{relative}`\n"));
     }
@@ -1273,11 +1509,14 @@ pub(super) async fn migrate_unlocked(store: &Store) -> Result<()> {
     .await?;
     let root = memory_root(store);
     let mut touched: HashSet<(MemoryScope, String)> = HashSet::new();
+    let mut existing_by_dir: HashMap<PathBuf, HashSet<String>> = HashMap::new();
     for row in rows {
         let id: String = row.try_get("id")?;
         let raw_scope: String = row.try_get("scope")?;
         let raw_scope_id: String = row.try_get("scope_id")?;
-        let content: String = row.try_get("content")?.trim().to_string();
+        // Keep the legacy body verbatim: indentation and trailing newlines
+        // are part of the user's Markdown.
+        let content: String = row.try_get::<String, _>("content")?;
         if content.is_empty() {
             continue;
         }
@@ -1304,11 +1543,18 @@ pub(super) async fn migrate_unlocked(store: &Store) -> Result<()> {
             let Some((_, dir)) = resolve_scope_dir(store, scope, &scope_id, true).await? else {
                 bail!("无法创建记忆目录");
             };
-            let existing = existing_memory_ids_in_dir(&dir).await?;
-            if existing.contains(&id) {
+            if !existing_by_dir.contains_key(&dir) {
+                let ids = existing_memory_ids_in_dir(&dir).await?;
+                existing_by_dir.insert(dir.clone(), ids);
+            }
+            if existing_by_dir
+                .get(&dir)
+                .is_some_and(|ids| ids.contains(&id))
+            {
                 touched.insert((scope, scope_id));
                 continue;
             }
+            let memory_id = id.clone();
             let memory = Memory {
                 id,
                 scope,
@@ -1322,6 +1568,9 @@ pub(super) async fn migrate_unlocked(store: &Store) -> Result<()> {
                 updated_at,
             };
             write_memory_unlocked(store, memory, &dir, None, None).await?;
+            if let Some(ids) = existing_by_dir.get_mut(&dir) {
+                ids.insert(memory_id);
+            }
             touched.insert((scope, scope_id));
         } else {
             let canonical_root = check_root(&root, true).await?.context("无法创建记忆目录")?;
@@ -1330,8 +1579,14 @@ pub(super) async fn migrate_unlocked(store: &Store) -> Result<()> {
             let scope_id_component = slugify(&raw_scope_id);
             let scope_dir = ensure_child_dir(&legacy_root, &scope_component).await?;
             let legacy_dir = ensure_child_dir(&scope_dir, &scope_id_component).await?;
-            let existing = existing_memory_ids_in_dir(&legacy_dir).await?;
-            if existing.contains(&id) {
+            if !existing_by_dir.contains_key(&legacy_dir) {
+                let ids = existing_memory_ids_in_dir(&legacy_dir).await?;
+                existing_by_dir.insert(legacy_dir.clone(), ids);
+            }
+            if existing_by_dir
+                .get(&legacy_dir)
+                .is_some_and(|ids| ids.contains(&id))
+            {
                 continue;
             }
             write_legacy_unlocked(
@@ -1347,6 +1602,9 @@ pub(super) async fn migrate_unlocked(store: &Store) -> Result<()> {
                 &raw_scope_id,
             )
             .await?;
+            if let Some(ids) = existing_by_dir.get_mut(&legacy_dir) {
+                ids.insert(id);
+            }
         }
     }
     for (scope, scope_id) in touched {

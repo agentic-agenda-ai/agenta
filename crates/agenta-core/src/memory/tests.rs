@@ -704,7 +704,7 @@ async fn migration_exports_legacy_rows_archives_agent_and_group_and_is_idempoten
         "22222222-2222-4222-8222-222222222222",
         "todo",
         "todo-1",
-        "- 阶段结论",
+        "  - 阶段结论\n\n    细节  \n",
         None,
         2_000_000,
         3_000_000,
@@ -769,12 +769,17 @@ async fn migration_exports_legacy_rows_archives_agent_and_group_and_is_idempoten
     let todo = list(&store, MemoryScope::Todo, "todo-1").await.unwrap();
     assert_eq!(todo.len(), 1);
     assert_eq!(todo[0].title, "阶段结论");
-    assert_eq!(todo[0].content, "- 阶段结论");
+    assert_eq!(todo[0].content, "  - 阶段结论\n\n    细节  \n");
     assert_eq!(todo[0].mode, MemoryMode::OnDemand);
     assert_eq!(todo[0].created_at, timestamp(2_000_000));
     assert_eq!(todo[0].updated_at, timestamp(3_000_000));
     assert!(
         PathBuf::from(&todo[0].file_path).ends_with("memory/todos/todo-1/阶段结论--22222222.md")
+    );
+    let todo_file = read(Path::new(&todo[0].file_path));
+    assert!(
+        todo_file.ends_with("---\n\n  - 阶段结论\n\n    细节  \n\n"),
+        "migration must preserve indentation and newlines: {todo_file:?}"
     );
 
     assert_eq!(all(&store).await.unwrap().len(), 2);
@@ -795,7 +800,7 @@ async fn migration_exports_legacy_rows_archives_agent_and_group_and_is_idempoten
 
     let todo_path = PathBuf::from(&todo[0].file_path);
     let original = read(&todo_path);
-    std::fs::write(&todo_path, original.replace("- 阶段结论", "外部修订")).unwrap();
+    std::fs::write(&todo_path, original.replace("    细节  ", "    外部修订  ")).unwrap();
     sqlx::query("DELETE FROM meta WHERE key='memory_store_version'")
         .execute(store.pool())
         .await
@@ -804,7 +809,7 @@ async fn migration_exports_legacy_rows_archives_agent_and_group_and_is_idempoten
     let store = Store::open(&db).await.unwrap();
     let todo = list(&store, MemoryScope::Todo, "todo-1").await.unwrap();
     assert_eq!(todo.len(), 1);
-    assert_eq!(todo[0].content, "外部修订");
+    assert_eq!(todo[0].content, "  - 阶段结论\n\n    外部修订  \n");
     assert_eq!(legacy_count(&store).await.unwrap(), 3);
     let version: Option<String> =
         sqlx::query_scalar("SELECT value FROM meta WHERE key='memory_store_version'")
