@@ -899,6 +899,28 @@
   color: var(--text-accent);
 }
 
+.memory-context-scope[data-scope="project"] {
+  background: color-mix(in srgb, var(--text-success, var(--accent)) 13%, transparent);
+  color: var(--text-success, var(--text-accent));
+}
+
+.memory-context-mode {
+  flex: none;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--chip-bg);
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 520;
+  line-height: 1.4;
+}
+
+.memory-context-mode[data-mode="always"] {
+  background: color-mix(in srgb, var(--orange) 13%, transparent);
+  color: var(--text-warning);
+}
+
+
 .memory-context-item-title {
   min-width: 0;
   overflow: hidden;

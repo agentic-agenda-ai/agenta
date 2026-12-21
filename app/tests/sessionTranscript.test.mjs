@@ -994,17 +994,17 @@ test("auto-kickoff prompt notice renders visibly before folded work across inlin
   assert.equal(conv[0].kickoff, true);
 });
 
-test("memoryContext notice stays visible above chat and selectSessionInjectedMemories mirrors backend scope rules", () => {
+test("memoryContext notice stays visible above chat for new and legacy items", () => {
   const memoryNotice = event(1, "notice", {
     title: "已自动带入记忆",
-    text: "首轮已自动带入 2 条记忆（全局公共 2）",
+    text: "首轮已自动带入 2 条记忆（本 Todo 1 · 项目 1）",
     data: {
       memoryContext: {
         count: 2,
-        scopes: { todo: 0, group: 0, agent: 0, global: 2 },
+        scopes: { todo: 1, project: 1, global: 0 },
         items: [
-          { id: "m1", scope: "global", headline: "开发机地址", preview: "## 开发机地址\n10.0.0.8" },
-          { id: "m2", scope: "global", headline: "HDFS 根目录", preview: "hdfs://sg/shared" },
+          { id: "m1", scope: "project", scopeId: "p1", title: "项目规则", mode: "always", preview: "合 main 后重启 App" },
+          { id: "m2", scope: "todo", scopeId: "t1", title: "阶段笔记", mode: "on_demand", preview: "阶段笔记" },
         ],
       },
     },
@@ -1021,56 +1021,71 @@ test("memoryContext notice stays visible above chat and selectSessionInjectedMem
   const inline = groupTurnWork(compactInlineActivity(buildTimeline(saved, "inline", "waiting_input"), saved, "waiting_input"));
   assert.equal(inline[0].kind, "notice");
   assert.equal(inline[0].memoryContext.count, 2);
-  assert.equal(inline[0].memoryContext.items[0].headline, "开发机地址");
+  assert.equal(inline[0].memoryContext.items[0].title, "项目规则");
+  assert.equal(inline[0].memoryContext.items[0].headline, "项目规则");
+  assert.equal(inline[0].memoryContext.items[0].scopeId, "p1");
+  assert.equal(inline[0].memoryContext.items[0].mode, "always");
   assert.equal(inline[1].kind, "user");
   const conv = buildTimeline(saved, "conversation", "waiting_input");
   assert.equal(conv[0].kind, "notice");
   assert.equal(conv[0].memoryContext.count, 2);
-  assert.equal(findSessionMemoryContext(saved).count, 2);
+  assert.equal(findSessionMemoryContext(saved).items[1].mode, "on_demand");
 
+  const legacy = event(1, "notice", {
+    text: "首轮已自动带入 2 条记忆（小组共享 1 · Agent 个人 1）",
+    data: {
+      memoryContext: {
+        count: 2,
+        scopes: { todo: 0, group: 1, agent: 1, global: 0 },
+        items: [
+          { id: "g1", scope: "group", headline: "组规", preview: "组规" },
+          { id: "a1", scope: "agent", headline: "个人偏好", preview: "## 个人偏好\n用中文汇报" },
+        ],
+      },
+    },
+  });
+  const legacyContext = findSessionMemoryContext([legacy]);
+  assert.equal(legacyContext.count, 2);
+  assert.equal(legacyContext.items[0].title, "组规");
+  assert.equal(legacyContext.items[0].headline, "组规");
+  assert.equal(legacyContext.items[1].scope, "agent");
+  assert.equal(legacyContext.items[1].mode, undefined);
+  assert.equal(formatMemoryScopeSummary(legacyContext.scopes), "小组共享 1 · Agent 个人 1");
+});
+
+test("selectSessionInjectedMemories mirrors backend scope priority, modes and inherit switch", () => {
   const memories = [
-    { id: "g1", scope: "global", scopeId: "global", content: "# 开发机\n10.0.0.8", updatedAt: "2026-12-01T08:00:00Z" },
-    { id: "a1", scope: "agent", scopeId: "agent-1", content: "- 用中文汇报", updatedAt: "2026-12-01T09:00:00Z" },
-    { id: "t1", scope: "todo", scopeId: "todo-1", content: "先跑测试", updatedAt: "2026-12-01T10:00:00Z" },
+    { id: "g1", scope: "global", scopeId: "global", title: "全局规则", mode: "always", content: "# 开发机\n10.0.0.8", createdAt: "2026-12-01T06:00:00Z", updatedAt: "2026-12-01T06:00:00Z" },
+    { id: "p1", scope: "project", scopeId: "proj-1", title: "项目规则", mode: "always", content: "合 main 后重启", createdAt: "2026-12-01T07:00:00Z", updatedAt: "2026-12-01T08:00:00Z" },
+    { id: "p2", scope: "project", scopeId: "proj-1", title: "项目资料", mode: "on_demand", content: "参考资料正文", createdAt: "2026-12-01T07:00:00Z", updatedAt: "2026-12-01T12:00:00Z" },
+    { id: "t1", scope: "todo", scopeId: "todo-1", title: "Todo 规则", mode: "always", content: "先跑测试", createdAt: "2026-12-01T09:00:00Z", updatedAt: "2026-12-01T10:00:00Z" },
+    { id: "t2", scope: "todo", scopeId: "todo-1", title: "Todo 笔记", mode: "on_demand", content: "阶段记录", createdAt: "2026-12-01T09:00:00Z", updatedAt: "2026-12-01T11:00:00Z" },
+    { id: "other", scope: "project", scopeId: "proj-2", title: "别的项目", mode: "always", content: "无关", createdAt: "2026-12-01T13:00:00Z", updatedAt: "2026-12-01T13:00:00Z" },
   ];
   const inherited = selectSessionInjectedMemories(memories, {
     todoId: "todo-1",
+    projectId: "proj-1",
     agent: { id: "agent-1", inheritGlobalMemory: true },
   });
-  assert.equal(inherited.count, 3);
-  assert.deepEqual(inherited.scopes, { todo: 1, group: 0, agent: 1, global: 1 });
-  assert.equal(formatMemoryScopeSummary(inherited.scopes), "本 Todo 1 · Agent 个人 1 · 全局公共 1");
+  assert.equal(inherited.count, 5);
+  assert.deepEqual(inherited.scopes, { todo: 2, project: 2, global: 1 });
+  assert.deepEqual(inherited.items.map((item) => item.id), ["t1", "t2", "p1", "p2", "g1"]);
+  assert.equal(inherited.items[0].mode, "always");
+  assert.equal(formatMemoryScopeSummary(inherited.scopes), "本 Todo 2 · 项目 2 · 全局公共 1");
 
   const optedOut = selectSessionInjectedMemories(memories, {
+    todoId: "todo-1",
+    projectId: "proj-1",
+    includeGlobal: false,
+  });
+  assert.equal(optedOut.count, 4);
+  assert.deepEqual(optedOut.scopes, { todo: 2, project: 2, global: 0 });
+
+  const standalone = selectSessionInjectedMemories(memories, {
+    projectId: "proj-1",
     agent: { id: "agent-1", inheritGlobalMemory: false },
   });
-  assert.equal(optedOut.count, 1);
-  assert.equal(optedOut.items[0].id, "a1");
-});
-
-test("draft memory preview shares the backend Unicode budget across scopes", () => {
-  const preview = (todo, group = []) => {
-    const entries = (scope, contents) => contents.map((content, i) => ({
-      id: scope + i, scope, scopeId: scope, content, updatedAt: "2026-12-01T10:00:00Z",
-    }));
-    return selectSessionInjectedMemories([
-      ...entries("todo", todo), ...entries("group", group), ...entries("global", ["禁用"]),
-    ], { todoId: "todo", groupId: "group", agent: { id: "a", inheritGlobalMemory: false } })
-      .items.map(item => item.id);
-  };
-  const line = size => "x".repeat(size - 3);
-  const firstFour = ["todo0", "todo1", "todo2", "todo3"];
-  for (const [a, b] of [["甲", "乙"], ["a", "b"]]) {
-    assert.deepEqual(preview([a.repeat(1500), b.repeat(1500), "仅生成草稿"]), firstFour.slice(0, 3));
-  }
-  const head = [line(2000), line(2000), line(2000)];
-  const partial = [...head, line(1500)];
-  assert.deepEqual(preview([...partial, line(603), "短", line(497), line(496)]),
-    [...firstFour, "todo5", "todo7"]);
-  assert.deepEqual(preview([...head, line(2000), "满"]), firstFour);
-  assert.deepEqual(preview([...head, "标题😀\r\n第二行😀\n\n末行", "😀😀", line(1976), "弃"]),
-    [...firstFour, "todo4", "todo5"]);
-  assert.deepEqual(preview(partial, [line(603), "组短"]), [...firstFour, "group1"]);
+  assert.deepEqual(standalone.items.map((item) => item.id), ["p1", "p2"]);
 });
 
 test("questionAnswer metadata and legacy prompt wakeups extract clean Q&A pairs", () => {

@@ -44,7 +44,7 @@ import {
 import type { HistoryTarget } from "../lib/historyPage";
 import { clockTime } from "../lib/format";
 import { t } from "../lib/i18n";
-import { formatMemoryScopeSummary, memoryScopeLabels } from "../lib/memoryContext";
+import { formatMemoryScopeSummary, memoryModeLabel, memoryScopeLabels } from "../lib/memoryContext";
 import { interfaceLanguage } from "../lib/preferences";
 import { restoreUnsentDraft } from "../lib/conversation-drafts";
 import {
@@ -1585,15 +1585,21 @@ const TimelineRow = memo(function TimelineRow({
         </summary>
         <div className="memory-context-body">
           {items.map((item) => {
+            const title = item.title || item.headline;
             const preview = item.preview.trim();
-            const showPreview = Boolean(preview && preview !== item.headline);
+            const showPreview = Boolean(preview && preview !== title);
             return (
               <div key={item.id} className="memory-context-item">
                 <div className="memory-context-item-head">
                   <span className="memory-context-scope" data-scope={item.scope}>
                     {t(memoryScopeLabels[item.scope])}
                   </span>
-                  <span className="memory-context-item-title">{item.headline}</span>
+                  <span className="memory-context-item-title">{title}</span>
+                  {item.mode ? (
+                    <span className="memory-context-mode" data-mode={item.mode}>
+                      {t(memoryModeLabel(item.mode))}
+                    </span>
+                  ) : null}
                 </div>
                 {showPreview ? (
                   <div className="memory-context-item-preview">{preview}</div>
@@ -1602,7 +1608,7 @@ const TimelineRow = memo(function TimelineRow({
             );
           })}
           <p className="memory-context-note">
-            {t("首轮自动带入为背景约束；对话中途新增或修改的记忆可由 Agent 调用 recall 读取。")}
+            {t("常驻规则已全文带入；参考资料仅注入目录索引，Agent 需要时读取磁盘最新内容；对话中途修改的规则会在下一轮发送前同步。")}
           </p>
         </div>
       </details>

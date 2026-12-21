@@ -637,10 +637,10 @@ export function TodoDetail({
       ? undefined
       : selectSessionInjectedMemories(bootstrap?.memories ?? [], {
           todoId: todo.id,
-          groupId: todo.groupId,
+          projectId: todo.projectId ?? undefined,
           agent: draftAgent,
         })),
-    [archived, bootstrap?.memories, displayedSession, draftAgent, todo.groupId, todo.id],
+    [archived, bootstrap?.memories, displayedSession, draftAgent, todo.id, todo.projectId],
   );
   const heroRuntime = draftOverrides[draftTargetSlot]?.runtime ?? draftTargets[draftTargetSlot]?.runtime ?? draftAgent?.runtime;
   const todoProjectItem = bootstrap?.projects ? todoProject(todo, bootstrap.projects) : undefined;
@@ -2407,7 +2407,7 @@ export function TodoDetail({
             submitBlock={assignmentBlock ?? (displayedSession
               && sessionAgentState(displayedSession, allAgents).needsReplacement
               ? t("请先选择其他 Agent 继续此对话") : undefined) ?? startBlock}
-            todoId={todo.id} groupId={todo.groupId ?? undefined}
+            todoId={todo.id} groupId={todo.groupId ?? undefined} projectId={todo.projectId ?? undefined}
             onStop={(session) => void interrupt(session)} inputRef={composeRef}
             workspaceIsGit={activeWorkspace?.kind === "repo" && (Boolean(displayedSession) || !temporaryWorkspace)}
             workspaceName={activeWorkspace?.name}

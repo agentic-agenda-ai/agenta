@@ -602,6 +602,9 @@ function AgentDetails({ agent, onOpenGroup, editSkills, editBot, editGroups }: {
       ) : null}
       <div className="settings-entity-block">
         <h3>{t("行为指令（系统提示词）")}<span className="role-scope">{t("注入模型")}</span></h3>
+        <p className="agent-form-help">
+          {t("跨项目通用的角色专长、输出风格与基础红线；修改后仅对新会话或交接后生效。项目工程规则请写到仓库 AGENTS.md 或「项目记忆（常驻规则）」，多人协作流程请写到「组规」。")}
+        </p>
         {agent.systemPrompt?.trim() ? (
           <div className="settings-detail-text">{agent.systemPrompt}</div>
         ) : (
@@ -676,7 +679,7 @@ function AgentDetails({ agent, onOpenGroup, editSkills, editBot, editGroups }: {
         <label className="skill-row">
           <span className="skill-row-text">
             <span>{t("继承全局公共记忆")}</span>
-            <span className="skill-note">{t("开启后自动加载全局公共记忆并在 recall 时检索；关闭后仅使用个人、小组与当前 Todo 记忆。")}</span>
+            <span className="skill-note">{t("开启后自动加载全局公共记忆；关闭后仅使用项目与当前 Todo 记忆。")}</span>
           </span>
           <ToggleSwitch checked={agent.inheritGlobalMemory !== false} disabled={savingSetting} onChange={(value) => void toggleGlobalMemory(value)} />
         </label>
@@ -1148,7 +1151,10 @@ export function AgentFormModal({
         </label>
         <textarea id={`${fieldId}-prompt`} className="textarea" rows={3} value={systemPrompt}
           onChange={(event) => setSystemPrompt(event.target.value)}
-          placeholder={t("写这个 Agent 跨对话通用的专长与输出风格（例如：只读代码与架构审查，只输出有文件证据的问题）；具体项目规则请放到「组规」。")} />
+          placeholder={t("写这个 Agent 跨项目通用的角色专长、输出风格与基础红线（例如：只读代码与架构审查，只输出有文件证据的问题）")} />
+        <p className="agent-form-help">
+          {t("修改后仅对新会话或交接后生效。项目工程规则请写到仓库 AGENTS.md 或「项目记忆（常驻规则）」，多人协作流程请写到「组规」。")}
+        </p>
       </div>
       <div className="agent-form-grid agent-form-runtime">
         <div>
@@ -1233,7 +1239,7 @@ export function AgentFormModal({
         <label className="skill-row">
           <span className="skill-row-text">
             <span>{t("继承全局公共记忆")}</span>
-            <span className="skill-note">{t("开启后自动加载全局公共记忆并在 recall 时检索；关闭后仅使用个人、小组与当前 Todo 记忆。")}</span>
+            <span className="skill-note">{t("开启后自动加载全局公共记忆；关闭后仅使用项目与当前 Todo 记忆。")}</span>
           </span>
           <ToggleSwitch checked={inheritGlobalMemory} disabled={saving} onChange={setInheritGlobalMemory} />
         </label>

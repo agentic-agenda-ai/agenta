@@ -377,6 +377,25 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [connection, resync, toast]);
 
   useEffect(() => {
+    if (connection !== "online") return;
+    let pending = false;
+    const onFocus = () => {
+      if (pending) return;
+      pending = true;
+      void refresh().catch(() => {}).finally(() => { pending = false; });
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") onFocus();
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [connection, refresh]);
+
+  useEffect(() => {
     const client = new RpcClient();
     clientRef.current = client;
     const offStatus = client.onStatus(setConnection);

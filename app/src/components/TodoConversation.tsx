@@ -74,6 +74,7 @@ import { useConversationWorkspace } from "./ConversationArtifacts";
 import { useSkillInspector } from "./ConversationSkillDialog";
 import { composerShortcuts, matchesShortcut, shortcutLabel } from "../lib/shortcuts";
 import { ConversationContextStrip } from "./ConversationContextStrip";
+import { MemorySyncBadge } from "./MemorySyncBadge";
 import {
   getConversationDraft,
   restoreUnsentDraft,
@@ -602,6 +603,7 @@ type ConversationComposerProps = ConversationIdentityProps & {
   focusOnMount?: boolean;
   todoId?: string;
   groupId?: string;
+  projectId?: string;
   onSend: (input: ComposerSendInput) => Promise<boolean | { ok: boolean; queue?: ConversationQueue; error?: string }>;
   onStop: (session: Session) => void;
   inputRef?: Ref<ConversationPromptHandle>;
@@ -630,7 +632,7 @@ export function ConversationComposer(props: ConversationComposerProps) {
 }
 
 function SessionComposer(props: ConversationComposerProps) {
-  const { session: rawSession, draftAgent, onSelectDraftAgent, onDraftTargetChange, onDraftOverrideChange, draftTarget, events, connected, submitting, stopping: stopRequested, draftKey, draftPatch, onDraftPatchApplied, todoId, groupId,
+  const { session: rawSession, draftAgent, onSelectDraftAgent, onDraftTargetChange, onDraftOverrideChange, draftTarget, events, connected, submitting, stopping: stopRequested, draftKey, draftPatch, onDraftPatchApplied, todoId, groupId, projectId,
     onSend, onStop, inputRef, canSubmit = true, submitBlock, workspaceIsGit = false, workspaceName, workspaceDefaultBranch, defaultCheckoutMode, defaultBaseBranch, checkoutChoice, onCheckoutChoiceChange, reviewWorkspaceId, onUseTemporary, onOpenChanges, bannerSlot,
     focusOnMount = true, preferAgentPreset = false, standalone = false, contextControl } = props;
   const resolvedDefaultCheckoutMode: SessionCheckoutMode = defaultCheckoutMode ?? (standalone ? "local" : "worktree");
@@ -1112,15 +1114,17 @@ function SessionComposer(props: ConversationComposerProps) {
   const basePermissionLabel = knownPermissionLabel
     ?? (checkingCodexPermissions ? t("正在获取权限…") : session ? t("未记录") : t("运行时默认"));
   const sessionInjectedMemories = useMemo(() => findSessionMemoryContext(events), [events]);
+  const resolvedDraftProjectId = projectId
+    ?? (todoId ? bootstrap?.todos.find((todo) => todo.id === todoId)?.projectId ?? undefined : undefined);
   const draftInjectedMemories = useMemo(
     () => (session
       ? undefined
       : selectSessionInjectedMemories(bootstrap?.memories ?? [], {
           todoId,
-          groupId,
+          projectId: resolvedDraftProjectId,
           agent: effectiveAgent,
         })),
-    [bootstrap?.memories, effectiveAgent, groupId, session, todoId],
+    [bootstrap?.memories, effectiveAgent, resolvedDraftProjectId, session, todoId],
   );
   const activeMemoryInfo = session ? sessionInjectedMemories : draftInjectedMemories;
   const number = new Intl.NumberFormat();
@@ -3113,6 +3117,7 @@ function SessionComposer(props: ConversationComposerProps) {
               />
             ) : null}
           </div>
+          {session ? <MemorySyncBadge sessionId={session.id} /> : null}
           {!standalone ? (
             <TodoConversationStatus {...{ session, events, connected, stopping, resuming, recovery }}
               submitting={submitting || sending || optimisticBusy} followupAt={props.followup?.nextRunAt ?? props.followupAt} />

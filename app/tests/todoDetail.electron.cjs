@@ -177,7 +177,7 @@ function installFixture() {
       { id: "ops", name: "Operations", emoji: "🔧", leadAgentId: "executor", allowedWorkspaceIds: [] },
       { id: lead.groupId, name: "Delegation team", emoji: "👥", leadAgentId: "default-agent", allowedWorkspaceIds: [] },
     ],
-    memberships: [{ id: "member", agentId: "member-agent", groupId: lead.groupId, role: "member", duty: "Review" }], workspaces: [], inbox: [], routines: [routine], memories: [], runtimes: [], machines: [], sources: [],
+    memberships: [{ id: "member", agentId: "member-agent", groupId: lead.groupId, role: "member", duty: "Review" }], workspaces: [], inbox: [], routines: [routine], memories: [], memoryLegacyCount: 0, runtimes: [], machines: [], sources: [],
     todos: [reviewTodo, editable, directDependent, indirectDependent, prerequisite, archived, completed, followupTodo,
       lead, solo, directlyAssigned, ...childTodos],
     sessions: [origin, session("receipt-member", "review", "Member evidence", "archived"),
@@ -349,7 +349,19 @@ function installFixture() {
           emit({ type: "backgroundChanged", todoId: params.todoId });
           return reply({ paused });
         case "memory.add": {
-          const memory = { ...params, id: `new-memory-${snapshot.memories.length + 1}`, createdAt: at, updatedAt: at };
+          const title = typeof params.title === "string" && params.title.trim()
+            ? params.title.trim()
+            : (params.content ?? "").trim().split(/\r?\n/)[0].slice(0, 80) || "未命名记忆";
+          const memory = {
+            ...params,
+            id: `new-memory-${snapshot.memories.length + 1}`,
+            scopeId: params.scope === "global" ? "global" : params.scopeId,
+            title,
+            mode: params.mode ?? "on_demand",
+            filePath: `/fixture/memory/${params.scope}/${params.scopeId}/new-${snapshot.memories.length + 1}.md`,
+            createdAt: at,
+            updatedAt: at,
+          };
           snapshot.memories.push(memory);
           emit({ type: "memoryUpserted", memory });
           return reply(memory);
@@ -360,17 +372,27 @@ function installFixture() {
           const current = snapshot.memories[idx];
           const nextScope = params.scope ?? current.scope;
           const nextScopeId = nextScope === "global" ? "global" : (params.scopeId ?? current.scopeId);
+          const content = params.content ?? current.content;
           const updated = {
             ...current,
             scope: nextScope,
             scopeId: nextScopeId,
-            content: params.content,
+            title: typeof params.title === "string" && params.title.trim()
+              ? params.title.trim()
+              : (current.title ?? content.trim().split(/\r?\n/)[0].slice(0, 80)) || "未命名记忆",
+            mode: params.mode ?? current.mode ?? "on_demand",
+            content,
+            filePath: current.filePath ?? `/fixture/memory/${nextScope}/${nextScopeId}/${current.id}.md`,
             updatedAt: new Date().toISOString(),
           };
           snapshot.memories[idx] = updated;
           emit({ type: "memoryUpserted", memory: updated });
           return reply(updated);
         }
+        case "memory.status":
+          return reply({ synced: true, omittedIds: fixture.omittedMemoryIds ?? [] });
+        case "project.repoRules":
+          return reply({ files: [], workspacePath: null });
         case "memory.delete": {
           snapshot.memories = snapshot.memories.filter((entry) => entry.id !== params.id);
           emit({ type: "memoryRemoved", id: params.id });
@@ -1305,8 +1327,8 @@ async function run(check) {
       doneWhen: { strong: ["粗体标准"], items: ["标准一", "标准二"], code: ["cargo test"], raw: false },
     });
 
-    // TASK-014: Option 1 compact Todo memory view collapses composer/empty scopes until opened,
-    // supports WYSIWYG + Markdown source modes, Unicode-scalar bounds, scope migration, and settings left-tree/right-editor.
+    // TASK-014: Todo memory view keeps the compact composer, supports WYSIWYG + Markdown source,
+    // allows long references, warns on long always rules, and manages three-layer scopes.
     await tab("记忆");
     assert.equal(await page(() => Boolean(document.querySelector(".memory-composer"))), false);
     await shows(".memory-empty-panel", "还没有记忆");
@@ -1314,26 +1336,39 @@ async function run(check) {
     await until(() => document.querySelector('.memory-composer .memory-mode-tab[aria-selected="true"]')?.textContent === "富文本");
     await click(".memory-composer .memory-mode-tab", "源码");
     const memory = ".memory-composer .memory-source-textarea";
-    const maxMemory = "📌".repeat(2000);
-    await setField(memory, maxMemory + "!");
-    await disabled(".memory-composer button", "记下");
-    await shows("#todo-memory-length", "2000");
-    await fieldHas(memory, maxMemory + "!");
-    await setField(memory, maxMemory);
+    await click(".memory-composer .memory-rule-tab", "常驻规则");
+    await setField(memory, "规则".repeat(300));
+    await shows("#todo-memory-length", "500");
+    await click(".memory-composer .memory-rule-tab", "参考资料");
+    await until(() => !document.querySelector("#todo-memory-length"));
+    const longNote = "📌".repeat(2500);
+    await setField(memory, longNote);
+    assert.equal(await page(() => Boolean(document.querySelector(".memory-composer .todo-inline-error"))), false);
+    await setField(".memory-composer .memory-title-input", "长笔记");
     await click(".memory-composer button", "记下");
-    await shows(".memory-row", maxMemory);
+    await shows(".memory-row", "长笔记");
     await until(() => !document.querySelector(".memory-composer"));
-    assert.deepEqual(await page(() => window.todoDetailFixture.calls.filter(({ method }) =>
-      method === "memory.add").map(({ params }) => params.content)), [maxMemory]);
+    const addCalls = await page(() => window.todoDetailFixture.calls.filter(({ method }) =>
+      method === "memory.add").map(({ params }) => params));
+    assert.equal(addCalls[0].content, longNote);
+    assert.equal(addCalls[0].title, "长笔记");
+    assert.equal(addCalls[0].mode, "on_demand");
+    assert.equal(addCalls[0].scope, "todo");
 
     // Open composer from the compact empty-scope chip pre-targeted at 全局公共, verify WYSIWYG live preview + clickable inline-code URL
     await click(".memory-empty-scope-chip", "全局公共");
     await click(".memory-composer .memory-mode-tab", "源码");
+    await click(".memory-composer .memory-rule-tab", "常驻规则");
     const globalMarkdown = "# 共享资源\n- `https://huggingface.co/audnai/penclaw-Ergo-unrestricted`";
     await setField(memory, globalMarkdown);
+    await setField(".memory-composer .memory-title-input", "共享资源");
     await click(".memory-composer .memory-mode-tab", "富文本");
     await shows(".memory-composer .ProseMirror h1", "共享资源");
     await click(".memory-composer button", "记下");
+    await until(() => [...document.querySelectorAll(".memory-row")]
+      .some((el) => el.textContent.includes("共享资源")));
+    await until(() => [...document.querySelectorAll(".memory-row .memory-mode-pill")]
+      .some((el) => el.textContent.includes("常驻规则")));
     await shows(".memory-row .memory-markdown h1", "共享资源");
     await until(() => {
       const link = document.querySelector('.memory-row .memory-markdown a.md-inline-code-link');
@@ -1347,13 +1382,17 @@ async function run(check) {
     await setField(".memory-card .memory-source-textarea", "## SG 集群\n- `https://example.org/sg`");
     await click(".memory-card .memory-mode-tab", "富文本");
     await shows(".memory-card .ProseMirror h2", "SG 集群");
-    await setField(".memory-edit-scope select", "agent:executor");
+    await setField(".memory-card .memory-title-input", "SG 集群");
+    await click(".memory-card .memory-rule-tab", "参考资料");
     await click(".memory-edit-buttons button", "保存");
+    await until(() => [...document.querySelectorAll(".memory-row")]
+      .some((el) => el.textContent.includes("SG 集群")));
     await shows(".memory-row .memory-markdown h2", "SG 集群");
     const updateCalls = await page(() => window.todoDetailFixture.calls.filter((c) => c.method === "memory.update"));
     assert.equal(updateCalls.length, 1);
-    assert.equal(updateCalls[0].params.scope, "agent");
-    assert.equal(updateCalls[0].params.scopeId, "executor");
+    assert.equal(updateCalls[0].params.mode, "on_demand");
+    assert.equal(updateCalls[0].params.title, "SG 集群");
+    assert.equal(updateCalls[0].params.scope, undefined);
 
     await page(() => window.todoDetailFixture.setAgentInheritGlobal("executor", false));
     await shows(".memory-layer-banner", "已关闭继承全局公共记忆");
@@ -1370,15 +1409,19 @@ async function run(check) {
     await until(() => Boolean(document.querySelector(".memory-workspace-split .memory-tree-pane")));
     await shows(".memories-target-bar", "当前已对");
     await shows(".memory-list-pane", "SG 集群");
+    assert.equal(await page(() => [...document.querySelectorAll(".memory-tree-pane .memory-tree-item")]
+      .some((entry) => entry.textContent.includes("Agent 个人"))), false);
     await click(".memory-tree-pane .memory-tree-item", "Todo 记忆");
     await shows(".memories-target-bar button", "打开 Todo");
-    await click(".memory-tree-pane .memory-tree-item", "Actual executor");
-    await shows(".memory-agent-inherit-bar", "继承全局公共记忆");
+    await click(".memory-tree-pane .memory-tree-item", "全局公共");
     await shows(".memory-editor-pane .ProseMirror h2", "SG 集群");
+    await shows(".memory-editor-path", "磁盘路径");
     await click(".memory-list-pane button", "新建");
     await setField('.memory-edit-scope select[aria-label="保存到"]', "global:global");
     await click(".memory-editor-pane .memory-mode-tab", "源码");
+    await click(".memory-editor-pane .memory-rule-tab", "常驻规则");
     await setField(".memory-editor-pane .memory-source-textarea", "## 公共规范\n- 默认走新链路");
+    await setField(".memory-editor-pane .memory-title-input", "公共规范");
     await click(".memory-pane-footer button", "记下");
     await shows(".memory-list-pane", "公共规范");
     await click(".settings-back", "返回");

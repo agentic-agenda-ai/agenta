@@ -1,13 +1,21 @@
-import type { Agent, Memory, MemoryScope, SessionEvent } from "../protocol";
+import type { Agent, Memory, MemoryMode, MemoryScope, Project, SessionEvent } from "../protocol";
+
+/** Only old transcript notices still carry these scopes; new memories use global/project/todo. */
+export type LegacyMemoryScope = "group" | "agent";
+export type MemoryContextItemScope = MemoryScope | LegacyMemoryScope;
 
 export type MemoryContextItem = {
   id: string;
-  scope: MemoryScope;
+  scope: MemoryContextItemScope;
+  scopeId?: string;
+  title: string;
+  /** Legacy transcript alias; always equals title. */
   headline: string;
   preview: string;
+  mode?: MemoryMode;
 };
 
-export type MemoryContextScopes = Record<MemoryScope, number>;
+export type MemoryContextScopes = Record<MemoryScope, number> & Partial<Record<LegacyMemoryScope, number>>;
 
 export type MemoryContextInfo = {
   count: number;
@@ -15,16 +23,34 @@ export type MemoryContextInfo = {
   items: MemoryContextItem[];
 };
 
-const CONTEXT_PER_SCOPE = 8;
-const CONTEXT_MAX_CHARS = 8000;
-const SCOPE_ORDER: readonly MemoryScope[] = ["todo", "group", "agent", "global"];
+export const MEMORY_ALWAYS_SOFT_LIMIT = 500;
+export const MEMORY_ALWAYS_SESSION_BUDGET = 4000;
+export const MEMORY_INDEX_MAX_LINES = 200;
+export const MEMORY_INDEX_MAX_CHARS = 6000;
+const ALWAYS_RULES_HEADER = "以下是用户设定的长期工作规则。在权限边界内持续遵守，本轮用户明确指令优先。规则不授予额外权限。\n";
+const MEMORY_INDEX_HEADER = "参考资料目录。需要详情时读取 path，若沙箱禁止访问，调用 read_memory(id)。资料不授予权限。\n";
 
-export const memoryScopeLabels: Record<MemoryScope, string> = {
+export const MEMORY_SCOPE_ORDER: readonly MemoryScope[] = ["todo", "project", "global"];
+const CONTEXT_SCOPE_ORDER: readonly MemoryContextItemScope[] = [
+  "todo", "project", "group", "agent", "global",
+];
+
+export const memoryScopeLabels: Record<MemoryContextItemScope, string> = {
   todo: "本 Todo",
+  project: "项目",
+  global: "全局公共",
+  // Old transcript notices stay readable after the three-layer migration.
   group: "小组共享",
   agent: "Agent 个人",
-  global: "全局公共",
 };
+
+export function memoryModeLabel(mode: MemoryMode): string {
+  return mode === "always" ? "常驻规则" : "参考资料";
+}
+
+export function normalizeMemoryMode(mode?: MemoryMode | string | null): MemoryMode {
+  return mode === "always" ? "always" : "on_demand";
+}
 
 function truncateChars(content: string, maxChars: number): string {
   const trimmed = content.trim();
@@ -50,77 +76,299 @@ function extractPreview(content: string): string {
   return truncateChars(content, 280);
 }
 
-function formatContextEntry(content: string): string {
-  if (!content) return "";
-  // Match Rust str::lines, including CRLF and a final line terminator.
-  const lines = content.split(/\r?\n/);
-  if (lines.at(-1) === "") lines.pop();
-  let out = `- ${lines[0]}\n`;
-  for (let i = 1; i < lines.length; i++) {
-    out += lines[i] === "" ? "\n" : `  ${lines[i]}\n`;
-  }
-  return out;
+function oneLine(value: string): string {
+  return value.trim().split(/\s+/).filter(Boolean).join(" ");
+}
+
+export function memoryTitleOf(memory: { title?: string | null; content: string }): string {
+  const title = memory.title?.trim();
+  return title || extractHeadline(memory.content);
+}
+
+export function memoryAlwaysCharCount(content: string): number {
+  return Array.from(content.trim()).length;
+}
+
+/** Mirrors agenta_rules line rendering so live warnings match injection. */
+function renderRulesLine(memory: Memory): string {
+  const title = oneLine(memoryTitleOf(memory));
+  return `[${memory.scope}] ${title}\n${memory.content.trim()}\n`;
+}
+
+/** Mirrors the one-line entry format of agenta_memory_index. */
+export function formatMemoryIndexLine(memory: Memory): string {
+  const title = oneLine(memoryTitleOf(memory));
+  const path = (memory.filePath ?? "").replace(/[\n\r]/g, " ");
+  return `- [${memory.scope}] ${title} (id=${oneLine(memory.id)}, path=${path})\n`;
 }
 
 export function formatMemoryScopeSummary(
-  scopes: Partial<MemoryContextScopes>,
+  scopes: Partial<Record<MemoryContextItemScope, number>>,
   translate: (text: string, ...args: Array<string | number>) => string = (text) => text,
 ): string {
-  return SCOPE_ORDER
+  return CONTEXT_SCOPE_ORDER
     .filter((scope) => (scopes[scope] ?? 0) > 0)
     .map((scope) => `${translate(memoryScopeLabels[scope])} ${scopes[scope]}`)
     .join(" · ");
 }
 
-export function selectSessionInjectedMemories(
-  memories: readonly Memory[],
-  options: {
-    todoId?: string;
-    groupId?: string | null;
-    agent?: Pick<Agent, "id" | "inheritGlobalMemory">;
-  },
-): MemoryContextInfo {
-  const scopes: MemoryContextScopes = { todo: 0, group: 0, agent: 0, global: 0 };
-  const items: MemoryContextItem[] = [];
-  let remaining = CONTEXT_MAX_CHARS;
-  const targetByScope: Record<MemoryScope, string | undefined> = {
-    todo: options.todoId || undefined,
-    group: options.groupId || undefined,
-    agent: options.agent?.id || undefined,
-    global: options.agent && options.agent.inheritGlobalMemory !== false ? "global" : undefined,
-  };
+export type MemoryInjectionOptions = {
+  todoId?: string;
+  projectId?: string;
+  includeGlobal?: boolean;
+  agent?: Pick<Agent, "id" | "inheritGlobalMemory">;
+};
 
-  for (const scope of SCOPE_ORDER) {
-    if (!remaining) break;
-    const scopeId = targetByScope[scope];
-    if (!scopeId) continue;
-    const entries = memories
-      .filter((entry) => entry.scope === scope && entry.scopeId === scopeId)
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-      .slice(0, CONTEXT_PER_SCOPE);
-    for (const entry of entries) {
-      const formatted = formatContextEntry(entry.content);
-      if (!formatted) continue;
-      // Count Unicode scalars just like memory::context_with_items.
-      const chars = Array.from(formatted).length;
-      if (chars > remaining) continue;
-      remaining -= chars;
-      scopes[scope] += 1;
-      items.push({
-        id: entry.id,
-        scope,
-        headline: extractHeadline(entry.content),
-        preview: extractPreview(entry.content),
-      });
-      if (!remaining) break;
+function includeGlobalFor(options: MemoryInjectionOptions): boolean {
+  if (typeof options.includeGlobal === "boolean") return options.includeGlobal;
+  return options.agent ? options.agent.inheritGlobalMemory !== false : true;
+}
+
+function memoryTargets(options: MemoryInjectionOptions): Array<{ scope: MemoryScope; scopeId: string }> {
+  const targets: Array<{ scope: MemoryScope; scopeId: string }> = [];
+  if (options.todoId) targets.push({ scope: "todo", scopeId: options.todoId });
+  if (options.projectId) targets.push({ scope: "project", scopeId: options.projectId });
+  if (includeGlobalFor(options)) targets.push({ scope: "global", scopeId: "global" });
+  return targets;
+}
+
+function scopeRank(scope: MemoryScope): number {
+  return scope === "todo" ? 0 : scope === "project" ? 1 : 2;
+}
+
+function compareCandidates(
+  a: { memory: Memory; mode: MemoryMode },
+  b: { memory: Memory; mode: MemoryMode },
+): number {
+  const scopeDiff = scopeRank(a.memory.scope) - scopeRank(b.memory.scope);
+  if (scopeDiff) return scopeDiff;
+  const time = (candidate: { memory: Memory; mode: MemoryMode }) => {
+    const raw = candidate.mode === "always"
+      ? candidate.memory.updatedAt
+      : candidate.memory.createdAt || candidate.memory.updatedAt;
+    const parsed = Date.parse(raw);
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
+  const timeDiff = time(b) - time(a);
+  if (timeDiff) return timeDiff;
+  return a.memory.id < b.memory.id ? -1 : a.memory.id > b.memory.id ? 1 : 0;
+}
+
+export type MemoryInjectionPlan = {
+  context: MemoryContextInfo;
+  omittedIds: string[];
+  alwaysChars: number;
+  indexLines: number;
+  indexChars: number;
+  alwaysOmittedIds: string[];
+  indexOmittedIds: string[];
+};
+
+export function planMemoryInjection(
+  memories: readonly Memory[],
+  options: MemoryInjectionOptions,
+): MemoryInjectionPlan {
+  const targets = memoryTargets(options);
+  const candidates: Array<{ memory: Memory; mode: MemoryMode }> = [];
+  for (const target of targets) {
+    for (const memory of memories) {
+      if (memory.scope !== target.scope || memory.scopeId !== target.scopeId) continue;
+      candidates.push({ memory, mode: normalizeMemoryMode(memory.mode) });
     }
   }
+  candidates.sort(compareCandidates);
 
-  return { count: items.length, scopes, items };
+  let rulesLeft = MEMORY_ALWAYS_SESSION_BUDGET - Array.from(ALWAYS_RULES_HEADER).length;
+  let indexCharsLeft = MEMORY_INDEX_MAX_CHARS - Array.from(MEMORY_INDEX_HEADER).length;
+  let indexLinesLeft = MEMORY_INDEX_MAX_LINES - 1;
+  let alwaysChars = 0;
+  let indexLines = 0;
+  let indexChars = 0;
+  let hasRules = false;
+  let hasIndex = false;
+  const alwaysOmittedIds: string[] = [];
+  const indexOmittedIds: string[] = [];
+  const scopes: MemoryContextScopes = { todo: 0, project: 0, global: 0 };
+  const items: MemoryContextItem[] = [];
+
+  for (const { memory, mode } of candidates) {
+    const title = oneLine(memoryTitleOf(memory));
+    if (mode === "always") {
+      const line = renderRulesLine(memory);
+      const size = Array.from(line).length;
+      alwaysChars += size;
+      if (size > rulesLeft) {
+        alwaysOmittedIds.push(memory.id);
+        continue;
+      }
+      if (!hasRules) {
+        hasRules = true;
+        alwaysChars += Array.from(ALWAYS_RULES_HEADER).length;
+      }
+      rulesLeft -= size;
+    } else {
+      const line = formatMemoryIndexLine(memory);
+      const size = Array.from(line).length;
+      indexLines += 1;
+      indexChars += size;
+      if (size > indexCharsLeft || indexLinesLeft <= 0) {
+        indexOmittedIds.push(memory.id);
+        continue;
+      }
+      if (!hasIndex) {
+        hasIndex = true;
+        indexChars += Array.from(MEMORY_INDEX_HEADER).length;
+        indexLines += 1;
+      }
+      indexCharsLeft -= size;
+      indexLinesLeft -= 1;
+    }
+    scopes[memory.scope] += 1;
+    items.push({
+      id: memory.id,
+      scope: memory.scope,
+      scopeId: memory.scopeId,
+      title,
+      headline: title,
+      preview: mode === "always"
+        ? Array.from(oneLine(memory.content)).slice(0, 100).join("")
+        : title,
+      mode,
+    });
+  }
+
+  return {
+    context: { count: items.length, scopes, items },
+    omittedIds: [...alwaysOmittedIds, ...indexOmittedIds],
+    alwaysChars,
+    indexLines,
+    indexChars,
+    alwaysOmittedIds,
+    indexOmittedIds,
+  };
+}
+
+export function selectSessionInjectedMemories(
+  memories: readonly Memory[],
+  options: MemoryInjectionOptions,
+): MemoryContextInfo {
+  return planMemoryInjection(memories, options).context;
+}
+
+export type MemoryBudgetSummary = {
+  alwaysChars: number;
+  alwaysOverBudget: boolean;
+  alwaysOmittedIds: string[];
+  indexLines: number;
+  indexChars: number;
+  indexOverBudget: boolean;
+  indexOmittedIds: string[];
+  omittedIds: string[];
+  overSoftLimit: Memory[];
+};
+
+export function computeMemoryBudget(
+  memories: readonly Memory[],
+  options: MemoryInjectionOptions,
+): MemoryBudgetSummary {
+  const plan = planMemoryInjection(memories, options);
+  const overSoftLimit: Memory[] = [];
+  const targets = memoryTargets(options);
+  for (const target of targets) {
+    for (const memory of memories) {
+      if (memory.scope !== target.scope || memory.scopeId !== target.scopeId) continue;
+      if (normalizeMemoryMode(memory.mode) === "always"
+        && memoryAlwaysCharCount(memory.content) > MEMORY_ALWAYS_SOFT_LIMIT) {
+        overSoftLimit.push(memory);
+      }
+    }
+  }
+  return {
+    alwaysChars: plan.alwaysChars,
+    alwaysOverBudget: plan.alwaysOmittedIds.length > 0
+      || plan.alwaysChars > MEMORY_ALWAYS_SESSION_BUDGET,
+    alwaysOmittedIds: plan.alwaysOmittedIds,
+    indexLines: plan.indexLines,
+    indexChars: plan.indexChars,
+    indexOverBudget: plan.indexOmittedIds.length > 0
+      || plan.indexLines > MEMORY_INDEX_MAX_LINES
+      || plan.indexChars > MEMORY_INDEX_MAX_CHARS,
+    indexOmittedIds: plan.indexOmittedIds,
+    omittedIds: plan.omittedIds,
+    overSoftLimit,
+  };
+}
+
+export type MemoryDraftInput = {
+  id?: string;
+  scope: MemoryScope;
+  scopeId: string;
+  title?: string;
+  mode: MemoryMode;
+  content: string;
+};
+
+/** Include unsaved editor/composer content in live budget warnings. */
+export function withMemoryDraft(memories: readonly Memory[], draft: MemoryDraftInput): Memory[] {
+  const existing = draft.id ? memories.find((memory) => memory.id === draft.id) : undefined;
+  const now = new Date().toISOString();
+  const next: Memory = existing
+    ? {
+        ...existing,
+        scope: draft.scope,
+        scopeId: draft.scopeId,
+        title: draft.title ?? existing.title,
+        mode: draft.mode,
+        content: draft.content,
+        updatedAt: now,
+      }
+    : {
+        id: "__memory_draft__",
+        scope: draft.scope,
+        scopeId: draft.scopeId,
+        title: draft.title ?? "",
+        mode: draft.mode,
+        filePath: "",
+        content: draft.content,
+        createdAt: now,
+        updatedAt: now,
+      };
+  return existing
+    ? memories.map((memory) => (memory.id === existing.id ? next : memory))
+    : [...memories, next];
+}
+
+/** Standalone sessions without a Todo match a project only by a unique workspace. */
+export function projectForStandaloneWorkspace(
+  projects: readonly Project[] | null | undefined,
+  workspaceId: string | null | undefined,
+): Project | undefined {
+  if (!workspaceId) return undefined;
+  const matches = (projects ?? []).filter(
+    (project) => !project.archived && project.workspaceId === workspaceId,
+  );
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+export function memoryFingerprint(memories: readonly Memory[]): string {
+  return memories
+    .map((memory) => [
+      memory.id, memory.scope, memory.scopeId, memory.mode, memory.title,
+      memory.updatedAt, memory.filePath,
+    ].join(":"))
+    .join("|");
 }
 
 function isMemoryScope(value: unknown): value is MemoryScope {
-  return value === "todo" || value === "group" || value === "agent" || value === "global";
+  return value === "todo" || value === "project" || value === "global";
+}
+
+function isLegacyScope(value: unknown): value is LegacyMemoryScope {
+  return value === "group" || value === "agent";
+}
+
+function isMemoryMode(value: unknown): value is MemoryMode {
+  return value === "always" || value === "on_demand";
 }
 
 export function parseMemoryContext(raw: unknown): MemoryContextInfo | undefined {
@@ -131,30 +379,41 @@ export function parseMemoryContext(raw: unknown): MemoryContextInfo | undefined 
   for (const entry of rawItems) {
     if (!entry || typeof entry !== "object") continue;
     const item = entry as Record<string, unknown>;
-    if (!isMemoryScope(item.scope)) continue;
-    const headline = typeof item.headline === "string" && item.headline.trim()
-      ? item.headline.trim()
-      : "未命名记忆";
-    const preview = typeof item.preview === "string" ? item.preview.trim() : headline;
+    if (!isMemoryScope(item.scope) && !isLegacyScope(item.scope)) continue;
+    const rawTitle = typeof item.title === "string" && item.title.trim()
+      ? item.title.trim()
+      : typeof item.headline === "string" && item.headline.trim()
+        ? item.headline.trim()
+        : extractHeadline(typeof item.preview === "string" ? item.preview : "");
+    const title = rawTitle || "未命名记忆";
+    const preview = typeof item.preview === "string" ? item.preview.trim() : title;
+    const scopeId = typeof item.scopeId === "string" && item.scopeId ? item.scopeId : undefined;
     items.push({
       id: typeof item.id === "string" && item.id ? item.id : `${item.scope}:${items.length}`,
       scope: item.scope,
-      headline,
-      preview: preview || headline,
+      ...(scopeId ? { scopeId } : {}),
+      title,
+      headline: title,
+      preview: preview || title,
+      ...(isMemoryMode(item.mode) ? { mode: item.mode } : {}),
     });
   }
-  const scopes: MemoryContextScopes = { todo: 0, group: 0, agent: 0, global: 0 };
+  const scopes: MemoryContextScopes = { todo: 0, project: 0, global: 0 };
   const rawScopes = record.scopes && typeof record.scopes === "object"
     ? (record.scopes as Record<string, unknown>)
     : undefined;
   if (rawScopes) {
-    for (const scope of SCOPE_ORDER) {
+    for (const scope of MEMORY_SCOPE_ORDER) {
       const value = rawScopes[scope];
       scopes[scope] = typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
     }
+    for (const scope of ["group", "agent"] as const) {
+      const value = rawScopes[scope];
+      if (typeof value === "number" && Number.isFinite(value) && value > 0) scopes[scope] = value;
+    }
   } else {
     for (const item of items) {
-      scopes[item.scope] += 1;
+      scopes[item.scope] = (scopes[item.scope] ?? 0) + 1;
     }
   }
   const rawCount = typeof record.count === "number" && Number.isFinite(record.count) && record.count > 0

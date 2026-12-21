@@ -4,6 +4,7 @@ import { cn } from "../../lib/cn";
 import { t } from "../../lib/i18n";
 import {
   formatMemoryScopeSummary,
+  memoryModeLabel,
   memoryScopeLabels,
   type MemoryContextInfo,
 } from "../../lib/memoryContext";
@@ -21,7 +22,11 @@ export function DraftMemoryHint({ memoryContext }: { memoryContext?: MemoryConte
   if (!memoryContext || memoryContext.count <= 0) return null;
   const scopeSummary = formatMemoryScopeSummary(memoryContext.scopes, t);
   const title = memoryContext.items
-    .map((item) => `[${t(memoryScopeLabels[item.scope])}] ${item.headline}`)
+    .map((item) => {
+      const scope = t(memoryScopeLabels[item.scope]);
+      const mode = item.mode ? ` · ${t(memoryModeLabel(item.mode))}` : "";
+      return `[${scope}${mode}] ${item.title || item.headline}`;
+    })
     .join("\n");
   return (
     <span className="draft-memory-hint" data-draft-memory-count={memoryContext.count} data-tooltip={title} data-tooltip-overflow="">

@@ -550,10 +550,13 @@ function GroupDetails({ group }: { group: Group }) {
 
       <section className="settings-entity-block">
         <h3>{t("组规")}<span className="role-scope">{t("注入全组")}</span></h3>
+        <p className="settings-row-meta">
+          {t("仅填写多 Agent 协作分工、汇报与验收红线；修改后将在当前组内会话下一轮发送时同步生效。项目工程规则请写到仓库 AGENTS.md 或「项目记忆（常驻规则）」，Agent 的角色设定请写到「行为指令」。")}
+        </p>
         {group.rules.some(rule => rule.trim()) ? (
           <ul className="group-rules">{group.rules.map((rule, index) => rule.trim() && <li key={index}>{rule.trim()}</li>)}</ul>
         ) : (
-          <div className="settings-row-meta">{t("暂无组规。点击「编辑」可设置全组共享的协作流程与环境红线。")}</div>
+          <div className="settings-row-meta">{t("暂无组规。点击「编辑」可设置多 Agent 协作分工、汇报与验收红线。")}</div>
         )}
       </section>
     </>
@@ -819,8 +822,11 @@ export function GroupFormModal({
           className="textarea"
           value={rulesText}
           onChange={(event) => setRulesText(event.target.value)}
-          placeholder={t("每行一条：团队协作流程、验收门禁与环境红线（例如：禁止自写自审；全量测试走远程开发机）")}
+          placeholder={t("每行一条：多 Agent 协作分工、汇报与验收红线（例如：禁止自写自审；全量测试走远程开发机）")}
         />
+        <p className="settings-row-meta">
+          {t("修改后将在当前组内会话下一轮发送时同步生效。项目工程规则请写到仓库 AGENTS.md 或「项目记忆（常驻规则）」。")}
+        </p>
       </div>
       <div>
         <div className="field-label" id="group-skills-label">{t("授予的技能")}</div>

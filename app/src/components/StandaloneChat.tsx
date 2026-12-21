@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../lib/i18n";
 import { groupAllowsWorkspace, groupIsWorkspaceRestricted, runtimeLabel } from "../lib/format";
-import { selectSessionInjectedMemories } from "../lib/memoryContext";
+import { projectForStandaloneWorkspace, selectSessionInjectedMemories } from "../lib/memoryContext";
 import { runtimeCapabilities } from "../lib/runtimeCapabilities";
 import { summarizeTodoTitle } from "../lib/todos";
 import { activeAgents, sessionAgentState } from "../lib/entityLifecycle";
@@ -114,14 +114,18 @@ export default function StandaloneChat({
     options.find((entry) => entry.id === defaultAgentId)?.id || options[0]?.id);
   const agent = allAgents.find((entry) => entry.id === agentId);
   const heroRuntime = draftTarget?.runtime ?? agent?.runtime;
+  const standaloneProject = projectForStandaloneWorkspace(
+    bootstrap?.projects,
+    session?.workspaceId ?? workspaceChoice,
+  );
   const draftMemories = useMemo(
     () => (session
       ? undefined
       : selectSessionInjectedMemories(bootstrap?.memories ?? [], {
-          groupId,
+          projectId: standaloneProject?.id,
           agent,
         })),
-    [agent, bootstrap?.memories, groupId, session],
+    [agent, bootstrap?.memories, session, standaloneProject?.id],
   );
   const workspaceAllowed = !workspaceChoice || groupAllowsWorkspace(group, workspaceChoice);
   const eligibleDirectory = workspaceAllowed && (!workspaceChoice || Boolean(currentWorkspace) || !independent);
@@ -420,6 +424,7 @@ export default function StandaloneChat({
           onCheckoutChoiceChange={setDraftCheckout}
           reviewWorkspaceId={currentWorkspace?.id}
           groupId={groupId}
+          projectId={standaloneProject?.id}
           onUseTemporary={!session ? () => setWorkspaceChoice("") : undefined}
           onOpenChanges={openChanges}
         />}
