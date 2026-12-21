@@ -174,12 +174,7 @@ pub async fn environments(
 ) -> BTreeMap<String, Env> {
     let mut envs = settings.runtime_env.clone();
     // Apply the same selection even when this runtime has no settings entry.
-    for kind in [
-        RuntimeKind::Codex,
-        RuntimeKind::Claude,
-        RuntimeKind::Dsh,
-        RuntimeKind::Antigravity,
-    ] {
+    for kind in RuntimeKind::ALL {
         if only.is_some_and(|k| k != kind) {
             continue;
         }

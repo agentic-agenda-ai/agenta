@@ -291,6 +291,7 @@ impl AppState {
         } else {
             None
         };
+        let managed = agenta_runtime::runtime_install::managed_override(&self.home, kind);
         let settings = self
             .store
             .settings(&self.home.to_string_lossy())
@@ -328,6 +329,10 @@ impl AppState {
             }
         } else {
             let mut runtimes = self.runtimes.write().await;
+            // A slow probe of the old executable must not undo a completed switch.
+            if managed != agenta_runtime::runtime_install::managed_override(&self.home, kind) {
+                return Err(crate::rpc::conflict("检测期间运行时入口已变更，请重新检测"));
+            }
             if let Some(existing) = runtimes.iter_mut().find(|entry| entry.kind == kind) {
                 *existing = info.clone();
             } else {
@@ -344,9 +349,24 @@ impl AppState {
         let Ok(settings) = self.store.settings(&self.home.to_string_lossy()).await else {
             return self.runtimes.read().await.clone();
         };
+        let managed = |kind| agenta_runtime::runtime_install::managed_override(&self.home, kind);
+        let before = self.runtimes.read().await.iter()
+            .map(|r| (r.kind, managed(r.kind)))
+            .collect::<Vec<_>>();
         let env = crate::runtime_auth::environments(&self.home, &settings, None).await;
-        let runtimes = detect_runtimes(&self.home, &env, &settings.runtime_config).await;
-        *self.runtimes.write().await = runtimes.clone();
+        let mut runtimes = detect_runtimes(&self.home, &env, &settings.runtime_config).await;
+        let mut current = self.runtimes.write().await;
+        for (kind, previous) in before {
+            if previous != managed(kind) {
+                if let (Some(probe), Some(active)) = (
+                    runtimes.iter_mut().find(|r| r.kind == kind),
+                    current.iter().find(|r| r.kind == kind),
+                ) {
+                    *probe = active.clone();
+                }
+            }
+        }
+        *current = runtimes.clone();
         let _ = self.broadcast_tx.send(ServerEvent::Runtimes {
             runtimes: runtimes.clone(),
         });

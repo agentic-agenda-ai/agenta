@@ -283,7 +283,7 @@ echo '{"name":"@openai/codex","version":"0.179.0","optionalDependencies":{"@open
 #!/bin/sh
 case "$0" in
   */staging-*) [ MODE != wrong ] || { echo codex-cli 0.178.0; exit 0; };;
-  *) [ MODE != rollback ] || { echo codex-cli 0.177.3; exit 0; };;
+  *) [ "$1" != --version ] || [ MODE != rollback ] || { echo codex-cli 0.177.3; exit 0; };;
 esac
 if [ ! -d "${0%/.bin/codex}/@openai/codex-darwin-arm64" ]; then
   echo 'Error: Missing optional dependency @openai/codex-darwin-arm64. Reinstall Codex' >&2

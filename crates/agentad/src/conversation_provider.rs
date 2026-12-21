@@ -415,6 +415,7 @@ pub(crate) fn catalog_cache_key(
     serde_json::to_string(&(
         &state.home,
         &state.codex_source_home,
+        agenta_runtime::runtime_install::managed_override(&state.home, runtime),
         (
             &scope.agent.id,
             runtime,

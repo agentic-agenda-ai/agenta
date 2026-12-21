@@ -66,7 +66,7 @@ fn classify_with_user_home(
         return managed;
     }
 
-    // 3. T3 Code managed tools directory.
+    // T3 Code managed tools directory.
     if let Some(user_home) = user_home {
         let t3_tools = canonical_dir_or_join(user_home, ".t3/tools");
         if resolved.starts_with(&t3_tools) {
@@ -77,7 +77,7 @@ fn classify_with_user_home(
         }
     }
 
-    // 4. macOS application bundles.
+    // macOS application bundles.
     if is_app_bundle(&resolved) {
         return (
             RuntimeInstallSource::AppBundle,
@@ -85,7 +85,7 @@ fn classify_with_user_home(
         );
     }
 
-    // 5/6. Package-manager sources are only classified for whitelisted kinds,
+    // Package-manager sources are only classified for whitelisted kinds,
     //      and npm packages require exact path segments. npm must precede
     //      Homebrew because `/opt/homebrew/bin/<tool>` usually symlinks into
     //      `node_modules`.
@@ -106,7 +106,7 @@ fn classify_with_user_home(
         }
     }
 
-    // 7. Everything else is an unmanaged PATH binary.
+    // Everything else is an unmanaged PATH binary.
     (RuntimeInstallSource::Path, RuntimeUpdateCapability::Manual)
 }
 
@@ -321,6 +321,7 @@ pub fn npm_args(kind: RuntimeKind, version: &str, staging: &Path) -> Result<Vec<
         "--no-fund".into(),
         "--prefix".into(),
         staging.to_str().context("安装路径无效")?.into(),
+        "--global=false".into(),
         "--ignore-scripts".into(),
         "--include=optional".into(),
         "--no-save".into(),
@@ -430,8 +431,18 @@ fn ensure_real_dir(path: &Path, label: &str) -> Result<()> {
             );
             Ok(())
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir(path)
-            .with_context(|| format!("创建{label}失败：{}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Two different installations can both need the shared tools directory.
+            match std::fs::create_dir(path) {
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::AlreadyExists
+                        && real_dir_canonical(path).is_some() =>
+                {
+                    Ok(())
+                }
+                result => result.with_context(|| format!("创建{label}失败：{}", path.display())),
+            }
+        }
         Err(error) => Err(error).with_context(|| format!("读取{label}失败：{}", path.display())),
     }
 }
