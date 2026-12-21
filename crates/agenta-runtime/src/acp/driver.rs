@@ -1260,6 +1260,16 @@ struct PendingAcpQuestion {
     questions: Vec<(String, String)>,
 }
 
+/// A question answer sent through `Send` or `Steer` carries the agentad
+/// `questionAnswer` metadata. agentad records the complete `QuestionResolved`
+/// after delivery succeeds, so the driver only clears its local pending state.
+fn answers_pending_question(event_data: Option<&Value>, request_id: &str) -> bool {
+    event_data
+        .and_then(|data| data.pointer("/questionAnswer/actionId"))
+        .and_then(Value::as_str)
+        == Some(request_id)
+}
+
 struct PendingAcpWarning {
     text: String,
     message_id: Value,
@@ -3914,16 +3924,18 @@ pub(super) async fn run_inner(
                                 emit(&tx, status_event(&session_id, SessionStatus::WaitingInput));
                             }
                         } else if let Some(pending) = client.pending_question.take() {
-                            let mut resolved = SessionEvent::new(
-                                &session_id,
-                                0,
-                                SessionEventKind::QuestionResolved,
-                            );
-                            resolved.data = Some(json!({
-                                "requestId": pending.request_id,
-                                "outcome": "answered",
-                            }));
-                            emit(&tx, resolved);
+                            if !answers_pending_question(event_data.as_ref(), &pending.request_id) {
+                                let mut resolved = SessionEvent::new(
+                                    &session_id,
+                                    0,
+                                    SessionEventKind::QuestionResolved,
+                                );
+                                resolved.data = Some(json!({
+                                    "requestId": pending.request_id,
+                                    "outcome": "answered",
+                                }));
+                                emit(&tx, resolved);
+                            }
                         }
                     }
                     RuntimeCommand::Resume { native_session_id, reply, restart_seq, .. } => {
@@ -3987,16 +3999,18 @@ pub(super) async fn run_inner(
                                 let _ = reply.send(Err(error));
                             } else {
                                 if let Some(pending) = client.pending_question.take() {
-                                    let mut resolved = SessionEvent::new(
-                                        &session_id,
-                                        0,
-                                        SessionEventKind::QuestionResolved,
-                                    );
-                                    resolved.data = Some(json!({
-                                        "requestId": pending.request_id,
-                                        "outcome": "answered",
-                                    }));
-                                    emit(&tx, resolved);
+                                    if !answers_pending_question(event_data.as_ref(), &pending.request_id) {
+                                        let mut resolved = SessionEvent::new(
+                                            &session_id,
+                                            0,
+                                            SessionEventKind::QuestionResolved,
+                                        );
+                                        resolved.data = Some(json!({
+                                            "requestId": pending.request_id,
+                                            "outcome": "answered",
+                                        }));
+                                        emit(&tx, resolved);
+                                    }
                                 }
                                 let _ = reply.send(Ok(json!({"ok": true})));
                             }

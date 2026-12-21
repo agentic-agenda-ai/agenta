@@ -2294,6 +2294,174 @@ done
     }
 
     #[tokio::test]
+    async fn acp_question_answer_metadata_prevents_duplicate_question_resolved() -> Result<()> {
+        let fixture = || {
+            AcpLaunch::shell(
+                "ACP ask_question answer metadata fixture",
+                r#"
+turn=0
+while IFS= read -r request; do
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native"}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*)
+            turn=$((turn + 1))
+            if [ "$turn" -eq 1 ]; then
+                printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native","update":{"sessionUpdate":"tool_call","toolCallId":"call_ask_1","title":"Run ask_question","kind":"other","status":"in_progress","rawInput":{"questions":[{"question":"Choose layout?","is_multi_select":false,"options":["Option 1","Option 2"]}]}}}}\n'
+                printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+            else
+                printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_ask_1","status":"completed"}}}\n'
+                printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Answered"}}}}\n'
+                printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+            fi
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 1 ;;
+    esac
+done
+"#,
+            )
+        };
+        for (steer, event_data, expect_resolved) in [
+            (
+                false,
+                Some(json!({"questionAnswer": {
+                    "actionId": "call_ask_1",
+                    "question": "Choose layout?",
+                    "answer": "Option 1",
+                }})),
+                false,
+            ),
+            (
+                true,
+                Some(json!({"questionAnswer": {
+                    "actionId": "call_ask_1",
+                    "question": "Choose layout?",
+                    "answer": "Option 1",
+                }})),
+                false,
+            ),
+            (
+                false,
+                Some(json!({"questionAnswer": {
+                    "actionId": "other-question",
+                    "question": "Other?",
+                    "answer": "Other",
+                }})),
+                true,
+            ),
+            (false, None, true),
+        ] {
+            let mut ctx = composer_context(std::env::temp_dir());
+            ctx.initial_prompt = Some("Ask me".into());
+            let (cmd_tx, cmd_rx) = mpsc::channel(4);
+            let (event_tx, mut events) = crate::lifecycle::test_channel();
+            let task = tokio::spawn(run(ctx, cmd_rx, event_tx, fixture()));
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut saw_question = false;
+                let mut completed = false;
+                while let Some(event) = events.recv().await {
+                    if event.kind == SessionEventKind::QuestionRequested {
+                        saw_question = true;
+                    }
+                    if event.kind == SessionEventKind::TurnCompleted {
+                        completed = true;
+                    }
+                    if completed
+                        && event.kind == SessionEventKind::Status
+                        && event.status.as_deref() == Some("waiting_input")
+                    {
+                        break;
+                    }
+                }
+                assert!(saw_question);
+                let reply_text = if steer { "Steer answer" } else { "Send answer" };
+                if steer {
+                    let (reply, ack) = tokio::sync::oneshot::channel();
+                    cmd_tx
+                        .send(RuntimeCommand::Steer {
+                            expected_turn_id: "acp-question".into(),
+                            text: reply_text.into(),
+                            attachments: vec![],
+                            queue_id: None,
+                            event_data: event_data.clone(),
+                            reply,
+                        })
+                        .await?;
+                    ack.await??;
+                } else {
+                    cmd_tx
+                        .send(RuntimeCommand::Send {
+                            text: reply_text.into(),
+                            attachments: vec![],
+                            codex_options: None,
+                            queue_id: None,
+                            approval_reviewer: Default::default(),
+                            event_data: event_data.clone(),
+                            context_notes: None,
+                        })
+                        .await?;
+                }
+                let mut resolved = Vec::new();
+                let mut user_message = None;
+                let mut completed = false;
+                while let Some(event) = events.recv().await {
+                    match event.kind {
+                        SessionEventKind::QuestionResolved => resolved.push(event),
+                        SessionEventKind::UserMessage
+                            if event.text.as_deref() == Some(reply_text) =>
+                        {
+                            user_message = Some(event);
+                        }
+                        SessionEventKind::TurnCompleted => completed = true,
+                        SessionEventKind::Status
+                            if completed
+                                && event.status.as_deref() == Some("waiting_input") =>
+                        {
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                let user = user_message.expect("reply user message");
+                if let Some(metadata) = event_data.as_ref() {
+                    assert_eq!(
+                        user.data
+                            .as_ref()
+                            .and_then(|data| data.pointer("/questionAnswer/actionId")),
+                        metadata.pointer("/questionAnswer/actionId"),
+                    );
+                }
+                if expect_resolved {
+                    assert_eq!(resolved.len(), 1);
+                    assert_eq!(
+                        resolved[0].data.as_ref().unwrap()["requestId"],
+                        json!("call_ask_1")
+                    );
+                    assert_eq!(
+                        resolved[0].data.as_ref().unwrap()["outcome"],
+                        json!("answered")
+                    );
+                } else {
+                    assert!(resolved.is_empty(), "{resolved:?}");
+                }
+                cmd_tx.send(RuntimeCommand::Stop).await?;
+                task.await??;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn acp_auth_error_never_falls_back_to_new_session_and_fails_send_cleanly() -> Result<()> {
         let launch = AcpLaunch::shell(
             "ACP auth failure fixture",
