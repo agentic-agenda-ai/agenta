@@ -907,6 +907,30 @@ async fn todo_sessions_support_rename_archive_restore_and_delete() {
     cleanup(state).await;
 }
 
+/// The runtime emits the memory snapshot Notice only after it accepts the
+/// message, so wait for the persisted event instead of assuming it already
+/// exists when `wait_for_input` returns.
+async fn wait_for_memory_context_notice(state: &AppState, session_id: &str) -> SessionEvent {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let events = state.store.list_events(session_id, None).await.unwrap();
+            if let Some(notice) = events.into_iter().find(|event| {
+                event.kind == SessionEventKind::Notice
+                    && event
+                        .data
+                        .as_ref()
+                        .and_then(|data| data.get("memoryContext"))
+                        .is_some()
+            }) {
+                return notice;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("memory context notice persisted")
+}
+
 #[tokio::test]
 async fn session_start_persists_memory_context_notice_when_injected() {
     let (state, events) = fixture_with_events().await;
@@ -939,6 +963,18 @@ async fn session_start_persists_memory_context_notice_when_injected() {
         }),
     )
     .await;
+    let global_ref: Memory = call(
+        &state,
+        "memory.add",
+        json!({
+            "scope": "global",
+            "scopeId": "global",
+            "title": "部署手册",
+            "mode": "on_demand",
+            "content": "部署手册完整正文：先跑单测再发布。",
+        }),
+    )
+    .await;
 
     let session = launch(
         &state,
@@ -951,36 +987,33 @@ async fn session_start_persists_memory_context_notice_when_injected() {
     .await
     .unwrap();
     wait_for_input(&mut updates, &session.id).await;
-
+    let notice = wait_for_memory_context_notice(&state, &session.id).await;
     let recorded = state.store.list_events(&session.id, None).await.unwrap();
     assert!(recorded
         .iter()
         .any(|event| event.kind == SessionEventKind::UserMessage));
-    let notice = recorded
-        .iter()
-        .find(|event| {
-            event.kind == SessionEventKind::Notice
-                && event
-                    .data
-                    .as_ref()
-                    .and_then(|data| data.get("memoryContext"))
-                    .is_some()
-        })
-        .expect("memory context notice persisted");
     let meta = notice.data.as_ref().unwrap().get("memoryContext").unwrap();
-    assert_eq!(meta["count"], 2);
+    assert_eq!(meta["count"], 3);
     assert_eq!(meta["rulesCount"], 2);
-    assert_eq!(meta["indexCount"], 0);
-    assert_eq!(meta["scopes"]["global"], 2);
-    let ids: Vec<&str> = meta["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|entry| entry["id"].as_str().unwrap())
-        .collect();
-    assert_eq!(ids.len(), 2);
-    assert!(ids.contains(&global_mem.id.as_str()));
-    assert!(ids.contains(&global_rule.id.as_str()));
+    assert_eq!(meta["indexCount"], 1);
+    assert_eq!(meta["scopes"], json!({"todo": 0, "project": 0, "global": 3}));
+    let items = meta["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    for (memory, mode, preview) in [
+        (&global_mem, "always", "## 开发机地址 10.0.0.8"),
+        (&global_rule, "always", "- 汇报结论优先"),
+        (&global_ref, "on_demand", "部署手册"),
+    ] {
+        let entry = items
+            .iter()
+            .find(|entry| entry["id"].as_str() == Some(memory.id.as_str()))
+            .unwrap_or_else(|| panic!("missing memory item {}", memory.id));
+        assert_eq!(entry["title"].as_str(), Some(memory.title.as_str()));
+        assert_eq!(entry["scope"].as_str(), Some("global"));
+        assert_eq!(entry["scopeId"].as_str(), Some("global"));
+        assert_eq!(entry["mode"].as_str(), Some(mode));
+        assert_eq!(entry["preview"].as_str(), Some(preview));
+    }
 
     let opted_out: Agent = call(
         &state,
@@ -1001,19 +1034,22 @@ async fn session_start_persists_memory_context_notice_when_injected() {
     .await
     .unwrap();
     wait_for_input(&mut updates, &plain.id).await;
+    let plain_notice = wait_for_memory_context_notice(&state, &plain.id).await;
+    let plain_meta = plain_notice
+        .data
+        .as_ref()
+        .unwrap()
+        .get("memoryContext")
+        .unwrap();
+    assert_eq!(plain_meta["count"], 0);
+    assert_eq!(plain_meta["rulesCount"], 0);
+    assert_eq!(plain_meta["indexCount"], 0);
+    assert_eq!(plain_meta["items"], json!([]));
+    assert_eq!(plain_meta["scopes"], json!({"todo": 0, "project": 0, "global": 0}));
     let plain_events = state.store.list_events(&plain.id, None).await.unwrap();
     assert!(plain_events
         .iter()
         .any(|event| event.kind == SessionEventKind::UserMessage));
-    assert!(!plain_events.iter().any(|event| {
-        event
-            .data
-            .as_ref()
-            .and_then(|data| data.get("memoryContext"))
-            .and_then(|meta| meta.get("items"))
-            .and_then(Value::as_array)
-            .is_some_and(|items| !items.is_empty())
-    }));
     assert!(!plain_events.iter().any(|event| {
         event
             .text
