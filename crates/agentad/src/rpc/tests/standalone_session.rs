@@ -953,11 +953,24 @@ async fn session_start_persists_memory_context_notice_when_injected() {
     wait_for_input(&mut updates, &session.id).await;
 
     let recorded = state.store.list_events(&session.id, None).await.unwrap();
-    assert!(recorded.len() >= 2);
-    assert_eq!(recorded[0].seq, 1);
-    assert_eq!(recorded[0].kind, SessionEventKind::Notice);
-    let meta = recorded[0].data.as_ref().unwrap().get("memoryContext").unwrap();
+    assert!(recorded
+        .iter()
+        .any(|event| event.kind == SessionEventKind::UserMessage));
+    let notice = recorded
+        .iter()
+        .find(|event| {
+            event.kind == SessionEventKind::Notice
+                && event
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("memoryContext"))
+                    .is_some()
+        })
+        .expect("memory context notice persisted");
+    let meta = notice.data.as_ref().unwrap().get("memoryContext").unwrap();
     assert_eq!(meta["count"], 2);
+    assert_eq!(meta["rulesCount"], 2);
+    assert_eq!(meta["indexCount"], 0);
     assert_eq!(meta["scopes"]["global"], 2);
     let ids: Vec<&str> = meta["items"]
         .as_array()
@@ -968,8 +981,6 @@ async fn session_start_persists_memory_context_notice_when_injected() {
     assert_eq!(ids.len(), 2);
     assert!(ids.contains(&global_mem.id.as_str()));
     assert!(ids.contains(&global_rule.id.as_str()));
-    assert_eq!(recorded[1].seq, 2);
-    assert_eq!(recorded[1].kind, SessionEventKind::UserMessage);
 
     let opted_out: Agent = call(
         &state,
@@ -991,7 +1002,24 @@ async fn session_start_persists_memory_context_notice_when_injected() {
     .unwrap();
     wait_for_input(&mut updates, &plain.id).await;
     let plain_events = state.store.list_events(&plain.id, None).await.unwrap();
-    assert_eq!(plain_events[0].kind, SessionEventKind::UserMessage);
+    assert!(plain_events
+        .iter()
+        .any(|event| event.kind == SessionEventKind::UserMessage));
+    assert!(!plain_events.iter().any(|event| {
+        event
+            .data
+            .as_ref()
+            .and_then(|data| data.get("memoryContext"))
+            .and_then(|meta| meta.get("items"))
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty())
+    }));
+    assert!(!plain_events.iter().any(|event| {
+        event
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains("开发机地址") || text.contains("汇报偏好"))
+    }));
 
     event_task.abort();
     cleanup(state).await;

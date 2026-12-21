@@ -2057,7 +2057,7 @@ async fn attaching_group_to_todo_syncs_open_lead_session_and_enables_delegation(
     assert_eq!(sync_event.data.as_ref().unwrap()["groupContextSync"]["groupId"], group.id);
     assert_eq!(sync_event.data.as_ref().unwrap()["groupContextSync"]["isLead"], true);
 
-    let pending_notes = crate::rpc::pending_group_context_notes(&state, &updated)
+    let pending_notes = crate::rpc::pending_context_notes(&state, &updated)
         .await
         .unwrap()
         .expect("pending group context notes before next turn");
@@ -2094,7 +2094,7 @@ async fn attaching_group_to_todo_syncs_open_lead_session_and_enables_delegation(
     .await
     .unwrap();
     wait_for_input(&mut updates, &leader.id).await;
-    assert!(crate::rpc::pending_group_context_notes(&state, &updated)
+    assert!(crate::rpc::pending_context_notes(&state, &updated)
         .await
         .unwrap()
         .is_none());
