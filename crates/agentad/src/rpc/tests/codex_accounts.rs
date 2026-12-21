@@ -48,6 +48,7 @@ done
 
     let work = profile(&state, "work").await;
     let personal = profile(&state, "personal").await;
+    assert!(state.account_home(RuntimeKind::Claude, &work.id).await.is_err());
     assert_eq!(work.runtime.models[0].id, "work-model");
     assert_eq!(personal.runtime.models[0].id, "personal-model");
     let snapshot = state.bootstrap().await.unwrap();

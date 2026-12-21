@@ -181,7 +181,6 @@ pub struct RuntimeAuthDescriptor {
     supported_methods: &'static [&'static str],
     default_method: Option<&'static str>,
     api_key_methods: &'static [&'static str],
-    supports_account_isolation: bool,
     account_home_env: Option<&'static str>,
     keychain: Option<KeychainSpec>,
     apply_env: ApplyEnvFn,
@@ -208,7 +207,7 @@ impl RuntimeAuthDescriptor {
     }
 
     pub fn supports_account_isolation(&self) -> bool {
-        self.supports_account_isolation
+        self.account_home_env.is_some()
     }
 
     pub fn supports_interactive_auth(&self) -> bool {
@@ -475,7 +474,6 @@ static DESCRIPTORS: [RuntimeAuthDescriptor; 5] = [
         supported_methods: CODEX_METHODS,
         default_method: Some("chatgpt"),
         api_key_methods: &["apiKey"],
-        supports_account_isolation: true,
         account_home_env: Some("CODEX_HOME"),
         keychain: None,
         apply_env: apply_noop_env,
@@ -492,7 +490,6 @@ static DESCRIPTORS: [RuntimeAuthDescriptor; 5] = [
         supported_methods: &[],
         default_method: None,
         api_key_methods: &[],
-        supports_account_isolation: false,
         account_home_env: None,
         keychain: None,
         apply_env: apply_noop_env,
@@ -509,7 +506,6 @@ static DESCRIPTORS: [RuntimeAuthDescriptor; 5] = [
         supported_methods: ANTIGRAVITY_METHODS,
         default_method: Some("oauth-personal"),
         api_key_methods: &["gemini-api-key"],
-        supports_account_isolation: false,
         account_home_env: None,
         keychain: Some(KeychainSpec {
             requirement: KeychainRequirement {
@@ -535,7 +531,6 @@ static DESCRIPTORS: [RuntimeAuthDescriptor; 5] = [
         supported_methods: CLAUDE_METHODS,
         default_method: Some("local"),
         api_key_methods: &["api-key"],
-        supports_account_isolation: false,
         account_home_env: None,
         keychain: Some(KeychainSpec {
             requirement: KeychainRequirement {
@@ -561,7 +556,6 @@ static DESCRIPTORS: [RuntimeAuthDescriptor; 5] = [
         supported_methods: &[],
         default_method: None,
         api_key_methods: &[],
-        supports_account_isolation: false,
         account_home_env: None,
         keychain: None,
         apply_env: apply_noop_env,

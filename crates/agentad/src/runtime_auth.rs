@@ -1,5 +1,5 @@
 use crate::{
-    rpc::{codex_accounts, internal, invalid_params},
+    rpc::{internal, invalid_params},
     state::AppState,
 };
 use agenta_protocol::*;
@@ -213,7 +213,7 @@ async fn target(
         env.insert(BINARY_OVERRIDE.into(), binary);
     }
     if let Some(id) = id {
-        let home = codex_accounts::profile_home(state, id).await?;
+        let home = state.account_home(runtime, id).await?;
         let env_var = descriptor
             .account_home_env()
             .ok_or_else(|| invalid_params("该运行时或账号不支持登录操作"))?;

@@ -309,17 +309,36 @@ impl AppState {
         Ok(())
     }
 
+    // The existing account table is shared by login and detection. Never
+    // hand an account directory to a different runtime, even if both support
+    // home directory isolation.
+    pub(crate) async fn account_home(
+        &self,
+        kind: RuntimeKind,
+        id: &str,
+    ) -> Result<PathBuf, agenta_protocol::RpcError> {
+        use crate::rpc::{conflict, internal, invalid_params, not_found};
+        if !agenta_runtime::auth::auth_descriptor(kind).supports_account_isolation() {
+            return Err(invalid_params("此运行时不支持多账号"));
+        }
+        let account = self.store.codex_account(id).await.map_err(internal)?
+            .filter(|account| account.runtime.kind == kind)
+            .ok_or_else(|| not_found("运行时账号不存在，请重新选择"))?;
+        let home = Path::new(&account.home).canonicalize().map_err(internal)?;
+        if home != Path::new(&account.home) {
+            return Err(conflict("账号目录已变更，请重新检查账号"));
+        }
+        Ok(home)
+    }
+
     pub async fn detect_one(
         &self,
         kind: RuntimeKind,
         account_id: Option<&str>,
     ) -> Result<RuntimeInfo, agenta_protocol::RpcError> {
-        use crate::rpc::{codex_accounts, internal, invalid_params};
+        use crate::rpc::{codex_accounts, internal};
         let profile = if let Some(id) = account_id {
-            if !kind.capabilities().isolated_account() {
-                return Err(invalid_params("此运行时不支持多账号"));
-            }
-            Some(codex_accounts::profile_home(self, id).await?)
+            Some(self.account_home(kind, id).await?)
         } else {
             None
         };

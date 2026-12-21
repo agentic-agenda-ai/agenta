@@ -27,18 +27,8 @@ pub(crate) async fn source_home(state: &AppState, id: Option<&str>) -> Result<Pa
     let Some(id) = id else {
         return Ok(state.codex_source_home.clone());
     };
-    let home = profile_home(state, id).await?;
+    let home = state.account_home(RuntimeKind::Codex, id).await?;
     checked_home(&home)
-}
-
-// A signed-out profile still needs to be addressable for re-authentication.
-pub(crate) async fn profile_home(state: &AppState, id: &str) -> Result<PathBuf, RpcError> {
-    let account = lookup(state, id).await?;
-    let home = Path::new(&account.home).canonicalize().map_err(internal)?;
-    if home != Path::new(&account.home) {
-        return Err(conflict("Codex 账号目录已变更，请重新检查账号"));
-    }
-    Ok(home)
 }
 
 pub(crate) async fn catalog(
