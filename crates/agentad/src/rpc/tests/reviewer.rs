@@ -1121,6 +1121,15 @@ async fn dsh_native_mode_choices_configure_session_without_legacy_permission_swi
         }]}),
     )
     .await;
+    let busy = dispatch(
+        &state,
+        "session.configureAcpOption",
+        Some(json!({"sessionId": session.id, "configId": "mode", "value": "full-access"})),
+    ).await.unwrap_err();
+    assert!(busy.message.contains("先结束当前回合"));
+    let mut idle = state.store.get_session(&session.id).await.unwrap().unwrap();
+    idle.status = SessionStatus::WaitingInput;
+    state.store.save_session(&idle).await.unwrap();
     for value in ["full-access", "accept-edits", "default"] {
         let updated: Session = serde_json::from_value(
             dispatch(
@@ -2493,9 +2502,12 @@ for line in sys.stdin:
         cleanup(state).await;
     }
 
-    #[tokio::test]
-    async fn antigravity_hibernated_session_without_snapshot_can_save_native_full_access() {
+    async fn dormant_fixture() -> (AppState, Fixture, Session) {
         let (state, fixture, consumer) = setup().await;
+        // Stop the live event writer before seeding history. Delayed Fake events
+        // must not overwrite the dormant session after it has been saved.
+        consumer.abort();
+        let _ = consumer.await;
         let (_, membership) = team(&state, "Hibernated", Vec::new()).await;
         let mut session = launch(
             &state,
@@ -2528,6 +2540,14 @@ for line in sys.stdin:
         session.pending_approval = None;
         session.event_count = 0;
         session.last_event_at = None;
+        session.acp_options = None;
+        state.store.save_session(&session).await.unwrap();
+        (state, fixture, session)
+    }
+
+    #[tokio::test]
+    async fn antigravity_hibernated_session_without_snapshot_can_save_native_full_access() {
+        let (state, fixture, mut session) = dormant_fixture().await;
         session.acp_options = Some(vec![AcpOptionSelection {
             config_id: "thought_level".into(),
             value: "high".into(),
@@ -2583,41 +2603,12 @@ for line in sys.stdin:
         let log = read_log(&fixture.log).await;
         assert!(starts(&log).is_empty());
         assert_eq!(prompt_count(&log), 0);
-        consumer.abort();
         cleanup(state).await;
     }
 
     #[tokio::test]
     async fn antigravity_hibernated_native_full_access_rejects_wrong_mode_snapshot_id() {
-        let (state, fixture, consumer) = setup().await;
-        let (_, membership) = team(&state, "Wrong mode snapshot", Vec::new()).await;
-        let mut session = launch(
-            &state,
-            json!({
-                "agentId": membership.agent_id,
-                "temporaryWorkspace": true,
-            }),
-        )
-        .await
-        .unwrap();
-        state.runtime_manager.stop(&session.id).await.unwrap();
-        sqlx::query("DELETE FROM session_events WHERE session_id = ?")
-            .bind(&session.id)
-            .execute(state.store.pool())
-            .await
-            .unwrap();
-        session.agent_id = fixture.agent_id.clone();
-        session.group_id = Some(fixture.group_id.clone());
-        session.membership_id = None;
-        session.runtime = RuntimeKind::Antigravity;
-        session.native_session_id = Some(NATIVE_ID.into());
-        session.status = SessionStatus::Interrupted;
-        session.turn_id = None;
-        session.pending_approval = None;
-        session.event_count = 0;
-        session.last_event_at = None;
-        session.acp_options = None;
-        state.store.save_session(&session).await.unwrap();
+        let (state, fixture, session) = dormant_fixture().await;
         append_composer(
             &state,
             &session.id,
@@ -2660,7 +2651,6 @@ for line in sys.stdin:
             assert!(starts(&read_log(&fixture.log).await).is_empty());
             assert_eq!(prompt_count(&read_log(&fixture.log).await), 0);
         }
-        consumer.abort();
         cleanup(state).await;
     }
 
