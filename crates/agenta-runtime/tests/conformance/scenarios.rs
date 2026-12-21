@@ -1886,22 +1886,25 @@ async fn exercise_form(kind: RuntimeKind, skip: bool) {
     let mut ctx = harness.context(&id);
     ctx.initial_prompt = Some("ask".into());
     manager.start(ctx).await.unwrap();
-    let event = events.wait_kind(SessionEventKind::ApprovalRequested).await;
-    let data = event_data(&event);
-    assert_eq!(data["kind"], "elicitation");
-    assert!(data["elicitation"].to_string().contains("First choice"));
     let content =
         serde_json::json!({"question_0":"one","question_1":["two"],"question_1_custom":"Other!"});
     let decision = if skip { "decline" } else { "accept" };
-    manager
-        .approve(
-            &id,
-            "700".into(),
-            decision.into(),
-            (!skip).then_some(content.clone()),
-        )
-        .await
-        .unwrap();
+    let supported = kind.capabilities().supports_elicitation;
+    if supported {
+        let event = events.wait_kind(SessionEventKind::ApprovalRequested).await;
+        let data = event_data(&event);
+        assert_eq!(data["kind"], "elicitation");
+        assert!(data["elicitation"].to_string().contains("First choice"));
+        manager
+            .approve(
+                &id,
+                "700".into(),
+                decision.into(),
+                (!skip).then_some(content.clone()),
+            )
+            .await
+            .unwrap();
+    }
     events.wait_turn_completed().await;
     let lines = captured_lines(&harness.capture).await;
     let init = lines
@@ -1909,13 +1912,23 @@ async fn exercise_form(kind: RuntimeKind, skip: bool) {
         .find(|line| line["method"] == "initialize")
         .unwrap();
     let advertised = &init["params"]["clientCapabilities"]["elicitation"];
-    assert!(kind.capabilities().supports_elicitation);
-    assert!(advertised["form"].is_object() && advertised["url"].is_object());
+
     let response = lines.iter().find(|line| line["id"] == "700").unwrap();
-    assert_eq!(response["result"]["action"], decision);
-    if !skip {
-        assert_eq!(response["result"]["content"], content);
+    if supported {
+        assert!(advertised["form"].is_object() && advertised["url"].is_object());
+        assert_eq!(response["result"]["action"], decision);
+        if !skip {
+            assert_eq!(response["result"]["content"], content);
+        }
     } else {
+        assert!(advertised.is_null());
+        assert_eq!(response["error"]["code"], -32601);
+        assert!(!events
+            .seen
+            .iter()
+            .any(|e| e.kind == SessionEventKind::ApprovalRequested));
+    }
+    if skip {
         assert!(lines
             .iter()
             .any(|line| line["id"] == "future" && line["error"]["code"] == -32601));

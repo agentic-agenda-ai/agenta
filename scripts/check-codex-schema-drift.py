@@ -46,13 +46,40 @@ def extract(root):
     def fields(properties):
         return {key: signature(value) for key, value in properties.items()}
 
-    items = read("v2/ItemCompletedNotification")["definitions"]["ThreadItem"]
-    caps = read("v1/InitializeParams")["definitions"]["InitializeCapabilities"]
+    completed = read("v2/ItemCompletedNotification")
+    initialize = read("v1/InitializeParams")
+    items = completed["definitions"]["ThreadItem"]
+    caps = initialize["definitions"]["InitializeCapabilities"]
+    # A stable $ref name doesn't imply a stable contract. Walk definitions
+    # reachable from the assistant payload once, including cyclic references.
+    dependencies = {}
+
+    def visit(node):
+        if isinstance(node, list):
+            for child in node:
+                visit(child)
+        elif isinstance(node, dict):
+            ref = node.get("$ref")
+            if ref and ref not in dependencies:
+                definition = completed["definitions"][ref.rsplit("/", 1)[-1]]
+                dependencies[ref] = {
+                    "type": signature(definition),
+                    "fields": fields(definition.get("properties", {})),
+                    "required": {name: True for name in definition.get("required", [])},
+                    "enum": {str(value): True for value in definition.get("enum", [])},
+                }
+                visit(definition)
+            for child in node.values():
+                visit(child)
+
+    visit(dict(variants(items, "type"))["agentMessage"])
     return {
         "requests": {method: signature(props["params"]) for method, props
                      in variants(read("ServerRequest"), "method")},
         "items": {name: fields(props) for name, props in variants(items, "type")},
         "capabilities": fields(caps["properties"]),
+        "initialize": fields(initialize["properties"]),
+        "agentMessageRefs": dependencies,
         "notifications": {method: True for method, _ in variants(read("ServerNotification"), "method")},
     }
 

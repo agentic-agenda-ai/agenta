@@ -17,12 +17,13 @@ fn configurable(key: &str) -> bool {
         .any(|kind| kind != RuntimeKind::Fake && kind.as_str() == key)
 }
 
-const RESERVED_ENV_KEYS: [&str; 10] = [
+const RESERVED_ENV_KEYS: [&str; 11] = [
     CUSTOM_MODELS,
     BINARY_OVERRIDE,
     "AGENTA_HOME",
     "AGENTA_SESSION_ID",
-    "AGENTA_SESSION_MEMBER",
+    agenta_protocol::mcp_profile::SESSION_MEMBER_ENV,
+    agenta_protocol::mcp_profile::PROFILE_ENV,
     "AGENTA_PORT",
     "AGENTA_AUTH_TOKEN",
     "DSH_HOME",
@@ -566,6 +567,7 @@ mod tests {
             ("codex", "CODEX_HOME", "/tmp/evil"),
             ("dsh", "DSH_HOME", "/tmp/evil"),
             ("codex", "AGENTA_SESSION_MEMBER", "1"),
+            ("claude", "AGENTA_MCP_PROFILE", "{}"),
             ("antigravity", "GOOD_KEY", "line1\nline2"),
         ] {
             let mut bad = BTreeMap::new();

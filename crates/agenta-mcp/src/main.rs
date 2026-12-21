@@ -9,6 +9,10 @@
 //! Tool visibility and wording come from a static process-start profile so the
 //! same session always serves byte-identical `tools/list` responses. That keeps
 //! provider prompt caches stable and avoids cross-runtime tool descriptions.
+use agenta_protocol::mcp_profile::{McpToolProfile, LEADER_TOOLS, PROFILE_ENV, SESSION_MEMBER_ENV};
+#[cfg(test)]
+use agenta_protocol::mcp_profile::TODO_TOOLS;
+
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -23,125 +27,8 @@ const READ_TIMEOUT: Duration = Duration::from_secs(120);
 const QUESTION_READ_TIMEOUT: Duration = Duration::from_secs(125);
 // recall is a directory of pointers; full bodies come from read_memory or the file.
 const RECALL_SNIPPET_CHARS: usize = 160;
-// Only "1" marks a member session; the runtime injects this value.
-const SESSION_MEMBER_ENV: &str = "AGENTA_SESSION_MEMBER";
-// Static capability profile injected by the runtime once at process start.
-const PROFILE_ENV: &str = "AGENTA_MCP_PROFILE";
-const LEADER_TOOLS: [&str; 5] = [
-    "delegate",
-    "check_delegations",
-    "steer_delegation",
-    "accept_delegation",
-    "cancel_delegation",
-];
-const TODO_TOOLS: [&str; 11] = [
-    "get_todo_context",
-    "ask_user",
-    "schedule_followup",
-    "cancel_followup",
-    "request_approval",
-    "delegate",
-    "check_delegations",
-    "steer_delegation",
-    "accept_delegation",
-    "cancel_delegation",
-    "link_pull_request",
-];
 
 mod delegation_query;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct McpToolProfile {
-    member: bool,
-    has_todo: bool,
-    native_async_question: bool,
-    native_blocking_question: bool,
-    native_schedule: bool,
-    supports_long_mcp_tool_timeout: bool,
-}
-
-impl Default for McpToolProfile {
-    fn default() -> Self {
-        Self {
-            member: false,
-            has_todo: true,
-            native_async_question: false,
-            native_blocking_question: false,
-            native_schedule: false,
-            supports_long_mcp_tool_timeout: false,
-        }
-    }
-}
-
-impl McpToolProfile {
-    fn from_env() -> Self {
-        let legacy_member =
-            std::env::var(SESSION_MEMBER_ENV).is_ok_and(|value| value.trim() == "1");
-        Self::resolve(std::env::var(PROFILE_ENV).ok().as_deref(), legacy_member)
-    }
-
-    fn resolve(profile_env: Option<&str>, legacy_member: bool) -> Self {
-        let Some(mut profile) = profile_env.and_then(Self::from_json) else {
-            return Self::todo(legacy_member);
-        };
-        if legacy_member {
-            profile.member = true;
-        }
-        profile
-    }
-
-    fn from_json(raw: &str) -> Option<Self> {
-        let value: Value = serde_json::from_str(raw).ok()?;
-        let object = value.as_object()?;
-        let flag = |key: &str| object.get(key).and_then(Value::as_bool).unwrap_or(false);
-        let has_todo = object
-            .get("has_todo")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        Some(Self {
-            member: flag("member"),
-            has_todo,
-            native_async_question: flag("native_async_question"),
-            native_blocking_question: flag("native_blocking_question"),
-            native_schedule: flag("native_schedule"),
-            supports_long_mcp_tool_timeout: flag("supports_long_mcp_tool_timeout"),
-        })
-    }
-
-    fn todo(member: bool) -> Self {
-        Self {
-            member,
-            ..Self::default()
-        }
-    }
-
-    #[cfg(test)]
-    fn standalone(member: bool) -> Self {
-        Self {
-            member,
-            has_todo: false,
-            ..Self::default()
-        }
-    }
-
-    fn shows_tool(&self, name: &str) -> bool {
-        if !self.has_todo && TODO_TOOLS.contains(&name) {
-            return false;
-        }
-        if self.member && LEADER_TOOLS.contains(&name) {
-            return false;
-        }
-        true
-    }
-
-    fn await_timeout_seconds(&self) -> u64 {
-        if self.supports_long_mcp_tool_timeout {
-            120
-        } else {
-            45
-        }
-    }
-}
 
 struct Bridge {
     session_id: String,
@@ -181,7 +68,8 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let profile = McpToolProfile::from_env();
+    let legacy_member = std::env::var(SESSION_MEMBER_ENV).is_ok_and(|v| v.trim() == "1");
+    let profile = McpToolProfile::resolve(std::env::var(PROFILE_ENV).ok().as_deref(), legacy_member);
     let bridge = Bridge {
         session_id,
         token,
@@ -1829,26 +1717,17 @@ mod tests {
             .collect()
     }
 
-    fn codex_profile() -> McpToolProfile {
-        McpToolProfile {
-            native_async_question: true,
-            native_blocking_question: true,
-            supports_long_mcp_tool_timeout: true,
-            ..McpToolProfile::todo(false)
-        }
-    }
+    use agenta_protocol::RuntimeKind;
 
-    fn blocking_profile(native_schedule: bool) -> McpToolProfile {
-        McpToolProfile {
-            native_blocking_question: true,
-            native_schedule,
-            ..McpToolProfile::todo(false)
-        }
+    fn todo_profile(kind: RuntimeKind) -> McpToolProfile {
+        let profile = McpToolProfile::for_session(false, true, kind.capabilities());
+        let env = serde_json::to_string(&profile).unwrap();
+        McpToolProfile::resolve(Some(&env), false)
     }
 
     #[test]
     fn todo_tool_descriptions_follow_runtime_capabilities_without_crosstalk() {
-        let codex = scoped_tools(&codex_profile());
+        let codex = scoped_tools(&todo_profile(RuntimeKind::Codex));
         assert_eq!(codex.as_array().unwrap().len(), 15);
         let ask = tool_by_name(&codex, "ask_user")["description"]
             .as_str()
@@ -1868,7 +1747,7 @@ mod tests {
                 && !schedule.contains("会中")
         );
 
-        let antigravity = scoped_tools(&blocking_profile(true));
+        let antigravity = scoped_tools(&todo_profile(RuntimeKind::Antigravity));
         assert_eq!(antigravity.as_array().unwrap().len(), 15);
         let ask = tool_by_name(&antigravity, "ask_user")["description"]
             .as_str()
@@ -1882,7 +1761,7 @@ mod tests {
             .unwrap();
         assert!(schedule.contains("短时等待优先用原生 schedule"));
 
-        let claude = scoped_tools(&blocking_profile(false));
+        let claude = scoped_tools(&todo_profile(RuntimeKind::Claude));
         assert_eq!(claude.as_array().unwrap().len(), 15);
         assert!(tool_by_name(&claude, "ask_user")["description"]
             .as_str()
@@ -1893,7 +1772,7 @@ mod tests {
             .unwrap();
         assert!(!schedule.contains("原生") && !schedule.contains("`schedule`"));
 
-        let dsh = scoped_tools(&McpToolProfile::todo(false));
+        let dsh = scoped_tools(&todo_profile(RuntimeKind::Dsh));
         assert_eq!(dsh.as_array().unwrap().len(), 15);
         let ask = tool_by_name(&dsh, "ask_user")["description"]
             .as_str()
@@ -1989,7 +1868,7 @@ mod tests {
             session_id: "stable".into(),
             token: "test".into(),
             addr: "127.0.0.1:0".parse().unwrap(),
-            profile: codex_profile(),
+            profile: todo_profile(RuntimeKind::Codex),
         };
         let (first, _) = bridge.handle("tools/list", json!({})).ok().unwrap();
         let first = serde_json::to_string(&first).unwrap();
@@ -2002,7 +1881,7 @@ mod tests {
     #[test]
     fn profile_resolution_matches_runtime_json_and_legacy_member_marker() {
         let runtime_json = r#"{"member":false,"has_todo":false,"native_async_question":true,"native_blocking_question":true,"native_schedule":false,"supports_long_mcp_tool_timeout":true}"#;
-        let parsed = McpToolProfile::from_json(runtime_json).unwrap();
+        let parsed = serde_json::from_str::<McpToolProfile>(runtime_json).unwrap();
         assert!(!parsed.member);
         assert!(!parsed.has_todo);
         assert!(parsed.native_async_question);
@@ -2012,7 +1891,7 @@ mod tests {
         assert!(!parsed.shows_tool("get_todo_context"));
         assert!(parsed.shows_tool("recall"));
 
-        let parsed = McpToolProfile::from_json(
+        let parsed = serde_json::from_str::<McpToolProfile>(
             r#"{"member":false,"has_todo":true,"native_async_question":false,"native_blocking_question":false,"native_schedule":true,"supports_long_mcp_tool_timeout":false}"#,
         )
         .unwrap();
@@ -2023,7 +1902,7 @@ mod tests {
         assert!(!legacy.native_async_question);
         assert_eq!(legacy.await_timeout_seconds(), 45);
         let malformed = McpToolProfile::resolve(Some("not-json"), false);
-        assert_eq!(malformed, McpToolProfile::todo(false));
+        assert_eq!(malformed, McpToolProfile::standalone(true));
         let merged = McpToolProfile::resolve(Some(runtime_json), true);
         assert!(merged.member);
         assert!(!merged.has_todo);

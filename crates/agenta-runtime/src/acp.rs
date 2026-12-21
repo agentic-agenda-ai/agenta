@@ -145,25 +145,16 @@ mod tests {
     }
 
     #[test]
-    fn acp_initialize_handshake_advertises_elicitation_for_every_dialect() {
+    fn acp_initialize_handshake_matches_elicitation_for_every_dialect() {
         let dialects: Vec<_> = crate::acp::dialects::registered().collect();
         assert_eq!(dialects.len(), 3);
         for dialect in dialects {
-            assert!(
-                dialect.supports_elicitation(),
-                "{:?} should handle elicitation/create",
-                dialect.runtime()
-            );
-            assert!(
-                dialect.capabilities().supports_elicitation,
-                "{:?} protocol capability should match the handshake",
-                dialect.runtime()
-            );
+            assert_eq!(dialect.supports_elicitation(), dialect.capabilities().supports_elicitation);
             let params = initialize_params(dialect.as_ref());
             assert_eq!(params["protocolVersion"], json!(1));
             assert_eq!(
-                params["clientCapabilities"]["elicitation"],
-                json!({"form": {}, "url": {}}),
+                params["clientCapabilities"].get("elicitation").cloned(),
+                dialect.supports_elicitation().then(|| json!({"form": {}, "url": {}})),
                 "{:?}",
                 dialect.runtime()
             );

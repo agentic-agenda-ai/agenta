@@ -10,6 +10,7 @@ use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
 use ts_rs::TS;
 
+pub mod mcp_profile;
 mod collaboration;
 pub use collaboration::*;
 mod projects;

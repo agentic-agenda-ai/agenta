@@ -25,6 +25,7 @@ dependencies = [
 name = "agenta-mcp"
 version = "0.1.2"
 dependencies = [
+ "agenta-protocol",
  "serde_json",
 ]
 

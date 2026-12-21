@@ -4,7 +4,7 @@ use agenta_protocol::{
 };
 use chrono::Utc;
 use serde_json::Value;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{LazyLock, Mutex};
 use tokio::sync::watch;
 
@@ -20,6 +20,9 @@ static CHANGES: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::channel(()
 #[derive(Default)]
 struct ProtocolDriftRecorder {
     records: BTreeMap<RuntimeKind, VecDeque<Record>>,
+    // A bounded warning budget outlives FIFO eviction. Cycling through 65
+    // different symbols must not continuously wake the UI and write logs.
+    warned: BTreeMap<RuntimeKind, HashSet<(Category, String)>>,
     versions: BTreeMap<RuntimeKind, String>,
 }
 
@@ -40,6 +43,8 @@ impl ProtocolDriftRecorder {
         if entries.len() >= LIMIT {
             entries.pop_front();
         }
+        let warned = self.warned.entry(kind).or_default();
+        let first = warned.len() < LIMIT * 2 && warned.insert((category, symbol.clone()));
         entries.push_back(Record {
             category,
             symbol,
@@ -48,25 +53,62 @@ impl ProtocolDriftRecorder {
             last_seen_at: now,
             count: 1,
         });
-        true
+        first
     }
 }
 
-fn record(kind: RuntimeKind, category: Category, prefix: &str, name: &str) {
-    // Identifiers are untrusted. Drop non-protocol strings instead of logging
-    // URLs, user text or malformed input under arbitrary attacker-controlled keys.
-    let safe = if !name.is_empty()
-        && name.len() <= 96
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
-        && !name.starts_with('/')
+fn safe_identifier(name: &str) -> &str {
+    // Protocol names are short identifiers, optionally separated by slashes.
+    // Discard paths, token-like segments, URLs, IDs and unstructured text.
+    if name.len() <= 96
+        && name.split('/').all(|part| {
+            let lower = part.to_ascii_lowercase();
+            part.len() <= 48
+                && part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                && ![
+                    "sk-",
+                    "sk_",
+                    "ghp_",
+                    "github_pat_",
+                    "eyj",
+                    "bearer",
+                    "token-",
+                    "secret-",
+                    "xox",
+                    "akia",
+                ]
+                .iter()
+                .any(|prefix| lower.starts_with(prefix))
+                && !part
+                    .as_bytes()
+                    .windows(8)
+                    .any(|w| w.iter().all(u8::is_ascii_digit))
+                && !(part.len() >= 16 && part.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
     {
         name
     } else {
         "<invalid>"
-    };
-    let symbol = format!("{prefix}.{safe}");
+    }
+}
+
+fn version_number(value: &str) -> Option<String> {
+    value.split_ascii_whitespace().find_map(|word| {
+        let version = word.strip_prefix('v').unwrap_or(word);
+        (version.len() <= 32
+            && (2..=4).contains(&version.split('.').count())
+            && version
+                .split('.')
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())))
+        .then(|| version.to_owned())
+    })
+}
+
+fn record(kind: RuntimeKind, category: Category, prefix: &str, name: &str) {
+    let symbol = format!("{prefix}.{}", safe_identifier(name));
     let first =
         RECORDER
             .lock()
@@ -94,11 +136,10 @@ pub fn snapshot(kind: RuntimeKind) -> Vec<Record> {
 }
 
 pub fn clear(kind: RuntimeKind) {
-    RECORDER
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .records
-        .remove(&kind);
+    let mut recorder = RECORDER.lock().unwrap_or_else(|p| p.into_inner());
+    recorder.records.remove(&kind);
+    recorder.warned.remove(&kind);
+    drop(recorder);
     CHANGES.send_replace(());
 }
 
@@ -107,8 +148,8 @@ pub fn clear(kind: RuntimeKind) {
 pub fn decorate(infos: &mut [RuntimeInfo]) {
     let mut recorder = RECORDER.lock().unwrap_or_else(|p| p.into_inner());
     for info in infos {
-        if let Some(version) = &info.version {
-            recorder.versions.insert(info.kind, version.clone());
+        if let Some(version) = info.version.as_deref().and_then(version_number) {
+            recorder.versions.insert(info.kind, version);
         }
         info.protocol_diagnostics = recorder
             .records
@@ -188,6 +229,41 @@ pub(crate) fn acp_notification(kind: RuntimeKind, method: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn filters_sensitive_names_and_retains_only_version_numbers() {
+        for name in [
+            "sk-testsecret",
+            "/Users/name",
+            "token-value",
+            "user/12345678",
+            "a b",
+            "https://example.com",
+        ] {
+            assert_eq!(safe_identifier(name), "<invalid>");
+        }
+        assert_eq!(safe_identifier("client/newMethod"), "client/newMethod");
+        assert_eq!(
+            version_number("codex-cli 0.179.0 private").as_deref(),
+            Some("0.179.0")
+        );
+        assert_eq!(version_number("secret-123456789"), None);
+    }
+
+    #[test]
+    fn rotating_symbols_do_not_repeatedly_warn_after_eviction() {
+        let mut recorder = ProtocolDriftRecorder::default();
+        for n in 0..500 {
+            assert_eq!(
+                recorder.record(
+                    RuntimeKind::Claude,
+                    Category::UnknownItemField,
+                    (n % (LIMIT + 1)).to_string()
+                ),
+                n <= LIMIT
+            );
+        }
+    }
+
     #[test]
     fn fifo_is_bounded_per_runtime_and_logs_once_per_key() {
         let mut recorder = ProtocolDriftRecorder::default();
