@@ -1696,3 +1696,298 @@ async fn archived_or_missing_agent_cannot_read_global_memory() {
     assert!(recalled.is_empty());
     cleanup(state).await;
 }
+
+async fn wait_for_mcp_profile(
+    state: &AppState,
+    session_id: &str,
+    has_todo: bool,
+) -> agenta_runtime::manager::McpToolProfile {
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        loop {
+            if let Some(Some(profile)) = state.runtime_manager.live_mcp_profile(session_id).await {
+                if profile.has_todo == has_todo {
+                    return profile;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("runtime MCP profile should match the session")
+}
+
+async fn wait_for_assistant_text(state: &AppState, session_id: &str, needle: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        loop {
+            let events = state.store.list_events(session_id, None).await.unwrap();
+            if events.iter().any(|event| {
+                event.kind == SessionEventKind::AssistantMessage
+                    && event.text.as_deref().is_some_and(|text| text.contains(needle))
+            }) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("assistant reply should arrive");
+}
+
+async fn wait_for_waiting_input_state(state: &AppState, session_id: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let session = state
+                .store
+                .get_session(session_id)
+                .await
+                .unwrap()
+                .unwrap();
+            if session.status == SessionStatus::WaitingInput {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("session should return to waiting_input");
+}
+
+async fn wait_for_active_turn(state: &AppState, session_id: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let session = state
+                .store
+                .get_session(session_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let events = state.store.list_events(session_id, None).await.unwrap();
+            let started = events
+                .iter()
+                .rposition(|event| event.kind == SessionEventKind::TurnStarted);
+            let completed = events
+                .iter()
+                .rposition(|event| event.kind == SessionEventKind::TurnCompleted);
+            if session.status == SessionStatus::Running
+                && started.is_some()
+                && started > completed
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("turn should become active");
+}
+
+async fn standalone_with_mcp(state: &AppState) -> Session {
+    let (group, _) = team(state, "Standalone", Vec::new()).await;
+    launch(
+        state,
+        json!({"agentId": group.lead_agent_id, "temporaryWorkspace": true}),
+    )
+    .await
+    .unwrap()
+}
+
+fn state_with_mcp(mut state: AppState) -> AppState {
+    state.mcp_bin = Some(std::path::PathBuf::from("/bin/echo"));
+    state
+}
+
+#[tokio::test]
+async fn promoting_fresh_standalone_session_refreshes_before_first_turn() {
+    let (state, events) = fixture_with_events().await;
+    let state = state_with_mcp(state);
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let session = standalone_with_mcp(&state).await;
+    wait_for_input(&mut updates, &session.id).await;
+    let old = wait_for_mcp_profile(&state, &session.id, false).await;
+    assert_eq!(
+        old,
+        agenta_runtime::manager::McpToolProfile::for_session(
+            false,
+            false,
+            RuntimeKind::Fake.capabilities(),
+        )
+    );
+
+    let _todo: Todo = call(&state, "session.promote", json!({"sessionId": session.id})).await;
+    assert!(
+        state.runtime_manager.live_mcp_profile(&session.id).await.is_none(),
+        "promoting must release the stale idle runtime"
+    );
+
+    dispatch(
+        &state,
+        "session.send",
+        Some(json!({"sessionId": session.id, "text": "first todo turn"})),
+    )
+    .await
+    .unwrap();
+    wait_for_assistant_text(&state, &session.id, "first todo turn").await;
+    let fresh = wait_for_mcp_profile(&state, &session.id, true).await;
+    assert_eq!(
+        fresh,
+        agenta_runtime::manager::McpToolProfile::for_session(
+            false,
+            true,
+            RuntimeKind::Fake.capabilities(),
+        )
+    );
+    consumer.abort();
+    let _ = consumer.await;
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn promoting_idle_standalone_session_refreshes_mcp_profile_on_next_turn() {
+    let (state, events) = fixture_with_events().await;
+    let state = state_with_mcp(state);
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let session = standalone_with_mcp(&state).await;
+    wait_for_input(&mut updates, &session.id).await;
+    wait_for_mcp_profile(&state, &session.id, false).await;
+
+    dispatch(
+        &state,
+        "session.send",
+        Some(json!({"sessionId": session.id, "text": "standalone turn"})),
+    )
+    .await
+    .unwrap();
+    wait_for_assistant_text(&state, &session.id, "standalone turn").await;
+    wait_for_waiting_input_state(&state, &session.id).await;
+    let mut saved = state.store.get_session(&session.id).await.unwrap().unwrap();
+    saved.native_session_id = Some("native-standalone".into());
+    state.store.save_session(&saved).await.unwrap();
+
+    let _todo: Todo = call(&state, "session.promote", json!({"sessionId": session.id})).await;
+    assert!(
+        state.runtime_manager.live_mcp_profile(&session.id).await.is_none(),
+        "promoting must release the stale idle runtime"
+    );
+    let linked = state.store.get_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(
+        linked.native_session_id.as_deref(),
+        Some("native-standalone"),
+        "native resume identity must survive promotion"
+    );
+
+    dispatch(
+        &state,
+        "session.send",
+        Some(json!({"sessionId": session.id, "text": "continue in todo"})),
+    )
+    .await
+    .unwrap();
+    wait_for_assistant_text(&state, &session.id, "continue in todo").await;
+    let fresh = wait_for_mcp_profile(&state, &session.id, true).await;
+    assert_eq!(
+        fresh,
+        agenta_runtime::manager::McpToolProfile::for_session(
+            false,
+            true,
+            RuntimeKind::Fake.capabilities(),
+        )
+    );
+    let history = state.store.list_events(&session.id, None).await.unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .filter(|event| event.kind == SessionEventKind::UserMessage)
+            .count(),
+        2
+    );
+    assert!(!history.iter().any(|event| {
+        (event.kind == SessionEventKind::Status
+            && event.status.as_deref() == Some("interrupted"))
+            || (event.kind == SessionEventKind::TurnCompleted
+                && event.status.as_deref() == Some("interrupted"))
+    }));
+    consumer.abort();
+    let _ = consumer.await;
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn promoting_running_standalone_session_waits_for_boundary_and_keeps_queued_message() {
+    let (state, events) = fixture_with_events().await;
+    let state = state_with_mcp(state);
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut updates = state.broadcast_tx.subscribe();
+    let session = standalone_with_mcp(&state).await;
+    wait_for_input(&mut updates, &session.id).await;
+    let old = wait_for_mcp_profile(&state, &session.id, false).await;
+
+    let long_text = format!("long-{}", "长".repeat(300));
+    dispatch(
+        &state,
+        "session.send",
+        Some(json!({"sessionId": session.id, "text": long_text})),
+    )
+    .await
+    .unwrap();
+    wait_for_active_turn(&state, &session.id).await;
+
+    let _todo: Todo = call(&state, "session.promote", json!({"sessionId": session.id})).await;
+    let during = state.store.get_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(
+        during.status,
+        SessionStatus::Running,
+        "promotion must not interrupt the active turn"
+    );
+    assert_eq!(
+        state.runtime_manager.live_mcp_profile(&session.id).await,
+        Some(Some(old)),
+        "active turn must keep its original runtime until the boundary"
+    );
+
+    let queued = dispatch(
+        &state,
+        "session.queueAdd",
+        Some(json!({"sessionId": session.id, "text": "follow up after promote"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(queued["messages"].as_array().unwrap().len(), 1);
+
+    wait_for_assistant_text(&state, &session.id, "follow up after promote").await;
+    let fresh = wait_for_mcp_profile(&state, &session.id, true).await;
+    assert_eq!(
+        fresh,
+        agenta_runtime::manager::McpToolProfile::for_session(
+            false,
+            true,
+            RuntimeKind::Fake.capabilities(),
+        )
+    );
+    let history = state.store.list_events(&session.id, None).await.unwrap();
+    assert!(history.iter().any(|event| {
+        event.kind == SessionEventKind::AssistantMessage
+            && event.text.as_deref().is_some_and(|text| text.contains("long-"))
+    }));
+    assert_eq!(
+        history
+            .iter()
+            .filter(|event| event.kind == SessionEventKind::UserMessage)
+            .count(),
+        2
+    );
+    assert!(!history.iter().any(|event| {
+        (event.kind == SessionEventKind::Status
+            && event.status.as_deref() == Some("interrupted"))
+            || (event.kind == SessionEventKind::TurnCompleted
+                && event.status.as_deref() == Some("interrupted"))
+    }));
+    let queue = crate::conversation_queue::list(&state, &session.id)
+        .await
+        .unwrap();
+    assert!(queue.messages.is_empty());
+    consumer.abort();
+    let _ = consumer.await;
+    cleanup(state).await;
+}

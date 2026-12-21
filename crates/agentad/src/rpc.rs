@@ -14,6 +14,7 @@ use agenta_core::{
 };
 use agenta_protocol::*;
 use agenta_runtime::{codex, ContextNotes, RuntimeContext};
+use agenta_runtime::manager::{McpProfileRefresh, McpToolProfile};
 use chrono::Utc;
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
@@ -1175,12 +1176,30 @@ async fn dispatch_inner(
             let todo = service::promote_session(&state.store, &params.session_id)
                 .await
                 .map_err(internal)?;
-            let session = state
+            let mut session = state
                 .store
                 .get_session(&params.session_id)
                 .await
                 .map_err(internal)?
                 .ok_or_else(|| not_found("会话不存在"))?;
+            match retire_stale_mcp_runtime(state, &session).await {
+                Ok(McpProfileRefresh::Retired) => {
+                    if !session_has_user_turn(state, &session.id).await?
+                        && session.native_session_id.is_some()
+                    {
+                        session.native_session_id = None;
+                        state.store.save_session(&session).await.map_err(internal)?;
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error.message,
+                        session_id = session.id,
+                        "could not refresh promoted session runtime"
+                    );
+                }
+            }
             state.broadcast(ServerEvent::TodoUpserted { todo: todo.clone() });
             state.broadcast(ServerEvent::SessionUpserted { session });
             to_value(todo)
@@ -3774,14 +3793,65 @@ pub(crate) async fn ensure_runtime_started(
     ensure_runtime_started_with_resume(state, session, false).await
 }
 
+pub(crate) async fn session_has_user_turn(
+    state: &AppState,
+    session_id: &str,
+) -> Result<bool, RpcError> {
+    state
+        .store
+        .latest_user_turn_at(session_id)
+        .await
+        .map(|at| at.is_some())
+        .map_err(internal)
+}
+
+async fn session_mcp_profile(
+    state: &AppState,
+    session: &Session,
+) -> Result<Option<McpToolProfile>, RpcError> {
+    if crate::space_worker::is_shared_session(&session.id) || state.mcp_bin.is_none() {
+        return Ok(None);
+    }
+    let has_todo = match session.todo_id.as_deref() {
+        Some(todo_id) => state
+            .store
+            .get_todo(todo_id)
+            .await
+            .map_err(internal)?
+            .is_some(),
+        None => false,
+    };
+    Ok(Some(McpToolProfile::for_session(
+        session.assignment.is_some(),
+        has_todo,
+        session.runtime.capabilities(),
+    )))
+}
+
+pub(crate) async fn retire_stale_mcp_runtime(
+    state: &AppState,
+    session: &Session,
+) -> Result<McpProfileRefresh, RpcError> {
+    let expected = session_mcp_profile(state, session).await?;
+    Ok(state
+        .runtime_manager
+        .refresh_mcp_profile(&session.id, expected, session.native_session_id.clone())
+        .await)
+}
+
 async fn reusable_runtime(state: &AppState, session: &Session) -> Result<bool, RpcError> {
-    if !state.runtime_manager.is_running(&session.id).await {
-        return Ok(false);
+    match retire_stale_mcp_runtime(state, session).await? {
+        McpProfileRefresh::Current => {
+            if session.runtime.capabilities().acp_options() {
+                crate::conversation_provider::validate_acp_scope(state, session).await?;
+            }
+            Ok(true)
+        }
+        McpProfileRefresh::NotRunning | McpProfileRefresh::Retired => Ok(false),
+        McpProfileRefresh::Busy => Err(conflict(
+            "会话正在运行，当前回合结束后会使用最新工具配置",
+        )),
     }
-    if session.runtime.capabilities().acp_options() {
-        crate::conversation_provider::validate_acp_scope(state, session).await?;
-    }
-    Ok(true)
 }
 
 pub(crate) async fn ensure_runtime_started_with_resume(
@@ -3789,19 +3859,37 @@ pub(crate) async fn ensure_runtime_started_with_resume(
     session: &Session,
     require_original: bool,
 ) -> Result<(), RpcError> {
-    if reusable_runtime(state, session).await? {
-        return Ok(());
+    let refresh = retire_stale_mcp_runtime(state, session).await?;
+    match refresh {
+        McpProfileRefresh::Current => {
+            if session.runtime.capabilities().acp_options() {
+                crate::conversation_provider::validate_acp_scope(state, session).await?;
+            }
+            return Ok(());
+        }
+        McpProfileRefresh::Busy => {
+            return Err(conflict(
+                "会话正在运行，当前回合结束后会使用最新工具配置",
+            ));
+        }
+        McpProfileRefresh::NotRunning | McpProfileRefresh::Retired => {}
     }
     let require_original =
         require_original && session.runtime.capabilities().requires_native_session_id;
-    let has_native_session = session
-        .native_session_id
+    let mut ctx = Box::pin(runtime_recovery_context(state, session)).await?;
+    if refresh == McpProfileRefresh::Retired
+        && !session_has_user_turn(state, &session.id).await?
+    {
+        // A brand-new runtime may not have a resumable native thread yet.
+        ctx.resume_session_id = None;
+    }
+    let has_native_session = ctx
+        .resume_session_id
         .as_deref()
         .is_some_and(|id| !id.trim().is_empty());
     if require_original && !has_native_session {
         return Err(conflict("没有可恢复的原生会话，请在 Agenta 检查原会话"));
     }
-    let ctx = Box::pin(runtime_recovery_context(state, session)).await?;
     state
         .runtime_manager
         .start_with_resume(
