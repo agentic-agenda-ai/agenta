@@ -91,6 +91,11 @@ test("Claude registers standard ACP capabilities without provider permission pre
     midTurnSteer: false,
     permissionSwitch: "hot_reload",
     permissionPreset: "none",
+    nativeBlockingQuestion: true,
+    nativeAsyncQuestion: false,
+    nativeSchedule: false,
+    supportsLongMcpToolTimeout: false,
+    supportsElicitation: true,
     questionProtocol: "none",
     resumeFromFailed: true,
     requiresNativeSessionId: true,
@@ -105,7 +110,7 @@ test("Claude registers standard ACP capabilities without provider permission pre
   assert.equal(usesDshPermissionPreset(claude), false);
   assert.equal(usesAntigravityPermissionPreset(claude), false);
   assert.equal(supportsAgentDefaultPermissionMode(claude), false);
-  assert.equal(usesNativeBlockingQuestions(claude), false);
+  assert.equal(usesNativeBlockingQuestions(claude), true);
   assert.equal(supportsAccountIsolation(claude), false);
 });
 

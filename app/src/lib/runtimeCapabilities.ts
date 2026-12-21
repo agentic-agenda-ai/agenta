@@ -52,6 +52,11 @@ export function normalizeRuntimeCapabilities(runtime: RuntimeKind | undefined, r
     midTurnSteer: pickBoolean(value.midTurnSteer, fallback.midTurnSteer),
     permissionSwitch: pickEnum(value.permissionSwitch, PERMISSION_SWITCH_MODES, fallback.permissionSwitch),
     permissionPreset: pickEnum(value.permissionPreset, PERMISSION_PRESETS, fallback.permissionPreset),
+    nativeBlockingQuestion: pickBoolean(value.nativeBlockingQuestion, fallback.nativeBlockingQuestion),
+    nativeAsyncQuestion: pickBoolean(value.nativeAsyncQuestion, fallback.nativeAsyncQuestion),
+    nativeSchedule: pickBoolean(value.nativeSchedule, fallback.nativeSchedule),
+    supportsLongMcpToolTimeout: pickBoolean(value.supportsLongMcpToolTimeout, fallback.supportsLongMcpToolTimeout),
+    supportsElicitation: pickBoolean(value.supportsElicitation, fallback.supportsElicitation),
     questionProtocol: pickEnum(value.questionProtocol, QUESTION_PROTOCOLS, fallback.questionProtocol),
     resumeFromFailed: pickBoolean(value.resumeFromFailed, fallback.resumeFromFailed),
     requiresNativeSessionId: pickBoolean(value.requiresNativeSessionId, fallback.requiresNativeSessionId),
@@ -141,5 +146,5 @@ export function supportsAgentDefaultPermissionMode(capabilities: RuntimeCapabili
 }
 
 export function usesNativeBlockingQuestions(capabilities: RuntimeCapabilities): boolean {
-  return capabilities.questionProtocol === "native_blocking_rpc";
+  return capabilities.nativeBlockingQuestion;
 }

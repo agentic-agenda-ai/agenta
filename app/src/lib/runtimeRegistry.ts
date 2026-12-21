@@ -25,6 +25,11 @@ const DEFAULT_RUNTIME_CAPABILITIES: RuntimeCapabilities = {
   midTurnSteer: false,
   permissionSwitch: "hot_reload",
   permissionPreset: "none",
+  nativeBlockingQuestion: false,
+  nativeAsyncQuestion: false,
+  nativeSchedule: false,
+  supportsLongMcpToolTimeout: false,
+  supportsElicitation: false,
   questionProtocol: "none",
   resumeFromFailed: false,
   requiresNativeSessionId: false,
@@ -35,6 +40,7 @@ const DEFAULT_RUNTIME_CAPABILITIES: RuntimeCapabilities = {
 
 const ACP_RUNTIME_CAPABILITIES: RuntimeCapabilities = {
   ...DEFAULT_RUNTIME_CAPABILITIES,
+  supportsElicitation: true,
   resume: true,
   plan: false,
   resumeFromFailed: true,
@@ -57,6 +63,10 @@ const REGISTRATIONS: Record<RuntimeKind, RuntimeDefinition> = {
       images: true,
       contextInjection: "native_additional_context",
       midTurnSteer: true,
+      nativeBlockingQuestion: true,
+      nativeAsyncQuestion: true,
+      supportsLongMcpToolTimeout: true,
+      supportsElicitation: true,
       questionProtocol: "native_blocking_rpc",
       resumeFromFailed: true,
       requiresNativeSessionId: true,
@@ -75,6 +85,8 @@ const REGISTRATIONS: Record<RuntimeKind, RuntimeDefinition> = {
       ...ACP_RUNTIME_CAPABILITIES,
       permissionSwitch: "reconnect_same_session",
       permissionPreset: "antigravity",
+      nativeBlockingQuestion: true,
+      nativeSchedule: true,
       questionProtocol: "tool_call_intercept",
     },
   },
@@ -98,6 +110,7 @@ const REGISTRATIONS: Record<RuntimeKind, RuntimeDefinition> = {
     acceptEditsRequiresCommands: true,
     capabilities: {
       ...ACP_RUNTIME_CAPABILITIES,
+      nativeBlockingQuestion: true,
     },
   },
   fake: {

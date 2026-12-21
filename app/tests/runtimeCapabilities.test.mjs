@@ -116,6 +116,24 @@ test("capability helpers describe provider behavior without runtime names", () =
   const acp = normalizeRuntimeCapabilities("antigravity", { images: true });
   assert.equal(usesAcpConfigOptions(acp), true);
   assert.equal(usesNativeTurnOptions(acp), false);
-  assert.equal(usesNativeBlockingQuestions(acp), false);
+  assert.equal(usesNativeBlockingQuestions(acp), true);
   assert.equal(usesNativeBlockingQuestions(legacyRuntimeCapabilities("codex")), true);
+});
+
+test("interaction capabilities are independent from legacy questionProtocol", () => {
+  const matrix = {
+    codex: [true, true, false, true, true],
+    antigravity: [true, false, true, false, true],
+    claude: [true, false, false, false, true],
+    dsh: [false, false, false, false, true],
+    fake: [false, false, false, false, false],
+  };
+  for (const [runtime, expected] of Object.entries(matrix)) {
+    const caps = normalizeRuntimeCapabilities(runtime, { questionProtocol: "none" });
+    assert.deepEqual([caps.nativeBlockingQuestion, caps.nativeAsyncQuestion, caps.nativeSchedule,
+      caps.supportsLongMcpToolTimeout, caps.supportsElicitation], expected, runtime);
+  }
+  const caps = normalizeRuntimeCapabilities("codex", { nativeBlockingQuestion: false, nativeSchedule: true });
+  assert.equal(usesNativeBlockingQuestions(caps), false);
+  assert.equal(caps.nativeSchedule, true);
 });

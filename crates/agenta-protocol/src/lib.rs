@@ -164,6 +164,17 @@ pub enum PermissionSwitchMode {
     LaunchOnly,           // 创建时锁定（DSH 等只读预设运行时）
 }
 
+/// How a question is answered. Missing fields in older events imply a blocking RPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, rename_all = "snake_case")]
+pub enum QuestionDelivery {
+    #[default]
+    Rpc,
+    SteerOrMessage,
+    Prompt,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export, rename_all = "snake_case")]
@@ -213,6 +224,17 @@ pub struct RuntimeCapabilities {
     #[serde(default)]
     pub permission_preset: PermissionPreset,
     #[serde(default)]
+    pub native_blocking_question: bool,
+    #[serde(default)]
+    pub native_async_question: bool,
+    #[serde(default)]
+    pub native_schedule: bool,
+    #[serde(default)]
+    pub supports_long_mcp_tool_timeout: bool,
+    #[serde(default)]
+    pub supports_elicitation: bool,
+    /// Legacy wire compatibility only. Interaction routing uses the event.
+    #[serde(default)]
     pub question_protocol: QuestionProtocol,
     #[serde(default)]
     pub resume_from_failed: bool,
@@ -240,6 +262,11 @@ impl Default for RuntimeCapabilities {
             mid_turn_steer: false,
             permission_switch: PermissionSwitchMode::HotReload,
             permission_preset: PermissionPreset::None,
+            native_blocking_question: false,
+            native_async_question: false,
+            native_schedule: false,
+            supports_long_mcp_tool_timeout: false,
+            supports_elicitation: false,
             question_protocol: QuestionProtocol::None,
             resume_from_failed: false,
             requires_native_session_id: false,
@@ -269,6 +296,7 @@ impl RuntimeKind {
     /// with the installed runtime during the handshake.
     pub fn capabilities(self) -> RuntimeCapabilities {
         let acp = RuntimeCapabilities {
+            supports_elicitation: true,
             resume: true,
             plan: false,
             resume_from_failed: true,
@@ -287,6 +315,10 @@ impl RuntimeKind {
                 images: true,
                 context_injection: ContextInjectionMode::NativeAdditionalContext,
                 mid_turn_steer: true,
+                native_blocking_question: true,
+                native_async_question: true,
+                supports_long_mcp_tool_timeout: true,
+                supports_elicitation: true,
                 question_protocol: QuestionProtocol::NativeBlockingRpc,
                 resume_from_failed: true,
                 requires_native_session_id: true,
@@ -295,9 +327,14 @@ impl RuntimeKind {
                 model_catalog_source: ModelCatalogMode::RuntimeRpc,
                 ..Default::default()
             },
-            Self::Claude => acp,
+            Self::Claude => RuntimeCapabilities {
+                native_blocking_question: true,
+                ..acp
+            },
             Self::Antigravity => RuntimeCapabilities {
                 permission_preset: PermissionPreset::Antigravity,
+                native_blocking_question: true,
+                native_schedule: true,
                 question_protocol: QuestionProtocol::ToolCallIntercept,
                 permission_switch: PermissionSwitchMode::ReconnectSameSession,
                 ..acp
@@ -1522,6 +1559,9 @@ pub enum ElicitationFieldKind {
 pub struct ElicitationFieldOption {
     pub value: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
