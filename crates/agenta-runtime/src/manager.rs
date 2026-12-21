@@ -1256,6 +1256,15 @@ impl RuntimeManager {
             .is_some_and(|h| !h.join.is_finished() && h.events.pending_approval())
     }
 
+    pub async fn observe_question_resolution(&self, event: SessionEvent) {
+        if event.kind != SessionEventKind::QuestionResolved {
+            return;
+        }
+        if let Some(handle) = self.sessions.read().await.get(&event.session_id) {
+            handle.events.observe_question_resolution(event);
+        }
+    }
+
     pub async fn awaits_user_input(&self, session_id: &str) -> bool {
         self.sessions
             .read()

@@ -458,13 +458,13 @@ async fn persist_locked(
             }
         }
         if current_turn {
-            if let Err(error) = sync_todo(
+            if let Err(error) = Box::pin(sync_todo(
                 state,
                 &session,
                 event,
                 previous_status,
                 previous_approval_title.as_deref(),
-            )
+            ))
             .await
             {
                 tracing::warn!(%error, session_id = session.id, "failed to sync parent todo");

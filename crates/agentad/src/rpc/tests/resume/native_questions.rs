@@ -164,7 +164,7 @@ async fn durable_questions_survive_paging_and_only_idle_questions_hold_todo() {
     let page = dispatch(
         &state,
         "session.events",
-        Some(json!({"sessionId":id,"pageSize":1})),
+        Some(json!({"sessionId":id,"afterSeq":0,"pageSize":1})),
     )
     .await
     .unwrap();

@@ -184,10 +184,6 @@ impl Store {
             // Keep marker lookups off the full transcript. Only candidate rows need JSON parsing.
             "CREATE INDEX IF NOT EXISTS idx_session_rewinds ON session_events(session_id, seq)
                 WHERE instr(data, 'historyRewind') > 0",
-            "CREATE INDEX IF NOT EXISTS idx_session_interactions ON session_events(session_id, seq)
-                WHERE json_extract(data,'$.kind') IN ('question_requested','question_resolved',
-                 'turn_completed','turn_started') OR instr(data,'historyRewind')>0
-                 OR instr(data,'daemonRestart')>0",
             search::SEARCH_MESSAGES_TABLE,
             search::SEARCH_QUESTION_TRIGGER,
             search::SEARCH_MESSAGES_CREATED_INDEX,

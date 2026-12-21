@@ -108,9 +108,10 @@ pub(crate) async fn pending(store: &Store, id: &str) -> anyhow::Result<Vec<Quest
     // Match the partial index exactly. Neither tool output nor streaming deltas
     // should be decoded for a question that survived many history pages.
     let rows = sqlx::query_scalar::<_, String>(
-        "SELECT data FROM session_events INDEXED BY idx_session_interactions
+        "SELECT data FROM session_events
          WHERE session_id=? AND (json_extract(data,'$.kind') IN ('question_requested','question_resolved',
-                 'turn_completed','turn_started') OR instr(data,'historyRewind')>0
+                 'turn_completed','turn_started','notice'))
+            AND (json_extract(data,'$.kind') != 'notice' OR instr(data,'historyRewind')>0
                  OR instr(data,'daemonRestart')>0) ORDER BY seq"
     ).bind(id).fetch_all(store.pool()).await?;
     let events = rows
@@ -152,9 +153,11 @@ async fn resolve_locked(
     data["interaction"] =
         json!({"id":q.id,"durability":"durable","state":"resolved","outcome":outcome});
     event.data = Some(data);
-    crate::events::record_locked(state, &mut event, true)
+    Box::pin(crate::events::record_locked(state, &mut event, true))
         .await
-        .map_err(crate::rpc::internal)
+        .map_err(crate::rpc::internal)?;
+    state.runtime_manager.observe_question_resolution(event).await;
+    Ok(())
 }
 
 pub(crate) async fn dismiss_question(

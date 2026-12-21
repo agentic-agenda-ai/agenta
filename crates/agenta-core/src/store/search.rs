@@ -145,6 +145,13 @@ impl Store {
     /// it stopped instead of rescanning the whole event log.
     pub async fn backfill_search_messages(&self) -> anyhow::Result<()> {
         self.ensure_attachment_owner_index().await?;
+        // The question projection must work during a legacy database upgrade.
+        // Build its sparse index off the startup path, alongside the search index.
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_session_interactions
+            ON session_events(session_id,seq)
+            WHERE json_extract(data,'$.kind') IN ('question_requested','question_resolved',
+                'turn_completed','turn_started','notice')")
+            .execute(self.pool()).await?;
         if self.search_messages_ready().await? {
             return Ok(());
         }
@@ -378,6 +385,7 @@ mod tests {
     async fn strip_search_projection(store: &Store) {
         for statement in [
             "DROP TRIGGER IF EXISTS session_events_search_projection",
+            "DROP TRIGGER IF EXISTS session_events_question_projection",
             "DROP TABLE IF EXISTS session_search_messages",
             "DROP INDEX IF EXISTS idx_session_attachment_owner",
             "DELETE FROM meta WHERE key IN ('search_messages_backfilled_v1', 'search_messages_backfill_cursor_v1')",

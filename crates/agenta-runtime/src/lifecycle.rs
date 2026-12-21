@@ -41,7 +41,7 @@ struct Activity {
     recovering: bool,
     accepts_input: bool,
     approval: bool,
-    questions: usize,
+    blocking_questions: HashSet<String>,
     completed_turn: bool,
     // Stable across approval/resume and steer, reset only between turns.
     turn_anchor: Option<String>,
@@ -51,13 +51,18 @@ struct Activity {
     running_commands: HashSet<String>,
 }
 
+fn question_id(event: &SessionEvent) -> &str {
+    event.data.as_ref().and_then(|d| d["requestId"].as_str()
+        .or_else(|| d["interaction"]["id"].as_str())).unwrap_or_default()
+}
+
 impl Activity {
     fn idle(&self) -> bool {
         !self.retired
             && !self.preparing
             && !self.queued_send
             && !self.approval
-            && self.questions == 0
+            && self.blocking_questions.is_empty()
             && self.accepts_input
             && self.applied == self.emitted
     }
@@ -407,7 +412,7 @@ impl RuntimeEvents {
 
     pub(crate) fn commit_staged(&self) -> bool {
         let mut activity = self.activity.lock().unwrap();
-        if activity.retired || activity.approval || activity.questions > 0 {
+        if activity.retired || activity.approval || !activity.blocking_questions.is_empty() {
             self.sink.discard();
             return false;
         }
@@ -530,8 +535,13 @@ impl RuntimeEvents {
                     .unwrap_or(0);
                 a.approval = remaining > 0;
             }
-            SessionEventKind::QuestionRequested => a.questions += 1,
-            SessionEventKind::QuestionResolved => a.questions = a.questions.saturating_sub(1),
+            SessionEventKind::QuestionRequested if !event.data.as_ref()
+                .is_some_and(|d| d["blocking"] == false) => {
+                a.blocking_questions.insert(question_id(&event).to_owned());
+            }
+            SessionEventKind::QuestionResolved => {
+                a.blocking_questions.remove(question_id(&event));
+            }
             SessionEventKind::TurnStarted => {
                 a.accepts_input = false;
                 a.turn_anchor.get_or_insert_with(|| event.id.clone());
@@ -610,6 +620,13 @@ impl RuntimeEvents {
         self.ingestion.pending_interactions()
     }
 
+    // The daemon already persisted this durable outcome. Mirror it into the
+    // live adapter's dedupe/admission state without emitting a second event.
+    pub(crate) fn observe_question_resolution(&self, event: SessionEvent) {
+        self.activity.lock().unwrap().blocking_questions.remove(question_id(&event));
+        let _ = self.ingestion.ingest(event);
+    }
+
     pub(crate) fn reserve_send(&self) -> bool {
         let mut a = self.activity.lock().unwrap();
         if a.retired
@@ -681,7 +698,7 @@ impl RuntimeEvents {
             || a.queued_send
             || a.accepts_input
             || a.approval
-            || a.questions != 0
+            || !a.blocking_questions.is_empty()
             || !a.running_commands.is_empty()
             || a.applied != a.emitted
         {
@@ -697,7 +714,7 @@ impl RuntimeEvents {
 
     pub(crate) fn awaits_user_input(&self) -> bool {
         let a = self.activity.lock().unwrap();
-        !a.retired && (a.approval || a.questions != 0)
+        !a.retired && (a.approval || !a.blocking_questions.is_empty())
     }
 
     /// The actor owns provider state and makes the final decision. If the

@@ -64,6 +64,10 @@ pub async fn dispatch(
     method: &str,
     params: Option<Value>,
 ) -> Result<Value, RpcError> {
+    Box::pin(dispatch_serialized(state, method, params)).await
+}
+
+async fn dispatch_serialized(state: &AppState, method: &str, params: Option<Value>) -> Result<Value, RpcError> {
     // These explicit user actions are distinct from automatic follow-ups,
     // which also produce UserMessage events in the runtime transcript.
     let message_session = match method {
@@ -687,7 +691,7 @@ async fn dispatch_inner(
             #[serde(rename_all = "camelCase")]
             struct DismissQuestion { session_id: String, request_id: String }
             let params: DismissQuestion = parse(params)?;
-            crate::conversation_interaction::dismiss_question(state, &params.session_id, &params.request_id).await?;
+            Box::pin(crate::conversation_interaction::dismiss_question(state, &params.session_id, &params.request_id)).await?;
             Ok(json!({"ok": true}))
         }
         "session.answerQuestion" => {
@@ -961,7 +965,7 @@ async fn dispatch_inner(
                 state.store.list_events(&params.session_id, params.after_seq).await
             }.map_err(internal)?;
             let pending_questions = if params.page_size.is_some() && params.before_seq.is_none()
-                && params.after_seq.is_none() && events.first().is_some_and(|e| e.seq > 1)
+                && params.after_seq.unwrap_or_default() == 0 && events.first().is_some_and(|e| e.seq > 1)
             {
                 let first_seq = events[0].seq;
                 Some(questions::pending(&state.store, &params.session_id).await.map_err(internal)?
