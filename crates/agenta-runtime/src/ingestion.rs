@@ -1,5 +1,5 @@
 use agenta_protocol::{
-    Id, InteractionDurability, InteractionRequest, SessionEvent, SessionEventKind,
+    Id, InteractionDurability, InteractionRequest, QuestionDelivery, SessionEvent, SessionEventKind,
 };
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -439,19 +439,26 @@ fn normalize_interaction(
     let pending_index = state.pending.iter().position(|pending| {
         pending.session_id == event.session_id && pending.kind == kind && pending.request.id == id
     });
+    let delivery = event
+        .data
+        .as_ref()
+        .and_then(|data| data.get("delivery"))
+        .and_then(|value| serde_json::from_value::<QuestionDelivery>(value.clone()).ok())
+        .unwrap_or_default();
+    let durable_question = kind == NativeInteractionKind::Question
+        && matches!(
+            delivery,
+            QuestionDelivery::SteerOrMessage | QuestionDelivery::Prompt
+        );
     let durability = existing
         .as_ref()
         .map(|request| request.durability)
         .or_else(|| pending_index.map(|index| state.pending[index].request.durability))
         .unwrap_or_else(|| {
-            // ACP prompt replies re-enter via a normal send, even after
-            // reattachment. No process-local JSON-RPC response is required.
-            if kind == NativeInteractionKind::Question
-                && event
-                    .data
-                    .as_ref()
-                    .is_some_and(|data| data["delivery"] == "prompt")
-            {
+            // ACP prompt replies and Codex async questions re-enter via a
+            // normal send, even after reattachment. No process-local JSON-RPC
+            // response is required.
+            if durable_question {
                 InteractionDurability::Durable
             } else {
                 InteractionDurability::EphemeralRpc
@@ -461,6 +468,11 @@ fn normalize_interaction(
     if opening {
         if pending_index.is_some() {
             // The same native interaction is already on screen.
+            return None;
+        }
+        if durable_question && is_resolved(state, &event.session_id, kind, &id) {
+            // Durable questions use a stable native item/tool id. Replaying
+            // that id after resolution must not reopen the same card.
             return None;
         }
         forget_resolved(state, &event.session_id, kind, &id);
@@ -1015,5 +1027,162 @@ mod tests {
         assert!(ingestion
             .ingest(question_resolved("s", "q9", "answered"))
             .is_empty());
+    }
+
+    fn async_question_requested(session: &str, id: &str) -> SessionEvent {
+        let mut event = SessionEvent::new(session, 0, SessionEventKind::QuestionRequested);
+        event.title = Some("你说的 Claude 想配置到哪里？".to_owned());
+        event.text = Some("你说的 Claude 想配置到哪里？".to_owned());
+        event.data = Some(json!({
+            "requestId": id,
+            "itemId": id,
+            "turnId": "01a29668-e3c3-70f2-851b-e4f10ecf63f4",
+            "threadId": "01a29668-e339-77a1-a352-51c7e1ce06ac",
+            "blocking": false,
+            "delivery": "steer_or_message",
+            "textOnly": false,
+            "allowDismiss": true,
+            "questions": [{
+                "id": "q1",
+                "header": "",
+                "question": "你说的 Claude 想配置到哪里？",
+                "options": [
+                    {"label": "只配置 Claude Code（终端）", "description": ""},
+                    {"label": "Claude Code 和 Claude 桌面版都配置", "description": ""}
+                ],
+                "allowCustom": true,
+                "multiSelect": false,
+                "secret": false
+            }]
+        }));
+        event
+    }
+
+    #[test]
+    fn steer_or_message_questions_are_durable_and_idempotent() {
+        let ingestion = ProviderRuntimeIngestion::new();
+        let opened = ingestion.ingest(async_question_requested("s", "call_1"));
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].kind, SessionEventKind::QuestionRequested);
+        assert_eq!(
+            opened[0].data.as_ref().unwrap()["interaction"],
+            json!({"id": "call_1", "durability": "durable", "state": "opened"})
+        );
+        assert_eq!(ingestion.pending_count(), 1);
+
+        // Replaying the same item id while it is open keeps one card.
+        assert!(ingestion
+            .ingest(async_question_requested("s", "call_1"))
+            .is_empty());
+        assert_eq!(ingestion.pending_count(), 1);
+
+        // A completed turn keeps an async question open for a later reply.
+        let completed = ingestion.ingest(turn(
+            SessionEventKind::TurnCompleted,
+            "s",
+            "01a29668-e3c3-70f2-851b-e4f10ecf63f4",
+            Some("completed"),
+        ));
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].kind, SessionEventKind::TurnCompleted);
+        assert_eq!(ingestion.pending_count(), 1);
+
+        // Runtime interruption and explicit expiry never close durable questions.
+        let interrupted = ingestion.ingest(status("s", "interrupted"));
+        assert_eq!(interrupted.len(), 1);
+        assert_eq!(interrupted[0].kind, SessionEventKind::Status);
+        assert!(ingestion.expire_pending("expired").is_empty());
+        assert_eq!(ingestion.pending_count(), 1);
+
+        let resolved = ingestion.ingest(question_resolved("s", "call_1", "answered"));
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(
+            resolved[0].data.as_ref().unwrap()["interaction"],
+            json!({
+                "id": "call_1",
+                "durability": "durable",
+                "state": "resolved",
+                "outcome": "answered",
+            })
+        );
+        assert_eq!(ingestion.pending_count(), 0);
+
+        // A duplicate resolution or replayed item id cannot resurrect the card.
+        assert!(ingestion
+            .ingest(question_resolved("s", "call_1", "answered"))
+            .is_empty());
+        assert!(ingestion
+            .ingest(async_question_requested("s", "call_1"))
+            .is_empty());
+        assert_eq!(ingestion.pending_count(), 0);
+    }
+
+    #[test]
+    fn multiple_steer_or_message_questions_stay_open_independently() {
+        let ingestion = ProviderRuntimeIngestion::new();
+        assert_eq!(
+            ingestion
+                .ingest(async_question_requested("s", "call_1"))
+                .len(),
+            1
+        );
+        assert_eq!(
+            ingestion
+                .ingest(async_question_requested("s", "call_2"))
+                .len(),
+            1
+        );
+        assert_eq!(ingestion.pending_count(), 2);
+
+        let dismissed = ingestion.ingest(question_resolved("s", "call_2", "dismissed"));
+        assert_eq!(dismissed.len(), 1);
+        assert_eq!(
+            dismissed[0].data.as_ref().unwrap()["interaction"]["outcome"],
+            "dismissed"
+        );
+        assert_eq!(ingestion.pending_count(), 1);
+        assert_eq!(ingestion.pending_interactions()[0].id, "call_1");
+    }
+
+    #[test]
+    fn rpc_and_legacy_questions_remain_ephemeral() {
+        let ingestion = ProviderRuntimeIngestion::new();
+        let mut explicit_rpc = question_requested("s", "rpc-1");
+        explicit_rpc.data.as_mut().unwrap()["delivery"] = json!("rpc");
+        let opened = ingestion.ingest(explicit_rpc);
+        assert_eq!(
+            opened[0].data.as_ref().unwrap()["interaction"]["durability"],
+            "ephemeral_rpc"
+        );
+        let expired = ingestion.ingest(status("s", "interrupted"));
+        assert_eq!(expired.len(), 2);
+        assert_eq!(expired[0].kind, SessionEventKind::QuestionResolved);
+        assert_eq!(expired[0].data.as_ref().unwrap()["requestId"], "rpc-1");
+        assert_eq!(ingestion.pending_count(), 0);
+
+        // Older events without delivery still default to a blocking RPC.
+        let legacy = ingestion.ingest(question_requested("s", "legacy-1"));
+        assert_eq!(
+            legacy[0].data.as_ref().unwrap()["interaction"]["durability"],
+            "ephemeral_rpc"
+        );
+        assert_eq!(ingestion.pending_count(), 1);
+    }
+
+    #[test]
+    fn durable_question_replay_after_resolution_is_ignored() {
+        let ingestion = ProviderRuntimeIngestion::new();
+        let mut prompt = question_requested("s", "call_ask_1");
+        prompt.data.as_mut().unwrap()["delivery"] = json!("prompt");
+        assert_eq!(ingestion.ingest(prompt.clone()).len(), 1);
+        assert!(ingestion.ingest(prompt.clone()).is_empty());
+        assert_eq!(
+            ingestion
+                .ingest(question_resolved("s", "call_ask_1", "answered"))
+                .len(),
+            1
+        );
+        assert!(ingestion.ingest(prompt).is_empty());
+        assert_eq!(ingestion.pending_count(), 0);
     }
 }

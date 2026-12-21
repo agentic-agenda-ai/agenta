@@ -28,8 +28,8 @@ mod permissions;
 pub use interaction::native_permission_choices;
 pub(crate) use interaction::rate_limit_buckets;
 use interaction::{
-    context_usage, permission_modes, permission_presets, permission_profile, runtime_limit,
-    UserInputRequest, PERMISSION_MODES,
+    async_question_event_data, async_questions, context_usage, permission_modes,
+    permission_presets, permission_profile, runtime_limit, UserInputRequest, PERMISSION_MODES,
 };
 
 pub(crate) const ACCOUNT_RATE_LIMITS_READ: &str = "account/rateLimits/read";
@@ -1169,6 +1169,41 @@ impl CodexClient {
             }
             "agentMessage" => {
                 if completed {
+                    let questions = async_questions(item);
+                    if !questions.is_empty() {
+                        // `request_user_input_async` rides on a completed
+                        // agentMessage. Emit only the structured question so the
+                        // same prompt is not also shown as an assistant message.
+                        let request_id = if item_id.trim().is_empty() {
+                            uuid::Uuid::new_v4().to_string()
+                        } else {
+                            item_id.to_owned()
+                        };
+                        let thread_id = params
+                            .get("threadId")
+                            .and_then(Value::as_str)
+                            .or(self.thread_id.as_deref());
+                        let mut event =
+                            SessionEvent::new(session_id, 0, SessionEventKind::QuestionRequested);
+                        event.title = Some(
+                            questions[0]
+                                .title
+                                .trim()
+                                .chars()
+                                .take(120)
+                                .collect::<String>(),
+                        );
+                        event.text = item.get("text").and_then(Value::as_str).map(str::to_owned);
+                        event.data = Some(async_question_event_data(
+                            &request_id,
+                            &request_id,
+                            turn_id,
+                            thread_id,
+                            &questions,
+                        ));
+                        emit(tx, event);
+                        return;
+                    }
                     let text = item.get("text").and_then(Value::as_str).unwrap_or_default();
                     let mut event =
                         SessionEvent::new(session_id, 0, SessionEventKind::AssistantMessage);
@@ -4157,6 +4192,7 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
         let data = requested.data.unwrap();
         let request_id = data["requestId"].as_str().unwrap();
         assert_eq!(data["blocking"], true);
+        assert_eq!(data["delivery"], "rpc");
         assert_eq!(data["turnId"], "active");
         assert_eq!(
             data["questions"][0]["options"][0]["description"],
@@ -4368,6 +4404,308 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn async_user_input_questions_emit_one_structured_question_without_assistant_message() {
+        let ctx = context(&std::env::temp_dir());
+        let (mut client, _, _child) = wire_client();
+        let (tx, mut events) = crate::lifecycle::test_channel();
+        let turn_id = "01a29668-e3c3-70f2-851b-e4f10ecf63f4";
+        let item_id = "call_6d5099b2847d430f800403af47b8135b";
+        client.turn_id = Some(turn_id.into());
+
+        client
+            .handle_notification(
+                "item/agentMessage/delta",
+                json!({
+                    "threadId": "thread",
+                    "turnId": turn_id,
+                    "itemId": item_id,
+                    "delta": "你说的 Claude 想配置到哪里？"
+                }),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let delta = events.try_recv().unwrap();
+        assert_eq!(delta.kind, SessionEventKind::AssistantDelta);
+        assert_eq!(delta.data.unwrap()["itemId"], item_id);
+
+        // Real shape from codex-cli 0.179.0 v2/ItemCompletedNotification.json.
+        let notification = json!({
+            "completedAtMs": 1_700_000_000_000_i64,
+            "contentTokenCount": null,
+            "threadId": "thread",
+            "turnId": turn_id,
+            "item": {
+                "type": "agentMessage",
+                "id": item_id,
+                "text": "你说的 Claude 想配置到哪里？",
+                "delivery": "async",
+                "phase": "commentary",
+                "memoryCitation": null,
+                "moderation": null,
+                "questions": [
+                    {
+                        "title": "你说的 Claude 想配置到哪里？",
+                        "options": ["只配置 Claude Code（终端）", "Claude Code 和 Claude 桌面版都配置"]
+                    }
+                ]
+            }
+        });
+        client
+            .handle_notification("item/completed", notification.clone(), &tx, &ctx)
+            .await
+            .unwrap();
+        let requested = events.try_recv().unwrap();
+        assert_eq!(requested.kind, SessionEventKind::QuestionRequested);
+        assert_eq!(
+            requested.title.as_deref(),
+            Some("你说的 Claude 想配置到哪里？")
+        );
+        assert_eq!(
+            requested.text.as_deref(),
+            Some("你说的 Claude 想配置到哪里？")
+        );
+        let data = requested.data.unwrap();
+        assert_eq!(data["requestId"], item_id);
+        assert_eq!(data["itemId"], item_id);
+        assert_eq!(data["turnId"], turn_id);
+        assert_eq!(data["threadId"], "thread");
+        assert_eq!(data["blocking"], false);
+        assert_eq!(data["delivery"], "steer_or_message");
+        assert_eq!(data["textOnly"], false);
+        assert_eq!(data["allowDismiss"], true);
+        assert_eq!(
+            data["interaction"],
+            json!({
+                "id": item_id,
+                "durability": "durable",
+                "state": "opened",
+            })
+        );
+        assert_eq!(
+            data["questions"],
+            json!([{
+                "id": "q1",
+                "header": "",
+                "question": "你说的 Claude 想配置到哪里？",
+                "options": [
+                    {"label": "只配置 Claude Code（终端）", "description": ""},
+                    {"label": "Claude Code 和 Claude 桌面版都配置", "description": ""}
+                ],
+                "allowCustom": true,
+                "multiSelect": false,
+                "secret": false
+            }])
+        );
+        assert!(
+            events.try_recv().is_err(),
+            "question must not also emit an AssistantMessage"
+        );
+
+        // Replaying the same item/completed notification is idempotent.
+        client
+            .handle_notification("item/completed", notification, &tx, &ctx)
+            .await
+            .unwrap();
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn async_question_detection_does_not_require_delivery_and_keeps_progress_messages() {
+        let ctx = context(&std::env::temp_dir());
+        let (mut client, _, _child) = wire_client();
+        let (tx, mut events) = crate::lifecycle::test_channel();
+        client.turn_id = Some("turn".into());
+
+        // Questions without an explicit delivery flag are still native async
+        // questions.
+        client
+            .handle_notification(
+                "item/completed",
+                json!({
+                    "threadId": "thread", "turnId": "turn",
+                    "item": {
+                        "type": "agentMessage", "id": "call_q", "text": "Question",
+                        "questions": [{"title": "Choose?", "options": ["A", "B"]}]
+                    }
+                }),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let requested = events.try_recv().unwrap();
+        assert_eq!(requested.kind, SessionEventKind::QuestionRequested);
+        assert_eq!(requested.data.unwrap()["delivery"], "steer_or_message");
+
+        // Async progress messages without usable questions keep AssistantMessage.
+        for (id, questions) in [
+            ("call_progress_1", json!([])),
+            ("call_progress_2", Value::Null),
+            ("call_progress_3", json!([{"title": "  "}])),
+        ] {
+            client
+                .handle_notification(
+                    "item/completed",
+                    json!({
+                        "threadId": "thread", "turnId": "turn",
+                        "item": {
+                            "type": "agentMessage", "id": id, "text": "Still working",
+                            "delivery": "async", "phase": "commentary", "questions": questions
+                        }
+                    }),
+                    &tx,
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            let progress = events.try_recv().unwrap();
+            assert_eq!(progress.kind, SessionEventKind::AssistantMessage);
+            let data = progress.data.unwrap();
+            assert_eq!(data["itemId"], id);
+            assert_eq!(data["delivery"], "async");
+            assert_eq!(data["midTurnAsync"], true);
+        }
+        assert!(events.try_recv().is_err());
+
+        // Ordinary agent messages keep the existing shape.
+        client
+            .handle_notification(
+                "item/completed",
+                json!({
+                    "threadId": "thread", "turnId": "turn",
+                    "item": {"type": "agentMessage", "id": "call_plain", "text": "Final answer"}
+                }),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let plain = events.try_recv().unwrap();
+        assert_eq!(plain.kind, SessionEventKind::AssistantMessage);
+        assert_eq!(plain.text.as_deref(), Some("Final answer"));
+        assert_eq!(plain.data.unwrap()["midTurnAsync"], false);
+
+        // A blank item id falls back to a generated request id.
+        client
+            .handle_notification(
+                "item/completed",
+                json!({
+                    "threadId": "thread", "turnId": "turn",
+                    "item": {
+                        "type": "agentMessage", "id": "  ", "text": "Pick",
+                        "delivery": "async", "questions": [{"title": "Which?"}]
+                    }
+                }),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let generated = events.try_recv().unwrap();
+        assert_eq!(generated.kind, SessionEventKind::QuestionRequested);
+        let data = generated.data.unwrap();
+        let request_id = data["requestId"].as_str().unwrap();
+        assert!(!request_id.is_empty());
+        assert_eq!(data["itemId"], request_id);
+
+        // Event title is trimmed and capped at 120 characters while the
+        // question payload keeps the original text.
+        let long_title = "问".repeat(130);
+        client
+            .handle_notification(
+                "item/completed",
+                json!({
+                    "threadId": "thread", "turnId": "turn",
+                    "item": {
+                        "type": "agentMessage", "id": "call_long", "text": "raw body",
+                        "delivery": "async",
+                        "questions": [{"title": format!("  {long_title}  "), "options": []}]
+                    }
+                }),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let long = events.try_recv().unwrap();
+        assert_eq!(long.kind, SessionEventKind::QuestionRequested);
+        assert_eq!(long.title.as_deref().unwrap().chars().count(), 120);
+        assert_eq!(long.text.as_deref(), Some("raw body"));
+        let data = long.data.unwrap();
+        assert_eq!(
+            data["questions"][0]["question"],
+            format!("  {long_title}  ")
+        );
+    }
+
+    #[tokio::test]
+    async fn async_questions_do_not_block_steer_or_get_cancelled_at_turn_completion() {
+        let ctx = context(&std::env::temp_dir());
+        let (mut client, mut wire, _child) = wire_client();
+        let (tx, mut events) = crate::lifecycle::test_channel();
+        client.turn_id = Some("active".into());
+        client
+            .handle_notification(
+                "item/completed",
+                json!({
+                    "threadId": "thread", "turnId": "active",
+                    "item": {
+                        "type": "agentMessage", "id": "call_async", "text": "Pick",
+                        "delivery": "async",
+                        "questions": [{"title": "Which one?", "options": ["A", "B"]}]
+                    }
+                }),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let requested = events.try_recv().unwrap();
+        assert_eq!(requested.kind, SessionEventKind::QuestionRequested);
+        assert!(!client.has_blocking_question());
+
+        // A non-blocking async question must not block steering.
+        client.send_steer("active", "Use A", &[]).await.unwrap();
+        let steer = read_wire(&mut wire).await;
+        assert_eq!(steer["method"], "turn/steer");
+        assert_eq!(steer["params"]["expectedTurnId"], "active");
+
+        // Normal turn completion leaves the durable async question open.
+        client
+            .handle_notification(
+                "turn/completed",
+                json!({
+                    "threadId": "thread",
+                    "turn": {"id": "active", "status": "completed"}
+                }),
+                &tx,
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let completed = events.try_recv().unwrap();
+        assert_eq!(completed.kind, SessionEventKind::TurnCompleted);
+        let status = events.try_recv().unwrap();
+        assert_eq!(status.kind, SessionEventKind::Status);
+        assert_eq!(status.status.as_deref(), Some("waiting_input"));
+        assert!(
+            events.try_recv().is_err(),
+            "turn completion must not cancel an async question"
+        );
+        assert!(client.idle());
+
+        // Likewise a new turn/message is not blocked after the turn ended.
+        client
+            .send_composer("Use A", &[], None, Default::default(), &ctx)
+            .await
+            .unwrap();
+        let start = read_wire(&mut wire).await;
+        assert_eq!(start["method"], "turn/start");
     }
 
     #[tokio::test]

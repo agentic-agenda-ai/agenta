@@ -1,4 +1,6 @@
-use agenta_protocol::{CodexPermissionPreset, ModeSwitchScope, NativePermissionChoice};
+use agenta_protocol::{
+    CodexPermissionPreset, ModeSwitchScope, NativePermissionChoice, QuestionDelivery,
+};
 use anyhow::{ensure, Result};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -81,6 +83,80 @@ pub(super) struct UserInputRequest {
     questions: Vec<UserInputQuestion>,
 }
 
+/// One question from Codex `request_user_input_async`. Unlike the blocking
+/// `item/tool/requestUserInput` RPC, this arrives inside an `agentMessage`
+/// item completed notification.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AsyncUserInputQuestion {
+    pub title: String,
+    #[serde(default)]
+    pub options: Option<Vec<String>>,
+}
+
+impl AsyncUserInputQuestion {
+    fn normalized(&self, index: usize) -> Value {
+        let options: Vec<_> = self
+            .options
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|label| json!({"label": label, "description": ""}))
+            .collect();
+        json!({
+            "id": format!("q{}", index + 1),
+            "header": "",
+            "question": self.title,
+            "options": options,
+            "allowCustom": true,
+            "multiSelect": false,
+            "secret": false,
+        })
+    }
+}
+
+/// Parse the `questions` array from a completed `agentMessage` item. Malformed
+/// entries and blank titles are skipped so one bad question cannot hide valid
+/// questions from the same call.
+pub(super) fn async_questions(item: &Value) -> Vec<AsyncUserInputQuestion> {
+    let Some(entries) = item.get("questions").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut questions = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match serde_json::from_value::<AsyncUserInputQuestion>(entry.clone()) {
+            Ok(question) if !question.title.trim().is_empty() => questions.push(question),
+            Ok(_) => {}
+            Err(error) => tracing::debug!(%error, "ignoring malformed codex async question"),
+        }
+    }
+    questions
+}
+
+pub(super) fn async_question_event_data(
+    request_id: &str,
+    item_id: &str,
+    turn_id: Option<&str>,
+    thread_id: Option<&str>,
+    questions: &[AsyncUserInputQuestion],
+) -> Value {
+    json!({
+        "requestId": request_id,
+        "itemId": item_id,
+        "turnId": turn_id,
+        "threadId": thread_id,
+        "blocking": false,
+        "delivery": QuestionDelivery::SteerOrMessage,
+        "textOnly": false,
+        "allowDismiss": true,
+        "questions": questions
+            .iter()
+            .enumerate()
+            .map(|(index, question)| question.normalized(index))
+            .collect::<Vec<_>>(),
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UserInputQuestion {
@@ -144,6 +220,7 @@ impl UserInputRequest {
             "requestId": request_id,
             "turnId": self.turn_id,
             "blocking": self.blocking(),
+            "delivery": QuestionDelivery::Rpc,
             "questions": questions,
         })
     }
@@ -280,4 +357,144 @@ pub(super) fn runtime_limit(
         fields.insert("willRetry".to_owned(), json!(will_retry));
     }
     Some(Value::Object(fields))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocking_request_user_input_declares_rpc_delivery() {
+        for (blocking, expected) in [(true, true), (false, false)] {
+            let request: UserInputRequest = serde_json::from_value(json!({
+                "threadId": "thread",
+                "turnId": "turn",
+                "itemId": "input",
+                "isBlocking": blocking,
+                "questions": [
+                    {"id": "color", "header": "Color", "question": "Which color?",
+                     "isOther": false, "options": [
+                        {"label": "Blue", "description": "Use the blue theme"}
+                    ]}
+                ]
+            }))
+            .unwrap();
+            assert!(request.valid());
+            let data = request.event_data("request-1");
+            assert_eq!(data["delivery"], "rpc");
+            assert_eq!(data["blocking"], expected);
+            assert_eq!(data["requestId"], "request-1");
+            assert_eq!(data["questions"][0]["id"], "color");
+        }
+    }
+
+    #[test]
+    fn async_questions_match_codex_item_completed_schema() {
+        // Real shape from codex-cli 0.179.0 v2/ItemCompletedNotification.json:
+        // ThreadItem::AgentMessageThreadItem -> AsyncUserInputQuestion.
+        let notification = json!({
+            "completedAtMs": 1_700_000_000_000_i64,
+            "contentTokenCount": null,
+            "item": {
+                "type": "agentMessage",
+                "id": "call_6d5099b2847d430f800403af47b8135b",
+                "text": "你说的 Claude 想配置到哪里？",
+                "delivery": "async",
+                "phase": "commentary",
+                "memoryCitation": null,
+                "moderation": null,
+                "questions": [
+                    {
+                        "title": "你说的 Claude 想配置到哪里？",
+                        "options": ["只配置 Claude Code（终端）", "Claude Code 和 Claude 桌面版都配置"]
+                    },
+                    {"title": "需要写进项目配置吗？", "options": null},
+                    {"title": "   ", "options": []}
+                ]
+            },
+            "threadId": "01a29668-e339-77a1-a352-51c7e1ce06ac",
+            "turnId": "01a29668-e3c3-70f2-851b-e4f10ecf63f4"
+        });
+        let item = &notification["item"];
+        let questions = async_questions(item);
+        assert_eq!(
+            questions
+                .iter()
+                .map(|question| question.title.as_str())
+                .collect::<Vec<_>>(),
+            ["你说的 Claude 想配置到哪里？", "需要写进项目配置吗？"]
+        );
+        let data = async_question_event_data(
+            "call_6d5099b2847d430f800403af47b8135b",
+            "call_6d5099b2847d430f800403af47b8135b",
+            notification.get("turnId").and_then(Value::as_str),
+            notification.get("threadId").and_then(Value::as_str),
+            &questions,
+        );
+        assert_eq!(
+            data,
+            json!({
+                "requestId": "call_6d5099b2847d430f800403af47b8135b",
+                "itemId": "call_6d5099b2847d430f800403af47b8135b",
+                "turnId": "01a29668-e3c3-70f2-851b-e4f10ecf63f4",
+                "threadId": "01a29668-e339-77a1-a352-51c7e1ce06ac",
+                "blocking": false,
+                "delivery": "steer_or_message",
+                "textOnly": false,
+                "allowDismiss": true,
+                "questions": [
+                    {
+                        "id": "q1",
+                        "header": "",
+                        "question": "你说的 Claude 想配置到哪里？",
+                        "options": [
+                            {"label": "只配置 Claude Code（终端）", "description": ""},
+                            {"label": "Claude Code 和 Claude 桌面版都配置", "description": ""}
+                        ],
+                        "allowCustom": true,
+                        "multiSelect": false,
+                        "secret": false
+                    },
+                    {
+                        "id": "q2",
+                        "header": "",
+                        "question": "需要写进项目配置吗？",
+                        "options": [],
+                        "allowCustom": true,
+                        "multiSelect": false,
+                        "secret": false
+                    }
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn async_questions_skip_malformed_and_blank_entries() {
+        let item = json!({
+            "questions": [
+                {"title": "Keep", "options": ["A"]},
+                {"options": ["missing title"]},
+                {"title": "Bad options", "options": [1]},
+                {"title": "  "},
+                {"title": "Also keep", "options": ["B"], "futureField": true}
+            ]
+        });
+        let questions = async_questions(&item);
+        assert_eq!(
+            questions
+                .iter()
+                .map(|question| question.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Keep", "Also keep"]
+        );
+        let data = async_question_event_data("call", "call", None, None, &questions);
+        assert_eq!(data["questions"][0]["id"], "q1");
+        assert_eq!(data["questions"][1]["id"], "q2");
+        assert_eq!(data["turnId"], Value::Null);
+        assert_eq!(data["threadId"], Value::Null);
+
+        assert!(async_questions(&json!({"questions": null})).is_empty());
+        assert!(async_questions(&json!({})).is_empty());
+    }
 }
