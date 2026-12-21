@@ -85,9 +85,11 @@ export default function StandaloneChat({
   const [savingTodo, setSavingTodo] = useState(false);
   const [projectDialog, setProjectDialog] = useState(false);
   const [changesOpen, setChangesOpen] = useState(false);
+  // Message links and pending approvals must remain visible on entry.
+  const preferTranscript = targetSeq !== undefined || session?.pendingApproval || session?.status === "waiting_approval";
   const tabs = useConversationTabs(currentId, independent && currentId && !archived ? {
     memoryKey: JSON.stringify(["standalone", window.agenta?.remoteId, currentId]),
-    restoreDocuments: targetSeq === undefined ? "active" : "background",
+    restoreDocuments: preferTranscript ? "background" : "active",
   } : undefined);
   const openChanges = session?.worktreePath
     ? () => independent ? tabs.open({ kind: "changes", sessionId: session.id }) : setChangesOpen(true)

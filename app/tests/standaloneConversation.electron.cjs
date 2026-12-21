@@ -1208,6 +1208,22 @@ async function run() {
     await click(chatRow);
     await shows(reader, "Long report paragraph");
     await until((selector, top) => Math.abs(document.querySelector(selector)?.scrollTop - top) <= 2, reader, readTop);
+    await click(".list-create-action", "新对话");
+    await absent(reader);
+    await page(() => window.fixture.updateSession({
+      status: "waiting_approval", turnId: "reader-approval",
+      pendingApproval: {
+        id: "reader-approval", sessionId: "standalone", kind: "command", title: "Reader approval",
+        command: "echo reader-approval", cwd: "/fixture",
+        options: [{ id: "deny", label: "Deny", tone: "danger" }], createdAt: "2026-12-04T08:00:00Z",
+      },
+    }));
+    await click(chatRow);
+    await shows(`${pane} .approval-card`, "reader-approval");
+    await absent(reader);
+    await page(() => window.fixture.updateSession({ status: "waiting_input", turnId: null, pendingApproval: null }));
+    await click(tabs, "report.md");
+    await until((selector, top) => Math.abs(document.querySelector(selector)?.scrollTop - top) <= 2, reader, readTop);
     await click(`${tabs}[aria-label="关闭标签 report.md"]`);
     await click(".list-create-action", "新对话");
     await absent(`${pane} .transcript-message .conversation-file-link`);
