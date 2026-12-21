@@ -940,20 +940,144 @@ async fn resolve_memory_path(dir: &Path, id: &str, title: &str) -> Result<PathBu
     bail!("无法为记忆分配文件名")
 }
 
-async fn write_memory_unlocked(
+async fn write_memory_at_unlocked(
     store: &Store,
     mut memory: Memory,
+    path: &Path,
+    legacy_scope: Option<&str>,
+    legacy_scope_id: Option<&str>,
+) -> Result<Memory> {
+    let rendered = render_memory(&memory, legacy_scope, legacy_scope_id)?;
+    write_atomic(path, rendered.as_bytes()).await?;
+    let canonical = tokio::fs::canonicalize(path).await?;
+    memory.file_path = canonical.to_string_lossy().to_string();
+    invalidate_cache(store, &canonical);
+    Ok(memory)
+}
+
+async fn write_memory_unlocked(
+    store: &Store,
+    memory: Memory,
     dir: &Path,
     legacy_scope: Option<&str>,
     legacy_scope_id: Option<&str>,
 ) -> Result<Memory> {
     let path = resolve_memory_path(dir, &memory.id, &memory.title).await?;
-    let rendered = render_memory(&memory, legacy_scope, legacy_scope_id)?;
-    write_atomic(&path, rendered.as_bytes()).await?;
-    let canonical = tokio::fs::canonicalize(&path).await?;
-    memory.file_path = canonical.to_string_lossy().to_string();
-    invalidate_cache(store, &canonical);
-    Ok(memory)
+    write_memory_at_unlocked(store, memory, &path, legacy_scope, legacy_scope_id).await
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_OLD_MEMORY_REMOVAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn fail_next_old_memory_removal() {
+    FAIL_OLD_MEMORY_REMOVAL.with(|flag| flag.set(true));
+}
+
+#[cfg(test)]
+fn take_injected_old_memory_removal_failure() -> bool {
+    FAIL_OLD_MEMORY_REMOVAL.with(|flag| flag.replace(false))
+}
+
+async fn remove_old_memory(path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if take_injected_old_memory_removal_failure() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "injected memory move removal failure",
+        ));
+    }
+    tokio::fs::remove_file(path).await
+}
+
+async fn preflight_source_dir(dir: &Path) -> Result<()> {
+    let probe = dir.join(format!(".agenta-move-probe-{}", new_id()));
+    let file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .await
+        .with_context(|| format!("source memory directory is not writable: {}", dir.display()))?;
+    drop(file);
+    if let Err(error) = tokio::fs::remove_file(&probe).await {
+        let _ = tokio::fs::remove_file(&probe).await;
+        return Err(error).with_context(|| {
+            format!(
+                "source memory directory cannot remove files: {}",
+                dir.display()
+            )
+        });
+    }
+    Ok(())
+}
+
+/// Publish an update that may rename or move the file. A move never leaves two
+/// readable copies: the source directory is proven writable before the target
+/// is published, any pre-existing target is staged, and a failed source
+/// removal rolls the target back.
+async fn relocate_memory_unlocked(
+    store: &Store,
+    memory: Memory,
+    old_path: &Path,
+    dir: &Path,
+) -> Result<Memory> {
+    let target_path = resolve_memory_path(dir, &memory.id, &memory.title).await?;
+    if target_path == old_path {
+        return write_memory_at_unlocked(store, memory, &target_path, None, None).await;
+    }
+    let old_dir = old_path.parent().context("记忆文件缺少父目录")?;
+    preflight_source_dir(old_dir).await?;
+    let backup_path = dir.join(format!(".agenta-rollback-{}", new_id()));
+    let backup = match tokio::fs::symlink_metadata(&target_path).await {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                bail!("目标记忆文件不可用");
+            }
+            tokio::fs::rename(&target_path, &backup_path)
+                .await
+                .with_context(|| format!("stage existing memory file {}", target_path.display()))?;
+            Some(backup_path)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let saved = match write_memory_at_unlocked(store, memory, &target_path, None, None).await {
+        Ok(saved) => saved,
+        Err(error) => {
+            if let Some(backup) = backup.as_deref() {
+                let _ = tokio::fs::rename(backup, &target_path).await;
+            }
+            return Err(error);
+        }
+    };
+    match remove_old_memory(old_path).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            let saved_path = PathBuf::from(&saved.file_path);
+            let _ = tokio::fs::remove_file(&saved_path).await;
+            invalidate_cache(store, &saved_path);
+            if let Some(backup) = backup.as_deref() {
+                let _ = tokio::fs::rename(backup, &target_path).await;
+            }
+            return Err(error).with_context(|| format!("remove old memory {}", old_path.display()));
+        }
+    }
+    invalidate_cache(store, old_path);
+    if let Some(backup) = backup.as_deref() {
+        if let Err(error) = tokio::fs::remove_file(backup).await {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    path = %backup.display(),
+                    %error,
+                    "failed to remove memory rollback backup"
+                );
+            }
+        }
+    }
+    Ok(saved)
 }
 
 fn render_index(scope: MemoryScope, memories: &[Memory]) -> String {
@@ -1034,15 +1158,21 @@ pub(super) async fn add_unlocked(
     params: AddMemoryParams,
     now: DateTime<Utc>,
 ) -> Result<Memory> {
-    let scope = params.scope;
-    let scope_id = normalize_scope_id(scope, &params.scope_id)?;
-    let content = params.content.trim().to_string();
-    ensure!(!content.is_empty(), "记忆内容不能为空");
-    let title = match params.title.as_deref().map(normalize_title) {
+    let AddMemoryParams {
+        scope,
+        scope_id: requested_scope_id,
+        title: requested_title,
+        mode: requested_mode,
+        content,
+    } = params;
+    let scope_id = normalize_scope_id(scope, &requested_scope_id)?;
+    // Preserve the user's Markdown verbatim; only reject blank bodies.
+    ensure!(!content.trim().is_empty(), "记忆内容不能为空");
+    let title = match requested_title.as_deref().map(normalize_title) {
         Some(title) if !title.is_empty() => title,
         _ => derive_title(&content),
     };
-    let mode = params.mode.unwrap_or_default();
+    let mode = requested_mode.unwrap_or_default();
     let Some((root, dir)) = resolve_scope_dir(store, scope, &scope_id, true).await? else {
         bail!("无法创建记忆目录");
     };
@@ -1096,19 +1226,7 @@ pub(super) async fn remember_unlocked(
         if source_session_id.is_some() {
             memory.source_session_id = source_session_id;
         }
-        let memory = write_memory_unlocked(store, memory, &dir, None, None).await?;
-        let new_path = PathBuf::from(&memory.file_path);
-        if new_path != old_path {
-            match tokio::fs::remove_file(&old_path).await {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("remove old memory {}", old_path.display()))
-                }
-            }
-            invalidate_cache(store, &old_path);
-        }
+        let memory = relocate_memory_unlocked(store, memory, &old_path, &dir).await?;
         rebuild_index_unlocked(store, scope, &scope_id, &root, &dir).await?;
         return Ok(memory);
     }
@@ -1134,28 +1252,36 @@ pub(super) async fn update_unlocked(
     params: UpdateMemoryParams,
     now: DateTime<Utc>,
 ) -> Result<Option<Memory>> {
-    let Some(located) = find_unlocked(store, &params.id).await? else {
+    let UpdateMemoryParams {
+        id,
+        title: requested_title,
+        mode: requested_mode,
+        content,
+        scope: requested_scope,
+        scope_id: requested_scope_id,
+    } = params;
+    let Some(located) = find_unlocked(store, &id).await? else {
         return Ok(None);
     };
     let existing = located.memory;
-    let content = params.content.trim().to_string();
-    ensure!(!content.is_empty(), "记忆内容不能为空");
-    let next_scope = params.scope.unwrap_or(existing.scope);
+    // Preserve the user's Markdown verbatim; only reject blank bodies.
+    ensure!(!content.trim().is_empty(), "记忆内容不能为空");
+    let next_scope = requested_scope.unwrap_or(existing.scope);
     let next_scope_id = if next_scope == MemoryScope::Global {
         GLOBAL_SCOPE_ID.to_string()
-    } else if let Some(requested) = params.scope_id.as_deref() {
+    } else if let Some(requested) = requested_scope_id.as_deref() {
         normalize_scope_id(next_scope, requested)?
-    } else if params.scope.is_none() || next_scope == existing.scope {
+    } else if requested_scope.is_none() || next_scope == existing.scope {
         normalize_scope_id(next_scope, &existing.scope_id)?
     } else {
         bail!("切换记忆作用域时必须提供目标 ID");
     };
-    let title = match params.title.as_deref().map(normalize_title) {
+    let title = match requested_title.as_deref().map(normalize_title) {
         Some(title) if !title.is_empty() => title,
         Some(_) => derive_title(&content),
         None => existing.title.clone(),
     };
-    let mode = params.mode.unwrap_or(existing.mode);
+    let mode = requested_mode.unwrap_or(existing.mode);
     let Some((root, dir)) = resolve_scope_dir(store, next_scope, &next_scope_id, true).await?
     else {
         bail!("无法创建记忆目录");
@@ -1183,19 +1309,7 @@ pub(super) async fn update_unlocked(
         created_at: existing.created_at,
         updated_at: now,
     };
-    let saved = write_memory_unlocked(store, next, &dir, None, None).await?;
-    let new_path = PathBuf::from(&saved.file_path);
-    if old_path != new_path {
-        match tokio::fs::remove_file(&old_path).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("remove old memory {}", old_path.display()))
-            }
-        }
-        invalidate_cache(store, &old_path);
-    }
+    let saved = relocate_memory_unlocked(store, next, &old_path, &dir).await?;
     rebuild_index_unlocked(store, next_scope, &next_scope_id, &root, &dir).await?;
     if let Some(old_dir) = old_dir.as_deref() {
         let old_dir_changed =

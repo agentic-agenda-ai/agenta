@@ -1140,3 +1140,238 @@ async fn store_open_uses_database_parent_as_home_and_isolates_memories() {
     let _ = std::fs::remove_dir_all(raw_a);
     let _ = std::fs::remove_dir_all(raw_b);
 }
+
+#[tokio::test]
+async fn add_and_update_preserve_markdown_whitespace() {
+    let (store, home) = fixture().await;
+    let t0 = timestamp(1_767_000_000_000);
+    let body = "  - 步骤一\n\n    ```bash\n    echo hi\n    ```\n\n";
+    let memory = add(
+        &store,
+        add_params(
+            MemoryScope::Todo,
+            "raw-todo",
+            Some("手册"),
+            Some(MemoryMode::OnDemand),
+            body,
+        ),
+        t0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(memory.content, body);
+    assert!(read(Path::new(&memory.file_path)).ends_with(&format!("---\n\n{body}\n")));
+    let listed = list(&store, MemoryScope::Todo, "raw-todo").await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].content, body);
+
+    let blank = add(
+        &store,
+        add_params(MemoryScope::Todo, "raw-todo", Some("空白"), None, " \n\t "),
+        t0,
+    )
+    .await;
+    assert!(blank.is_err());
+
+    let updated_body = "    缩进更新\n\n尾随  \n";
+    let updated = update(
+        &store,
+        update_params(&memory.id, updated_body, None, None, None, None),
+        t0 + Duration::minutes(1),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(updated.content, updated_body);
+    assert!(read(Path::new(&updated.file_path)).ends_with(&format!("---\n\n{updated_body}\n")));
+    let listed = list(&store, MemoryScope::Todo, "raw-todo").await.unwrap();
+    assert_eq!(listed[0].content, updated_body);
+
+    let blank_update = update(
+        &store,
+        update_params(&memory.id, " \n ", None, None, None, None),
+        t0 + Duration::minutes(2),
+    )
+    .await;
+    assert!(blank_update.is_err());
+    let listed = list(&store, MemoryScope::Todo, "raw-todo").await.unwrap();
+    assert_eq!(listed[0].content, updated_body);
+    cleanup(&store, home).await;
+}
+
+#[tokio::test]
+async fn failed_cross_scope_move_leaves_source_and_no_duplicate() {
+    let (store, home) = fixture().await;
+    let t0 = timestamp(1_767_000_000_000);
+    let source = add(
+        &store,
+        add_params(
+            MemoryScope::Todo,
+            "t-move",
+            Some("手册"),
+            Some(MemoryMode::OnDemand),
+            "旧正文",
+        ),
+        t0,
+    )
+    .await
+    .unwrap();
+    let other = add(
+        &store,
+        add_params(
+            MemoryScope::Global,
+            "global",
+            Some("其他"),
+            Some(MemoryMode::OnDemand),
+            "其他资料",
+        ),
+        t0,
+    )
+    .await
+    .unwrap();
+    let old_path = PathBuf::from(&source.file_path);
+    let other_path = PathBuf::from(&other.file_path);
+
+    super::disk::fail_next_old_memory_removal();
+    let failed = update(
+        &store,
+        update_params(
+            &source.id,
+            "新正文",
+            Some("手册"),
+            None,
+            Some(MemoryScope::Global),
+            None,
+        ),
+        t0 + Duration::minutes(1),
+    )
+    .await;
+    assert!(failed.is_err());
+    assert!(old_path.is_file());
+    assert!(other_path.is_file());
+    assert_eq!(
+        list(&store, MemoryScope::Todo, "t-move")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let global = list(&store, MemoryScope::Global, "global").await.unwrap();
+    assert_eq!(global.len(), 1);
+    assert_eq!(global[0].id, other.id);
+    assert_eq!(global[0].content, "其他资料");
+    let found = get(&store, &source.id)
+        .await
+        .unwrap()
+        .expect("source memory");
+    assert_eq!(found.scope, MemoryScope::Todo);
+    assert_eq!(found.content, "旧正文");
+    let global_dir = home.join("memory/global");
+    let global_markdown_files = std::fs::read_dir(&global_dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.ends_with(".md") && name != "index.md"
+        })
+        .count();
+    assert_eq!(global_markdown_files, 1);
+
+    let moved = update(
+        &store,
+        update_params(
+            &source.id,
+            "新正文",
+            Some("手册"),
+            None,
+            Some(MemoryScope::Global),
+            None,
+        ),
+        t0 + Duration::minutes(2),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(moved.scope, MemoryScope::Global);
+    assert_eq!(moved.content, "新正文");
+    assert!(!old_path.exists());
+    assert_eq!(
+        list(&store, MemoryScope::Todo, "t-move")
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        list(&store, MemoryScope::Global, "global")
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        get(&store, &source.id).await.unwrap().unwrap().scope,
+        MemoryScope::Global
+    );
+    assert_eq!(
+        get(&store, &other.id).await.unwrap().unwrap().content,
+        "其他资料"
+    );
+
+    // Real permission failure: the source directory stays readable but cannot
+    // be written or have files removed; the move must fail before publishing.
+    let locked = add(
+        &store,
+        add_params(
+            MemoryScope::Todo,
+            "t-locked",
+            Some("受限"),
+            Some(MemoryMode::OnDemand),
+            "受限正文",
+        ),
+        t0,
+    )
+    .await
+    .unwrap();
+    let locked_path = PathBuf::from(&locked.file_path);
+    let locked_dir = locked_path.parent().unwrap().to_path_buf();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let probe = locked_dir.join(".probe");
+    let enforced = std::fs::write(&probe, b"x").is_err();
+    if enforced {
+        let blocked = update(
+            &store,
+            update_params(
+                &locked.id,
+                "不能写入",
+                None,
+                None,
+                Some(MemoryScope::Global),
+                None,
+            ),
+            t0 + Duration::minutes(3),
+        )
+        .await;
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(blocked.is_err());
+        assert!(locked_path.is_file());
+        let locked_list = list(&store, MemoryScope::Todo, "t-locked").await.unwrap();
+        assert_eq!(locked_list[0].content, "受限正文");
+        let global = list(&store, MemoryScope::Global, "global").await.unwrap();
+        assert_eq!(global.len(), 2);
+        assert!(global.iter().all(|memory| memory.id != locked.id));
+        let found = get(&store, &locked.id)
+            .await
+            .unwrap()
+            .expect("locked memory");
+        assert_eq!(found.scope, MemoryScope::Todo);
+        assert_eq!(found.content, "受限正文");
+        assert!(other_path.is_file());
+    } else {
+        let _ = std::fs::remove_file(&probe);
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    cleanup(&store, home).await;
+}
