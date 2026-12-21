@@ -3334,3 +3334,37 @@ async fn streaming_deltas_auto_resume_and_sidebar_renames_keep_last_turn_at_stab
 
     cleanup(state).await;
 }
+
+#[test]
+fn native_defaults_apply_to_todo_auto_start_without_overriding_drafts_or_crossing_runtimes() {
+    let mut agent = service::default_agent(RuntimeKind::Codex, "test", Effort::Medium, "test");
+    for mode in ["read-only", "ask-for-approval", "auto-accept-edits", "approve-for-me", "full-access"] {
+        agent.default_permission_mode = Some(mode.into());
+        let mut params: CreateSessionParams = serde_json::from_value(json!({"todoId":"todo"})).unwrap();
+        assert!(apply_creation_permission_defaults(&agent, &mut params, false, false).unwrap().is_none());
+        assert_eq!(json!(params.codex_options.unwrap().permission_preset), json!(mode));
+    }
+    let mut draft: CreateSessionParams = serde_json::from_value(json!({
+        "codexOptions":{"permissionPreset":"read-only"}
+    })).unwrap();
+    apply_creation_permission_defaults(&agent, &mut draft, false, false).unwrap();
+    assert_eq!(json!(draft.codex_options.unwrap().permission_preset), json!("read-only"));
+
+    agent.runtime = RuntimeKind::Antigravity;
+    agent.default_permission_mode = Some("native-full-access".into());
+    for (shared, changed) in [(true, false), (false, true), (false, false)] {
+        let mut params: CreateSessionParams = serde_json::from_value(json!({})).unwrap();
+        let selected = apply_creation_permission_defaults(&agent, &mut params, shared, changed).unwrap();
+        if shared || changed {
+            assert!(selected.is_none() && params.acp_options.is_none());
+        } else {
+            assert_eq!(selected.as_deref(), Some("native-full-access"));
+            assert_eq!(json!(params.acp_options), json!([{"configId":"mode","value":"native-full-access"}]));
+        }
+    }
+    let mut draft: CreateSessionParams = serde_json::from_value(json!({
+        "acpOptions":[{"configId":"mode","value":"plan"}]
+    })).unwrap();
+    assert!(apply_creation_permission_defaults(&agent, &mut draft, false, false).unwrap().is_none());
+    assert_eq!(json!(draft.acp_options), json!([{"configId":"mode","value":"plan"}]));
+}

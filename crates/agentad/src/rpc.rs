@@ -3300,6 +3300,45 @@ pub(crate) async fn create_session_locked(
     .await
 }
 
+// Shared by manual sessions, delegated work and Todo auto-start. Defaults belong
+// to the Agent's runtime and must not override an explicit composer selection.
+fn apply_creation_permission_defaults(
+    agent: &Agent,
+    params: &mut CreateSessionParams,
+    shared: bool,
+    runtime_changed: bool,
+) -> Result<Option<String>, RpcError> {
+    if shared || runtime_changed {
+        return Ok(None);
+    }
+    let Some(mode) = agent.effective_default_permission_mode() else {
+        return Ok(None);
+    };
+    let capabilities = agent.runtime.capabilities();
+    if capabilities.native_turn_options() {
+        let options = params.codex_options.get_or_insert_with(Default::default);
+        if options.permission_preset.is_none() && options.permission_mode.is_none() {
+            options.permission_preset = Some(codex::parse_permission_preset(&mode)
+                .ok_or_else(|| invalid_params("Codex 不支持此默认权限模式，请重新选择"))?);
+        }
+        return Ok(None);
+    }
+    if !capabilities.acp_options()
+        || params.acp_options.iter().flatten().any(crate::conversation_provider::looks_like_other_mode)
+    {
+        return Ok(None);
+    }
+    if capabilities.permission_preset == PermissionPreset::Antigravity
+        && mode == crate::conversation_provider::NATIVE_FULL_ACCESS
+    {
+        params.acp_options.get_or_insert_with(Vec::new).push(agenta_protocol::AcpOptionSelection {
+            config_id: "mode".into(),
+            value: mode.clone(),
+        });
+    }
+    Ok(Some(mode))
+}
+
 // Assignment provenance is only issued by the validated team dispatcher.
 pub(crate) async fn create_scoped_session_locked(
     state: &AppState,
@@ -3369,18 +3408,8 @@ pub(crate) async fn create_scoped_session_locked(
     if params.acp_options.as_ref().is_some_and(|options| !options.is_empty()) && !is_acp {
         return Err(invalid_params("这些会话设置需要 ACP 运行时"));
     }
-    let default_mode = (!shared && !runtime_changed)
-        .then(|| agent.effective_default_permission_mode()).flatten();
-    let initial_permission_mode = default_mode.clone().filter(|_| is_acp &&
-        !params.acp_options.iter().flatten().any(crate::conversation_provider::looks_like_other_mode));
-    if agent.runtime.capabilities().permission_preset == PermissionPreset::Antigravity
-        && initial_permission_mode.as_deref() == Some(crate::conversation_provider::NATIVE_FULL_ACCESS)
-    {
-        params.acp_options.get_or_insert_with(Vec::new).push(agenta_protocol::AcpOptionSelection {
-            config_id: "mode".into(),
-            value: crate::conversation_provider::NATIVE_FULL_ACCESS.into(),
-        });
-    }
+    let initial_permission_mode =
+        apply_creation_permission_defaults(&agent, &mut params, shared, runtime_changed)?;
     crate::conversation_provider::validate_initial_acp_options(
         &agent,
         shared,
@@ -3421,15 +3450,6 @@ pub(crate) async fn create_scoped_session_locked(
             .ok_or_else(|| invalid_params(format!("没有可选的 {} 模型，请刷新模型目录", agent.runtime.display_name())))?;
     }
     let mut session_codex_options = params.codex_options.clone();
-    if agent.runtime.capabilities().native_turn_options()
-        && session_codex_options.as_ref().is_none_or(|o| o.permission_preset.is_none() && o.permission_mode.is_none())
-    {
-        if let Some(mode) = default_mode.as_deref() {
-            let preset = codex::parse_permission_preset(mode)
-                .ok_or_else(|| invalid_params("Codex 不支持此默认权限模式，请重新选择"))?;
-            session_codex_options.get_or_insert_with(Default::default).permission_preset = Some(preset);
-        }
-    }
     if let Some(options) = session_codex_options.as_mut() {
         if let Some(preset) = options.permission_preset {
             if shared {

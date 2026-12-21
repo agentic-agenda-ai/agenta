@@ -1058,6 +1058,39 @@ async fn permission_switch_context(
     Ok(ctx)
 }
 
+async fn ensure_idle_for_permission_change(state: &AppState, session: &Session) -> Result<(), RpcError> {
+    if !matches!(
+        session.status,
+        SessionStatus::WaitingInput | SessionStatus::Interrupted | SessionStatus::Failed
+    ) {
+        return Err(conflict(
+            "请先结束当前回合并处理待审批或提问后再切换权限模式",
+        ));
+    }
+    if session.pending_approval.is_some()
+        || state
+            .runtime_manager
+            .has_pending_approval(&session.id)
+            .await
+        || state.runtime_manager.awaits_user_input(&session.id).await
+    {
+        return Err(conflict("请先处理当前审批或提问后再切换权限模式"));
+    }
+    crate::conversation_queue::ensure_no_delivery(state, &session.id).await?;
+    Ok(())
+}
+
+async fn ensure_no_pending_question(state: &AppState, session: &Session) -> Result<(), RpcError> {
+    if crate::conversation_interaction::find_unresolved_prompt_question(&state.store, &session.id)
+        .await
+        .map_err(internal)?
+        .is_some()
+    {
+        return Err(conflict("请先回答当前提问后再切换权限模式"));
+    }
+    Ok(())
+}
+
 async fn validate_antigravity_switch_state(
     state: &AppState,
     session: &Session,
@@ -1079,24 +1112,7 @@ async fn validate_antigravity_switch_state(
     if real_native_session_id(session).unwrap_or_default() != native_id {
         return Err(conflict("原生会话已变更，请重试"));
     }
-    if !matches!(
-        session.status,
-        SessionStatus::WaitingInput | SessionStatus::Interrupted | SessionStatus::Failed
-    ) {
-        return Err(conflict(
-            "请先结束当前回合并处理待审批或提问后再切换权限模式",
-        ));
-    }
-    if session.pending_approval.is_some()
-        || state
-            .runtime_manager
-            .has_pending_approval(&session.id)
-            .await
-        || state.runtime_manager.awaits_user_input(&session.id).await
-    {
-        return Err(conflict("请先处理当前审批或提问后再切换权限模式"));
-    }
-    crate::conversation_queue::ensure_no_delivery(state, &session.id).await?;
+    ensure_idle_for_permission_change(state, session).await?;
     validate_acp_scope(state, session).await?;
     if target_mode.trim().is_empty() {
         return Err(invalid_params("权限模式不能为空"));
@@ -1128,13 +1144,7 @@ async fn validate_antigravity_switch_locked(
     validate_antigravity_switch_state(state, session, native_id, entering, target_mode).await?;
     // Both checks read the full session history; run them once under the lock
     // instead of repeating them during precheck and commit.
-    if crate::conversation_interaction::find_unresolved_prompt_question(&state.store, &session.id)
-        .await
-        .map_err(internal)?
-        .is_some()
-    {
-        return Err(conflict("请先回答当前提问后再切换权限模式"));
-    }
+    ensure_no_pending_question(state, session).await?;
     if !state.runtime_manager.is_running(&session.id).await {
         // A stopped provider may have no selector until the next wake-up.
         let snapshot = latest_acp_composer_snapshot(state, &session.id).await?;
@@ -1412,6 +1422,15 @@ pub(crate) async fn configure_acp_option(
             || session.native_session_id != previous.native_session_id
         {
             return Err(conflict("ACP 会话已变更"));
+        }
+        if !active {
+            // An inactive selector is a saved selection for the next connection.
+            // Recheck under the session lock in case a turn started during validation.
+            if state.runtime_manager.is_running(&session.id).await {
+                return Err(conflict("ACP 会话已变更"));
+            }
+            ensure_idle_for_permission_change(&state, &session).await?;
+            ensure_no_pending_question(&state, &session).await?;
         }
         if let Some(model_id) = confirmed.model_id {
             session.model = model_id;
