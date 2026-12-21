@@ -162,8 +162,7 @@ async fn preflight_inner(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .env_clear();
+        .kill_on_drop(true);
     #[cfg(unix)]
     {
         command.process_group(0);
