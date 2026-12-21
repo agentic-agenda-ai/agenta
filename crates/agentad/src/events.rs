@@ -211,6 +211,10 @@ async fn persist_locked(
     event: &mut SessionEvent,
     current: bool,
 ) -> anyhow::Result<Option<(Session, bool)>> {
+    if event.kind == SessionEventKind::QuestionRequested
+        && crate::conversation_interaction::questions::is_replay(&state.store,event).await? {
+        return Ok(None);
+    }
     let tier_warning = tier_notice_key(event);
     if let Some(key) = &tier_warning {
         if state.store.kv_get(key).await?.is_some() {

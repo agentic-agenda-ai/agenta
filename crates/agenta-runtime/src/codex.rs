@@ -3675,7 +3675,7 @@ pub async fn run(
                                     queue_id.as_deref(),
                                     event_data.as_ref(),
                                 );
-                                if queue_id.is_some() {
+                                if queue_id.is_some() || event_data.as_ref().is_some_and(|d| d["questionReceipt"].is_string()) {
                                     client.queued_message = Some((request, message));
                                 } else {
                                     emit(&tx, message);

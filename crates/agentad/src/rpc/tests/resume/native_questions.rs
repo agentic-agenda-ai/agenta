@@ -10,6 +10,10 @@ const INTERACTIONS: &str = r#"
                 printf '{"method":"item/completed","params":{"threadId":"original-thread","turnId":"asking","item":{"type":"agentMessage","id":"%s","text":"Pick","delivery":"async","questions":[{"title":"Color?","options":["red","blue"]}]}}}\n' "$item"
             done
             ;;
+        *'"method":"turn/steer"'*'"text":'*race*)
+            printf '%s\n' '{"method":"turn/completed","params":{"threadId":"original-thread","turn":{"id":"asking","status":"completed"}}}'
+            printf '{"id":%s,"error":{"code":-32600,"message":"no active turn to steer"}}\n' "$id"
+            ;;
         *'"method":"turn/steer"'*)
             printf '{"id":%s,"result":{"turnId":"asking"}}\n' "$id"
             ;;
@@ -116,6 +120,27 @@ async fn native_steer_preserves_peer_and_explicit_text_supersedes_it() {
         .collect();
     assert_eq!(steers.len(), 2);
     assert!(steers[0].to_string().contains("关于「Color?」：blue"));
+    ask(&state, id, "race").await;
+    dispatch(
+        &state,
+        "session.answerQuestion",
+        Some(json!({"sessionId":id,
+        "requestId":"race","answers":{"q1":["race"]}})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        resolution(&state, id, "race").await["deliveryUsed"],
+        "message"
+    );
+    let frames = wire(&bin).await;
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|f| f["method"] == "turn/start" && f.to_string().contains("race"))
+            .count(),
+        1
+    );
     state.runtime_manager.stop_for_history(id).await.unwrap();
     consumer.abort();
     cleanup(state).await;
@@ -287,6 +312,94 @@ async fn answer_after_restart_resumes_thread_and_followup_during_approval_queues
             .is_some_and(|d| d["questionAnswer"]["actionId"] == "delayed")));
     assert!(pending(&state.store, id).await.unwrap().is_empty());
     state.runtime_manager.stop_for_history(id).await.unwrap();
+    consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn rejected_codex_turn_does_not_consume_a_durable_answer() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let mut session = codex_worktree_before_turn(&state).await;
+    session.status = SessionStatus::WaitingInput;
+    state.store.save_session(&session).await.unwrap();
+    let id = &session.id;
+    ask(&state, id, "retry").await;
+    fs::write(state.home.join("bin/reject-turn"), "")
+        .await
+        .unwrap();
+    let err = dispatch(&state, "session.answerQuestion", answer(id, "retry"))
+        .await
+        .unwrap_err();
+    assert!(
+        err.message.contains("continuation refused"),
+        "{}",
+        err.message
+    );
+    assert_eq!(pending(&state.store, id).await.unwrap()[0].id, "retry");
+    let history = state.store.list_events(id, None).await.unwrap();
+    assert!(!history.iter().any(|e| e.kind == Kind::QuestionResolved
+        || e.data
+            .as_ref()
+            .is_some_and(|d| d["questionAnswer"]["actionId"] == "retry")));
+    state.runtime_manager.stop_for_history(id).await.unwrap();
+    consumer.abort();
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn stale_turn_cannot_expire_an_active_rpc_and_reattach_cannot_reopen_resolved_items() {
+    let (state, events) = fixture_with_events().await;
+    let consumer = tokio::spawn(crate::events::consume(state.clone(), events));
+    let session = codex_worktree_before_turn(&state).await;
+    let id = &session.id;
+    record(
+        &state,
+        id,
+        Kind::QuestionRequested,
+        json!({"requestId":"rpc","turnId":"active"}),
+    )
+    .await;
+    record(
+        &state,
+        id,
+        Kind::TurnStarted,
+        json!({"turn":{"id":"active"}}),
+    )
+    .await;
+    record(
+        &state,
+        id,
+        Kind::TurnCompleted,
+        json!({"turn":{"id":"old"}}),
+    )
+    .await;
+    assert_eq!(pending(&state.store, id).await.unwrap()[0].id, "rpc");
+    record(
+        &state,
+        id,
+        Kind::TurnCompleted,
+        json!({"turn":{"id":"active"}}),
+    )
+    .await;
+    ask(&state, id, "replayed").await;
+    dispatch(
+        &state,
+        "session.dismissQuestion",
+        Some(json!({"sessionId":id,"requestId":"replayed"})),
+    )
+    .await
+    .unwrap();
+    ask(&state, id, "replayed").await;
+    assert!(pending(&state.store, id).await.unwrap().is_empty());
+    assert!(state
+        .store
+        .get_session(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .pending_async_question_ids
+        .is_none());
     consumer.abort();
     cleanup(state).await;
 }

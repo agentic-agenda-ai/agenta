@@ -101,25 +101,43 @@ pub(crate) fn refresh_sidebar(session: &mut Session, event: &SessionEvent) {
     }
 }
 
-pub(crate) fn project(events: &[SessionEvent]) -> Vec<Question> {
+fn project(events: &[SessionEvent]) -> Vec<Question> {
     let mut open: Vec<Question> = Vec::new();
+    let mut resolved = std::collections::HashSet::new();
     for event in crate::conversation_history::visible_events(events) {
         let data = event.data.as_ref().unwrap_or(&Value::Null);
         match event.kind {
             Kind::QuestionRequested => {
                 if let Some(q) = Question::parse(event) {
+                    if q.delivery != QuestionDelivery::Rpc && resolved.contains(&q.id) {
+                        continue;
+                    }
                     if !open.iter().any(|old| old.id == q.id) {
                         open.push(q);
                     }
                 }
             }
-            Kind::QuestionResolved => open.retain(|q| data["requestId"] != q.id),
-            Kind::TurnStarted => open.retain(|q| q.delivery != QuestionDelivery::Rpc),
-            Kind::TurnCompleted => open.retain(|q| match q.delivery {
-                QuestionDelivery::Rpc => false,
-                QuestionDelivery::Prompt => data["waitingQuestion"] == true,
-                QuestionDelivery::SteerOrMessage => true,
-            }),
+            Kind::QuestionResolved => {
+                if let Some(id) = data["requestId"].as_str() {
+                    resolved.insert(id.to_owned());
+                    open.retain(|q| q.id != id);
+                }
+            }
+            Kind::TurnStarted | Kind::TurnCompleted => {
+                let turn = data["turn"]["id"]
+                    .as_str()
+                    .or_else(|| data["turnId"].as_str());
+                open.retain(|q| {
+                    let same_turn = turn.zip(q.data()["turnId"].as_str()).map(|(a, b)| a == b);
+                    if event.kind == Kind::TurnStarted {
+                        return q.delivery != QuestionDelivery::Rpc || same_turn == Some(true);
+                    }
+                    same_turn == Some(false)
+                        || q.asynchronous()
+                        || (q.delivery == QuestionDelivery::Prompt
+                            && data["waitingQuestion"] == true)
+                });
+            }
             Kind::Notice if data["interruption"] == "daemonRestart" => {
                 open.retain(|q| q.delivery != QuestionDelivery::Rpc);
             }
@@ -129,7 +147,7 @@ pub(crate) fn project(events: &[SessionEvent]) -> Vec<Question> {
     open
 }
 
-pub(crate) async fn pending(store: &Store, id: &str) -> anyhow::Result<Vec<Question>> {
+async fn history(store: &Store, id: &str) -> anyhow::Result<Vec<SessionEvent>> {
     // Match the partial index exactly. Neither tool output nor streaming deltas
     // should be decoded for a question that survived many history pages.
     let rows = sqlx::query_scalar::<_, String>(
@@ -143,7 +161,29 @@ pub(crate) async fn pending(store: &Store, id: &str) -> anyhow::Result<Vec<Quest
         .iter()
         .map(|raw| serde_json::from_str(raw))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(project(&events))
+    Ok(events)
+}
+
+pub(crate) async fn pending(store: &Store, id: &str) -> anyhow::Result<Vec<Question>> {
+    Ok(project(&history(store, id).await?))
+}
+
+// Process-local ingestion only remembers a bounded number of completed IDs.
+// Native async items can be replayed by a freshly attached provider.
+pub(crate) async fn is_replay(store: &Store, event: &SessionEvent) -> anyhow::Result<bool> {
+    let Some(q) = Question::parse(event).filter(Question::asynchronous) else {
+        return Ok(false);
+    };
+    let events = history(store, &event.session_id).await?;
+    Ok(crate::conversation_history::visible_events(&events)
+        .iter()
+        .any(|past| {
+            past.kind == Kind::QuestionRequested
+                && past
+                    .data
+                    .as_ref()
+                    .is_some_and(|d| d["requestId"] == q.id && d["delivery"] == "steer_or_message")
+        }))
 }
 
 pub(crate) async fn find_unresolved_prompt_question(
@@ -299,6 +339,7 @@ async fn deliver(
         && !state.runtime_manager.awaits_user_input(id).await
     {
         if let Some(turn_id) = session.turn_id.as_ref().filter(|id| !id.is_empty()) {
+            let mut updates = state.broadcast_tx.subscribe();
             match state
                 .runtime_manager
                 .steer_with_metadata(
@@ -316,7 +357,23 @@ async fn deliver(
                     if matches!(
                         error.downcast_ref::<SteerError>(),
                         Some(SteerError::TurnUnavailable)
-                    ) => {}
+                    ) =>
+                {
+                    // A completion can be on the event pump while SQLite still
+                    // says Running. Give its projection a bounded chance to land.
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                        while let Ok(update) = updates.recv().await {
+                            if let agenta_protocol::ServerEvent::SessionUpserted { session } =
+                                update
+                            {
+                                if session.id == *id && !conversation_queue::busy(&session) {
+                                    break;
+                                }
+                            }
+                        }
+                    })
+                    .await;
+                }
                 // Unconfirmed is not a rejection: resending could run the answer twice.
                 Err(error) => return Err(rpc_error(-32009, error)),
             }
@@ -338,6 +395,8 @@ async fn deliver(
             return Ok("queued");
         }
     }
+    let mut metadata = metadata;
+    metadata["questionReceipt"] = json!(agenta_core::service::new_id());
     crate::rpc::send_session_with_metadata_unlocked(
         state,
         SendMessageParams {

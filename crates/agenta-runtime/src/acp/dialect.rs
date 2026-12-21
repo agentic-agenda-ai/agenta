@@ -65,7 +65,7 @@ pub(super) trait AcpDialect: Send + Sync {
     /// dialect. All ACP runtimes handle `elicitation/create`; a dialect can
     /// opt out without changing the shared driver.
     fn supports_elicitation(&self) -> bool {
-        true
+        self.capabilities().supports_elicitation
     }
 
     async fn detect(

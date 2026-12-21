@@ -95,7 +95,7 @@ async fn dispatch_serialized(state: &AppState, method: &str, params: Option<Valu
     };
     let submitted = (message_session.is_some() || method == "session.create").then(Utc::now);
     // Keep the large method-dispatch future off caller stacks, including concurrent RPCs.
-    let result = Box::pin(dispatch_inner(state, method, params)).await?;
+    let result = Box::pin(dispatch_inner(state, method, params, prior.iter().any(questions::Question::asynchronous))).await?;
     if let Some(id) = message_session.as_deref() {
         if let Err(error) = Box::pin(questions::supersede(state, id, &prior)).await {
             tracing::warn!(%error, session_id = id, "could not retire prior questions after user input");
@@ -164,6 +164,7 @@ async fn dispatch_inner(
     state: &AppState,
     method: &str,
     params: Option<Value>,
+    confirm_free_reply: bool,
 ) -> Result<Value, RpcError> {
     if method.starts_with("spaceWorker.") {
         return crate::space_worker::dispatch(state, method, params).await;
@@ -787,7 +788,8 @@ async fn dispatch_inner(
             to_value(Box::pin(conversation_queue::resume(state, &params.session_id)).await?)
         }
         "session.send" => {
-            Box::pin(send_session_unlocked(state, parse(params)?)).await?;
+            let metadata = confirm_free_reply.then(|| json!({"questionReceipt": new_id()}));
+            Box::pin(send_session_with_metadata_unlocked(state, parse(params)?, metadata)).await?;
             Ok(json!({"ok": true}))
         }
         "session.steer" => {

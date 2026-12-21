@@ -38,6 +38,7 @@ struct Activity {
     // Events through this sequence belong to the turn preceding an admitted send.
     before_send: u64,
     queued_send: bool,
+    delivery_receipt: Option<(String, oneshot::Sender<Result<(), String>>)>,
     recovering: bool,
     accepts_input: bool,
     approval: bool,
@@ -500,6 +501,20 @@ impl RuntimeEvents {
         if a.retired {
             return;
         }
+        if let Some((id, _)) = &a.delivery_receipt {
+            let data = event.data.as_ref();
+            let result = match event.kind {
+                SessionEventKind::UserMessage if data.is_some_and(|d| d["questionReceipt"] == *id) => Some(Ok(())),
+                SessionEventKind::Error if !data.is_some_and(|d| d["willRetry"] == true) =>
+                    Some(Err(event.text.clone().unwrap_or_else(|| "运行时未接受回答".into()))),
+                _ => None,
+            };
+            if let Some(result) = result {
+                if let Some((_, reply)) = a.delivery_receipt.take() {
+                    let _ = reply.send(result);
+                }
+            }
+        }
         match event.kind {
             SessionEventKind::Status => match event.status.as_deref() {
                 Some("waiting_input" | "interrupted" | "failed" | "completed") => {
@@ -627,6 +642,14 @@ impl RuntimeEvents {
         let _ = self.ingestion.ingest(event);
     }
 
+    // Answer cards stay actionable until the adapter confirms this exact
+    // user message. Queue and steer commands already have their own receipts.
+    pub(crate) fn expect_delivery(&self, id: String) -> oneshot::Receiver<Result<(), String>> {
+        let (tx, rx) = oneshot::channel();
+        self.activity.lock().unwrap().delivery_receipt = Some((id, tx));
+        rx
+    }
+
     pub(crate) fn reserve_send(&self) -> bool {
         let mut a = self.activity.lock().unwrap();
         if a.retired
@@ -745,7 +768,11 @@ impl RuntimeEvents {
         // Expire native interactions while the sink still accepts events so
         // an exited runtime never leaves a zombie approval or question card.
         self.expire_interactions(INTERACTION_OUTCOME_EXPIRED);
-        self.activity.lock().unwrap().retired = true;
+        {
+            let mut a = self.activity.lock().unwrap();
+            a.retired = true;
+            a.delivery_receipt = None;
+        }
         self.sink.discard();
         self.confirm_resume(Err("运行时已关闭，消息尚未发送".into()));
     }

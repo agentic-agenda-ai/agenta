@@ -3746,9 +3746,12 @@ async function run() {
     await shows(".approval-card h3", "Claude Code 向你提问");
     await shows(".approval-actions", "提交回答");
     await shows(".approval-actions", "跳过");
-    await shows(".approval-elicitation-fields .approval-elicitation-option-description", "Run in the local workspace.");
-    await shows(".approval-elicitation-fields .approval-elicitation-option-description", "Use the remote build machine.");
-    await shows(".approval-elicitation-fields .approval-elicitation-option-description", "Run unit tests.");
+    const descriptions = await page(() => [...document.querySelectorAll(
+      ".approval-elicitation-fields .approval-elicitation-option-description"
+    )].map((node) => node.innerText.trim()));
+    for (const description of ["Run in the local workspace.", "Use the remote build machine.", "Run unit tests."]) {
+      assert.ok(descriptions.includes(description), JSON.stringify(descriptions));
+    }
     assert.equal(await page(() => Boolean(document.querySelector('.approval-elicitation-fields select[name="question_1"]'))), false,
       "Options with descriptions render as an inline radio group instead of a select");
     await click(".approval-elicitation-fields label", "Remote devbox");

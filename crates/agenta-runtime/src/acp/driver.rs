@@ -2732,13 +2732,15 @@ impl AcpClient {
                 if message
                     .data
                     .as_ref()
-                    .is_some_and(|data| data.get("queueId").is_some()) =>
+                    .is_some_and(|data| data.get("queueId").is_some() || data["questionReceipt"].is_string()) =>
             {
                 // ACP v1 acknowledges the prompt on its first activity, final result,
                 // or once the short transport error window elapses without failure.
+                // A native answer needs provider activity, not just a quiet socket.
+                let receipt = message.data.as_ref().is_some_and(|d| d["questionReceipt"].is_string());
                 self.pending_queued_message = Some(message);
-                self.pending_queued_deadline =
-                    Some(tokio::time::Instant::now() + ACP_QUEUED_PROMPT_ACCEPT_DELAY);
+                self.pending_queued_deadline = (!receipt).then(||
+                    tokio::time::Instant::now() + ACP_QUEUED_PROMPT_ACCEPT_DELAY);
                 let mut running = status_event(&ctx.session_id, SessionStatus::Running);
                 running.data = Some(json!({"turnId": turn_id}));
                 emit(tx, running);

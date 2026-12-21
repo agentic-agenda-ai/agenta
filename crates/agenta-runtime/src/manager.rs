@@ -896,6 +896,9 @@ impl RuntimeManager {
         event_data: Option<serde_json::Value>,
         context_notes: Option<ContextNotes>,
     ) -> Result<()> {
+        let receipt = event_data.as_ref()
+            .and_then(|d| d["questionReceipt"].as_str())
+            .map(|id| reservation.events.expect_delivery(id.to_owned()));
         self.command_inner(
             session_id,
             RuntimeCommand::Send {
@@ -909,7 +912,12 @@ impl RuntimeManager {
             },
             Some(reservation),
         )
-        .await
+        .await?;
+        if let Some(receipt) = receipt {
+            receipt.await.map_err(|_| anyhow!("运行时已退出，未确认收到回答"))?
+                .map_err(anyhow::Error::msg)?;
+        }
+        Ok(())
     }
 
     pub async fn resume_reserved(
