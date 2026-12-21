@@ -1094,6 +1094,7 @@ impl Store {
             .bind(id)
             .execute(&mut *conn)
             .await?;
+        Self::clear_memory_snapshot_on(conn, id).await?;
         sqlx::query("DELETE FROM session_events WHERE session_id = ?")
             .bind(id)
             .execute(&mut *conn)
@@ -1144,6 +1145,15 @@ impl Store {
         Ok(seq)
     }
 
+    /// A receipt belongs to a native thread, not the lifetime of the UI tab.
+    pub async fn clear_memory_snapshot_on(conn: &mut SqliteConnection, id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM meta WHERE key=?")
+            .bind(format!("memory_snapshot:{id}"))
+            .execute(conn)
+            .await?;
+        Ok(())
+    }
+
     /// A handoff changes who will execute subsequent messages. Keep the
     /// timeline, reviewer override and target in sync across daemon restarts.
     pub async fn save_session_handoff(
@@ -1163,10 +1173,7 @@ impl Store {
         // The old thread's receipt is audit history, not proof of delivery
         // to the new provider. Invalidate it atomically with the handoff.
         if session.native_session_id.is_none() {
-            sqlx::query("DELETE FROM meta WHERE key=?")
-                .bind(format!("memory_snapshot:{}", session.id))
-                .execute(&mut *tx)
-                .await?;
+            Self::clear_memory_snapshot_on(&mut tx, &session.id).await?;
         }
         Self::save_session_with_event_on(&mut tx, session, status).await?;
         Self::save_session_with_event_on(&mut tx, session, notice).await?;

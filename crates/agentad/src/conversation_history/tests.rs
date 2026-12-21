@@ -317,6 +317,9 @@ async fn rewind_and_repeated_forks_keep_audit_and_attachment_lineage() {
     use SessionEventKind::{AssistantMessage, UserMessage};
 
     let (state, source) = fixture().await;
+    let cursor = format!("memory_snapshot:{}",source.id);
+    sqlx::query("INSERT INTO meta(key,value) VALUES (?,?)")
+        .bind(&cursor).bind("previous-thread").execute(state.store.pool()).await.unwrap();
     let root_prompt = attached_prompt(&state, &source.id, "Retained prompt").await;
     let root_reply = append(&state, &source.id, AssistantMessage, "Retained answer").await;
     let edited_prompt = attached_prompt(&state, &source.id, "Edit this").await;
@@ -324,6 +327,9 @@ async fn rewind_and_repeated_forks_keep_audit_and_attachment_lineage() {
     let result = rewind(&state, &source.id, edited_prompt.seq, false)
         .await
         .unwrap();
+    let old: Option<String> = sqlx::query_scalar("SELECT value FROM meta WHERE key=?")
+        .bind(&cursor).fetch_optional(state.store.pool()).await.unwrap();
+    assert_eq!(old, None);
     assert_eq!(result.text, "Edit this");
     assert_eq!(result.attachments[0].data, "c291cmNl");
     assert!(result.unavailable_attachments.is_empty());

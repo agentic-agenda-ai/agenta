@@ -1783,9 +1783,6 @@ impl AcpClient {
                         .and_then(Value::as_str)
                         .unwrap_or("unknown");
                     let normal_end = matches!(stop, "end_turn" | "completed");
-                    if normal_end {
-                        self.confirm_context(tx, &ctx.session_id);
-                    }
                     let pending_network_warning = if normal_end
                         && self.pending_question.is_none()
                         && next_steer.is_none()
@@ -1840,6 +1837,11 @@ impl AcpClient {
                         stop
                     }
                 };
+                // Some bridges encode an unavailable model or network failure
+                // as an assistant warning followed by a successful end_turn.
+                if matches!(stop, "end_turn" | "completed") {
+                    self.confirm_context(tx, &ctx.session_id);
+                }
                 // A completed prompt must not leave native elicitation requests
                 // hanging if the agent ended the turn without answering them.
                 self.cancel_pending_permissions(tx, &ctx.session_id).await;
@@ -2000,7 +2002,9 @@ impl AcpClient {
                         | "tool_call_update"
                         | "plan"
                 ) {
-                    self.confirm_context(tx, session_id);
+                    if matches!(kind, "tool_call" | "tool_call_update" | "plan") {
+                        self.confirm_context(tx, session_id);
+                    }
                     if let Some(active) = self.active_prompt.as_mut() {
                         active.retry_params = None;
                     }

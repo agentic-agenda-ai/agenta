@@ -39,6 +39,17 @@ for line in sys.stdin:
         if expected_retry is not None:
             assert params == expected_retry
             expected_retry = None
+        elif "ACK_AFTER_WARNING" in text:
+            prompt = params["prompt"][1]["text"]
+            if "network-warning" in prompt:
+                reply("⚠ There was a network issue connecting to the server, please try again.")
+            elif "model-warning" in prompt:
+                reply("⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M537: model not found")
+            else:
+                assert "resend" in prompt
+                reply("ok")
+            send(id=rid, result={"stopReason":"end_turn"})
+            continue
         elif text.startswith("<agenta_context>"):
             assert len(params["prompt"]) == 2
             root = ET.fromstring(text)
@@ -384,5 +395,22 @@ done
     assert!(background.contains("--- 小组更新 ---\n所在小组：agenta开发"));
     assert!(background.contains("Follow group rules"));
     assert_eq!(blocks[1]["text"], "<user_message>\nPlease delegate to Worker\n</user_message>");
+    Ok(())
+}
+
+#[tokio::test]
+async fn warning_only_completion_does_not_acknowledge_rules_and_resends_on_retry() -> Result<()> {
+    let mut ctx = composer_context(std::env::temp_dir());
+    ctx.agent.runtime = RuntimeKind::Antigravity;
+    let mut notes = ContextNotes::default();
+    notes.push_untrusted("agenta_rules", "ACK_AFTER_WARNING");
+    notes.receipt = Some(serde_json::json!({"memoryContext": {"rulesHash": "revision"}}));
+    ctx.context_notes = Some(notes);
+    let turns = exercise(ctx, &["model-warning", "network-warning", "resend", "next"]).await?;
+    for (i, turn) in turns.iter().enumerate() {
+        let receipts = turn.iter().filter(|e| e.data.as_ref().is_some_and(|d| d.get("memoryContext").is_some())).count();
+        assert_eq!(receipts, usize::from(i == 2));
+        assert_eq!(turn.iter().any(|e| e.kind == SessionEventKind::Error), i < 2);
+    }
     Ok(())
 }

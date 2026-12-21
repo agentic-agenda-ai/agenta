@@ -749,6 +749,9 @@ async fn save_history(
     let data = serde_json::to_string(destination).map_err(internal)?;
     let updated_at = destination.updated_at.to_rfc3339();
     if destination.id == source.id {
+        // Rewind keeps the old events for audit, but the next native thread
+        // must receive its own rules even if their contents did not change.
+        Store::clear_memory_snapshot_on(&mut tx, &destination.id).await.map_err(internal)?;
         sqlx::query(
             "UPDATE entities SET data = ?, updated_at = ? WHERE kind = 'session' AND id = ?",
         )
