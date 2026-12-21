@@ -165,6 +165,19 @@ pub struct RuntimeContext {
 
 pub use agenta_protocol::mcp_profile::McpToolProfile;
 
+/// Outcome of checking a live runtime's static MCP profile against the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpProfileRefresh {
+    /// No live runtime process is attached to this session.
+    NotRunning,
+    /// The live runtime already serves the current session profile.
+    Current,
+    /// A stale idle runtime was released so the caller can resume natively.
+    Retired,
+    /// The stale runtime still has an active turn or pending interaction.
+    Busy,
+}
+
 #[derive(Debug, Clone)]
 pub struct McpBridge {
     pub member: bool,
@@ -318,6 +331,7 @@ impl std::error::Error for SteerError {}
 
 struct SessionHandle {
     permission_switch: agenta_protocol::PermissionSwitchMode,
+    mcp_profile: Option<McpToolProfile>,
     tx: mpsc::Sender<RuntimeCommand>,
     join: JoinHandle<()>,
     events: RuntimeEvents,
@@ -708,6 +722,7 @@ impl RuntimeManager {
         }
 
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
+        let mcp_profile = ctx.mcp.as_ref().map(|mcp| mcp.profile(&ctx));
         let adapter = self.adapters.get(ctx.agent.runtime)?;
         // Start RPCs return before native setup completes. Waiting for the
         // ready handshake in the spawned task bounds a hung new-session setup
@@ -842,6 +857,7 @@ impl RuntimeManager {
             handle_id,
             SessionHandle {
                 permission_switch,
+                mcp_profile,
                 tx: cmd_tx,
                 join,
                 events: events.clone(),
@@ -1187,6 +1203,14 @@ impl RuntimeManager {
         ids
     }
 
+    pub async fn live_mcp_profile(&self, session_id: &str) -> Option<Option<McpToolProfile>> {
+        let sessions = self.sessions.read().await;
+        sessions
+            .get(session_id)
+            .filter(|handle| !handle.join.is_finished() && !handle.events.retired())
+            .map(|handle| handle.mcp_profile)
+    }
+
     pub async fn stop_all(&self) {
         let handles: Vec<_> = self
             .sessions
@@ -1302,6 +1326,73 @@ impl RuntimeManager {
             .get(session_id)
             .filter(|h| !h.join.is_finished())
             .and_then(|h| h.events.quiet_turn())
+    }
+
+    /// Release a runtime whose static MCP profile no longer matches the session.
+    /// Running turns and pending interactions are never interrupted; callers
+    /// retry at the next safe turn boundary.
+    pub async fn refresh_mcp_profile(
+        &self,
+        session_id: &str,
+        expected: Option<McpToolProfile>,
+        native_id: Option<String>,
+    ) -> McpProfileRefresh {
+        {
+            let sessions = self.sessions.read().await;
+            let Some(handle) = sessions.get(session_id) else {
+                return McpProfileRefresh::NotRunning;
+            };
+            if handle.events.retired() || handle.join.is_finished() || handle.tx.is_closed() {
+                return McpProfileRefresh::NotRunning;
+            }
+            if handle.mcp_profile == expected {
+                return McpProfileRefresh::Current;
+            }
+            if !handle.events.idle() {
+                return McpProfileRefresh::Busy;
+            }
+        }
+        let (reply, ack) = oneshot::channel();
+        let mut sessions = self.sessions.write().await;
+        let tx = {
+            let Some(handle) = sessions.get(session_id) else {
+                return McpProfileRefresh::NotRunning;
+            };
+            if handle.events.retired() || handle.join.is_finished() || handle.tx.is_closed() {
+                return McpProfileRefresh::NotRunning;
+            }
+            if handle.mcp_profile == expected {
+                return McpProfileRefresh::Current;
+            }
+            if !handle.events.idle() {
+                return McpProfileRefresh::Busy;
+            }
+            handle.tx.clone()
+        };
+        let sent = tx
+            .try_send(RuntimeCommand::Hibernate { native_id, reply })
+            .is_ok();
+        if sent && matches!(tokio::time::timeout(Duration::from_millis(100), ack).await, Ok(Ok(()))) {
+            if let Some(retired) = sessions.remove(session_id) {
+                let _ = retired.join.await;
+            }
+            return McpProfileRefresh::Retired;
+        }
+        if !sessions
+            .get(session_id)
+            .is_some_and(|handle| handle.events.idle())
+        {
+            return McpProfileRefresh::Busy;
+        }
+        if let Some(retired) = sessions.remove(session_id) {
+            // An empty Codex thread cannot hibernate yet; it is idle, so retire
+            // it without publishing a terminal status and let the caller start
+            // a fresh context at the same turn boundary.
+            retired.events.retire();
+            retired.join.abort();
+            let _ = retired.join.await;
+        }
+        McpProfileRefresh::Retired
     }
 
     pub async fn hibernate_if_idle(&self, session_id: &str, native_id: Option<String>) -> bool {
@@ -3133,6 +3224,208 @@ done
             assert!(manager.events_settled(&id).await, "{scenario}");
             manager.stop(&id).await.unwrap();
         }
+    }
+
+    fn mcp_profile_launch(log: &Path) -> acp::AcpLaunch {
+        acp::AcpLaunch {
+            unset_env: &[],
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                r#"
+while IFS= read -r request; do
+    printf '%s\n' "$request" >> "$LOG"
+    id=${request#*'"id":'}
+    id=${id%%,*}
+    case "$request" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":true}}}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native-1","configOptions":[]}}\n' "$id"
+            ;;
+        *'"method":"session/resume"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native-1","configOptions":[]}}\n' "$id"
+            ;;
+        *'"method":"session/load"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"native-1","configOptions":[]}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+            ;;
+        *'"method":"session/close"'*) exit 0 ;;
+        *) exit 1 ;;
+    esac
+done
+"#
+                .into(),
+            ],
+            env: vec![("LOG".into(), log.to_string_lossy().into_owned())],
+            label: "ACP MCP profile fixture".into(),
+        }
+    }
+
+    fn logged_mcp_profiles(log: &Path) -> Vec<McpToolProfile> {
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        text.lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .flat_map(|request| {
+                request
+                    .pointer("/params/mcpServers")
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|server| server.get("env").and_then(serde_json::Value::as_array))
+                    .flatten()
+                    .filter(|entry| entry["name"] == "AGENTA_MCP_PROFILE")
+                    .filter_map(|entry| {
+                        entry["value"]
+                            .as_str()
+                            .and_then(|raw| serde_json::from_str::<McpToolProfile>(raw).ok())
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    async fn drain_until_waiting_input(
+        rx: &mut mpsc::UnboundedReceiver<crate::RuntimeEvent>,
+    ) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(delivery) = rx.recv().await {
+                let waiting = delivery.event.kind == SessionEventKind::Status
+                    && delivery.event.status.as_deref() == Some("waiting_input");
+                delivery.applied();
+                if waiting {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("runtime should reach waiting_input");
+    }
+
+    #[tokio::test]
+    async fn mcp_profile_refresh_hibernates_idle_runtime_and_resumes_natively() {
+        let log = std::env::temp_dir().join(format!(
+            "agenta-mcp-profile-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::remove_file(&log);
+        let launch = mcp_profile_launch(&log);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let manager = RuntimeManager::new(tx, std::env::temp_dir()).with_acp_launch(launch);
+        let id = "mcp-profile-refresh";
+        let mut ctx = acp_context(id, Some("first"));
+        ctx.mcp = Some(McpBridge {
+            member: false,
+            has_todo: false,
+            command: PathBuf::from("/tmp/agenta-mcp"),
+            port: 4719,
+        });
+        let old_profile = ctx.mcp.as_ref().unwrap().profile(&ctx);
+        manager.start(ctx).await.unwrap();
+        drain_until_waiting_input(&mut rx).await;
+        assert_eq!(
+            manager.live_mcp_profile(id).await,
+            Some(Some(old_profile))
+        );
+        assert_eq!(logged_mcp_profiles(&log), vec![old_profile]);
+        assert!(!old_profile.has_todo);
+
+        let new_profile =
+            McpToolProfile::for_session(false, true, RuntimeKind::Dsh.capabilities());
+        assert_eq!(
+            manager
+                .refresh_mcp_profile(id, Some(new_profile), Some("native-1".into()))
+                .await,
+            McpProfileRefresh::Retired
+        );
+        assert_eq!(manager.live_mcp_profile(id).await, None);
+
+        let mut resumed = acp_context(id, None);
+        resumed.resume_session_id = Some("native-1".into());
+        resumed.send_initial_prompt = false;
+        resumed.mcp = Some(McpBridge {
+            member: false,
+            has_todo: true,
+            command: PathBuf::from("/tmp/agenta-mcp"),
+            port: 4719,
+        });
+        manager.start_with_resume(resumed, true).await.unwrap();
+        drain_until_waiting_input(&mut rx).await;
+        assert_eq!(
+            manager.live_mcp_profile(id).await,
+            Some(Some(new_profile))
+        );
+        let profiles = logged_mcp_profiles(&log);
+        assert_eq!(profiles, vec![old_profile, new_profile]);
+        let text = std::fs::read_to_string(&log).unwrap();
+        let methods: Vec<String> = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter_map(|request| request["method"].as_str().map(str::to_owned))
+            .collect();
+        assert!(methods.iter().any(|method| method == "session/resume"));
+        assert!(methods.iter().any(|method| method == "session/prompt"));
+
+        assert_eq!(
+            manager
+                .refresh_mcp_profile(id, Some(new_profile), Some("native-1".into()))
+                .await,
+            McpProfileRefresh::Current
+        );
+        assert_eq!(
+            manager.live_mcp_profile(id).await,
+            Some(Some(new_profile))
+        );
+        manager.stop_all().await;
+        let _ = std::fs::remove_file(&log);
+    }
+
+    #[tokio::test]
+    async fn mcp_profile_refresh_does_not_interrupt_an_active_turn() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let launch = delayed_turn_launch("0.5");
+        let manager = RuntimeManager::new(tx, std::env::temp_dir()).with_acp_launch(launch);
+        let id = "mcp-profile-busy";
+        let runtime = RuntimeKind::Dsh;
+        let mut ctx = acp_context(id, Some("slow turn"));
+        ctx.mcp = Some(McpBridge {
+            member: false,
+            has_todo: false,
+            command: PathBuf::from("/tmp/agenta-mcp"),
+            port: 4719,
+        });
+        let old_profile = ctx.mcp.as_ref().unwrap().profile(&ctx);
+        manager.start(ctx).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(delivery) = rx.recv().await {
+                let running = delivery.event.kind == SessionEventKind::Status
+                    && delivery.event.status.as_deref() == Some("running");
+                delivery.applied();
+                if running {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let new_profile =
+            McpToolProfile::for_session(false, true, runtime.capabilities());
+        assert_eq!(
+            manager
+                .refresh_mcp_profile(id, Some(new_profile), Some("native-1".into()))
+                .await,
+            McpProfileRefresh::Busy
+        );
+        assert_eq!(
+            manager.live_mcp_profile(id).await,
+            Some(Some(old_profile))
+        );
+        assert!(manager.is_running(id).await);
+        manager.stop_all().await;
     }
 
     #[tokio::test]
