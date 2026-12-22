@@ -771,16 +771,15 @@ async fn scenario_04_interaction_lifecycle() {
         let mut ctx = harness.context(id);
         ctx.initial_prompt = Some("ask".to_string());
         manager.start(ctx).await.unwrap();
-        let requested = events.wait_kind(SessionEventKind::QuestionRequested).await;
-        let request_id = event_data(&requested)["requestId"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        // A crash is not a successful end_turn. Never promote a deferred
+        // fallback to a question that no live runtime can answer.
         events.wait_status("failed").await;
         events.drain();
+        assert!(events.seen.iter().all(|event| !matches!(
+            event.kind,
+            SessionEventKind::QuestionRequested | SessionEventKind::ApprovalRequested
+        )));
         assert_all_interactions_resolved(&events.seen, "antigravity question crash");
-        let outcome = resolution_outcome(&events.seen, &request_id);
-        assert!(matches!(outcome.as_deref(), Some("cancelled" | "expired")));
         manager.stop(id).await.unwrap();
     }
     {

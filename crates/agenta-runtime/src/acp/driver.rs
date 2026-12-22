@@ -1271,6 +1271,14 @@ struct PendingAcpQuestion {
     questions: Vec<(String, String)>,
 }
 
+struct DeferredAcpQuestion {
+    tool_call_id: String,
+    turn_id: Option<String>,
+    title: Option<String>,
+    questions: Vec<Value>,
+    prompts: Vec<(String, String)>,
+}
+
 /// A question answer sent through `Send` or `Steer` carries the agentad
 /// `questionAnswer` metadata. agentad records the complete `QuestionResolved`
 /// after delivery succeeds, so the driver only clears its local pending state.
@@ -1311,6 +1319,7 @@ pub(super) struct AcpClient {
     pending_queued_deadline: Option<tokio::time::Instant>,
     pending_steer: Option<PendingAcpSteer>,
     pending_question: Option<PendingAcpQuestion>,
+    deferred_question: Option<DeferredAcpQuestion>,
     suppressed_question_tools: HashSet<String>,
     pending_context: ContextNotes,
     pending_permissions: VecDeque<PendingApproval>,
@@ -1822,6 +1831,7 @@ impl AcpClient {
                     let normal_end = matches!(stop, "end_turn" | "completed");
                     let pending_network_warning = if normal_end
                         && self.pending_question.is_none()
+                        && self.deferred_question.is_none()
                         && next_steer.is_none()
                         && !self
                             .active_prompt
@@ -1960,6 +1970,38 @@ impl AcpClient {
         }
     }
 
+    fn activate_question(
+        &mut self,
+        tx: &RuntimeEvents,
+        session_id: &str,
+        question: DeferredAcpQuestion,
+    ) {
+        let DeferredAcpQuestion {
+            tool_call_id,
+            turn_id,
+            title,
+            questions,
+            prompts,
+        } = question;
+        let mut requested = SessionEvent::new(session_id, 0, SessionEventKind::QuestionRequested);
+        requested.title = title;
+        requested.data = Some(json!({
+            "requestId": tool_call_id,
+            "turnId": turn_id,
+            "blocking": true,
+            "delivery": QuestionDelivery::Prompt,
+            "textOnly": true,
+            "allowDismiss": false,
+            "questions": questions,
+        }));
+        emit(tx, requested);
+        self.pending_question = Some(PendingAcpQuestion {
+            request_id: tool_call_id,
+            turn_id,
+            questions: prompts,
+        });
+    }
+
     async fn handle_notification(
         &mut self,
         method: &str,
@@ -2066,7 +2108,21 @@ impl AcpClient {
                         .unwrap_or("in_progress");
                     if !id.is_empty() && self.suppressed_question_tools.contains(&id) {
                         if matches!(status, "completed" | "failed") {
-                            self.suppressed_question_tools.remove(&id);
+                            if self.dialect.supports_elicitation() {
+                                // Keep the id until the next prompt clears the set so
+                                // late duplicate updates stay silent; a legacy CLI can
+                                // still complete the tool before end_turn.
+                                if status == "failed"
+                                    && self
+                                        .deferred_question
+                                        .as_ref()
+                                        .is_some_and(|deferred| deferred.tool_call_id == id)
+                                {
+                                    self.deferred_question = None;
+                                }
+                            } else {
+                                self.suppressed_question_tools.remove(&id);
+                            }
                             if self
                                 .pending_question
                                 .as_ref()
@@ -2102,32 +2158,26 @@ impl AcpClient {
                                 .active_prompt
                                 .as_ref()
                                 .map(|active| active.turn_id.clone());
-                            let mut requested = SessionEvent::new(
-                                session_id,
-                                0,
-                                SessionEventKind::QuestionRequested,
-                            );
-                            requested.title = title;
-                            requested.data = Some(json!({
-                                "requestId": tool_call_id,
-                                "turnId": turn_id,
-                                "blocking": true,
-                                "delivery": QuestionDelivery::Prompt,
-                                "textOnly": true,
-                                "allowDismiss": false,
-                                "questions": question.questions,
-                            }));
-                            emit(tx, requested);
-                            self.pending_question = Some(PendingAcpQuestion {
-                                request_id: tool_call_id,
+                            let deferred = DeferredAcpQuestion {
+                                tool_call_id,
                                 turn_id,
-                                questions: question.prompts,
-                            });
+                                title,
+                                questions: question.questions,
+                                prompts: question.prompts,
+                            };
+                            if self.dialect.supports_elicitation() {
+                                // Antigravity emits this tool_call right before
+                                // elicitation/create. Wait for end_turn so the
+                                // native RPC can win without a duplicate card.
+                                self.deferred_question = Some(deferred);
+                            } else {
+                                self.activate_question(tx, session_id, deferred);
+                            }
                             return Ok(());
                         }
-                        if self.dialect.is_question_placeholder(update) {
-                            return Ok(());
-                        }
+                    }
+                    if self.dialect.is_question_placeholder(update) {
+                        return Ok(());
                     }
                 }
                 if matches!(
@@ -2518,6 +2568,19 @@ impl AcpClient {
                     self.respond(id, json!({"action": "cancel"})).await?;
                     return Ok(());
                 }
+                // Antigravity may emit a question tool_call right before its
+                // native elicitation/create. The RPC owns the interaction, so
+                // drop any deferred fallback and supersede an early question.
+                self.deferred_question = None;
+                if let Some(pending) = self.pending_question.take() {
+                    let mut resolved =
+                        SessionEvent::new(session_id, 0, SessionEventKind::QuestionResolved);
+                    resolved.data = Some(json!({
+                        "requestId": pending.request_id,
+                        "outcome": "superseded_by_elicitation",
+                    }));
+                    emit(tx, resolved);
+                }
                 let parsed = elicitation::from_acp(&params);
                 elicitation::log_request(method, &id, &parsed);
                 let approval_id = id
@@ -2731,6 +2794,10 @@ impl AcpClient {
         });
         self.assistant_text.clear();
         self.pending_warning = None;
+        self.deferred_question = None;
+        if self.dialect.supports_elicitation() {
+            self.suppressed_question_tools.clear();
+        }
         match message {
             Some(message)
                 if message
@@ -2851,6 +2918,7 @@ impl AcpClient {
         self.pending_prompt_id = None;
         self.pending_retry_deadline = None;
         self.pending_queued_deadline = None;
+        let deferred = self.deferred_question.take();
         let active = self.active_prompt.take();
         // An immediate queue rejection has no accepted user message or TurnStarted.
         if let Some(message) = self.pending_queued_message.take() {
@@ -2861,9 +2929,22 @@ impl AcpClient {
                 SessionStatus::WaitingInput
             };
         }
+        // Older Antigravity CLIs never send elicitation/create after the
+        // ask_question tool call. Promote the deferred question only at a
+        // normal end_turn; cancelled, failed and interrupted turns drop it.
+        let normal_end = matches!(stop, "end_turn" | "completed");
+        if normal_end
+            && !superseded
+            && active
+                .as_ref()
+                .is_some_and(|active| !active.cancel_requested)
+        {
+            if let Some(deferred) = deferred {
+                self.activate_question(tx, session_id, deferred);
+            }
+        }
         let media_rejected = stop == "waiting_question_rejected";
-        let waiting_question = media_rejected
-            || (matches!(stop, "end_turn" | "completed") && self.pending_question.is_some());
+        let waiting_question = media_rejected || (normal_end && self.pending_question.is_some());
         let (outcome, status) = match stop {
             "end_turn" | "completed" => (stop, SessionStatus::WaitingInput),
             "waiting_question_rejected" => ("end_turn", SessionStatus::WaitingInput),
@@ -2993,6 +3074,7 @@ impl AcpClient {
         if let Some(active) = self.active_prompt.as_mut() {
             active.cancel_requested = true;
         }
+        self.deferred_question = None;
         self.cancel_pending_permissions(tx, &ctx.session_id).await;
         simple_event(
             tx,
@@ -3656,6 +3738,7 @@ pub(super) async fn run_inner(
         pending_queued_deadline: None,
         pending_steer: None,
         pending_question: None,
+        deferred_question: None,
         suppressed_question_tools: HashSet::new(),
         pending_context: if ctx.resume_session_id.is_none() {
             let mut notes = ctx.context_notes.take().unwrap_or_default();

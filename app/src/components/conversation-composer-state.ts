@@ -2,7 +2,7 @@ import type { ConversationQueue, QuestionDelivery, RuntimeCapabilities, Session,
 // @ts-expect-error This module is loaded directly by Node tests, which require the .ts extension.
 import { automaticMessage, visibleConversationEvents } from "../lib/historyPage.ts";
 // @ts-expect-error This module is loaded directly by Node tests, which require the .ts extension.
-import { carriesQuestionAnswer, durableResolvedQuestionIds, readQuestionAnswerActionIds, readQuestionBlocking, readQuestionDelivery, readQuestionDismissible, readQuestionDurable, readQuestionRequestId, readQuestionTextOnly } from "../lib/question-request.ts";
+import { carriesQuestionAnswer, durableResolvedQuestionIds, readQuestionAnswerActionIds, readQuestionBlocking, readQuestionDelivery, readQuestionDismissible, readQuestionDurable, readQuestionRequestId, readQuestionTextOnly, replacedByNativeForm } from "../lib/question-request.ts";
 // @ts-expect-error This module is loaded directly by Node tests, which require the .ts extension.
 import { runtimeCapabilities, usesAcpConfigOptions } from "../lib/runtimeCapabilities.ts";
 // @ts-expect-error This module is loaded directly by Node tests, which require the .ts extension.
@@ -165,7 +165,8 @@ export function findPendingQuestions(
       if (laterOrdinaryUserMessage) continue;
       // Durable across turn boundaries, daemon restarts, and later turns.
     } else if (delivery === "prompt") {
-      if (!survivesTurnBoundaries(data, delivery, blocking, turnBoundaries)) continue;
+      if (replacedByNativeForm(event, events[index + 1])
+        || !survivesTurnBoundaries(data, delivery, blocking, turnBoundaries)) continue;
     } else {
       if (!questionMatchesSessionTurn(data, session, turnBoundaries)
         || !survivesTurnBoundaries(data, delivery, blocking, turnBoundaries)
@@ -202,6 +203,7 @@ export function isPromptDeliveredQuestion(event: SessionEvent): boolean {
 // A prompt can be answered in a resumed turn. An RPC requires its original live process.
 export function isActionableBlockingQuestion(event: SessionEvent, session: Session): boolean {
   if (!isBlockingQuestion(event) || session.assignment?.cancelledAt || session.assignment?.acceptedAt) return false;
+  if (isPromptDeliveredQuestion(event) && session.pendingApproval?.kind === "elicitation") return false;
   return session.status === "starting" || session.status === "running" || session.status === "waiting_approval"
     || ((session.status === "waiting_input" || session.status === "interrupted") && isPromptDeliveredQuestion(event));
 }

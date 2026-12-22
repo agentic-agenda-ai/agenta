@@ -133,6 +133,18 @@ export function durableResolvedQuestionIds(events: readonly SessionEvent[], sess
   return resolved;
 }
 
+// Old ACP clients recorded both the tool prompt and its native form. Keep
+// the pair retired after submission, even without a question_resolved event.
+export function replacedByNativeForm(event: SessionEvent, next?: SessionEvent): boolean {
+  if (next?.kind !== "approval_requested" || next.sessionId !== event.sessionId || next.seq !== event.seq + 1
+    || readQuestionDelivery(event.data) !== "prompt" || !readQuestionBlocking(event.data)) return false;
+  // Bridges may rename every field. The adjacent native form takes
+  // precedence over the ACP text fallback regardless of its labels.
+  const approval = asRecord(next.data);
+  return readQuestionTextOnly(event.data) && approval?.kind === "elicitation"
+    && asRecord(approval.elicitation)?.mode === "form";
+}
+
 export function readQuestionDelivery(data: unknown): QuestionDelivery {
   const record = asRecord(data);
   return record?.delivery === "steer_or_message" || record?.delivery === "prompt"

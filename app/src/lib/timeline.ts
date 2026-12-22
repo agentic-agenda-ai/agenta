@@ -12,6 +12,7 @@ import {
   readQuestionDurable,
   readQuestionRequest,
   readQuestionTextOnly,
+  replacedByNativeForm,
   type QuestionItem,
 } from "./question-request";
 import { sessionStatusLabel } from "./format";
@@ -1286,7 +1287,7 @@ export function buildTimeline(
     entries.push(interruption);
   }
 
-  for (const event of events) {
+  for (const [index, event] of events.entries()) {
     const source = { seq: event.seq, at: event.createdAt };
     const data = asRecord(event.data);
     const itemId = typeof data.itemId === "string" && data.itemId ? data.itemId : undefined;
@@ -1520,7 +1521,7 @@ function questionAnswerFromResolution(data: Record<string, unknown>): string | u
 
     switch (event.kind) {
       case "question_requested": {
-        if (view === "execution") break;
+        if (view === "execution" || replacedByNativeForm(event, events[index + 1])) break;
         const request = readQuestionRequest(event.data);
         if (!request) break;
         const durable = readQuestionDurable(event.data);

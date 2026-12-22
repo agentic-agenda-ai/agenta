@@ -1905,7 +1905,13 @@ body[data-pane-resizing="col"] {
 }
 
 .todo-session-body {
+  --reading-height: clamp(min(180px, 45%), 35%, 200px);
   overflow: hidden;
+}
+
+.todo-session-body > .session-conversation {
+  flex: 1 1 0%;
+  min-height: var(--reading-height);
 }
 
 .todo-session-toolbar {
@@ -2080,10 +2086,10 @@ body[data-pane-resizing="col"] {
 }
 
 .todo-session-body > .approval-card {
-  flex: none;
+  flex: 0 1 auto;
   display: flex;
   flex-direction: column;
-  max-height: min(44%, 340px);
+  max-height: min(36vh, 300px);
   overflow: hidden;
 }
 
@@ -2101,14 +2107,13 @@ body[data-pane-resizing="col"] {
   overflow: hidden;
 }
 
-.todo-session-body > .approval-card h3 {
+.todo-session-body > .approval-card h3:not(.conversation-interaction-kind) {
   flex: none;
 }
 
 .todo-session-body .todo-approval-detail {
-  flex: 0 1 auto;
+  flex: 1 1 auto;
   min-height: 0;
-  max-height: min(26vh, 200px);
   overflow: auto;
   overscroll-behavior: contain;
 }

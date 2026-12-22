@@ -182,6 +182,7 @@ export function ApprovalBanner({
   const elicitation = kind === "elicitation" ? pending.elicitation : null;
   const formFields = elicitation?.mode === "form" ? elicitation.fields ?? [] : [];
   const hasForm = formFields.length > 0;
+  const [expanded, setExpanded] = useState(true);
   const [values, setValues] = useState<FormValues>(() => initialFormValues(formFields));
   const [validationError, setValidationError] = useState<string>();
   const baseId = useId();
@@ -413,23 +414,30 @@ export function ApprovalBanner({
       role="region"
       aria-label={[requester, title].filter(Boolean).join(" · ")}
       data-approval-id={pending.id}
+      data-collapsed={!expanded || undefined}
     >
       <ComposerBanner.Row layout="approval" className="flex-[0_1_auto] min-h-0 overflow-hidden">
         <ComposerBanner.Icon>
           <AlertTriangleIcon className="size-3.5 text-warning" aria-hidden="true" />
         </ComposerBanner.Icon>
         <ComposerBanner.Content className="flex-col items-stretch gap-2 self-stretch min-h-0 max-h-full overflow-hidden">
+          {hasForm && <ComposerBanner.FormHeader
+            title={[sourceLabel, requester, displayTitle].filter(Boolean).join(" · ")}
+            summary={t("{0} 个字段", formFields.length)}
+            expanded={expanded}
+            onToggle={() => setExpanded(!expanded)}
+          />}
           <div className="todo-approval-detail w-full min-h-0 overflow-y-auto overscroll-contain text-xs text-muted-foreground">
-            {displayTitle ? (
+            {!hasForm && displayTitle ? (
               <div className="approval-kicker">
                 <span className="approval-source" data-approval-source={sourceLabel}>{sourceLabel}</span>
                 {requester ? <span className="approval-requester">{requester}</span> : null}
               </div>
             ) : null}
-            <h3 className="approval-title m-0" data-approval-source={displayTitle ? undefined : sourceLabel}>
+            {!hasForm && <h3 className="approval-title m-0" data-approval-source={displayTitle ? undefined : sourceLabel}>
               {headingText}
-            </h3>
-            {!displayTitle && requester ? <span className="approval-requester">{requester}</span> : null}
+            </h3>}
+            {!hasForm && !displayTitle && requester ? <span className="approval-requester">{requester}</span> : null}
             {showReason ? <p className="m-0 whitespace-pre-wrap break-words leading-relaxed">{unsupportedReason}</p> : null}
             {showDetailText ? <p className="m-0 whitespace-pre-wrap break-words leading-relaxed" data-approval-detail="">{detail}</p> : null}
             {elicitation?.mode === "url" ? (

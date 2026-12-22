@@ -6,6 +6,74 @@
   min-width: 0;
 }
 
+/* Reserve the transcript first. Let a single question scroll between its
+   header and actions, or scroll the banner stack when several compete. */
+.todo-session-body > .session-conversation ~ .composer-shell {
+  max-height: calc(100% - var(--reading-height));
+  flex-shrink: 1;
+  min-height: 0;
+}
+
+.todo-session-body:has(.approval-card[data-approval-id], .conversation-banners:not(:empty)) > .composer-shell {
+  overflow-y: auto;
+}
+
+@media (max-height: 820px) {
+  .t3-chat-scope .todo-session-body:has(.approval-card[data-approval-id], .question-banner) .composer-shell {
+    .chat-composer-lane { padding-bottom: 0; }
+    .compose.todo-composer {
+      padding-block: 6px;
+      gap: 3px;
+    }
+    .compose.todo-composer .conversation-prompt :is(textarea, .ProseMirror) {
+      min-height: 25px;
+      max-height: 12vh;
+    }
+  }
+}
+
+.todo-session-body > .approval-card[data-approval-id] ~ .composer-shell {
+  min-height: min(106px, 24%);
+}
+
+.composer-shell:has(.conversation-interaction) .chat-composer-lane,
+.composer-shell:has(.conversation-interaction) [data-slot="composer-shell"],
+.conversation-banners:has(.conversation-interaction) {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 0 1 auto;
+}
+
+.conversation-banners:has(.conversation-interaction) {
+  overflow-y: auto;
+  min-height: 38px;
+}
+
+.conversation-banners:has(.question-banner:not([data-collapsed])) {
+  min-height: 150px;
+}
+
+.conversation-banners > [data-slot="composer-banner-attachment"] {
+  flex: none;
+}
+
+.conversation-banners > [data-slot="composer-banner-attachment"]:has(.conversation-interaction),
+.question-banner {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 0 1 auto;
+}
+
+.conversation-banners > [data-slot="composer-banner-attachment"]:has(.question-banner[data-collapsed]) {
+  flex: none;
+}
+
+.conversation-banners > :last-child > .question-banner::after {
+  display: none;
+}
+
 .composer-shell--standalone > .todo-conversation-status {
   margin-inline: auto;
   width: 100%;
@@ -71,10 +139,10 @@
 /* Runtime approval card: long titles, sources, details and forms scroll together; actions stay reachable. */
 .approval-card.chat-content-lane {
   display: flex;
-  flex: none;
+  flex: 0 1 auto;
   flex-direction: column;
   min-height: 0;
-  max-height: min(44%, 340px);
+  max-height: min(36vh, 300px);
   margin: 0 auto 8px;
   padding: 10px 12px 10px 13px;
   border: 0;
@@ -111,7 +179,7 @@
   gap: 6px;
   min-width: 0;
   min-height: 0;
-  max-height: none;
+  max-height: min(36vh, 300px);
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;

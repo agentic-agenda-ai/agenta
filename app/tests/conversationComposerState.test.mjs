@@ -460,3 +460,27 @@ test("same-turn turn_started preserves an active rpc while an unrelated completi
     [],
   );
 });
+
+test("native elicitation replaces only the paired legacy prompt, including after approval", () => {
+  const legacy = { ...requested("legacy", session.turnId), seq: 1186 };
+  Object.assign(legacy.data, {
+    delivery: "prompt", blocking: true, questions: [{ id: "region", question: "Where?" }],
+  });
+  const approval = {
+    sessionId: session.id, seq: 1187, kind: "approval_requested",
+    data: { kind: "elicitation", elicitation: { mode: "form", fields: [
+      { name: "question_0", label: "Preferred location" }, { name: "custom", label: "Other" },
+    ] } },
+  };
+  const waiting = { ...session, status: "waiting_approval", pendingApproval: approval.data };
+  assert.equal(isActionableBlockingQuestion(legacy, waiting), false);
+  assert.equal(isActionableBlockingQuestion(requested("rpc", session.turnId), waiting), true);
+  assert.equal(isActionableBlockingQuestion(legacy, { ...waiting, pendingApproval: { kind: "command" } }), true);
+  const resolved = { ...approval, seq: 1188, kind: "approval_resolved" };
+  assert.deepEqual(findPendingQuestions([legacy, approval, resolved], session), []);
+  for (const other of [
+    { ...approval, seq: 1190 },
+    { ...approval, sessionId: "another" },
+    { ...approval, data: { ...approval.data, elicitation: { mode: "url" } } },
+  ]) assert.deepEqual(findPendingQuestions([legacy, other], session), [legacy]);
+});

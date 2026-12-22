@@ -35,6 +35,7 @@ type Actions = {
   steerable?: boolean;
   queues?: boolean;
   compact?: boolean;
+  approvalId?: string;
   focusRef?: Ref<HTMLFormElement>;
 };
 
@@ -150,6 +151,7 @@ function QuestionForm({
   steerable = false,
   queues = false,
   compact = false,
+  approvalId,
   focusRef,
 }: Actions & {
   request: QuestionRequest;
@@ -162,6 +164,8 @@ function QuestionForm({
 }) {
   const { openFile } = useConversationWorkspace();
   const radioId = useId();
+  const [fold, setFold] = useState<{ approvalId?: string; expanded: boolean }>();
+  const expanded = fold && fold.approvalId === approvalId ? fold.expanded : !approvalId;
   const lock = useRef(false);
   const [submitting, setSubmitting] = useState<QuestionAction>();
   const [finished, setFinished] = useState<QuestionAction>();
@@ -254,9 +258,11 @@ function QuestionForm({
       <ComposerBanner.Root
         variant="info"
         density="spacious"
+        className="question-banner"
+        data-collapsed={!expanded || undefined}
         style={compact ? { "--composer-banner-padding-block": "8px" } as CSSProperties : undefined}
       >
-        {switcher ? (
+        {expanded && switcher ? (
           <div className="conversation-interaction-switcher" role="group" aria-label={t("待答复问题")}>
             <button
               type="button"
@@ -288,6 +294,9 @@ function QuestionForm({
         ) : null}
         <form
           ref={focusRef}
+          onFocus={event => {
+            if (event.target === event.currentTarget) setFold({ approvalId, expanded: true });
+          }}
           className={`conversation-interaction${compact ? " is-compact" : ""}`}
           aria-label={t("回答问题")}
           data-question-id={request.requestId}
@@ -296,12 +305,12 @@ function QuestionForm({
             event.preventDefault();
             void act("answer");
           }}>
-          {asyncHeader ? (
-            <div className="conversation-interaction-header">
-              <HelpCircleIcon className="size-3.5 shrink-0 text-info-foreground" aria-hidden="true" />
-              <span className="conversation-interaction-kind">{t(asyncHeader)}</span>
-            </div>
-          ) : null}
+          <ComposerBanner.FormHeader
+            title={asyncHeader ? t(asyncHeader) : questionPreview(request)}
+            summary={t("共 {0} 题", request.questions.length)}
+            expanded={expanded}
+            onToggle={() => setFold({ approvalId, expanded: !expanded })}
+          />
           <div className="conversation-interaction-body" aria-busy={Boolean(submitting)}>
             {request.questions.map((question, index) => {
               const name = `${radioId}-${index}`;

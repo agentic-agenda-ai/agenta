@@ -1,5 +1,7 @@
 .conversation-interaction {
-  display: grid;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
   gap: 8px;
   min-width: 0;
   font-size: 13px;
@@ -60,7 +62,36 @@
   white-space: nowrap;
 }
 
+.interaction-toggle {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 3px;
+  margin-inline-start: auto;
+  padding: 2px 4px;
+  border: none;
+  border-radius: 5px;
+  color: var(--text-accent);
+  background: transparent;
+  cursor: pointer;
+}
+
+.interaction-toggle:hover {
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+}
+
+.question-banner[data-collapsed] .conversation-interaction > :not(.conversation-interaction-header),
+.approval-card.chat-content-lane[data-collapsed] [data-slot="composer-banner-content"] > :not(.conversation-interaction-header) {
+  display: none;
+}
+
+.question-banner[data-collapsed],
+.approval-card.chat-content-lane[data-collapsed] {
+  padding-block: 8px;
+}
+
 .conversation-interaction-header {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -70,7 +101,12 @@
   font-weight: 500;
 }
 
-.conversation-interaction-kind {
+.conversation-interaction-header > h3.conversation-interaction-kind {
+  min-width: 0;
+  flex: 0 1 auto;
+  margin: 0;
+  color: inherit;
+  font: inherit;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -78,7 +114,7 @@
 
 .conversation-interaction-body,
 .pending-question-banner {
-  max-block-size: 42vh;
+  max-block-size: min(30vh, 260px);
   overflow-y: auto;
   overscroll-behavior: contain;
   padding-inline: 2px;
@@ -140,6 +176,7 @@
 }
 
 .conversation-interaction-actions {
+  flex: none;
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
@@ -148,6 +185,9 @@
 }
 
 .conversation-question-status {
+  flex: 1 1 0;
+  min-width: 0;
+  line-height: 1.25;
   margin-block: 0;
   margin-inline: 0 auto;
   color: var(--muted);

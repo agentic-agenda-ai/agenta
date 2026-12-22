@@ -94,6 +94,7 @@ import {
 import { externalConversationUrl } from "../lib/conversation-links";
 import { openMessage } from "./ConversationSearch";
 import { ConversationQueuePanel, useConversationQueue } from "./ConversationQueuePanel";
+import { replacedByNativeForm } from "../lib/question-request";
 import { ConversationInteraction } from "./ConversationInteraction";
 import {
   findPendingQuestions,
@@ -2718,7 +2719,7 @@ function SessionComposer(props: ConversationComposerProps) {
     ) : null}
     <div className="chat-composer-lane pb-2 sm:pb-3">
       <ComposerSurface.Shell contextRow>
-        <ComposerBanner.Column>
+        <ComposerBanner.Column className="conversation-banners">
           {bannerSlot}
           {session && selectedBlockingQuestion ? (
             <ConversationInteraction
@@ -2740,6 +2741,7 @@ function SessionComposer(props: ConversationComposerProps) {
               pendingEvents={asyncQuestions}
               onSelectQuestion={setSelectedAsyncQuestionId}
               focusRef={asyncBannerRef}
+              approvalId={session.pendingApproval?.id}
               compact={mixedQuestions}
               canCancel={canStopConversation(session)}
               running={canStopConversation(session)}
@@ -3480,10 +3482,11 @@ export function TodoConversation({
   const conversationEvents = useMemo(() => {
     if (!pendingApprovalId) return events;
     // The actionable request is already shown above the composer.
-    return events?.filter((event) =>
-      event.kind !== "approval_requested" ||
-      (event.data as { id?: string } | null)?.id !== pendingApprovalId,
-    );
+    return events?.filter((event, index) => {
+      if (event.kind === "question_requested" && replacedByNativeForm(event, events[index + 1])) return false;
+      return event.kind !== "approval_requested" ||
+        (event.data as { id?: string } | null)?.id !== pendingApprovalId;
+    });
   }, [events, pendingApprovalId]);
   if (!session) {
     return emptyContent ? <>{emptyContent}</> : (

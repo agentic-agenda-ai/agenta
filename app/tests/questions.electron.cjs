@@ -40,7 +40,7 @@ function installFixture() {
   };
   const events = [];
   function addEvent(kind, data, extra) {
-    const seq = events.length + 1;
+    const seq = extra?.seq ?? (events.at(-1)?.seq ?? 0) + 1;
     const event = { kind, data, id: `event-${seq}`, sessionId: session.id, seq, createdAt: at, ...extra };
     events.push(event);
     session.eventCount = seq;
@@ -75,6 +75,10 @@ function installFixture() {
         if (ids.length) session.pendingAsyncQuestionIds = [...ids];
         else delete session.pendingAsyncQuestionIds;
         this.emit({ type: "sessionUpserted", session: { ...session } });
+      };
+      fixture.setApproval = (pendingApproval) => {
+        Object.assign(session, { pendingApproval, status: pendingApproval ? "waiting_approval" : "running" });
+        this.emit({ type: "sessionUpserted", session });
       };
       fixture.restart = () => {
         Object.assign(session, { status: "interrupted", turnId: null, updatedAt: new Date().toISOString() });
@@ -117,6 +121,7 @@ function installFixture() {
             reply(action);
           };
           return;
+        case "session.approve": return reply(true);
         case "session.answerQuestion":
           fixture.respond = (ok) => ok ? reply(true) : fail("Fixture runtime unavailable");
           return;
@@ -739,6 +744,103 @@ async function run() {
       interaction: { id: "reuse-rpc", durability: "ephemeral_rpc", state: "resolved", outcome: "answered" },
     }));
     await until((selector) => !document.querySelector(selector), native);
+    // Replay the legacy prompt + native form sequence in a short Todo window.
+    win.setContentSize(800, 640);
+    const approval = '.approval-card[data-approval-id]';
+    const action = '.approval-actions button.primary';
+    const geometry = (card, submit) => page(async (card, submit) => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const box = selector => document.querySelector(selector).getBoundingClientRect();
+      const button = document.querySelector(submit);
+      const rect = button?.getBoundingClientRect();
+      const body = box(".todo-session-body");
+      return {
+        transcript: box(".session-conversation").height, body: body.height,
+        top: box(card).top - body.top, height: box(card).height,
+        visibleBody: box(card + " :is(.todo-approval-detail, .conversation-interaction-body)").height,
+        hit: !!rect && rect.bottom <= body.bottom && rect.top >= body.top &&
+          button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)),
+      };
+    }, card, submit);
+    await page(() => {
+      const f = window.questionFixture;
+      f.startTurn("legacy");
+      const questions = Array.from({ length: 3 }, (_, i) => ({
+        id: "item" + i, question: "Question " + i, allowCustom: true,
+        options: ["First", "Second"].map(label => ({ label, description: "Long explanation. ".repeat(18) })),
+      }));
+      f.event("question_requested", {
+        requestId: "legacy", delivery: "prompt", blocking: true, textOnly: true, turnId: "legacy", questions,
+        interaction: { id: "legacy", durability: "durable", state: "opened" },
+      }, { seq: 1186 });
+      f.form = {
+        id: "native-form", sessionId: "session", kind: "elicitation", title: "Choose scope",
+        options: [{ id: "accept", label: "提交并允许", tone: "primary" }, { id: "decline", label: "拒绝" }],
+        elicitation: { mode: "form", fields: questions.map(q => ({
+          name: q.id, label: q.question, required: true, kind: "single_select",
+          options: q.options.map(o => ({ ...o, value: o.label })),
+        })) },
+      };
+      f.event("approval_requested", f.form, { seq: 1187 });
+      f.setApproval(f.form);
+    });
+    await shows(approval, "Choose scope");
+    console.log("Historical pair", await geometry(approval, action), "extra prompts", await page(s => document.querySelectorAll(s).length, native));
+    assert.equal(await page(s => document.querySelectorAll(s).length, native), 0);
+    assert.equal(await page(s => document.querySelectorAll(s).length, approval), 1);
+
+    assert.equal(await page(() => !!document.querySelector('[data-question-id="legacy"]')), false);
+
+    async function exerciseCard(card, submit, option) {
+      for (let i = 0; i < 3; i++) await click(card + " fieldset:nth-of-type(" + (i + 1) + ") label", "First");
+      const open = await geometry(card, submit);
+      console.log(card, open);
+      assert.ok(open.transcript >= 180 && open.top >= 0 && open.visibleBody >= 48 && open.hit);
+      await click(card + " button[aria-expanded=true]", "收起");
+      const closed = await geometry(card, submit);
+      console.log("Collapsed", closed.height, "transcript", closed.transcript);
+      assert.ok(closed.height > 0 && closed.height <= 52 && closed.transcript > open.transcript + 40, JSON.stringify(closed));
+      await click(card + " button[aria-expanded=false]", "展开");
+      assert.equal(await page(s => document.querySelector(s).checked, option), true);
+      assert.ok((await geometry(card, submit)).hit);
+    }
+    await exerciseCard(approval, action, approval + " input");
+    await click(action, "提交并允许");
+    await until(() => window.questionFixture.calls.some(call => call.method === "session.approve"));
+    assert.deepEqual((await calls("session.approve")).at(-1), {
+      sessionId: "session", approvalId: "native-form", decision: "accept",
+      content: { item0: "First", item1: "First", item2: "First" },
+    });
+    await page(() => {
+      const f = window.questionFixture;
+      f.setApproval({ ...f.form, id: "next-form" });
+      f.event("question_requested", { requestId: "async-approval", delivery: "steer_or_message", blocking: false,
+        questions: [{ id: "q", question: "Later", allowCustom: true }] });
+      f.syncPendingAsync(["async-approval"]);
+    });
+    await shows(native + " button[aria-expanded=false]", "展开");
+    assert.ok(await page(s => {
+      const button = document.querySelector(s);
+      const r = button.getBoundingClientRect();
+      return button.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+    }, native + " button[aria-expanded=false]"), "The async summary stays reachable below the approval");
+    await click(native + " button", "展开");
+    await fill(nativeInput, "keep this");
+    await click(native + " button", "收起");
+    await page(() => window.questionFixture.setApproval(null));
+    await until(s => document.querySelector(s)?.value === "keep this" && document.querySelector(s).checkVisibility(), nativeInput);
+    await page(() => {
+      const f = window.questionFixture;
+      f.event("question_resolved", { requestId: "async-approval", outcome: "answered" });
+      f.syncPendingAsync([]);
+      f.event("question_requested", {
+        requestId: "old-only", delivery: "prompt", blocking: true, textOnly: true, turnId: "legacy",
+        questions: f.form.elicitation.fields.map(({ name, label, options }) => ({ id: name, question: label, options })),
+      });
+    });
+    await shows(native, "Question 0");
+    assert.equal(await page(() => !!document.querySelector('[data-question-id="legacy"]')), false);
+    await exerciseCard(".question-banner", native + " button[type=submit]", native + " input");
     console.log("Question UI passed");
   } finally {
     win.destroy();

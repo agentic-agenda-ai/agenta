@@ -45,6 +45,13 @@ def ask_mcp(rid, action):
         'sessionId':'native','toolCall':{'toolCallId':call['toolCallId']},
         'options':[{'kind':'allow_always','optionId':'always'}, {'kind':'allow_once','optionId':'once'}]}})
 
+def send_elicitation(elicitation, rid=920):
+    params = {'sessionId': 'native', 'message': elicitation.get('message', 'Need input')}
+    for key in ('mode', 'url', 'toolCallId', 'serverName', 'requestedSchema'):
+        if key in elicitation:
+            params[key] = elicitation[key]
+    send({'id': rid, 'method': 'elicitation/create', 'params': params})
+
 for line in sys.stdin:
     request = json.loads(line)
     method = request.get('method')
@@ -85,6 +92,36 @@ for line in sys.stdin:
         if 'expected_config' in fixture:
             assert configured == fixture['expected_config'], configured
         prompt_id = request_id
+        if 'ask_question' in fixture:
+            ask = fixture['ask_question']
+            question_tool_id = ask.get('toolCallId', 'call_ask_1')
+            questions = ask.get('questions', [
+                {'id': 'q1', 'header': 'Region', 'question': 'Which region?',
+                 'options': [{'label': 'Staging', 'description': 'Staging cluster.'},
+                             {'label': 'Production', 'description': 'Production cluster.'}],
+                 'is_multi_select': False, 'allow_custom': True},
+                {'id': 'q2', 'header': 'Checks', 'question': 'Which checks?',
+                 'options': [{'label': 'Unit tests', 'description': 'Run unit tests.'},
+                             {'label': 'Lint', 'description': 'Run formatting and lint checks.'}],
+                 'is_multi_select': True, 'allow_custom': True},
+                {'id': 'q3', 'header': 'Notes', 'question': 'Any release notes?',
+                 'options': ['No notes', 'Write notes'],
+                 'is_multi_select': False, 'allow_custom': True},
+            ])
+            update({'sessionUpdate': 'tool_call', 'toolCallId': question_tool_id,
+                    'title': 'Run ask_question', 'kind': 'other', 'status': 'in_progress',
+                    'rawInput': {'questions': questions}})
+            if ask.get('duplicate_update'):
+                update({'sessionUpdate': 'tool_call_update', 'toolCallId': question_tool_id,
+                        'title': 'Run ask_question', 'status': 'in_progress'})
+            if ask.get('tool_update_status'):
+                update({'sessionUpdate': 'tool_call_update', 'toolCallId': question_tool_id,
+                        'status': ask['tool_update_status']})
+            if not fixture.get('elicitation') or fixture.get('ask_question_end_turn'):
+                send({'id': prompt_id, 'result': {'stopReason': 'end_turn'}})
+                if fixture.get('elicitation'):
+                    send_elicitation(fixture['elicitation'])
+                continue
         if fixture.get('interleaved'):
             for rid, call_id, command, options in [
                 (900, 'call_a', 'printf a', [
@@ -120,19 +157,7 @@ for line in sys.stdin:
             send({'id': prompt_id, 'result': {'stopReason': fixture.get('stop_reason', 'end_turn')}})
             continue
         if fixture.get('elicitation'):
-            elicitation = fixture['elicitation']
-            params = {'sessionId': 'native', 'message': elicitation.get('message', 'Need input')}
-            if 'mode' in elicitation:
-                params['mode'] = elicitation['mode']
-            if 'url' in elicitation:
-                params['url'] = elicitation['url']
-            if 'toolCallId' in elicitation:
-                params['toolCallId'] = elicitation['toolCallId']
-            if 'serverName' in elicitation:
-                params['serverName'] = elicitation['serverName']
-            if 'requestedSchema' in elicitation:
-                params['requestedSchema'] = elicitation['requestedSchema']
-            send({'id': 920, 'method': 'elicitation/create', 'params': params})
+            send_elicitation(fixture['elicitation'])
             continue
         if fixture.get('mcp'):
             ask_mcp(910, 'get_todo_context')
@@ -179,6 +204,13 @@ for line in sys.stdin:
             assert request['result'].get('content') == expected['content'], request['result']
         if expected.get('no_content'):
             assert 'content' not in request['result'], request['result']
+        if fixture.get('late_question_update'):
+            ask = fixture.get('ask_question', {})
+            question_tool_id = ask.get('toolCallId', 'call_ask_1')
+            update({'sessionUpdate': 'tool_call_update', 'toolCallId': question_tool_id,
+                    'status': 'completed'})
+            update({'sessionUpdate': 'tool_call_update', 'toolCallId': question_tool_id,
+                    'title': 'Run ask_question', 'status': 'in_progress'})
         send({'id': prompt_id, 'result': {'stopReason': 'end_turn'}})
         continue
     elif request_id in (910, 911, 912):
@@ -339,6 +371,23 @@ fn automatic_approvals(events: &[SessionEvent]) -> usize {
         .filter(|event| {
             event.kind == SessionEventKind::ApprovalResolved
                 && event.data.as_ref().and_then(|data| data["automatic"].as_bool()) == Some(true)
+        })
+        .count()
+}
+
+fn ask_question_tool_rows(events: &[SessionEvent], tool_call_id: &str) -> usize {
+    events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.kind,
+                SessionEventKind::ToolStarted | SessionEventKind::ToolCompleted
+            ) && (event.title.as_deref() == Some("Run ask_question")
+                || event
+                    .data
+                    .as_ref()
+                    .and_then(|data| data["itemId"].as_str())
+                    == Some(tool_call_id))
         })
         .count()
 }
@@ -1859,6 +1908,222 @@ async fn antigravity_unsupported_elicitation_only_allows_decline_or_cancel() -> 
         Ok::<(), anyhow::Error>(())
     })
     .await?
+}
+
+#[tokio::test]
+async fn antigravity_elicitation_deduplicates_ask_question_tool_call() -> Result<()> {
+    let mut ctx = composer_context(std::env::temp_dir());
+    ctx.initial_prompt = Some("Ask me".into());
+    let fixture = json!({
+        "modes": [],
+        "assert_elicitation_capability": true,
+        "ask_question": {"duplicate_update": true},
+        "late_question_update": true,
+        "elicitation": {
+            "toolCallId": "call_ask_1",
+            "message": "Please answer the following questions.",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "question_0": {
+                        "type": "string",
+                        "title": "Region",
+                        "description": "Which region should I target?",
+                        "oneOf": [
+                            {
+                                "const": "Staging",
+                                "title": "Staging",
+                                "description": "Staging cluster."
+                            },
+                            {
+                                "const": "Production",
+                                "title": "Production",
+                                "description": "Production cluster."
+                            }
+                        ]
+                    },
+                    "question_1": {
+                        "type": "array",
+                        "title": "Checks",
+                        "description": "Which checks should I run?",
+                        "items": {
+                            "type": "string",
+                            "anyOf": [
+                                {
+                                    "const": "Unit tests",
+                                    "title": "Unit tests",
+                                    "description": "Run unit tests."
+                                },
+                                {
+                                    "const": "Lint",
+                                    "title": "Lint",
+                                    "description": "Run lint."
+                                }
+                            ]
+                        }
+                    },
+                    "question_2": {
+                        "type": "string",
+                        "title": "Notes",
+                        "description": "Any release notes?"
+                    }
+                }
+            },
+            "expect": {
+                "action": "accept",
+                "content": {}
+            }
+        }
+    });
+    let events = first_prompt_events(ctx, fixture).await?;
+    let approval = events
+        .iter()
+        .find(|event| event.kind == SessionEventKind::ApprovalRequested)
+        .unwrap();
+    let data = approval.data.as_ref().unwrap();
+    assert_eq!(data["kind"], "elicitation");
+    assert_eq!(data["title"], "Agent 向你提问");
+    assert_eq!(data["elicitation"]["mode"], "form");
+    assert_eq!(data["elicitation"]["fields"].as_array().unwrap().len(), 3);
+
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == SessionEventKind::ApprovalRequested)
+            .count(),
+        1
+    );
+    assert!(!events
+        .iter()
+        .any(|event| event.kind == SessionEventKind::QuestionRequested));
+    assert_eq!(ask_question_tool_rows(&events, "call_ask_1"), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn antigravity_ask_question_falls_back_at_end_turn() -> Result<()> {
+    for tool_update_status in [None, Some("completed")] {
+        let mut ctx = composer_context(std::env::temp_dir());
+        ctx.initial_prompt = Some("Ask me".into());
+        let ask = match tool_update_status {
+            Some(status) => json!({"tool_update_status": status}),
+            None => json!({}),
+        };
+        let events = first_prompt_events(
+            ctx,
+            json!({"modes": [], "ask_question": ask}),
+        )
+        .await?;
+        let requested: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == SessionEventKind::QuestionRequested)
+            .collect();
+        assert_eq!(
+            requested.len(),
+            1,
+            "tool_update_status={tool_update_status:?}"
+        );
+        let data = requested[0].data.as_ref().unwrap();
+        assert_eq!(data["delivery"], "prompt");
+        assert_eq!(data["blocking"], json!(true));
+        assert_eq!(data["textOnly"], json!(true));
+        assert_eq!(data["requestId"], json!("call_ask_1"));
+        assert_eq!(data["questions"].as_array().unwrap().len(), 3);
+        assert_eq!(requested[0].title.as_deref(), Some("Which region?"));
+        let requested_idx = events
+            .iter()
+            .position(|event| event.kind == SessionEventKind::QuestionRequested)
+            .unwrap();
+        let completed_idx = events
+            .iter()
+            .position(|event| event.kind == SessionEventKind::TurnCompleted)
+            .unwrap();
+        assert!(requested_idx < completed_idx);
+        let completed = turn_completed(&events);
+        assert_eq!(completed.status.as_deref(), Some("end_turn"));
+        assert_eq!(
+            completed.data.as_ref().unwrap()["waitingQuestion"],
+            json!(true)
+        );
+        assert_eq!(ask_question_tool_rows(&events, "call_ask_1"), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn antigravity_elicitation_supersedes_pending_question() -> Result<()> {
+    let mut ctx = composer_context(std::env::temp_dir());
+    ctx.initial_prompt = Some("Ask me".into());
+    let fixture = json!({
+        "modes": [],
+        "ask_question": {},
+        "ask_question_end_turn": true,
+        "elicitation": {
+            "toolCallId": "call_ask_1",
+            "message": "Please answer the following questions.",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "question_0": {
+                        "type": "string",
+                        "title": "Region",
+                        "oneOf": [
+                            {"const": "Staging", "title": "Staging"},
+                            {"const": "Production", "title": "Production"}
+                        ]
+                    }
+                }
+            },
+            "expect": {"action": "accept"}
+        }
+    });
+    let mut session = start_session(ctx, fixture).await?;
+    let approval = await_approval(&mut session).await?;
+    assert_eq!(approval.data.as_ref().unwrap()["kind"], "elicitation");
+
+    let resolved: Vec<_> = session
+        .history
+        .iter()
+        .filter(|event| event.kind == SessionEventKind::QuestionResolved)
+        .collect();
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(
+        resolved[0].data.as_ref().unwrap()["requestId"],
+        json!("call_ask_1")
+    );
+    assert_eq!(
+        resolved[0].data.as_ref().unwrap()["outcome"],
+        json!("superseded_by_elicitation")
+    );
+    let question_idx = session
+        .history
+        .iter()
+        .position(|event| event.kind == SessionEventKind::QuestionRequested)
+        .expect("fallback question");
+    let resolved_idx = session
+        .history
+        .iter()
+        .position(|event| event.kind == SessionEventKind::QuestionResolved)
+        .unwrap();
+    assert!(question_idx < resolved_idx);
+    assert_eq!(
+        turn_completed(&session.history)
+            .data
+            .as_ref()
+            .unwrap()["waitingQuestion"],
+        json!(true)
+    );
+    assert_eq!(
+        session
+            .history
+            .iter()
+            .filter(|event| event.kind == SessionEventKind::QuestionRequested)
+            .count(),
+        1
+    );
+
+    approve_request(&session.commands, &approval, "accept", None).await?;
+    stop_session(session).await
 }
 
 #[tokio::test]

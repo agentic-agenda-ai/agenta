@@ -1,6 +1,7 @@
 import { mergeProps } from "@base-ui/react/merge-props";
 import { useRender } from "@base-ui/react/use-render";
-import { ChevronDownIcon, XIcon } from "lucide-react";
+import { t } from "../../lib/i18n";
+import { ChevronDownIcon, ChevronUpIcon, XIcon } from "lucide-react";
 import type { ComponentProps } from "react";
 import { cn } from "../../lib/cn";
 import { Button } from "../t3-ui/button";
@@ -186,6 +187,24 @@ function Body({ className, ...props }: ComponentProps<"div">) {
   return <div className={cn("min-w-0 ps-7", className)} {...props} />;
 }
 
+function FormHeader({ title, summary, expanded, onToggle }: {
+  title: string;
+  summary: string;
+  expanded: boolean;
+  onToggle: () => void;
+}) {
+  const Icon = expanded ? ChevronUpIcon : ChevronDownIcon;
+  return (
+    <div className="conversation-interaction-header">
+      <h3 className="conversation-interaction-kind" title={title}>{title}</h3>
+      <span className="shrink-0">{summary}</span>
+      <button type="button" className="interaction-toggle" aria-expanded={expanded} onClick={onToggle}>
+        {t(expanded ? "收起" : "展开答题")}<Icon aria-hidden="true" size={14} />
+      </button>
+    </div>
+  );
+}
+
 function ToggleIcon({ expanded }: { expanded: boolean }) {
   return (
     <Button
@@ -218,6 +237,7 @@ export const ComposerBanner = {
   Content,
   Actions,
   Body,
+  FormHeader,
   ToggleIcon,
   Dismiss,
 };
