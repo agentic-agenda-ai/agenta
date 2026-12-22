@@ -70,6 +70,58 @@ async function run() {
     await win.loadFile(join(outDir, "index.html"), { hash: "/conversation/fixture" });
     await until(() => !!window.markdownFixture);
 
+    await check("copy replaces full formulas with TeX once and preserves native plain selections", async () => {
+      const sample = "把这 $K$ 个 block 拼成长度 $8K$ 的序列（最多 $4096$），一次 **forward 并行送进 Draft 模型**。";
+      await render(lines(sample, "", "$$", "\\frac{a}{b}", "$$", "", "Plain **bold**."));
+      const selectAndCopy = (selector, partial = false) => page((selector, partial) => {
+        const node = document.querySelector(selector);
+        const range = document.createRange();
+        if (partial) {
+          range.setStart(node.firstChild, 1);
+          range.setEnd(node.firstChild, 3);
+        } else range.selectNodeContents(node);
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        const event = new ClipboardEvent("copy", { clipboardData: new DataTransfer(), bubbles: true, cancelable: true });
+        node.dispatchEvent(event);
+        return { native: selection.toString(), handled: event.defaultPrevented, text: event.clipboardData.getData("text/plain") };
+      }, selector, partial);
+      const inline = await selectAndCopy("#first p");
+      console.log("Formula selection", inline);
+      assert.doesNotMatch(inline.native.normalize("NFKC").replace(/\s/g, ""), /KK|8K8K|40964096/);
+      assert.equal(inline.handled, true);
+      assert.equal(inline.text, sample.replaceAll("**", ""));
+      assert.equal((await selectAndCopy(".katex-display")).text, "$$\\frac{a}{b}$$");
+      assert.equal((await selectAndCopy("#first p:last-child")).handled, false);
+      assert.equal(await page(() => document.querySelectorAll(".katex-mathml annotation").length), 4);
+      const display = "$$\\frac{a}{b}$$";
+      assert.equal((await selectAndCopy(".katex-display .katex-html")).text, display);
+      await render(lines("Start $K$", "", "<details><summary>More</summary>HIDDEN</details>", "",
+        "```", "echo ok", "```", "", "Next", "", "| key | val |", "| --- | --- |", "| A | B |", "", "End"));
+      const mixed = await selectAndCopy("#first .md");
+      assert.equal(mixed.text, "Start $K$\nMore\necho ok\nNext\nkey\tval\nA\tB\nEnd");
+      await render(lines("Start", "", "<details><summary>More</summary>", "", "$K$", "", "</details>", "", "End"));
+      assert.equal(await page(() => !!document.querySelector("details .katex")), true);
+      assert.equal((await selectAndCopy("#first .md")).handled, false, "hidden math alone cannot take over copy");
+      await render("Text $12345$ end");
+      const cut = await page(() => {
+        const node = document.querySelector("#first p");
+        const range = document.createRange();
+        range.setStart(node.firstChild, 0);
+        range.setEnd(node.querySelector(".katex-html .mord").firstChild, 3);
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        const event = new ClipboardEvent("copy", { clipboardData: new DataTransfer(), bubbles: true, cancelable: true });
+        node.dispatchEvent(event);
+        return event.clipboardData.getData("text/plain");
+      });
+      assert.equal(cut, "Text 123");
+      const partial = await selectAndCopy(".katex-html .mord", true);
+      assert.equal(partial.text || partial.native, "23");
+    });
+
     await check("renders safe details, KaTeX and isolated Mermaid diagrams", async () => {
       await render(lines(
         "<details open><summary>Chart</summary>Safe<br>H<sub>2</sub>O</details>", "",

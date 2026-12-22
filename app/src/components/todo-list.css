@@ -217,7 +217,7 @@
 
 .todo-item-priority[data-priority="urgent"], .todo-item-due[data-overdue="true"] { color: var(--text-danger); }
 .todo-item .todo-item-next > :is(svg, time, .running-spinner) { flex: none; }
-.todo-item .todo-item-next > .running-spinner { width: 11px; height: 11px; border-width: 1.6px; }
+.todo-item .todo-item-next > .running-spinner { width: 11px; height: 11px; --running-spinner-border: 1.6px; }
 .todo-item-next > time {
   margin-inline-start: auto;
   font-size: 0.76rem;

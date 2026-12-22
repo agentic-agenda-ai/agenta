@@ -120,7 +120,7 @@
 .work-activity-spinner {
   width: 12px;
   height: 12px;
-  border-width: 1.6px;
+  --running-spinner-border: 1.6px;
 }
 
 .work-activity-dot {

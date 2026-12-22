@@ -9,6 +9,7 @@ import type { Element, RootContent } from "hast";
 import { toString as plain } from "hast-util-to-string";
 import { visit } from "unist-util-visit";
 import { compileDocument, fenceInfo, type DocumentRender, type MarkdownBlock } from "../lib/markdown-document";
+import { handleMarkdownCopy } from "../lib/katex-copy";
 import "katex/dist/katex.min.css";
 import { CheckIcon, CopyIcon, WrapTextIcon } from "lucide-react";
 import { Fragment, lazy, memo, Suspense, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
@@ -427,5 +428,5 @@ export const Markdown = memo(function Markdown({
   useEffect(() => { previous.current = streaming ? result : undefined; }, [streaming, result]);
   const rendered = useMemo(() => renderMarkdown(result.blocks, scope, doc, streaming ? text : undefined, skillLinks, renderBlockContent),
     [result, scope, doc, streaming, text, skillLinks, renderBlockContent]);
-  return <div className="md chat-markdown" data-streaming={streaming ? "" : undefined}>{rendered}</div>;
+  return <div className="md chat-markdown" onCopy={handleMarkdownCopy} data-streaming={streaming ? "" : undefined}>{rendered}</div>;
 });

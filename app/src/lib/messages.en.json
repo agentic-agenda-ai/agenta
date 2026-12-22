@@ -1461,6 +1461,8 @@
   "绑定 Bot 后，Agent 可以接收飞书消息。": "Connect a bot to let the agent receive Feishu messages.",
   "复制消息全文": "Copy full message",
   "复制消息链接": "Copy message link",
+  "所选文本": "Selected text",
+  "引用": "Quote",
   "引用消息": "Quote message",
   "编辑消息": "Edit message",
   "从此消息分叉": "Fork from this message",

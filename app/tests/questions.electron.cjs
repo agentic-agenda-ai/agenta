@@ -304,6 +304,16 @@ async function run() {
     await page(() => window.questionFixture.respond(true));
     await until((selector) => !document.querySelector(selector), mcp);
     await shows(".qa-answer-card .qa-answer-body", "Use the trace log.");
+    await page(() => {
+      const answer = document.querySelector(".qa-answer-body p");
+      const selection = window.getSelection();
+      selection.setBaseAndExtent(answer.firstChild, 4, answer.firstChild, 13);
+      answer.dispatchEvent(new KeyboardEvent("keyup", { key: "ArrowRight", shiftKey: true, bubbles: true }));
+    });
+    await shows(".message-selection-toolbar", "引用");
+    await click(".message-selection-toolbar button", "引用");
+    await until(() => document.querySelector(".conversation-context-source")?.dataset.tooltip === "the trace");
+    await click(".conversation-context-remove");
     await click(".qa-question-fold summary", "回答了提问");
     await shows(".qa-question-full h2 strong", "scope");
 

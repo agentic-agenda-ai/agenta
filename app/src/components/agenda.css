@@ -163,13 +163,24 @@
   .todo-main[data-agenda-panel] .side-signals {
     position: absolute;
     inset-block: 0;
-    inset-inline-end: 1px;
+    /* Keep the 12px spinner's rotated bounding box inside the 45px rail content box. */
+    inset-inline-end: 2.5px;
     display: flex;
     flex-direction: column;
     justify-content: center;
     width: 12px;
+    min-width: 0;
     height: auto;
     gap: 3px;
+  }
+
+  .todo-main[data-agenda-panel] .side-signals > :only-child {
+    margin-inline: 0;
+  }
+
+  .todo-main[data-agenda-panel] .side-signal-running {
+    width: 12px;
+    height: 12px;
   }
 
   .todo-main[data-agenda-panel] .side-signals [data-sidebar-signal="results"] {

@@ -28,12 +28,13 @@ function syncAnimations(list: readonly Animation[]) {
 }
 
 /**
- * Lock synced CSS spinner/pulse animations on an element to the shared
- * document timeline origin (`startTime = 0`) so concurrent indicators never drift.
+ * Lock synced CSS spinner/pulse animations on an element (including its
+ * rotating pseudo-element or child rings) to the shared document timeline
+ * origin (`startTime = 0`) so concurrent indicators never drift.
  */
 export function syncElementAnimations(element: Element | null): void {
   if (!element || typeof element.getAnimations !== "function") return;
-  syncAnimations(element.getAnimations());
+  syncAnimations(element.getAnimations({ subtree: true }));
 }
 
 function syncDocumentAnimations(): void {

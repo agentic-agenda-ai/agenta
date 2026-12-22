@@ -372,6 +372,11 @@
 .md-image-zoom::backdrop { background: rgb(0 0 0 / 70%); }
 
 .md .md-mermaid { margin: .8em 0; max-width: 100%; overflow: auto; }
+.md .katex-mathml {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
 /* Keep long inline expressions scrollable without clipping tall fractions. */
 .md .katex:not(.katex-display > .katex) {
   white-space: nowrap;

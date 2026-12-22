@@ -379,6 +379,44 @@ async function run() {
       .filter((signal) => signal.checkVisibility())
       .map((signal) => signal.dataset.sidebarSignal).sort();
   }, label);
+  const sidebarGeometry = () => page(() => {
+    const rect = (el) => {
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { l: r.left, r: r.right, t: r.top, b: r.bottom, w: r.width, h: r.height, cx: r.left + r.width / 2 };
+    };
+    const hit = (a, b) => Boolean(a && b && a.l < b.r && a.r > b.l && a.t < b.b && a.b > b.t);
+    const readRow = (label) => {
+      const row = [...document.querySelectorAll(".side-nav .side-item")]
+        .find((item) => item.querySelector(".side-label")?.textContent.trim() === label || item.getAttribute("aria-label") === label);
+      if (!row) return null;
+      const query = (selector) => row.querySelector(selector);
+      const spinner = query(".running-spinner");
+      const running = query(".side-signal-running");
+      const digit = query(".side-signal-count");
+      const dot = query('[data-sidebar-signal="results"]');
+      const contentRight = row.getBoundingClientRect().right - parseFloat(getComputedStyle(row).paddingRight);
+      const boxes = { spinner: rect(spinner), digit: rect(digit), dot: rect(dot), running: rect(running) };
+      const pseudo = spinner ? getComputedStyle(spinner, "::before") : null;
+      const anim = spinner?.getAnimations({ subtree: true }).find((entry) => entry.animationName === "agenta-spin");
+      return {
+        contentRight, slotCenter: contentRight - 10, signals: rect(query(".side-signals")),
+        running: running ? { ...boxes.running, numbered: running.dataset.numbered ?? null } : null,
+        spinner: spinner ? { ...boxes.spinner, outer: getComputedStyle(spinner).transform, pseudo: pseudo.transform, state: anim?.playState ?? null, start: anim?.startTime ?? null } : null,
+        digit: digit ? { ...boxes.digit, text: digit.textContent.trim() } : null,
+        dot: boxes.dot, followup: rect(query('[data-sidebar-signal="followup"]')),
+        overlap: { dotSpinner: hit(boxes.dot, boxes.spinner), dotDigit: hit(boxes.dot, boxes.digit), spinnerDigit: hit(boxes.spinner, boxes.digit) },
+      };
+    };
+    const nav = document.querySelector(".side-nav");
+    return {
+      dialog: readRow("对话"), personal: readRow("个人待办"),
+      rail: rect(document.querySelector(".side-primary .side-count")),
+      sidebarWidth: document.querySelector(".sidebar")?.getBoundingClientRect().width ?? null,
+      actions: [...document.querySelectorAll(".side-nav .side-section .side-icon-button")].map((el) => rect(el).cx),
+      navOverflow: nav ? nav.scrollWidth - nav.clientWidth : null,
+    };
+  });
   const expectResults = async (count, message) => assert.equal((await activityCounts()).results, count, message);
   // Status indicators live on the right-edge rail (mirroring the sidebar),
   // so unread and needs-me dots align flush on the exact same right axis.
@@ -997,12 +1035,19 @@ async function run() {
         .filter((el) => el.checkVisibility());
       resolve({
         titlebarSpinners: document.querySelectorAll(".environment-bar .running-spinner").length,
-        spinners: spinners.map((el) => ({
-          inSidebar: Boolean(el.closest(".side-nav")),
-          startTime: el.getAnimations().find((entry) => entry.animationName === "agenta-spin")?.startTime ?? null,
-          playState: el.getAnimations().find((entry) => entry.animationName === "agenta-spin")?.playState ?? null,
-          transform: getComputedStyle(el).transform,
-        })),
+        spinners: spinners.map((el) => {
+          const animation = el.getAnimations({ subtree: true }).find((entry) => entry.animationName === "agenta-spin");
+          const rect = el.getBoundingClientRect();
+          return {
+            inSidebar: Boolean(el.closest(".side-nav")),
+            startTime: animation?.startTime ?? null,
+            playState: animation?.playState ?? null,
+            transform: getComputedStyle(el, "::before").transform,
+            outerTransform: getComputedStyle(el).transform,
+            width: rect.width,
+            height: rect.height,
+          };
+        }),
       });
     })));
     assert.equal(sidebarSpinnerSync.titlebarSpinners, 0, "Titlebar shows no duplicate running spinner");
@@ -1013,6 +1058,10 @@ async function run() {
     assert.ok(
       sidebarSpinnerSync.spinners.every((entry) => entry.playState === "running" && entry.startTime === 0 && entry.transform !== "none"),
       `Every sidebar spinner locks to timeline startTime=0: ${JSON.stringify(sidebarSpinnerSync)}`,
+    );
+    assert.ok(
+      sidebarSpinnerSync.spinners.every((entry) => entry.outerTransform === "none" && Math.abs(entry.width - 12) <= 1 && Math.abs(entry.height - 12) <= 1),
+      `Sidebar spinner outer box stays 12px while its ring rotates: ${JSON.stringify(sidebarSpinnerSync)}`,
     );
     assert.equal(
       new Set(sidebarSpinnerSync.spinners.map((entry) => entry.transform)).size,
@@ -1151,20 +1200,30 @@ async function run() {
     await expectResults(1, "Clearing the last unread reply leaves the independent result");
     assert.deepEqual(await sidebarSignals("个人待办"), ["followup"], "Clearing results leaves the active scheduled follow-up marker on the project");
     assert.deepEqual(await sidebarSignals("对话"), ["results"], "The independent result remains visible in the sidebar");
-    const axisDrift = await page(() => {
-      const count = document.querySelector(".side-nav .side-item .side-count");
-      const dot = document.querySelector('.side-nav .side-item[aria-label="对话"] [data-sidebar-signal="results"]');
-      const clock = document.querySelector('.side-nav .side-item[aria-label="个人待办"] [data-sidebar-signal="followup"]');
-      const cr = count.getBoundingClientRect();
-      const dr = dot.getBoundingClientRect();
-      const fr = clock.getBoundingClientRect();
-      return {
-        dot: Math.abs((cr.left + cr.width / 2) - (dr.left + dr.width / 2)),
-        clock: Math.abs((cr.left + cr.width / 2) - (fr.left + fr.width / 2)),
-      };
+    const readAttentionBadge = () => page(() => {
+      const cs = getComputedStyle(document.querySelector('.side-item:has([data-icon="attention"]) .side-count'));
+      return { background: cs.backgroundColor, color: cs.color };
     });
-    assert.ok(axisDrift.dot <= 1.5 && axisDrift.clock <= 1.5,
-      `Single sidebar signals align on the same right-edge axis as counts (${JSON.stringify(axisDrift)})`);
+    await page(() => { document.documentElement.dataset.colorScheme = "light"; });
+    await settled();
+    const lightBadge = await readAttentionBadge();
+    await page(() => { document.documentElement.dataset.colorScheme = "dark"; });
+    await settled();
+    const darkBadge = await readAttentionBadge();
+    assert.ok(darkBadge.background !== "rgba(0, 0, 0, 0)" && lightBadge.background !== "rgba(0, 0, 0, 0)",
+      `Needs Me badge has a tinted background in both themes (${JSON.stringify({ darkBadge, lightBadge })})`);
+    assert.notEqual(darkBadge.background, lightBadge.background, "Needs Me badge background adapts between dark and light themes");
+    assert.notEqual(darkBadge.color, lightBadge.color, "Needs Me badge text color adapts between dark and light themes");
+
+    const axis = await sidebarGeometry();
+    const axisDrift = {
+      dot: Math.abs(axis.dialog.dot.cx - axis.dialog.slotCenter),
+      clock: Math.abs(axis.personal.followup.cx - axis.personal.slotCenter),
+      actions: Math.max(...axis.actions.map((cx) => Math.abs(cx - axis.dialog.dot.cx))),
+      countRight: Math.abs(axis.rail.r - axis.dialog.contentRight),
+    };
+    assert.ok(axis.actions.length > 0 && Object.values(axisDrift).every((drift) => drift <= 0.5),
+      `Single sidebar indicators center on the 20px trailing slot axis and count pills align right (${JSON.stringify(axisDrift)})`);
 
     await page(() => window.agendaFixture.setSessionStatus("agenda-standalone", "failed"));
     await settled();
@@ -1278,24 +1337,92 @@ async function run() {
     const setRunningPair = (status) => page((value) => {
       for (const id of ["unread-0", "unread-1"]) window.agendaFixture.setSessionStatus(id, value);
     }, status);
+    const spinnerFrames = () => page(() => new Promise((resolve) => {
+      const frames = [];
+      const tick = () => {
+        frames.push([...document.querySelectorAll(".side-nav .running-spinner")].filter((el) => el.checkVisibility()).map((el) => {
+          const box = el.getBoundingClientRect();
+          const anim = el.getAnimations({ subtree: true }).find((entry) => entry.animationName === "agenta-spin");
+          return {
+            size: [box.width, box.height], outer: getComputedStyle(el).transform,
+            pseudo: getComputedStyle(el, "::before").transform, state: anim?.playState ?? null, start: anim?.startTime ?? null,
+          };
+        }));
+        frames.length < 8 ? requestAnimationFrame(tick) : resolve(frames);
+      };
+      requestAnimationFrame(tick);
+    }));
+    const expectSpinner = (row, label) => {
+      assert.ok(row?.spinner, `${label}: spinner is rendered`);
+      assert.ok(Math.abs(row.spinner.w - 12) <= 1 && Math.abs(row.spinner.h - 12) <= 1,
+        `${label}: spinner outer box stays 12px (${JSON.stringify(row.spinner)})`);
+      assert.equal(row.spinner.outer, "none", `${label}: outer spinner box is not transformed`);
+      assert.equal(row.spinner.state, "running", `${label}: ring animation runs normally`);
+    };
+
+    await page(() => window.agendaFixture.setSessionStatus("unread-0", "running"));
+    await settled();
+    const single = (await sidebarGeometry()).dialog;
+    expectSpinner(single, "Single running with unread");
+    assert.equal(single.running.numbered, null, "One running session is not numbered");
+    assert.equal(single.digit, null, "Single running row shows no count digit");
+    assert.ok(single.dot && !single.overlap.dotSpinner, "Unread dot stays visible beside the single spinner without overlapping");
+    assert.ok(single.dot.r <= single.running.l - 4,
+      `Unread dot keeps a clean gap left of the spinner (${JSON.stringify({ dot: single.dot, running: single.running })})`);
+    assert.ok(Math.abs(single.running.cx - single.slotCenter) <= 0.5,
+      `Single spinner centers on the 20px trailing slot axis (${JSON.stringify(single)})`);
+
     await setRunningPair("running");
     await settled();
-    const alignment = await page(() => {
-      const row = document.querySelector('.side-item[aria-label="对话"]');
-      const box = (selector) => document.querySelector(selector).getBoundingClientRect();
-      const rail = box(".side-primary .side-count");
-      const ring = row.querySelector(".running-spinner").getBoundingClientRect();
-      const number = row.querySelector(".side-signal-count");
-      const digit = number.getBoundingClientRect();
-      const dot = row.querySelector('[data-sidebar-signal="results"]').getBoundingClientRect();
-      const center = (rect) => rect.left + rect.width / 2;
-      return {
-        count: number.textContent,
-        centered: Math.abs(center(ring) - center(rail)) < 1 && Math.abs(center(digit) - center(ring)) < 1,
-        separate: dot.left >= digit.right || dot.bottom <= digit.top,
-      };
+    const pairState = await sidebarGeometry();
+    const pair = pairState.dialog;
+    expectSpinner(pair, "Multiple running with unread");
+    assert.equal(pair.running.numbered, "true", "Multiple running sessions render the numbered pill");
+    assert.equal(pair.digit.text, "2");
+    assert.ok(pair.digit.l >= pair.spinner.r,
+      `Running digit sits right of the spinner (${JSON.stringify({ spinner: pair.spinner, digit: pair.digit })})`);
+    assert.deepEqual(pair.overlap, { dotSpinner: false, dotDigit: false, spinnerDigit: false },
+      "Spinner, running digit and unread dot bounding boxes never intersect");
+    assert.ok(pair.dot.r <= pair.running.l - 4, "Unread dot stays left of the numbered running pill");
+    assert.ok(Math.abs(pair.running.r - pairState.rail.r) <= 0.5, "Numbered running pill right edge aligns with the count pill slot");
+    assert.ok(Math.abs(pair.running.h - pairState.rail.h) <= 0.5, "Numbered running pill height matches the count pill");
+
+    const sample = (await spinnerFrames()).flat();
+    assert.ok(sample.length > 0 && sample.every((entry) => Math.abs(entry.size[0] - 12) <= 1 && Math.abs(entry.size[1] - 12) <= 1 &&
+      entry.outer === "none" && entry.state === "running" && entry.start === 0),
+      `Running spinner outer box stays 12px during normal animation (${JSON.stringify(sample.slice(0, 2))})`);
+    assert.ok(new Set(sample.map((entry) => entry.pseudo)).size > 1,
+      "Running spinner pseudo-element rotates during normal animation");
+
+    const motionCdp = window.webContents.debugger;
+    motionCdp.attach("1.3");
+    await motionCdp.sendCommand("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    await settled();
+    const reduced = await page(() => {
+      const spinner = document.querySelector(".side-nav .running-spinner");
+      return [
+        matchMedia("(prefers-reduced-motion: reduce)").matches,
+        getComputedStyle(spinner, "::before").transform,
+        spinner.getAnimations({ subtree: true }).filter((entry) => entry.animationName === "agenta-spin").length,
+      ];
     });
-    assert.deepEqual(alignment, { count: "2", centered: true, separate: true });
+    assert.deepEqual(reduced, [true, "none", 0], "Reduced motion stops the rotating ring");
+    await motionCdp.sendCommand("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "no-preference" }] });
+    await settled();
+    motionCdp.detach();
+
+    window.setContentSize(500, 780);
+    await settled();
+    const rail = await sidebarGeometry();
+    expectSpinner(rail.dialog, "Rail running");
+    assert.equal(rail.dialog.running.numbered, null, "Rail omits the numbered pill");
+    assert.equal(rail.dialog.digit, null, "Rail shows only the spinner without a digit");
+    assert.ok(Math.abs(rail.sidebarWidth - 52) <= 1, "Compact sidebar stays 52px wide");
+    assert.ok(Math.abs(rail.dialog.signals.w - 12) <= 1, "Rail signal column stays 12px wide");
+    assert.equal(rail.navOverflow, 0, "Rail signals do not cause horizontal overflow");
+    window.setContentSize(1280, 800);
+    await settled();
+
     await setRunningPair("waiting_input");
     await settled();
 

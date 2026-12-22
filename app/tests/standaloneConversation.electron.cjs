@@ -178,6 +178,7 @@ function installFixture() {
         case "delivery.due":
         case "runtime.subscriptionQuotas":
         case "runtime.update.status":
+        case "runtime.conversationSkills":
         case "approval.listForTodo":
         case "todo.listCopies": return reply([]);
         case "app.storageStats": return reply({ sizeBytes: 0, reclaimableBytes: 0, busy: false });
@@ -726,7 +727,8 @@ async function run() {
     assert.equal(await page((rollup) => document.querySelector(`${rollup} > summary`).textContent.includes("工具调用"), rollup), false);
     await page(() => {
       window.fixture.pushActivity({ kind: "assistant_message", createdAt: window.fixture.turnTime(52),
-        text: "The fixture finished. [Generated report](report.md) · [Report line](report.md#L2C3) · " +
+        text: "The fixture finished.\n\n把这 $K$ 个 block 拼成长度 $8K$ 的序列（最多 $4096$），一次 **forward 并行送进 Draft 模型**。\n\n" +
+          "Long reply body. ".repeat(700) + "\n\n[Generated report](report.md) · [Report line](report.md#L2C3) · " +
           "[Temporary report](/tmp/fixture-report.md) · [Missing report](missing.md) · " +
           "[Ambiguous report](ambiguous.md) · [Business directory](results/business-pa8/) · " +
           "[Legacy daemon report](legacy-daemon.md) · [Broken report](broken.md) · " +
@@ -765,6 +767,72 @@ async function run() {
     assert.deepEqual(await measureTime(), beforeFocus);
     await click(copyAction);
     assert.match(await page(() => window.fixture.clipboardWrites.at(-1)), /^The fixture finished\./);
+    const toolbar = ".message-selection-toolbar";
+    const sample = "把这 $K$ 个 block 拼成长度 $8K$ 的序列（最多 $4096$），一次 forward 并行送进 Draft 模型。";
+    const selectFormula = async () => {
+      await page(async (assistant) => {
+        const paragraph = document.querySelector(assistant + " p:has(.katex)");
+        paragraph.scrollIntoView({ block: "center" });
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const range = document.createRange();
+        range.selectNodeContents(paragraph);
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        paragraph.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+      }, assistant);
+      await shows(toolbar, "引用");
+    };
+    await selectFormula();
+    const geometry = await page((toolbar, assistant) => {
+      const pop = document.querySelector(toolbar).getBoundingClientRect();
+      const rect = window.getSelection().getRangeAt(0).getBoundingClientRect();
+      return {
+        height: pop.height, gap: rect.top - pop.bottom,
+        inside: pop.left >= 12 && pop.top >= 8 && pop.right <= innerWidth - 12 && pop.bottom <= innerHeight,
+        footerBelow: document.querySelector(assistant + " footer").getBoundingClientRect().top > innerHeight,
+      };
+    }, toolbar, assistant);
+    console.log("Selection toolbar", geometry);
+    assert.ok(geometry.inside && geometry.footerBelow && geometry.height === 30 && Math.abs(geometry.gap - 8) <= 1);
+    await click(toolbar + " button", "复制");
+    await absent(toolbar);
+    assert.equal(await page(() => window.fixture.clipboardWrites.at(-1)), sample);
+    await selectFormula();
+    await key("Escape");
+    await absent(toolbar);
+    await selectFormula();
+    await page(() => { document.querySelector(".session-conversation .event-log").scrollTop += 20; });
+    await absent(toolbar);
+    await selectFormula();
+    await page((toolbar) => {
+      const button = document.querySelector(toolbar + " button");
+      button.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+      if (window.getSelection().isCollapsed) throw new Error("selection lost before click");
+      button.click();
+    }, toolbar);
+    await absent(toolbar);
+    await until((sample, field) =>
+      document.querySelector(".conversation-context-source")?.dataset.tooltip === sample &&
+      document.activeElement === document.querySelector(field), sample, field);
+    await click(".conversation-context-remove");
+    await absent(".conversation-context-source");
+    await page((assistant) => {
+      const range = document.createRange();
+      range.setStart(document.querySelector(".transcript-message.user .user-message"), 0);
+      range.setEnd(document.querySelector(assistant + " p:has(.katex)"), 1);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    }, assistant);
+    await absent(toolbar);
+    await page(() => window.getSelection().removeAllRanges());
+    await click(assistant + ' footer [aria-label="引用消息"]');
+    await until(() => document.querySelector(".conversation-context-source")?.dataset.tooltip.startsWith("The fixture finished."));
+    await click(".conversation-context-remove");
+    await absent(".conversation-context-source");
+    console.log("PASS long reply formula copy, selected quote, whole-message quote, focus and dismissal");
     const progressSeq = await page((worked) => Number(document.querySelector(`${worked} .transcript-message`).dataset.messageSeq), worked);
     await page((seq) => window.fixture.openTarget({ view: "sessions", sessionId: "standalone", seq }), progressSeq);
     await shows(`${worked}[open] [data-target]`, "I will check");

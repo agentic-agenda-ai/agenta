@@ -1128,3 +1128,35 @@
 .transcript-question-answer .md.chat-markdown > :last-child {
   margin-bottom: 0;
 }
+
+.message-selection-toolbar {
+  position: fixed;
+  z-index: 100;
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  padding: 3px;
+  height: 30px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  box-shadow: var(--shadow-pop);
+  user-select: none;
+}
+
+.message-selection-toolbar button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 7px;
+  font-size: 12px;
+  color: var(--text);
+  background: transparent;
+  border: 0;
+  border-radius: 5px;
+  white-space: nowrap;
+}
+
+.message-selection-toolbar button:is(:hover, :focus-visible) {
+  background: var(--panel-3);
+}

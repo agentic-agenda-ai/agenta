@@ -122,15 +122,17 @@ function SideLink({
       {pinned ? <Pin className="side-pin" size={11} aria-hidden="true" /> : null}
       {count > 0 ? <span className="side-count" aria-hidden="true">{count}</span> : null}
       {results || running || followup || draft ? (
-        <span className="side-signals" aria-hidden="true" data-numbered={numbered || undefined}>
-          {results ? <span data-sidebar-signal="results" /> : null}
-          {numbered ? (
-            <span className="side-signal-count" data-overflow={runningCount > 99 || undefined}>{runningCount > 99 ? "99+" : runningCount}</span>
-          ) : null}
+        <span className="side-signals" aria-hidden="true">
+          {results ? <span className="side-signal-dot" data-sidebar-signal="results" /> : null}
           {running ? (
-            <span ref={syncElementAnimations} className="running-spinner" data-sidebar-signal="running" />
+            <span className="side-signal-running" data-numbered={numbered || undefined}>
+              <span ref={syncElementAnimations} className="running-spinner" data-sidebar-signal="running" />
+              {numbered ? (
+                <span className="side-signal-count">{runningCount > 99 ? "99+" : runningCount}</span>
+              ) : null}
+            </span>
           ) : followup ? (
-            <Clock3 className="side-signal-followup" size={12} strokeWidth={2} data-sidebar-signal="followup" />
+            <Clock3 className="side-signal-followup" size={12} strokeWidth={1.9} data-sidebar-signal="followup" />
           ) : draft ? (
             <Pencil className="side-signal-draft" size={11.5} strokeWidth={1.9} data-sidebar-signal="draft" />
           ) : null}

@@ -1,3 +1,5 @@
+import { MessageSelectionToolbar } from "./MessageSelectionToolbar";
+import { extractCleanSelectionText } from "../lib/katex-copy";
 import { DocumentSession } from "./MarkdownImage";
 import {
   ArrowDownIcon,
@@ -681,6 +683,7 @@ const ConversationLog = memo(function ConversationLog({
           ) : null}
         </div>
       </div>
+      {!preview && <MessageSelectionToolbar key={scrollKey} scrollRef={scrollRef} onQuote={onQuote} />}
       {turns.length > 0 ? (
         <SessionTurnNavigator
           key={scrollKey}
@@ -745,12 +748,7 @@ const MessageRow = memo(function MessageRow({
 
   function quote() {
     const selection = window.getSelection();
-    const selected =
-      selection &&
-      body.current?.contains(selection.anchorNode) &&
-      body.current.contains(selection.focusNode)
-        ? selection.toString()
-        : "";
+    const selected = selection && body.current ? extractCleanSelectionText(selection, body.current) : "";
     onQuote?.(selected.trim() ? selected : copyText, entry.seq);
   }
 
@@ -778,12 +776,12 @@ const MessageRow = memo(function MessageRow({
                   <Markdown skillLinks={skillLinks} text={qa.question} onOpenFile={onOpenFile} />
                 </div>
               </details>
-              <div className="qa-answer-body" ref={body} data-thread-find-text="true">
+              <div className="qa-answer-body" ref={body} data-quotable-message-seq={entry.seq} data-thread-find-text="true">
                 <Markdown skillLinks={skillLinks} text={qa.answer} onOpenFile={onOpenFile} />
               </div>
             </div>
           ) : entry.text ? (
-            <div className="user-message" ref={body} data-thread-find-text="true">
+            <div className="user-message" ref={body} data-quotable-message-seq={entry.seq} data-thread-find-text="true">
               <Markdown skillLinks={skillLinks} text={entry.text} onOpenFile={onOpenFile} />
             </div>
           ) : null}
@@ -801,7 +799,7 @@ const MessageRow = memo(function MessageRow({
           ) : null}
         </>
       ) : (
-        <div className="transcript-message-body" ref={body} data-thread-find-text="true">
+        <div className="transcript-message-body" ref={body} data-quotable-message-seq={entry.seq} data-thread-find-text="true">
           {entry.kind === "proposedPlan" ? (
             <ProposedPlanCard text={entry.text} onOpenFile={onOpenFile} />
           ) : (

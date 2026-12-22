@@ -485,62 +485,55 @@ body[data-pane-resizing="col"] {
   border-radius: 50%;
 }
 
-.side-count {
-  flex: none;
-  margin-inline-start: auto;
-  min-width: 17px;
-  padding: 1px 4px;
-  border-radius: 5px;
-  background: var(--panel-3);
-  color: var(--text);
-  font-size: 0.8rem;
-  font-variant-numeric: tabular-nums;
-  text-align: center;
-}
-
-/* Keep the trailing indicator centered under the section action, even with a count. */
+/* Keep the trailing indicators on one right-aligned slot without overlapping. */
 .side-signals {
-  display: inline-grid;
-  place-items: center;
-  width: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  min-width: 20px;
   height: 20px;
   flex: none;
   margin-inline-start: auto;
   pointer-events: none;
 }
 
-.side-signals > * {
-  grid-area: 1 / 1;
-}
-
-.side-signals [data-sidebar-signal="results"]:not(:only-child) {
-  place-self: start end;
-  z-index: 1;
-  box-shadow: 0 0 0 1.5px var(--bg);
+/* A lone indicator centers in the 20px slot so its axis matches +, ..., and single spinners. */
+.side-signals > :only-child {
+  margin-inline: auto;
 }
 
 .side-signals [data-sidebar-signal="results"] {
-  width: 6.5px;
-  height: 6.5px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: var(--accent);
   flex: none;
 }
 
+.side-signal-running {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 20px;
+  height: 20px;
+  flex: none;
+}
+
+.side-signal-running[data-numbered] {
+  width: auto;
+  height: 18px;
+  padding: 0 6px 0 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
 .side-signals [data-sidebar-signal="running"] {
   width: 12px;
   height: 12px;
-  border-width: 1.5px;
-}
-
-.side-signals[data-numbered] [data-sidebar-signal="running"] {
-  width: 20px;
-  height: 20px;
-  border-width: 2px;
-}
-
-.side-signals[data-numbered] [data-sidebar-signal="results"] {
-  transform: translate(2px, -2px);
+  --running-spinner-border: 1.5px;
+  flex: none;
 }
 
 .side-signals [data-sidebar-signal="followup"] {
@@ -559,21 +552,10 @@ body[data-pane-resizing="col"] {
 
 .side-signal-count {
   color: var(--text-accent);
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   line-height: 1;
-}
-
-.side-signal-count[data-overflow] {
-  font-size: 8px;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .running-spinner,
-  .spin {
-    animation: none;
-  }
 }
 
 @keyframes agenta-spin {
@@ -602,12 +584,22 @@ body[data-pane-resizing="col"] {
 }
 
 .running-spinner {
+  position: relative;
+  display: inline-block;
   width: 11px;
   height: 11px;
-  border-radius: 50%;
-  border: 1.75px solid var(--accent-soft);
-  border-top-color: var(--accent);
   flex: none;
+}
+
+/* Rotate the ring inside a fixed outer box so the spinner's bounding box never changes. */
+.running-spinner::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  border: var(--running-spinner-border, 1.75px) solid var(--accent-soft);
+  border-top-color: var(--accent);
+  border-radius: 50%;
   animation: agenta-spin 1s linear infinite;
 }
 
@@ -6594,5 +6586,13 @@ label.field-label {
   .entity-removal-replacement-row,
   .entity-removal-data {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .running-spinner,
+  .running-spinner::before,
+  .spin {
+    animation: none;
   }
 }
