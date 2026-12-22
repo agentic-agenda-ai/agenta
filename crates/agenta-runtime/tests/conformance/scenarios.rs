@@ -1789,6 +1789,7 @@ async fn scenario_11_native_question_and_elicitation_matrix() {
             Some(request_id.as_str())
         );
         assert_eq!(event_data(&resolved)["outcome"], "answered");
+        assert_eq!(event_data(&resolved)["answer"], "Canary");
         events.wait_turn_completed().await;
         let lines = captured_lines(&harness.capture).await;
         assert!(lines.iter().any(|value| {

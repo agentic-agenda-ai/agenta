@@ -225,6 +225,19 @@ impl UserInputRequest {
         })
     }
 
+    // The RPC receives all values, but the transcript may only retain
+    // non-secret answers. Preserve question order, not map key order.
+    pub fn transcript_answer(&self, answers: &BTreeMap<String, Vec<String>>) -> Option<String> {
+        let visible: Vec<_> = self
+            .questions
+            .iter()
+            .filter(|question| !question.is_secret)
+            .filter_map(|question| answers.get(&question.id))
+            .map(|values| values.join("、"))
+            .collect();
+        (!visible.is_empty()).then(|| visible.join("\n"))
+    }
+
     pub fn response(&self, answers: BTreeMap<String, Vec<String>>) -> Result<Value> {
         ensure!(answers.len() == self.questions.len(), "请回答每个问题");
         for question in &self.questions {
@@ -362,6 +375,30 @@ pub(super) fn runtime_limit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcript_answer_omits_secrets_and_preserves_question_order() {
+        let mut request: UserInputRequest = serde_json::from_value(json!({
+            "threadId": "thread", "turnId": "turn",
+            "questions": [
+                {"id": "z", "header": "", "question": "Regions?"},
+                {"id": "token", "header": "", "question": "Token?", "isSecret": true},
+                {"id": "a", "header": "", "question": "Stage?"}
+            ]
+        }))
+        .unwrap();
+        let answers = BTreeMap::from([
+            ("a".into(), vec!["Canary".into()]),
+            ("token".into(), vec!["private".into()]),
+            ("z".into(), vec!["East".into(), "West".into()]),
+        ]);
+        assert_eq!(
+            request.transcript_answer(&answers).as_deref(),
+            Some("East、West\nCanary")
+        );
+        request.questions.retain(|q| q.is_secret);
+        assert_eq!(request.transcript_answer(&answers), None);
+    }
 
     #[test]
     fn blocking_request_user_input_declares_rpc_delivery() {

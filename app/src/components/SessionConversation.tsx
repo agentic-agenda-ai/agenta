@@ -1639,7 +1639,8 @@ const QuestionRow = memo(function QuestionRow({
             </div>
           );
         })}
-        {entry.status === "answered" && entry.answer ? (
+        {/* Message-based replies already have a user bubble at the time of delivery. */}
+        {entry.delivery === "rpc" && entry.status === "answered" && entry.answer ? (
           <div className="transcript-question-answer">
             <span className="transcript-question-answer-label">{t("回答")}</span>
             <div className="question-markdown" dir="auto">

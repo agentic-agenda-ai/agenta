@@ -1129,7 +1129,7 @@ impl CodexClient {
                     });
                     if let Some(id) = question_id {
                         self.pending_questions.remove(&id);
-                        emit_question_resolution(tx, session_id, &id, "cancelled");
+                        emit_question_resolution(tx, session_id, &id, "cancelled", None);
                     }
                 }
             }
@@ -1756,10 +1756,11 @@ impl CodexClient {
                 .is_none_or(|(_, turn_id)| *turn_id != pending.request.turn_id),
             "当前回合正在停止"
         );
+        let answer = pending.request.transcript_answer(&answers);
         let response = pending.request.response(answers)?;
         self.respond(pending.native_id.clone(), response).await?;
         self.pending_questions.remove(request_id);
-        emit_question_resolution(tx, session_id, request_id, "answered");
+        emit_question_resolution(tx, session_id, request_id, "answered", answer);
         Ok(())
     }
 
@@ -1771,7 +1772,7 @@ impl CodexClient {
     ) {
         self.pending_questions.retain(|id, pending| {
             if cancel(&pending.request) {
-                emit_question_resolution(tx, session_id, id, "cancelled");
+                emit_question_resolution(tx, session_id, id, "cancelled", None);
                 false
             } else {
                 true
@@ -2830,9 +2831,19 @@ fn emit_approval_resolved(
     emit(tx, event);
 }
 
-fn emit_question_resolution(tx: &RuntimeEvents, session_id: &str, request_id: &str, outcome: &str) {
+fn emit_question_resolution(
+    tx: &RuntimeEvents,
+    session_id: &str,
+    request_id: &str,
+    outcome: &str,
+    answer: Option<String>,
+) {
     let mut event = SessionEvent::new(session_id, 0, SessionEventKind::QuestionResolved);
-    event.data = Some(json!({"requestId": request_id, "outcome": outcome}));
+    let mut data = json!({"requestId": request_id, "outcome": outcome});
+    if let Some(answer) = answer {
+        data["answer"] = Value::String(answer);
+    }
+    event.data = Some(data);
     emit(tx, event);
 }
 
@@ -4360,7 +4371,7 @@ foo$bar abc_$foo a+$test@example.org $email@example.org user@$domain.org $mail+t
         assert_eq!(resolved.kind, SessionEventKind::QuestionResolved);
         assert_eq!(
             resolved.data.unwrap(),
-            json!({"requestId": request_id, "outcome": "answered", "interaction": {
+            json!({"requestId": request_id, "outcome": "answered", "answer": "Blue", "interaction": {
                 "id": request_id, "state":"resolved","durability":"ephemeral_rpc","outcome":"answered"
             }})
         );

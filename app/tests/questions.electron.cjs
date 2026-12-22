@@ -167,6 +167,38 @@ async function run() {
     const shows = (selector, text) => until((selector, text) =>
       [...document.querySelectorAll(selector)].some((node) => node.getClientRects().length && node.innerText.includes(text)),
     selector, text);
+    const countUserReplies = text => page(text => [...document.querySelectorAll(".event.user :is(.qa-answer-body, .user-message)")]
+      .filter(node => node.innerText.trim() === text).length, text);
+    async function answerByMessage(requestId, question, answer, deliveryUsed) {
+      const card = `.transcript-question-card[data-question-id="${requestId}"]`;
+      await page((actionId, question, answer) => window.questionFixture.event("user_message", {
+        questionAnswer: { actionId, question, answer },
+      }, { text: answer }), requestId, question, answer);
+      await shows(card, "已回答");
+      await shows(card + " .transcript-question-prompt", question);
+      await shows(".event.user .qa-answer-body", answer);
+      const placement = () => page((selector, answer) => {
+        const card = document.querySelector(selector);
+        const bubbles = [...document.querySelectorAll(".event.user .qa-answer-body")]
+          .filter(node => node.innerText.trim() === answer && node.getBoundingClientRect().height > 0);
+        return {
+          inline: card.querySelectorAll(".transcript-question-answer").length,
+          bubbles: bubbles.length,
+          follows: !!(bubbles.length && (card.compareDocumentPosition(bubbles[0]) & Node.DOCUMENT_POSITION_FOLLOWING)),
+        };
+      }, card, answer);
+      const before = await placement();
+      await page((requestId, deliveryUsed, answer) => window.questionFixture.event("question_resolved", {
+        requestId, outcome: "answered", deliveryUsed, answer,
+        interaction: { id: requestId, durability: "durable", state: "resolved", outcome: "answered" },
+      }), requestId, deliveryUsed, answer);
+      await page(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)))));
+      const after = await placement();
+      console.log(deliveryUsed, { before, after });
+      const expected = { inline: 0, bubbles: 1, follows: true };
+      assert.deepEqual(before, expected);
+      assert.deepEqual(after, expected);
+    }
     const click = (selector, text) => until((selector, text) => {
       const node = [...document.querySelectorAll(selector)].find((entry) =>
         entry.getClientRects().length && !entry.matches(":disabled") && (text == null || entry.innerText.includes(text)));
@@ -486,13 +518,10 @@ async function run() {
       sessionId: "session", requestId: "async-1", answers: { q: ["first-answer"] },
     });
     await page(() => window.questionFixture.respond(true));
-    await page(() => window.questionFixture.event("question_resolved", {
-      requestId: "async-1", outcome: "answered", deliveryUsed: "steer", answer: "first-answer",
-    }));
+    await answerByMessage("async-1", "Choose the first path.", "first-answer", "steer");
     await shows(`${native}[data-question-id="async-2"] .question-markdown`, "Choose the second path.");
     await until(() => !document.querySelector(".conversation-interaction-progress"));
     await shows('.transcript-question-card[data-question-id="async-1"]', "已回答");
-    await shows('.transcript-question-card[data-question-id="async-1"] .transcript-question-answer', "first-answer");
     await page(() => window.questionFixture.syncPendingAsync(["async-2"]));
     await shows('[data-todo-id="todo"] .todo-item-team', "1 个待答");
     await page(() => window.questionFixture.event("question_requested", {
@@ -558,12 +587,9 @@ async function run() {
       sessionId: "session", requestId: "async-3", answers: { q: ["later-answer"] },
     });
     await page(() => window.questionFixture.respond(true));
-    await page(() => window.questionFixture.event("question_resolved", {
-      requestId: "async-3", outcome: "answered", deliveryUsed: "message", answer: "later-answer",
-    }));
+    await answerByMessage("async-3", "After the turn?", "later-answer", "message");
     await until((selector) => !document.querySelector(selector), native);
     await shows('.transcript-question-card[data-question-id="async-3"]', "已回答");
-    await shows('.transcript-question-card[data-question-id="async-3"] .transcript-question-answer', "later-answer");
     await page(() => window.questionFixture.syncPendingAsync([]));
     await until(() => !document.querySelector('[data-todo-id="todo"] .todo-item-team'));
 
@@ -706,10 +732,7 @@ async function run() {
         && editor.getAttribute("data-placeholder") === "直接输入文字回答上方提问（或点击上方选项提交）…"
         && send && !send.disabled && send.getAttribute("data-action") === "message";
     });
-    await page(() => window.questionFixture.event("question_resolved", {
-      requestId: "prompt-blocking", outcome: "answered", deliveryUsed: "prompt", answer: "Plain reply",
-      interaction: { id: "prompt-blocking", durability: "durable", state: "resolved", outcome: "answered" },
-    }));
+    await answerByMessage("prompt-blocking", "Reply with plain text.", "Plain reply", "prompt");
     await until((selector) => !document.querySelector(selector), native);
 
     // A reused ephemeral rpc request id opens as a new question in both the banner and timeline.
@@ -730,6 +753,8 @@ async function run() {
     }));
     await until((selector) => !document.querySelector(selector), native);
     await shows('.transcript-question-card[data-question-id="reuse-rpc"][data-question-status="answered"]', "已回答");
+    await shows('.transcript-question-card[data-question-id="reuse-rpc"] .transcript-question-answer', "Ok");
+    assert.equal(await countUserReplies("Ok"), 0);
     await page(() => window.questionFixture.event("question_requested", {
       requestId: "reuse-rpc", turnId: "reuse-turn", blocking: true, delivery: "rpc",
       interaction: { id: "reuse-rpc", durability: "ephemeral_rpc", state: "opened" },
@@ -744,6 +769,27 @@ async function run() {
       interaction: { id: "reuse-rpc", durability: "ephemeral_rpc", state: "resolved", outcome: "answered" },
     }));
     await until((selector) => !document.querySelector(selector), native);
+    // A queued answer can resolve before its user message is delivered.
+    await page(() => {
+      const f = window.questionFixture;
+      f.event("question_requested", {
+        requestId: "queued-reply", delivery: "steer_or_message", blocking: false,
+        questions: [{ id: "q", question: "Queue this?", allowCustom: true }],
+      });
+      f.event("question_resolved", {
+        requestId: "queued-reply", outcome: "answered", deliveryUsed: "queued", answer: "Queued response",
+      });
+    });
+    const queued = '.transcript-question-card[data-question-id="queued-reply"]';
+    await shows(queued, "已回答");
+    assert.equal(await page(s => document.querySelector(s).innerText.includes("Queued response"), queued), false);
+    await page(() => window.questionFixture.event("user_message", {
+      questionAnswer: { actionId: "queued-reply", question: "Queue this?", answer: "Queued response" },
+    }, { text: "Queued response" }));
+    await shows(".event.user .qa-answer-body", "Queued response");
+    assert.equal(await countUserReplies("Queued response"), 1);
+    assert.equal(await page(s => !!document.querySelector(s + " .transcript-question-answer"), queued), false);
+
     // Replay the legacy prompt + native form sequence in a short Todo window.
     win.setContentSize(800, 640);
     const approval = '.approval-card[data-approval-id]';
