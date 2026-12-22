@@ -74,7 +74,7 @@ import { useConversationWorkspace } from "./ConversationArtifacts";
 import { useSkillInspector } from "./ConversationSkillDialog";
 import { composerShortcuts, matchesShortcut, shortcutLabel } from "../lib/shortcuts";
 import { ConversationContextStrip } from "./ConversationContextStrip";
-import { MemorySyncBadge } from "./MemorySyncBadge";
+import { ConversationMemoryWarning } from "./MemorySyncBadge";
 import {
   getConversationDraft,
   restoreUnsentDraft,
@@ -100,7 +100,7 @@ import {
   getQuestionDelivery,
   getQuestionRequestId,
   isBlockingQuestion,
-  isPromptDeliveredQuestion,
+  isActionableBlockingQuestion,
   isTextOnlyQuestion,
   shouldQueueFollowup,
   steerableTurnId,
@@ -258,10 +258,7 @@ type UsageWindow = { usedPercent?: number; resetsAt?: number; windowDurationMins
 
 function isQuestionActionable(event: SessionEvent, session: Session): boolean {
   if (session.assignment?.cancelledAt) return false;
-  if (isBlockingQuestion(event)) {
-    return canStopConversation(session) ||
-      (session.status === "waiting_input" && isPromptDeliveredQuestion(event));
-  }
+  if (isBlockingQuestion(event)) return isActionableBlockingQuestion(event, session);
   return getQuestionDelivery(event) === "steer_or_message" || canStopConversation(session);
 }
 
@@ -3234,7 +3231,7 @@ function SessionComposer(props: ConversationComposerProps) {
               />
             ) : null}
           </div>
-          {session ? <MemorySyncBadge sessionId={session.id} /> : null}
+          {session ? <ConversationMemoryWarning sessionId={session.id} /> : null}
           {!standalone ? (
             <TodoConversationStatus {...{ session, events, connected, stopping, resuming, recovery }}
               submitting={submitting || sending || optimisticBusy} followupAt={props.followup?.nextRunAt ?? props.followupAt} />

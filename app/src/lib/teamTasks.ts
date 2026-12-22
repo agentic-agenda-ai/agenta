@@ -1,5 +1,5 @@
 import type { Group, MemberAssignment, PendingAction, Session, SessionEvent, Todo } from "../protocol";
-import { findPendingQuestion, isBlockingQuestion } from "../components/conversation-composer-state";
+import { findPendingQuestion, isActionableBlockingQuestion, isBlockingQuestion } from "../components/conversation-composer-state";
 import { runtimeCapabilities, usesNativeBlockingQuestions } from "./runtimeCapabilities";
 
 export type DelegationProvenance = {
@@ -117,8 +117,11 @@ export function assignmentLastActivityAt(session: Session, actions?: readonly Pe
 }
 
 function assignmentNativeQuestion(session: Session, events: readonly SessionEvent[]): SessionEvent | undefined {
-  if (!usesNativeBlockingQuestions(runtimeCapabilities(session.runtime))
-    || (session.status !== "starting" && session.status !== "running")) return;
+  if (!usesNativeBlockingQuestions(runtimeCapabilities(session.runtime))) return;
+  if (session.status !== "starting" && session.status !== "running") {
+    const question = findPendingQuestion(events, session);
+    return question && isActionableBlockingQuestion(question, session) ? question : undefined;
+  }
   let turnId = session.turnId;
   let first = 0;
   for (let index = events.length - 1; index >= 0; index--) {
@@ -163,7 +166,7 @@ export function teamAssignments(
     const request = requests.get(session.id);
     const currentState = assignmentState(session, request);
     const events = eventsBySession?.[session.id];
-    const nativeQuestion = events?.length && (currentState === "running" || currentState === "question")
+    const nativeQuestion = events?.length && isAssignmentOpen(work) && currentState !== "approval" && currentState !== "failed"
       ? assignmentNativeQuestion(session, events) : undefined;
     const state = nativeQuestion ? "question" : currentState;
     const lastActivityAt = assignmentLastActivityAt(session, actionsBySession.get(session.id));

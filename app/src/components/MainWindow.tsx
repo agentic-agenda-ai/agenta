@@ -77,7 +77,7 @@ import { WorkspacesView } from "./WorkspacesView";
 import { ComposeIcon, EmptyState, ModalBackdrop, ResizableDialog, Toasts } from "./ui";
 import { ConversationSearch, parseMessageLink, type MessageTarget } from "./ConversationSearch";
 import { useConversationMessageSearch } from "./useConversationMessageSearch";
-import { findPendingQuestion, isBlockingQuestion, isPromptDeliveredQuestion } from "./conversation-composer-state";
+import { findPendingQuestion, isActionableBlockingQuestion } from "./conversation-composer-state";
 import { ChoiceSelect } from "./ChoiceControls";
 import { isIndependentSession, sessionTurnActive, StandaloneSessionDialog, StandaloneSessionMenu,
   type SessionActionPrompt, type SessionMenuAnchor, type SessionRowAction } from "./StandaloneSessionActions";
@@ -191,12 +191,7 @@ function unreadReplyLabel(session?: Session) {
 
 function extractPendingQuestion(session: Session, events: SessionEvent[] | undefined): { active: boolean; hint?: string } {
   const question = events && findPendingQuestion(events, session);
-  const active = Boolean(
-    question && isBlockingQuestion(question) &&
-      (session.status === "starting" || session.status === "running" ||
-        (session.status === "waiting_input" && isPromptDeliveredQuestion(question))),
-  );
-  if (!active || !question) return { active: false };
+  if (!question || !isActionableBlockingQuestion(question, session)) return { active: false };
   const data = question.data as { questions?: Array<{ question?: unknown }>; prompt?: unknown } | null;
   const raw = (typeof data?.questions?.[0]?.question === "string" && data.questions[0].question)
     || (typeof data?.prompt === "string" && data.prompt)

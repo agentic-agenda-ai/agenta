@@ -4,8 +4,12 @@ import type { MemorySyncStatus } from "../protocol";
 import { t } from "../lib/i18n";
 import { useApp } from "../state";
 
+// Undefined while offline, loading or unsupported. Null means the status
+// lookup failed, which does not establish that delivery itself failed.
+type SyncResult = MemorySyncStatus | null | undefined;
+
 type MemorySyncEntry = {
-  status?: MemorySyncStatus;
+  status: SyncResult;
   /** Latest revision whose result (including an unavailable failure) was applied. */
   appliedRevision?: number;
   /** Latest revision requested by any mounted instance. */
@@ -21,6 +25,7 @@ function entryFor(sessionId: string): MemorySyncEntry {
   let entry = memorySyncEntries.get(sessionId);
   if (!entry) {
     entry = {
+      status: undefined,
       inflight: false,
       requestId: 0,
       listeners: new Set(),
@@ -54,23 +59,23 @@ function startRequest(
 ): void {
   const requestId = ++entry.requestId;
   entry.inflight = true;
-  const finish = (status: MemorySyncStatus | undefined) => {
+  const finish = (status: SyncResult) => {
     if (entry.requestId !== requestId) return;
     entry.inflight = false;
-    entry.status = status;
-    entry.appliedRevision = revision;
-    emit(entry);
     const desired = entry.desiredRevision;
     if (desired !== undefined && desired > revision) {
       startRequest(entry, sessionId, rpc, desired);
+      return;
     }
+    entry.status = status;
+    entry.appliedRevision = revision;
+    emit(entry);
   };
   void rpc<MemorySyncStatus>("memory.status", { sessionId }, { quiet: true })
     .then((status) => finish(status))
-    .catch(() => {
-      // Older daemons do not implement memory.status; keep the badge hidden
-      // and avoid retrying until an explicit invalidation or newer revision.
-      finish(undefined);
+    .catch((error: unknown) => {
+      const unsupported = error && typeof error === "object" && "code" in error && error.code === -32601;
+      finish(unsupported ? undefined : null);
     });
 }
 
@@ -94,7 +99,7 @@ function requestMemorySyncStatus(
  * never by streaming session updates, and multiple badge instances share one
  * request/cache entry per session.
  */
-export function useMemorySyncStatus(sessionId: string | undefined): MemorySyncStatus | undefined {
+export function useMemorySyncStatus(sessionId: string | undefined): SyncResult {
   const { connection, memorySyncRevision, rpc } = useApp();
   const subscribe = useCallback((listener: () => void) => {
     if (!sessionId) return () => {};
@@ -122,18 +127,41 @@ export function useMemorySyncStatus(sessionId: string | undefined): MemorySyncSt
   return connection === "online" ? status : undefined;
 }
 
-function MemorySyncBadgeView({
-  status,
-  className,
-}: {
-  status?: MemorySyncStatus;
-  className?: string;
-}) {
+function SyncLookupError({ sessionId }: { sessionId: string }) {
+  const { rpc, memorySyncRevision } = useApp();
+  return (
+    <button type="button" className="memory-sync-warning" onClick={() => {
+      invalidateMemorySyncStatus(sessionId);
+      requestMemorySyncStatus(sessionId, rpc, memorySyncRevision);
+    }}>
+      <TriangleAlertIcon size={13} aria-hidden="true" />
+      {t("无法获取记忆同步状态，点击重试")}
+    </button>
+  );
+}
+
+// In chat only surface actionable exceptions. Pending changes are normal
+// until the next send and the full state belongs on the memory tab.
+export function ConversationMemoryWarning({ sessionId }: { sessionId: string }) {
+  const status = useMemorySyncStatus(sessionId);
+  if (status === null) return <SyncLookupError sessionId={sessionId} />;
+  const count = status?.omittedIds?.length;
+  if (!count) return null;
+  return (
+    <span className="memory-sync-warning" role="status">
+      <TriangleAlertIcon size={13} aria-hidden="true" />
+      {t("{0} 条记忆超出预算，未带入", count)}
+    </span>
+  );
+}
+
+export function MemorySyncBadge({ sessionId, status }: { sessionId: string; status: SyncResult }) {
+  if (status === null) return <SyncLookupError sessionId={sessionId} />;
   if (!status) return null;
   const omittedCount = status.omittedIds?.length ?? 0;
   return (
     <span
-      className={`memory-sync-badge${className ? ` ${className}` : ""}`}
+      className="memory-sync-badge"
       data-memory-sync="true"
       data-synced={status.synced}
       data-omitted-count={omittedCount}
@@ -155,31 +183,4 @@ function MemorySyncBadgeView({
       ) : null}
     </span>
   );
-}
-
-function MemorySyncBadgeFetched({
-  sessionId,
-  className,
-}: {
-  sessionId?: string;
-  className?: string;
-}) {
-  const status = useMemorySyncStatus(sessionId);
-  return <MemorySyncBadgeView status={status} className={className} />;
-}
-
-export function MemorySyncBadge({
-  sessionId,
-  status,
-  className,
-}: {
-  sessionId?: string;
-  /** Pass null to suppress fetching when the caller already owns the hook. */
-  status?: MemorySyncStatus | null;
-  className?: string;
-}) {
-  if (status !== undefined) {
-    return <MemorySyncBadgeView status={status ?? undefined} className={className} />;
-  }
-  return <MemorySyncBadgeFetched sessionId={sessionId} className={className} />;
 }

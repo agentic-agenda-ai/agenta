@@ -374,7 +374,7 @@ export function TodoMemory({ todo, session, onOpenSession, onManageMemories }: {
             <span className="memory-injection-summary">{breakdownParts.join(" · ")}</span>
           ) : null}
           {session ? (
-            <MemorySyncBadge sessionId={session.id} status={syncStatus ?? null} />
+            <MemorySyncBadge sessionId={session.id} status={syncStatus} />
           ) : null}
         </div>
         <div className="memory-edit-buttons">

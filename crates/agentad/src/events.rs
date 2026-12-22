@@ -804,6 +804,51 @@ async fn remaining_reason(
     Ok(None)
 }
 
+/// Rewinding drops the suffix after the selected prompt from visible history.
+/// A Todo held only by a native prompt or async question in that suffix must
+/// release or fall back to the same remaining holds as live `sync_todo`.
+pub(crate) async fn sync_todo_after_history_rewind(
+    state: &AppState,
+    session: &Session,
+) -> anyhow::Result<()> {
+    let Some(todo_id) = session.todo_id.as_deref() else {
+        return Ok(());
+    };
+    // Rewind holds the exclusive session barrier; the shared Todo projection
+    // stays the innermost lock, matching live event ingestion.
+    let _projection = state.session_updates.projection(todo_id).await;
+    let Some(mut todo) = state.store.get_todo(todo_id).await? else {
+        return Ok(());
+    };
+    let held = todo.status == TodoStatus::NeedsMe
+        && is_waiting_question_reason(todo.needs_me_reason.as_deref());
+    if !held && todo.status != TodoStatus::InProgress {
+        return Ok(());
+    }
+    // Rewinding an answer restores the question. Only look for other holds
+    // when actually releasing one, so ordinary edits don't revive old failures.
+    let reason = match pending_question_reason(state, session, false).await? {
+        None if held => remaining_reason(state, todo_id, session, true).await?,
+        reason => reason,
+    };
+    let status = if reason.is_some() {
+        TodoStatus::NeedsMe
+    } else if held {
+        TodoStatus::InProgress
+    } else {
+        return Ok(());
+    };
+    if todo.status == status && todo.needs_me_reason == reason {
+        return Ok(());
+    }
+    todo.status = status;
+    todo.needs_me_reason = reason;
+    todo.updated_at = Utc::now();
+    state.store.save_todo(&todo).await?;
+    state.broadcast(ServerEvent::TodoUpserted { todo });
+    Ok(())
+}
+
 fn parse_plan(event: &SessionEvent) -> Vec<PlanStep> {
     let Some(data) = event.data.as_ref() else {
         return Vec::new();

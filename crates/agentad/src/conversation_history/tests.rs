@@ -1,7 +1,7 @@
 use super::*;
 use agenta_core::service;
 use agenta_node::WorktreeManager;
-use agenta_protocol::{Effort, RuntimeKind};
+use agenta_protocol::{Effort, RuntimeKind, Todo, TodoStatus};
 use agenta_runtime::RuntimeManager;
 use tokio::sync::{broadcast, mpsc};
 
@@ -473,5 +473,306 @@ async fn rewind_waits_for_in_flight_queue_delivery_then_pauses_pending_messages(
     assert!(pending.paused);
     assert_eq!(pending.messages.len(), 1);
     assert_eq!(pending.messages[0].id, "queued");
+    cleanup(state).await;
+}
+
+async fn attach_todo(state: &AppState, session: &mut Session) -> Todo {
+    let mut todo = Todo::new("History rewind task");
+    todo.group_id = session.group_id.clone();
+    todo.assignee_agent_id = Some(session.agent_id.clone());
+    todo.status = TodoStatus::InProgress;
+    state.store.save_todo(&todo).await.unwrap();
+    session.todo_id = Some(todo.id.clone());
+    session.updated_at = Utc::now();
+    state.store.save_session(session).await.unwrap();
+    todo
+}
+
+async fn running_todo_fixture(turn_id: &str) -> (AppState, Session, Todo) {
+    let (state, mut source) = fixture().await;
+    let todo = attach_todo(&state, &mut source).await;
+    source.status = SessionStatus::Running;
+    source.turn_id = Some(turn_id.to_owned());
+    state.store.save_session(&source).await.unwrap();
+    (state, source, todo)
+}
+
+async fn record_interaction_event(
+    state: &AppState,
+    id: &str,
+    kind: SessionEventKind,
+    title: Option<&str>,
+    status: Option<&str>,
+    data: Value,
+) -> SessionEvent {
+    let _guard = state.session_updates.for_session(id).await;
+    let mut event = SessionEvent::new(id, 0, kind);
+    event.title = title.map(str::to_owned);
+    event.status = status.map(str::to_owned);
+    event.data = Some(data);
+    crate::events::record_locked(state, &mut event, true)
+        .await
+        .unwrap();
+    event
+}
+
+async fn record_question(
+    state: &AppState,
+    id: &str,
+    request_id: &str,
+    delivery: &str,
+    blocking: bool,
+    turn_id: &str,
+    title: &str,
+) -> SessionEvent {
+    record_interaction_event(
+        state,
+        id,
+        SessionEventKind::QuestionRequested,
+        Some(title),
+        None,
+        json!({
+            "requestId": request_id,
+            "delivery": delivery,
+            "blocking": blocking,
+            "turnId": turn_id,
+            "questions": [{"id": "q1", "question": title}],
+        }),
+    )
+    .await
+}
+
+async fn mark_idle(state: &AppState, id: &str) {
+    let mut session = state.store.get_session(id).await.unwrap().unwrap();
+    session.status = SessionStatus::WaitingInput;
+    session.turn_id = None;
+    session.pending_approval = None;
+    session.updated_at = Utc::now();
+    state.store.save_session(&session).await.unwrap();
+}
+
+async fn prompt_hold_fixture(
+    turn_id: &str,
+    request_id: &str,
+) -> (AppState, Session, Todo, SessionEvent) {
+    let (state, source, todo) = running_todo_fixture(turn_id).await;
+    let prompt = append(&state, &source.id, SessionEventKind::UserMessage, "Start").await;
+    record_question(
+        &state,
+        &source.id,
+        request_id,
+        "prompt",
+        true,
+        turn_id,
+        "Color?",
+    )
+    .await;
+    mark_idle(&state, &source.id).await;
+    (state, source, todo, prompt)
+}
+
+#[tokio::test]
+async fn rewind_releases_native_prompt_question_todo_hold() {
+    let (state, source, todo, prompt) = prompt_hold_fixture("prompt-turn", "prompt-1").await;
+    let held = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    assert_eq!(held.status, TodoStatus::NeedsMe);
+    assert_eq!(held.needs_me_reason.as_deref(), Some("待回答：Color?"));
+
+    let mut updates = state.broadcast_tx.subscribe();
+    let result = rewind(&state, &source.id, prompt.seq, false)
+        .await
+        .unwrap();
+    let saved = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, TodoStatus::InProgress);
+    assert_eq!(saved.needs_me_reason, None);
+    assert!(
+        crate::conversation_interaction::questions::pending(&state.store, &result.session.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let mut announced = false;
+    while let Ok(event) = updates.try_recv() {
+        if let ServerEvent::TodoUpserted { todo: upserted } = event {
+            assert_eq!(upserted.id, todo.id);
+            assert_eq!(upserted.status, TodoStatus::InProgress);
+            assert_eq!(upserted.needs_me_reason, None);
+            announced = true;
+        }
+    }
+    assert!(announced, "rewind must announce the released Todo");
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn rewind_releases_async_question_todo_hold() {
+    let (state, source, todo) = running_todo_fixture("async-turn").await;
+    let prompt = append(&state, &source.id, SessionEventKind::UserMessage, "Start").await;
+    record_question(
+        &state,
+        &source.id,
+        "async-1",
+        "steer_or_message",
+        false,
+        "async-turn",
+        "Color?",
+    )
+    .await;
+    assert_eq!(
+        state
+            .store
+            .get_todo(&todo.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        TodoStatus::InProgress
+    );
+    record_interaction_event(
+        &state,
+        &source.id,
+        SessionEventKind::TurnCompleted,
+        None,
+        Some("completed"),
+        json!({"turn": {"id": "async-turn"}}),
+    )
+    .await;
+    let held = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    assert_eq!(held.status, TodoStatus::NeedsMe);
+    assert_eq!(held.needs_me_reason.as_deref(), Some("待回答：Color?"));
+    mark_idle(&state, &source.id).await;
+
+    // Removing only the answer should make the original question actionable again.
+    let reply = append(&state, &source.id, SessionEventKind::UserMessage, "Blue").await;
+    record_interaction_event(
+        &state,
+        &source.id,
+        SessionEventKind::QuestionResolved,
+        None,
+        None,
+        json!({"requestId": "async-1", "outcome": "answered"}),
+    )
+    .await;
+    let answered = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    assert_eq!(answered.status, TodoStatus::InProgress);
+    rewind(&state, &source.id, reply.seq, false).await.unwrap();
+    let restored = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    assert_eq!(restored.status, TodoStatus::NeedsMe);
+    assert_eq!(restored.needs_me_reason, held.needs_me_reason);
+
+    rewind(&state, &source.id, prompt.seq, false)
+        .await
+        .unwrap();
+    let saved = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, TodoStatus::InProgress);
+    assert_eq!(saved.needs_me_reason, None);
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn rewind_keeps_remaining_questions_and_sibling_approval_holds() {
+    let (state, source, todo) = running_todo_fixture("turn-mixed").await;
+    let first_prompt = append(&state, &source.id, SessionEventKind::UserMessage, "First").await;
+    record_question(
+        &state,
+        &source.id,
+        "keep-1",
+        "steer_or_message",
+        false,
+        "turn-mixed",
+        "Keep?",
+    )
+    .await;
+    let second_prompt = append(&state, &source.id, SessionEventKind::UserMessage, "Second").await;
+    record_question(
+        &state,
+        &source.id,
+        "stale-1",
+        "prompt",
+        true,
+        "turn-mixed",
+        "Stale?",
+    )
+    .await;
+    let held = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    assert_eq!(held.status, TodoStatus::NeedsMe);
+    assert_eq!(held.needs_me_reason.as_deref(), Some("待回答：Stale?"));
+    mark_idle(&state, &source.id).await;
+
+    rewind(&state, &source.id, second_prompt.seq, false)
+        .await
+        .unwrap();
+    let remaining = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    assert_eq!(remaining.status, TodoStatus::NeedsMe);
+    assert_eq!(remaining.needs_me_reason.as_deref(), Some("待回答：Keep?"));
+
+    let mut sibling = state.store.get_session(&source.id).await.unwrap().unwrap();
+    sibling.id = new_id();
+    sibling.status = SessionStatus::WaitingApproval;
+    sibling.turn_id = None;
+    sibling.updated_at = Utc::now();
+    state.store.save_session(&sibling).await.unwrap();
+
+    rewind(&state, &source.id, first_prompt.seq, false)
+        .await
+        .unwrap();
+    let approved = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    assert_eq!(approved.status, TodoStatus::NeedsMe);
+    assert_eq!(approved.needs_me_reason.as_deref(), Some("等待审批"));
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn rewind_preserves_non_question_reasons_and_blocked_status() {
+    for reason in [
+        "等待批准：发布",
+        "等待回答：确认参数",
+        "会话失败，需要处理",
+        "人工验收",
+    ] {
+        let (state, source, todo, prompt) = prompt_hold_fixture("turn-hold", "hold-1").await;
+        let mut held = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+        held.status = TodoStatus::NeedsMe;
+        held.needs_me_reason = Some(reason.into());
+        state.store.save_todo(&held).await.unwrap();
+
+        rewind(&state, &source.id, prompt.seq, false)
+            .await
+            .unwrap();
+        let saved = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+        assert_eq!(saved.status, TodoStatus::NeedsMe, "{reason}");
+        assert_eq!(saved.needs_me_reason.as_deref(), Some(reason));
+        cleanup(state).await;
+    }
+
+    let (state, source, todo, prompt) = prompt_hold_fixture("turn-blocked", "blocked-1").await;
+    let mut blocked = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    blocked.status = TodoStatus::Blocked;
+    blocked.needs_me_reason = Some("待回答：Color?".into());
+    state.store.save_todo(&blocked).await.unwrap();
+
+    rewind(&state, &source.id, prompt.seq, false)
+        .await
+        .unwrap();
+    let saved = state.store.get_todo(&todo.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, TodoStatus::Blocked);
+    assert_eq!(saved.needs_me_reason.as_deref(), Some("待回答：Color?"));
+    cleanup(state).await;
+}
+
+#[tokio::test]
+async fn rewind_cannot_reactivate_closed_assignments() {
+    let (state, mut source) = fixture().await;
+    let prompt = append(&state, &source.id, SessionEventKind::UserMessage, "Start").await;
+    for closed in ["acceptedAt", "cancelledAt"] {
+        source.assignment = Some(serde_json::from_value(json!({
+            "sourceSessionId": "lead", "sourceAgentId": "lead-agent",
+            "title": "Inspect", "prompt": "Start", (closed): Utc::now()
+        })).unwrap());
+        state.store.save_session(&source).await.unwrap();
+        let error = rewind(&state, &source.id, prompt.seq, false).await.unwrap_err();
+        assert_eq!(error.message, "这份分工已结案，会话只读");
+        assert_eq!(state.store.list_events(&source.id, None).await.unwrap().len(), 1);
+    }
     cleanup(state).await;
 }

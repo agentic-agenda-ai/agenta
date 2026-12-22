@@ -544,7 +544,7 @@ export function MemoriesView({ onOpenTodo }: { onOpenTodo?: (todo: Todo) => void
     <SettingsPage
       wide
       title={t("记忆")}
-      subtitle={t("集中管理全局、项目与 Todo 三层记忆：区分常驻规则与参考资料，查看磁盘 Markdown 文件与当前会话同步状态。")}
+      subtitle={t("管理全局、项目和 Todo 的常驻规则与参考资料。会话同步状态可在 Todo 的「记忆」页查看。")}
       action={
         <div className="memories-header-actions">
           <input

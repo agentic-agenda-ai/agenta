@@ -560,6 +560,12 @@ async function run() {
     console.log("Keyboard copy submenu, rename validation, and pin/unpin focus passed");
     await click(chatRow);
     await shows(`${pane} .transcript-rows`, "Seeded independent prompt");
+    await until(() => window.fixture.calls.some(({ method }) => method === "memory.status"));
+    assert.ok(await page((pane) => {
+      const bar = document.querySelector(pane + " .composer-footer-bar");
+      return bar?.getBoundingClientRect().height > 0
+        && !bar.querySelector(".memory-sync-badge, .memory-sync-warning");
+    }, pane), "Standalone chat should not show a successful sync badge");
     await click(".environment-actions .titlebar-search");
     await until((field) => document.querySelector(field)?.matches(':not([aria-disabled="true"])'), field);
     await until(() => document.activeElement.matches(".conversation-list-search input"));

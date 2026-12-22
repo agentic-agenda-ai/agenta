@@ -69,6 +69,9 @@ where
     if source.status == SessionStatus::Archived {
         return Err(conflict("会话已归档"));
     }
+    if source.assignment.as_deref().is_some_and(|work| work.is_closed()) {
+        return Err(conflict("这份分工已结案，会话只读"));
+    }
     if source.pending_approval.is_some()
         || source.turn_id.is_some()
         || matches!(
@@ -182,6 +185,9 @@ where
     }
 
     crate::conversation_artifacts::index_after_event(state, &session);
+    if let Err(error) = crate::events::sync_todo_after_history_rewind(state, &session).await {
+        tracing::warn!(%error, session_id = %session.id, "failed to reconcile todo after history rewind");
+    }
     state.broadcast(ServerEvent::SessionEvent { event: marker });
     state.broadcast(ServerEvent::SessionUpserted {
         session: session.clone(),

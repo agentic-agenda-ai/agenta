@@ -573,13 +573,19 @@ function installFixture() {
         }
         case "session.events": {
           const session = snapshot.sessions.find((entry) => entry.id === params.sessionId);
-          return reply({ session, events: [
+          const result = { session, events: [
             {
-              id: session.id, sessionId: session.id, seq: 1, kind: "assistant_message",
+              id: session.id, sessionId: session.id, seq: 1,
+              kind: session.id === "many-member-15" ? "user_message" : "assistant_message",
               text: session.title, createdAt: at, data: null,
             },
             ...(extraEvents.get(session.id) ?? []),
-          ].filter((event) => event.seq > (params.afterSeq ?? 0)) });
+          ].filter((event) => event.seq > (params.afterSeq ?? 0)) };
+          if (session.id === "shared-sibling" && !params.afterSeq && !fixture.releaseIdleSnapshot) {
+            fixture.releaseIdleSnapshot = () => reply(result);
+            return;
+          }
+          return reply(result);
         }
         case "session.answerQuestion": {
           if (params.sessionId !== "shared-sibling" || params.requestId !== "member-question") {
@@ -1835,13 +1841,23 @@ async function run(check) {
     await until(() => [...document.querySelectorAll(".team-entry")].some((row) =>
       row.textContent.includes("独立检查") && row.textContent.includes("等待定时跟进") &&
       row.textContent.includes("暂无活动")));
-    await page(() => {
+    // Hold the idle response until after the next turn starts. The live question
+    // itself is missing, so only an incremental catch-up can reveal it.
+    await until(() => Boolean(window.todoDetailFixture.releaseIdleSnapshot));
+    const questionReplayStart = await page(() => {
       const fixture = window.todoDetailFixture;
+      const before = fixture.calls.length;
       fixture.seedSiblingQuestion();
       fixture.updateSibling("running", "2026-12-04T09:30:00Z");
+      requestAnimationFrame(() => requestAnimationFrame(() => fixture.releaseIdleSnapshot()));
+      return before;
     });
     await until(() => [...document.querySelectorAll(".team-entry")].some((row) =>
       row.textContent.includes("独立检查") && row.textContent.includes("待回答")));
+    assert.deepEqual(await page((before) => window.todoDetailFixture.calls.slice(before)
+      .filter(({ method }) => method === "session.events")
+      .map(({ params }) => [params.sessionId, params.afterSeq]), questionReplayStart),
+      [["shared-sibling", 1]], "catch up only the changed turn from its last known event");
     await shows(".team-entry[aria-pressed=true]", "核对回归测试结果");
     await click(".team-dialog .close");
     await tab("协作关系");
@@ -3584,6 +3600,8 @@ async function run(check) {
     await expandAssignments();
     await openMiddleAssignment();
     await shows(".session-conversation", "Member 15");
+    assert.equal(await page(() => Boolean(document.querySelector('.session-conversation [aria-label="编辑消息"]'))),
+      false, "accepted assignments cannot be rewound");
     await shows(".team-back", "组长");
     await click(".team-back", "组长");
     await until(() => !document.querySelector(".team-back"));

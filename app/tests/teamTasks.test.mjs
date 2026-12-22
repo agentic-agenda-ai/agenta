@@ -218,6 +218,18 @@ function projectNativeQuestion(events, session = active, actions = []) {
   return [task.state, task.nativeQuestion];
 }
 
+test("a resumed member can still answer a prompt, but cannot answer a dead RPC or a rewound question", () => {
+  const prompt = { ...nativeQuestion, data: { ...nativeQuestion.data, delivery: "prompt" } };
+  const restart = event(active, 4, "notice", { interruption: "daemonRestart" });
+  const rewind = event(active, 5, "notice", { historyRewind: { afterSeq: 1, beforeSeq: 4 } });
+  for (const status of ["waiting_input", "interrupted"]) {
+    const session = { ...active, status, turnId: null };
+    assert.deepEqual(projectNativeQuestion([start, prompt, restart], session), ["question", prompt]);
+    assert.equal(projectNativeQuestion([start, nativeQuestion, restart], session)[1], undefined);
+    assert.equal(projectNativeQuestion([start, prompt, restart, rewind], session)[1], undefined);
+  }
+});
+
 test("a native blocking question waits until its matching answer or cancellation", () => {
   assert.deepEqual(projectNativeQuestion([start, nativeQuestion]), ["question", nativeQuestion]);
   assert.deepEqual(projectNativeQuestion([start, nativeQuestion], { ...active, status: "starting", turnId: null }),

@@ -55,6 +55,10 @@ for line in sys.stdin:
             assert capabilities.get('elicitation') == {'form': {}, 'url': {}}, capabilities
         result = {'protocolVersion': 1, 'agentCapabilities': {'sessionCapabilities': {'resume': {}}}}
     elif method in ['session/new', 'session/resume']:
+        if fixture.get('early_usage'):
+            update({'sessionUpdate': 'usage_update', 'used': 1, 'size': 1000})
+            send({'method': 'session/update', 'params': {'sessionId': 'foreign',
+                  'update': {'sessionUpdate': 'usage_update', 'used': 2, 'size': 2000}}})
         if fixture.get('require_resume'):
             assert method == 'session/resume', method
         if fixture.get('require_resume_mcp'):
@@ -501,6 +505,24 @@ fn native_antigravity_fixture(
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
     }
     Ok(path)
+}
+
+#[tokio::test]
+async fn setup_usage_is_buffered_only_for_the_returned_native_session() -> Result<()> {
+    let events = first_prompt_events(
+        preset_context(AntigravityPermissionMode::AcceptEdits),
+        json!({"early_usage": true, "assistant_chunks": ["ok"]}),
+    )
+    .await?;
+    let usage: Vec<_> = events
+        .iter()
+        .filter_map(|event| event.data.as_ref()?.pointer("/composer/contextUsage"))
+        .collect();
+    assert_eq!(
+        usage,
+        vec![&json!({"usedTokens": 1, "contextWindowTokens": 1000})]
+    );
+    Ok(())
 }
 
 #[tokio::test]

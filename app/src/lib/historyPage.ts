@@ -32,8 +32,9 @@ function rewindRange(event: SessionEvent) {
   }
 }
 
-function collectRewinds(events: readonly SessionEvent[], cuts: Rewind[] = []) {
+function collectRewinds(events: readonly SessionEvent[], cuts: Rewind[] = [], sessionId?: string) {
   for (const event of events) {
+    if (sessionId && event.sessionId !== sessionId) continue;
     const cut = rewindRange(event);
     if (cut) cuts.push(cut);
   }
@@ -44,9 +45,11 @@ function isHidden(seq: number, cuts: Rewind[]) {
   return cuts.some(({ afterSeq, beforeSeq }) => seq > afterSeq && seq <= beforeSeq);
 }
 
-export function visibleConversationEvents(events: SessionEvent[] | undefined) {
+export function visibleConversationEvents(events: SessionEvent[] | undefined): SessionEvent[] | undefined;
+export function visibleConversationEvents(events: readonly SessionEvent[], sessionId?: string): readonly SessionEvent[];
+export function visibleConversationEvents(events: readonly SessionEvent[] | undefined, sessionId?: string) {
   if (!events) return;
-  const cuts = collectRewinds(events);
+  const cuts = collectRewinds(events, [], sessionId);
   return cuts.length ? events.filter(event => !rewindRange(event) && !isHidden(event.seq, cuts)) : events;
 }
 

@@ -4,6 +4,7 @@ import {
   findPendingQuestion,
   findPendingQuestions,
   getQuestionDelivery,
+  isActionableBlockingQuestion,
   isDismissibleQuestion,
   isPromptDeliveredQuestion,
   isTextOnlyQuestion,
@@ -268,6 +269,12 @@ test("durable async questions stay pending in order across turn boundaries and r
   };
   const waitingEnd = { sessionId: session.id, seq: 8, kind: "turn_completed", data: { turn: { id: "acp-1" }, waitingQuestion: true } };
   assert.deepEqual(findPendingQuestions([prompt, waitingEnd], idleSession), [prompt]);
+  const interrupted = { ...idleSession, status: "interrupted" };
+  assert.equal(isActionableBlockingQuestion(prompt, interrupted), true);
+  assert.equal(isActionableBlockingQuestion({ ...prompt, data: { ...prompt.data, delivery: "rpc" } }, interrupted), false);
+  const cut = { sessionId: session.id, seq: 9, kind: "notice", data: { historyRewind: { afterSeq: 6, beforeSeq: 8 } } };
+  assert.deepEqual(findPendingQuestions([prompt, waitingEnd, cut], interrupted), []);
+  assert.deepEqual(findPendingQuestions([prompt, waitingEnd, { ...cut, sessionId: "other" }], interrupted), [prompt]);
   assert.deepEqual(findPendingQuestions([prompt, waitingEnd, nextStart], idleSession), [prompt]);
 });
 

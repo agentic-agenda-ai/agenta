@@ -1,6 +1,6 @@
 import type { ConversationQueue, QuestionDelivery, RuntimeCapabilities, Session, SessionEvent } from "../protocol";
 // @ts-expect-error This module is loaded directly by Node tests, which require the .ts extension.
-import { automaticMessage } from "../lib/historyPage.ts";
+import { automaticMessage, visibleConversationEvents } from "../lib/historyPage.ts";
 // @ts-expect-error This module is loaded directly by Node tests, which require the .ts extension.
 import { carriesQuestionAnswer, durableResolvedQuestionIds, readQuestionAnswerActionIds, readQuestionBlocking, readQuestionDelivery, readQuestionDismissible, readQuestionDurable, readQuestionRequestId, readQuestionTextOnly } from "../lib/question-request.ts";
 // @ts-expect-error This module is loaded directly by Node tests, which require the .ts extension.
@@ -95,6 +95,7 @@ export function findPendingQuestions(
   events: readonly SessionEvent[],
   session: Pick<Session, "id" | "turnId">,
 ): SessionEvent[] {
+  events = visibleConversationEvents(events, session.id);
   const pending: SessionEvent[] = [];
   const resolved = new Set<string>();
   const durableResolved = durableResolvedQuestionIds(events, session.id);
@@ -196,6 +197,13 @@ export function isBlockingQuestion(event: SessionEvent): boolean {
 
 export function isPromptDeliveredQuestion(event: SessionEvent): boolean {
   return getQuestionDelivery(event) === "prompt";
+}
+
+// A prompt can be answered in a resumed turn. An RPC requires its original live process.
+export function isActionableBlockingQuestion(event: SessionEvent, session: Session): boolean {
+  if (!isBlockingQuestion(event) || session.assignment?.cancelledAt || session.assignment?.acceptedAt) return false;
+  return session.status === "starting" || session.status === "running" || session.status === "waiting_approval"
+    || ((session.status === "waiting_input" || session.status === "interrupted") && isPromptDeliveredQuestion(event));
 }
 
 export function isTextOnlyQuestion(event: SessionEvent): boolean {

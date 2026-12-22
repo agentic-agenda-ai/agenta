@@ -1395,6 +1395,23 @@
   color: var(--text-accent);
 }
 
+.memory-sync-warning {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-warning);
+  font-size: .78rem;
+  overflow-wrap: anywhere;
+}
+
+button.memory-sync-warning:hover {
+  text-decoration: underline;
+}
+
 .memory-sync-badge {
   display: inline-flex;
   align-items: center;

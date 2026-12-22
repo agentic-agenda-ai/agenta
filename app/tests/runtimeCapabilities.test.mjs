@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   legacyRuntimeCapabilities,
+  needsQuestionHistory,
   normalizeBootstrapCapabilities,
   normalizeRuntimeCapabilities,
   normalizeRuntimeInfo,
@@ -136,4 +137,16 @@ test("interaction capabilities are independent from legacy questionProtocol", ()
   const caps = normalizeRuntimeCapabilities("codex", { nativeBlockingQuestion: false, nativeSchedule: true });
   assert.equal(usesNativeBlockingQuestions(caps), false);
   assert.equal(caps.nativeSchedule, true);
+});
+
+test("idle sessions load potential prompt and async questions regardless of provider", () => {
+  const prompt = legacyRuntimeCapabilities("antigravity");
+  const rpc = { ...legacyRuntimeCapabilities("codex"), nativeAsyncQuestion: false };
+  for (const status of ["waiting_input", "interrupted"]) {
+    assert.equal(needsQuestionHistory(prompt, status), true);
+    assert.equal(needsQuestionHistory(legacyRuntimeCapabilities("dsh"), status), false);
+    assert.equal(needsQuestionHistory(legacyRuntimeCapabilities("codex"), status), true);
+  }
+  assert.equal(needsQuestionHistory(rpc, "running"), true);
+  assert.equal(needsQuestionHistory(prompt, "failed"), false);
 });

@@ -56,7 +56,7 @@ type AppContextValue = {
   refresh: (options?: { memorySync?: boolean }) => Promise<void>;
   historyStart: Record<string, number>;
   loadOlder: (sessionId: string, beforeSeq: number, target?: HistoryTarget) => Promise<void>;
-  loadEvents: (sessionId: string, options?: RpcOptions) => Promise<void>;
+  loadEvents: (sessionId: string, options?: RpcOptions & { catchUp?: boolean }) => Promise<void>;
   toast: (message: string, level?: ToastLevel) => void;
   dismissToast: (id: number) => void;
 };
@@ -276,8 +276,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const loadEvents = useCallback(
-    (sessionId: string, options?: RpcOptions) => {
+    function load(sessionId: string, options?: RpcOptions & { catchUp?: boolean }): Promise<void> {
       const pending = historyLoads.current.get(sessionId);
+      // An idle snapshot already in flight cannot cover the next turn.
+      if (pending && options?.catchUp) {
+        return pending.catch(() => {}).then(() => load(sessionId, { quiet: options.quiet }));
+      }
       if (pending) return pending;
       const through = historyThrough.current.get(sessionId);
       const request = rpc<SessionEventsResult>("session.events", historyRequest(sessionId, through), options).then((result) => {
@@ -331,7 +335,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [rpc]);
 
   const resync = useCallback(async () => {
-    const snapshot = await receiveSnapshot(() => rpc<Bootstrap>("app.bootstrap", {}, { quiet: true }));
+    // Unmounted conversations can miss memory changes during disconnection
+    // or event backlog. Refresh their cached status on next use.
+    const snapshot = await receiveSnapshot(
+      () => rpc<Bootstrap>("app.bootstrap", {}, { quiet: true }),
+      { memorySync: true },
+    );
     setError(null);
     const sessionIds = new Set(snapshot.sessions.map((session) => session.id));
     const histories = new Set([...historyThrough.current.keys(), ...historyLoads.current.keys()]);

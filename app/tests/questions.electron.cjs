@@ -76,6 +76,11 @@ function installFixture() {
         else delete session.pendingAsyncQuestionIds;
         this.emit({ type: "sessionUpserted", session: { ...session } });
       };
+      fixture.restart = () => {
+        Object.assign(session, { status: "interrupted", turnId: null, updatedAt: new Date().toISOString() });
+        this.emit({ type: "sessionUpserted", session: { ...session } });
+        fixture.event("notice", { interruption: "daemonRestart" });
+      };
       fixture.endTurn = () => {
         const turnId = session.turnId ?? "next";
         Object.assign(session, { status: "waiting_input", turnId: null, updatedAt: new Date().toISOString() });
@@ -672,6 +677,11 @@ async function run() {
       interaction: { id: "prompt-blocking", durability: "durable", state: "opened" },
       questions: [{ id: "q", question: "Reply with plain text." }],
     }));
+    await shows(native, "Reply with plain text.");
+    await page(() => {
+      window.questionFixture.restart();
+      return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))));
+    });
     await shows(native, "Reply with plain text.");
     await shows(`${native} [role=status]`, "等待你的回答（请用文字回复，暂不支持图片或文件）");
     await until(() => {

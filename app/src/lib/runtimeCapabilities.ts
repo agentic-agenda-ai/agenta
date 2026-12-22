@@ -10,6 +10,7 @@ import type {
   RuntimeCapabilities,
   RuntimeInfo,
   RuntimeKind,
+  Session,
 } from "../protocol";
 // @ts-expect-error This module is loaded directly by Node tests, which require the .ts extension.
 import { legacyRuntimeCapabilitiesFor } from "./runtimeRegistry.ts";
@@ -147,4 +148,13 @@ export function supportsAgentDefaultPermissionMode(capabilities: RuntimeCapabili
 
 export function usesNativeBlockingQuestions(capabilities: RuntimeCapabilities): boolean {
   return capabilities.nativeBlockingQuestion;
+}
+
+// Delivery is recorded on each question, so a blocking-capable session may
+// still have a prompt waiting for input after its native process exits.
+export function needsQuestionHistory(caps: RuntimeCapabilities, status: Session["status"]): boolean {
+  if (status === "starting" || status === "running") return caps.nativeBlockingQuestion || caps.nativeAsyncQuestion;
+  if (status === "failed") return caps.nativeAsyncQuestion;
+  if (status !== "waiting_input" && status !== "interrupted") return false;
+  return caps.nativeAsyncQuestion || caps.nativeBlockingQuestion;
 }

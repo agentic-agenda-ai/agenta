@@ -94,3 +94,9 @@ test("repeated notices deduplicate by actionId and keep the latest failure", () 
     ["action-1", "第二次失败", 15],
   ]);
 });
+
+test("a rewind removes only the withdrawn undelivered answers", () => {
+  const events = [notice(1, "keep"), notice(2, "withdraw"),
+    { sessionId: "session", seq: 3, kind: "notice", data: { historyRewind: { afterSeq: 1, beforeSeq: 2 } } }];
+  assert.deepEqual(readUndeliveredQuestionAnswers(events, "session").map(answer => answer.actionId), ["keep"]);
+});

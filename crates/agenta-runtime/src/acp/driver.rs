@@ -470,7 +470,12 @@ fn probe_update(
         return None;
     }
     let update = &params["update"];
-    composer_update(update["sessionUpdate"].as_str()?, update, dialect)
+    let kind = update["sessionUpdate"].as_str()?;
+    // Usage belongs to the probe session, not the shared model catalog.
+    if kind == "usage_update" {
+        return None;
+    }
+    composer_update(kind, update, dialect)
 }
 
 pub(super) struct ProbeConnection {
@@ -806,6 +811,12 @@ pub(super) fn composer_update(
     update: &Value,
     dialect: &dyn AcpDialect,
 ) -> Option<AcpComposerUpdate> {
+    if kind == "usage_update" {
+        return context_usage(update).map(|usage| AcpComposerUpdate {
+            data: Map::from_iter([("contextUsage".into(), usage)]),
+            ..Default::default()
+        });
+    }
     matches!(
         kind,
         "available_commands_update"
@@ -2242,19 +2253,8 @@ impl AcpClient {
                             format!("上下文压缩：{status}"),
                         );
                     }
-                    "usage_update" if self.session_id.is_some() => {
-                        if let Some(usage) = context_usage(update) {
-                            self.publish_composer(
-                                tx,
-                                session_id,
-                                AcpComposerUpdate {
-                                    data: Map::from_iter([("contextUsage".into(), usage)]),
-                                    ..Default::default()
-                                },
-                            );
-                        }
-                    }
-                    "config_option_update"
+                    "usage_update"
+                    | "config_option_update"
                     | "session_info_update"
                     | "current_model_update"
                     | "available_commands_update"

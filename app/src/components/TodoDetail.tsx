@@ -41,7 +41,7 @@ import {
   todoStatusLabel,
 } from "../lib/format";
 import { localDateTimeInput } from "../lib/schedule";
-import { runtimeCapabilities } from "../lib/runtimeCapabilities";
+import { needsQuestionHistory, runtimeCapabilities } from "../lib/runtimeCapabilities";
 import { readUndeliveredQuestionAnswers } from "../lib/undeliveredAnswers";
 import { draftDoneWhen, isAutoDoneWhen, priorityToQuadrant, summarizeTodoTitle } from "../lib/todos";
 import { copyTextWithFeedback } from "../lib/clipboard";
@@ -73,7 +73,7 @@ import { Markdown } from "./Markdown";
 import { MarkdownField } from "./MarkdownField";
 import { sessionTurnActive } from "./StandaloneSessionActions";
 import { canStopConversation, ConversationApproval, ConversationComposer, ConversationIdentity, TodoConversation, type ComposerSendInput, type DraftConversationTarget } from "./TodoConversation";
-import { findPendingQuestions, getQuestionDelivery, isBlockingQuestion } from "./conversation-composer-state";
+import { findPendingQuestions, getQuestionDelivery, isActionableBlockingQuestion } from "./conversation-composer-state";
 import type { ConversationPromptHandle } from "./ConversationPrompt";
 import type { DraftCheckoutChoice } from "./chat/ComposerCheckoutMenu";
 import { CheckoutModeField } from "./CheckoutModeField";
@@ -367,23 +367,7 @@ export function TodoDetail({
     () => sessions.filter((session) => session.status !== "archived"),
     [sessions],
   );
-  // ACP choices arrive with the session snapshot. Only native question events need replay.
-  const questionHistories = (tab === "sessions" || tab === "relationships")
-    ? currentSessions.filter((session) => {
-        if (isAssignmentClosed(session.assignment) || session.groupId !== todo.groupId || session.pendingApproval) {
-          return false;
-        }
-        const capabilities = runtimeCapabilities(
-          session.runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, session.codexAccountId,
-        );
-        if (!capabilities.nativeBlockingQuestion && !capabilities.nativeAsyncQuestion) return false;
-        if (session.status === "starting" || session.status === "running") return true;
-        return Boolean(capabilities.nativeAsyncQuestion && (
-          session.status === "waiting_input" || session.status === "interrupted" || session.status === "failed"
-        ));
-      })
-      .map((session) => session.id).sort().join(",")
-    : "";
+  const questionHistoryTurns = useRef(new Map<string, string | null>());
   const sortedActiveSessions = useMemo(
     () => [...currentSessions].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)),
     [currentSessions],
@@ -463,7 +447,7 @@ export function TodoDetail({
       if (!events) continue;
       const questions = findPendingQuestions(events, session);
       if (questions.some((question) =>
-        isBlockingQuestion(question) || getQuestionDelivery(question) === "steer_or_message")) {
+        isActionableBlockingQuestion(question, session) || getQuestionDelivery(question) === "steer_or_message")) {
         ids.add(session.id);
       }
     }
@@ -583,7 +567,7 @@ export function TodoDetail({
       ? todoDraftKeyFor(activeDraftId)
       : conversationDraftKey("todo", todo.id);
   const actions = useConversationActions(displayedSession, displayedSessionId ? eventsBySession[displayedSessionId] : undefined,
-    !readOnly, readOnly ? undefined : onForkedConversation);
+    !readOnly && !displayedAssignmentClosed, readOnly ? undefined : onForkedConversation);
   const events = actions.visible;
   const group = allGroups.find((entry) => entry.id === todo.groupId);
   const delegationParent = bootstrap?.todos.find((entry) => entry.id === todo.parentId);
@@ -915,12 +899,26 @@ export function TodoDetail({
   }, [online, displayedSessionId, loadEvents, tab, transcriptRetry]);
 
   useEffect(() => {
-    if (!online || !questionHistories) return;
-    // A question may predate opening this Todo. Live events keep the same cache current.
-    for (const id of questionHistories.split(",")) {
-      void loadEvents(id, { quiet: true }).catch(() => {});
+    // An async-capable session stays eligible even while idle. On entering
+    // a new turn, catch up on missed RPC questions for that session only.
+    const previous = questionHistoryTurns.current;
+    const next = new Map<string, string | null>();
+    questionHistoryTurns.current = next;
+    if (!online || (tab !== "sessions" && tab !== "relationships")) return;
+    for (const session of currentSessions) {
+      if (isAssignmentClosed(session.assignment) || session.groupId !== todo.groupId || session.pendingApproval) continue;
+      const caps = runtimeCapabilities(
+        session.runtime, bootstrap?.runtimes, bootstrap?.codexAccounts, session.codexAccountId,
+      );
+      const active = session.status === "starting" || session.status === "running";
+      if (!needsQuestionHistory(caps, session.status)) continue;
+      const turn = active ? session.turnId ?? "" : null;
+      next.set(session.id, turn);
+      if (!previous.has(session.id) || (active && previous.get(session.id) !== turn)) {
+        void loadEvents(session.id, { quiet: true, catchUp: previous.has(session.id) }).catch(() => {});
+      }
     }
-  }, [online, questionHistories, loadEvents]);
+  }, [online, tab, currentSessions, todo.groupId, bootstrap?.runtimes, bootstrap?.codexAccounts, loadEvents]);
 
   const resetForSelection = useEffectEvent(() => {
     setHistorySessionId(null);

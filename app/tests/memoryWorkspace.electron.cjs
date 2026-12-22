@@ -184,7 +184,10 @@ function installFixture() {
       fixture.calls.push({ method, params });
       switch (method) {
         case "app.bootstrap": return reply(snapshot);
-        case "memory.status": return reply(fixture.syncStatus);
+        case "memory.status":
+          if (fixture.syncError) return emit({ jsonrpc: "2.0", id,
+            error: { code: fixture.syncError, message: "fixture status unavailable" } });
+          return reply(fixture.syncStatus);
         case "project.repoRules":
           return reply(fixture.repoRules[params.projectId] ?? { files: [], workspacePath: null });
         case "file.preview": {
@@ -561,8 +564,47 @@ async function run() {
     // Todo memory: sync status badge, omitted warning, budget warning, project/global inheritance and composer.
     await click(".side-item", "全部 Todo");
     await click(".todo-row", "Alpha task");
-    // The conversation composer badge fetches once; switching to the memory tab reuses the shared cache.
-    await until(() => Boolean(document.querySelector(".composer-footer-bar .memory-sync-badge")));
+    // The same footer that used to display “已同步至当前会话” must only show exceptions.
+    const warning = ".composer-footer-bar .memory-sync-warning";
+    const checkBudget = async () => {
+      await shows(warning, "1 条记忆超出预算，未带入");
+      assert.ok(await page(() => {
+        const footer = document.querySelector(".composer-footer-bar");
+        const box = footer.getBoundingClientRect();
+        const rect = footer.querySelector(".memory-sync-warning").getBoundingClientRect();
+        return rect.height > 0 && rect.left >= box.left - 1 && rect.right <= box.right + 1
+          && rect.bottom <= box.bottom + 1 && !footer.querySelector(".memory-sync-badge");
+      }));
+    };
+    const updateSync = (synced, omittedIds, error) => page((synced, omittedIds, error) => {
+      const f = window.memoryFixture;
+      f.syncStatus = { synced, omittedIds };
+      f.syncError = error;
+      f.emitAgentUpserted();
+    }, synced, omittedIds, error);
+    const checkQuiet = async () => {
+      await until(() => document.querySelector(".composer-footer-bar")
+        && !document.querySelector(".composer-footer-bar .memory-sync-warning"));
+      assert.equal(await page(() => document.querySelector(".composer-footer-bar .memory-sync-badge")), null);
+    };
+    await checkBudget();
+    await updateSync(true, []);
+    await checkQuiet();
+    await updateSync(true, ["g-always"]);
+    await checkBudget();
+    await updateSync(false, []);
+    await checkQuiet();
+    await updateSync(false, [], -32000);
+    await shows(warning, "无法获取记忆同步状态");
+    await page(() => { window.memoryFixture.syncError = null; });
+    await click(warning, "重试");
+    await checkQuiet();
+    await updateSync(false, ["g-always"]);
+    await checkBudget();
+    await updateSync(false, [], -32601);
+    await checkQuiet();
+    await updateSync(false, ["g-always"]);
+    await checkBudget();
     const statusAfterComposer = (await calls("memory.status")).length;
     assert.ok(statusAfterComposer > 0);
     await click(".todo-detail-nav .tab", "记忆");
@@ -802,6 +844,21 @@ async function run() {
     assert.equal(await page(() => document.body.innerText.includes("已自动带入 0 条记忆")), false);
     assert.equal(await page(() => [...document.querySelectorAll(".memory-context-strip")]
       .filter((strip) => strip.dataset.memoryCount === "0").length), 1);
+
+    // A disconnected, unmounted tab cannot invalidate its own cached result.
+    await click(".todo-detail-nav .tab", "概览");
+    await until(() => !document.querySelector(".composer-footer-bar, .memory-section-header"));
+    const bootstraps = (await calls("app.bootstrap")).length;
+    await page(() => {
+      const f = window.memoryFixture;
+      f.socket.close();
+      f.socket.onclose();
+      f.syncStatus = { synced: false, omittedIds: ["g-always"] };
+    });
+    await until((before) => window.memoryFixture.calls
+      .filter((call) => call.method === "app.bootstrap").length > before, bootstraps);
+    await click(".todo-detail-nav .tab", "对话");
+    await checkBudget();
 
     assert.deepEqual(errors, []);
     console.log("PASS: three-layer memory workspace, repo rules, file preview/reveal, sync status, budget warnings, legacy history and focus refresh");

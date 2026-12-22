@@ -1,4 +1,6 @@
 import type { SessionEvent } from "../protocol";
+// @ts-expect-error Node tests load this module directly.
+import { visibleConversationEvents } from "./historyPage.ts";
 
 export type UndeliveredQuestionAnswer = {
   actionId: string;
@@ -21,6 +23,7 @@ export function readUndeliveredQuestionAnswers(
   sessionId?: string,
 ): UndeliveredQuestionAnswer[] {
   if (!events?.length) return [];
+  events = visibleConversationEvents(events, sessionId);
   const consumed = new Set<string>();
   const latest = new Map<string, UndeliveredQuestionAnswer>();
   // Scan backwards so a compensating user message only consumes the earlier
