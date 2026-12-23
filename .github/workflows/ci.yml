@@ -26,7 +26,7 @@ jobs:
       - name: Install frontend dependencies
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
-        run: npm --prefix app ci
+        run: npm --prefix app ci --registry=https://registry.npmjs.org --replace-registry-host=always
       - name: Build frontend
         run: npm --prefix app run build
       - name: Run frontend unit tests

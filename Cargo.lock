@@ -4,7 +4,7 @@ version = 3
 
 [[package]]
 name = "agenta-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "agenta-protocol",
  "anyhow",
@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "agenta-mcp"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "agenta-protocol",
  "serde_json",
@@ -31,7 +31,7 @@ dependencies = [
 
 [[package]]
 name = "agenta-node"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "agenta-protocol",
  "anyhow",
@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "agenta-orch"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "agenta-core",
  "agenta-protocol",
@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "agenta-protocol"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "chrono",
  "serde",
@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "agenta-runtime"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "agenta-core",
  "agenta-node",
@@ -97,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "agenta-source"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "agenta-protocol",
  "anyhow",
@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "agentad"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "agenta-core",
  "agenta-node",
